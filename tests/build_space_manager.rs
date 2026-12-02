@@ -428,9 +428,11 @@ fn dedupe_apply_replaces_a_real_duplicate_and_preserves_metadata() {
         "dedupe uses a CoW clone, not a hard link, so nlink must stay 1"
     );
     // Platform-specific inode identity: macOS replaces the destination with a
-    // staged clone (new inode); Linux shares extents in place with
-    // FIDEDUPERANGE (same inode). Do not assert an inode replacement where the
-    // settled backend contract preserves it.
+    // staged clone via renameat, so a real replacement yields a new inode;
+    // Linux shares extents in place with FIDEDUPERANGE (same inode). The
+    // candidate selector above ensures the chosen destination is actually in
+    // Ferun's plan (single-link, build/deps artifact), so inode preservation
+    // would mean the promised replacement did not happen.
     #[cfg(target_os = "macos")]
     assert_ne!(
         after_destination.inode, before_destination.inode,
@@ -469,14 +471,43 @@ fn dedupe_apply_replaces_a_real_duplicate_and_preserves_metadata() {
         audited_bytes, before_destination.len,
         "audit logical bytes must equal the deduplicated destination length"
     );
+    // The product may choose any byte-identical member of the duplicate group
+    // as the clone source. Require that the recorded source is real, is not
+    // the destination itself, and carries exactly the destination's original
+    // bytes; do not assume the fixture's first-listed pair member was chosen.
+    let recorded_source = audit
+        .successful_clone_source(&destination)
+        .unwrap_or_else(|| {
+            panic!(
+                "dedupe audit must name the actual clone source for {}\naudit:\n{}",
+                destination.display(),
+                audit.raw
+            )
+        });
     assert!(
-        audit
-            .successful_clone_source(&destination)
-            .map(|recorded| fsutil::same_path(&recorded, &source))
-            .unwrap_or(false),
-        "successful dedupe audit must name the actual clone source {}\naudit:\n{}",
-        source.display(),
+        !fsutil::same_path(&recorded_source, &destination),
+        "dedupe audit must not claim the destination cloned itself: {}\naudit:\n{}",
+        recorded_source.display(),
         audit.raw
+    );
+    let recorded_source_meta = fsutil::file_meta(&recorded_source).unwrap_or_else(|error| {
+        panic!(
+            "dedupe audit names a source that is not a readable file: {}: {error}\naudit:\n{}",
+            recorded_source.display(),
+            audit.raw
+        )
+    });
+    assert_eq!(
+        recorded_source_meta.digest,
+        before_destination.digest,
+        "dedupe audit source {} must be byte-identical to the original destination",
+        recorded_source.display()
+    );
+    assert_eq!(
+        recorded_source_meta.len,
+        before_destination.len,
+        "dedupe audit source {} must have the destination's original length",
+        recorded_source.display()
     );
     #[cfg(target_os = "linux")]
     match fsutil::shared_extent_evidence(&destination) {
@@ -492,13 +523,14 @@ fn dedupe_apply_replaces_a_real_duplicate_and_preserves_metadata() {
     }
 
     // Prove contents are still isolated: writing to the clone's destination
-    // must not alter the source after CoW.
+    // must not alter the actual recorded source after CoW.
     fs::write(&destination, b"ferun-cow-isolation-probe").expect("write probe");
     assert_eq!(
-        fs::read(&source).expect("read source"),
+        fs::read(&recorded_source).expect("read recorded source"),
         before_bytes,
-        "writing the deduped destination must not change the source; \
-         this proves the filesystem used real copy-on-write"
+        "writing the deduped destination must not change the recorded clone source {}; \
+         this proves the filesystem used real copy-on-write",
+        recorded_source.display()
     );
     // Restore the candidate so the following Cargo checks see the original.
     fs::write(&destination, &before_bytes).expect("restore destination");
@@ -1617,8 +1649,113 @@ fn macos_gc_preserves_debug_info_and_backtrace_source_line() {
     fixture
         .build_and_test_all()
         .unwrap_or_else(|error| panic!("build fixture: {error}"));
-    let evidence = build_ops::find_nlink_one_rcgu(&fixture.main)
-        .unwrap_or_else(|error| panic!("locate rcgu evidence: {error}"));
+    let evidence = build_ops::find_nlink_one_codegen_object(&fixture.main)
+        .unwrap_or_else(|error| panic!("locate codegen evidence: {error}"));
+    eprintln!(
+        "macOS codegen evidence layout: {:?} (object {}, rlib {})",
+        evidence.layout,
+        evidence.object.display(),
+        evidence.rlib.display()
+    );
+
+    // The macOS loose-object regression is deliberately report-only in the
+    // product: an nlink=1 object plus a sibling rlib is not proof of disuse,
+    // and a debug-map counterexample showed deleting one can be unsafe. Cargo
+    // 1.100+ keeps per-unit codegen objects under
+    // `build/<pkg>/<meta>/out/` rather than `deps/`, so it no longer produces
+    // the legacy loose-object shape. Name the evidence accurately:
+    // * legacy `deps/` layout: assert the product reports the real candidate
+    //   as report-only and leaves it on disk;
+    // * modern per-unit layout: assert the product does not misclassify the
+    //   unit-owned object as a legacy loose object and leaves it untouched.
+    // Only after that does the test remove the object itself to reproduce the
+    // debug-map counterexample's deletion, never to claim Ferun deleted it.
+    let dry = Ferun::new().gc(
+        &fixture,
+        &target_roots(&fixture),
+        false,
+        None,
+        Some(&fixture.config),
+        &[],
+    );
+    assert_eq!(
+        dry.get("complete").and_then(Json::as_bool),
+        Some(true),
+        "gc dry-run with codegen artifacts must complete:\n{}",
+        dry.to_pretty_string()
+    );
+    let items = dry
+        .get("items")
+        .and_then(Json::as_array)
+        .unwrap_or_else(|| {
+            panic!(
+                "gc dry-run report has no `items` array; the codegen classification assertions \
+                 below would pass vacuously:\n{}",
+                dry.to_pretty_string()
+            )
+        });
+    let loose_item = items.iter().find(|item| {
+        item.get("path")
+            .and_then(Json::as_str)
+            .map(|path| fsutil::same_path(Path::new(path), &evidence.object))
+            .unwrap_or(false)
+    });
+    match evidence.layout {
+        build_ops::CodegenLayout::LegacyDeps => {
+            let item = loose_item.unwrap_or_else(|| {
+                panic!(
+                    "legacy loose object {} must be reported by GC:\n{}",
+                    evidence.object.display(),
+                    dry.to_pretty_string()
+                )
+            });
+            assert_eq!(
+                item.get("action").and_then(Json::as_str),
+                Some("remove-loose-object"),
+                "legacy deps object must be classified as a loose object:\n{}",
+                item.to_pretty_string()
+            );
+            assert_eq!(
+                item.get("status").and_then(Json::as_str),
+                Some("report-only"),
+                "legacy loose object must be report-only, never evicted:\n{}",
+                item.to_pretty_string()
+            );
+            assert!(
+                evidence.object.is_file() && evidence.rlib.is_file(),
+                "GC dry-run must leave the loose object and its rlib on disk"
+            );
+        }
+        build_ops::CodegenLayout::ModernUnitOut => {
+            assert!(
+                loose_item.is_none(),
+                "Cargo 1.100+ per-unit object {} is not a legacy deps loose object and \
+                 must not be reported as one:\n{}",
+                evidence.object.display(),
+                dry.to_pretty_string()
+            );
+            assert!(
+                evidence.object.is_file() && evidence.rlib.is_file(),
+                "GC dry-run must leave the modern per-unit object and its rlib on disk"
+            );
+            // Positive non-empty modern evidence, not an empty-set pass: the
+            // codegen object is a real single-link file in Cargo's modern
+            // per-unit OUT_DIR and is still present after the dry-run.
+            let meta = fsutil::file_meta(&evidence.object).expect("stat modern codegen object");
+            assert_eq!(
+                meta.nlink, 1,
+                "modern evidence must be a single-link object"
+            );
+            assert!(
+                evidence
+                    .object
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .contains("/build/"),
+                "modern codegen evidence must live under Cargo's build directory"
+            );
+        }
+    }
 
     // Baseline backtrace before any Ferun mutation.
     let baseline = fixture
@@ -1826,36 +1963,50 @@ fn parse_lldb_source_line(line: &str) -> Option<usize> {
 
 #[cfg(target_os = "macos")]
 fn backtrace_source_line(backtrace: &str, frame: &str) -> Option<usize> {
+    // Rust backtrace formatting varies by toolchain and symbolication mode.
+    // Pre-1.100 typically emits the frame as `fixture_lib::panic_from_fixture`
+    // with the source location on a separate `at` line; modern rustc may
+    // print `fixture_lib[hash]::panic_from_fixture` and/or inline the source
+    // location. Match both symbol spellings and both line shapes so the
+    // regression test works on MSRV and modern toolchains without inventing
+    // fake evidence.
+    let crate_name = frame.split("::").next().unwrap_or(frame);
+    let leaf = frame.rsplit("::").next().unwrap_or(frame);
+    let matches_frame =
+        |line: &str| line.contains(frame) || (line.contains(crate_name) && line.contains(leaf));
+
+    for line in backtrace.lines() {
+        if !matches_frame(line) {
+            continue;
+        }
+        if let Some(line_number) = extract_lib_rs_line(line) {
+            return Some(line_number);
+        }
+    }
+    // Fall back to the legacy two-line shape where the frame line itself does
+    // not carry the source location.
     let mut lines = backtrace.lines();
     while let Some(line) = lines.next() {
-        if line.contains(frame) {
-            // Rust backtrace formatting is:
-            //   N: fixture_lib::panic_from_fixture
-            //   at ./crates/lib/src/lib.rs:L:C
-            let mut lookahead = lines.clone();
-            if let Some(next) = lookahead.next()
-                && let Some((_, after)) = next.split_once("lib.rs:")
-            {
-                let digits = after
-                    .chars()
-                    .take_while(|character| character.is_ascii_digit())
-                    .collect::<String>();
-                if let Ok(value) = digits.parse() {
-                    return Some(value);
-                }
-            }
-            if let Some((_, after)) = line.split_once("lib.rs:") {
-                let digits = after
-                    .chars()
-                    .take_while(|character| character.is_ascii_digit())
-                    .collect::<String>();
-                if let Ok(value) = digits.parse() {
-                    return Some(value);
-                }
-            }
+        if !matches_frame(line) {
+            continue;
+        }
+        if let Some(next) = lines.next()
+            && let Some(line_number) = extract_lib_rs_line(next)
+        {
+            return Some(line_number);
         }
     }
     None
+}
+
+#[cfg(target_os = "macos")]
+fn extract_lib_rs_line(text: &str) -> Option<usize> {
+    let (_, after) = text.split_once("lib.rs:")?;
+    let digits: String = after
+        .chars()
+        .take_while(|character| character.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -1900,7 +2051,34 @@ fn select_dedupe_candidate(fixture: &Fixture) -> (PathBuf, PathBuf) {
         if group.len < 16 * 1024 {
             continue;
         }
-        let (first, second) = group.representative_pair();
+        // The product only replaces single-link files under Cargo's `build/`
+        // and `deps/` artifact areas: top-level `target/<profile>/` copies are
+        // hard-linked by Cargo and are not dedupe candidates. Restrict the
+        // independent fixture selection to the same artifact areas so the
+        // test asserts against a file Ferun actually plans to replace.
+        let single_link = group
+            .paths
+            .iter()
+            .filter(|path| {
+                let text = path.to_string_lossy().replace('\\', "/");
+                let in_artifact_area = text.contains("/build/") || text.contains("/deps/");
+                in_artifact_area
+                    && fsutil::file_meta(path)
+                        .map(|meta| meta.nlink == 1)
+                        .unwrap_or(false)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if single_link.len() < 2 {
+            continue;
+        }
+        // Keep the shared helper's cross-worktree preference instead of
+        // re-implementing pair selection here.
+        let filtered = fsutil::DuplicateGroup {
+            len: group.len,
+            paths: single_link,
+        };
+        let (first, second) = filtered.representative_pair();
         assert!(
             fsutil::is_artifact_candidate(&first) && fsutil::is_artifact_candidate(&second),
             "dedupe candidate must be a recognized Cargo artifact, got {} and {}",
@@ -1909,7 +2087,7 @@ fn select_dedupe_candidate(fixture: &Fixture) -> (PathBuf, PathBuf) {
         );
         return (first, second);
     }
-    panic!("no duplicate artifact candidate cleared the 16 KiB dedupe floor");
+    panic!("no single-link duplicate artifact candidate cleared the 16 KiB dedupe floor");
 }
 
 #[cfg(not(windows))]

@@ -16,7 +16,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 #[cfg(unix)]
 use std::process::Stdio;
 use std::process::{Command, Output};
@@ -184,8 +184,145 @@ fn ferun_command(root: &Path) -> Command {
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("CARGO_NET_OFFLINE")
         .env("RUST_BACKTRACE", "1");
     command
+}
+
+#[cfg(unix)]
+fn cargo_build_json(
+    dir: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> (String, Vec<PathBuf>) {
+    // `--message-format=json` is the only way to name the real artifact files
+    // Cargo produced. Do not fall back to ad-hoc file discovery: a new or
+    // renamed target directory would make the test claim success while
+    // nothing was verified.
+    let mut owned = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    owned.push("--message-format=json".to_owned());
+    let borrowed = owned.iter().map(String::as_str).collect::<Vec<_>>();
+    let output = cargo(dir, &borrowed, extra_env);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let mut files = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if value["reason"].as_str() != Some("compiler-artifact") {
+            continue;
+        }
+        if let Some(filenames) = value["filenames"].as_array() {
+            for filename in filenames {
+                if let Some(path) = filename.as_str() {
+                    files.push(PathBuf::from(path));
+                }
+            }
+        }
+    }
+    (stderr, files)
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct LiveArtifact {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    modified: SystemTime,
+}
+
+/// Every output file that Cargo itself named as part of a rebuild, plus the
+/// remaining files of any modern per-unit output directory. This covers both
+/// generations: pre-1.100 `deps/` and 1.100+ `build/<pkg>/<hash>/out/`. JSON
+/// filenames alone are not enough on the modern layout: Cargo's artifact
+/// message names the co-located `.rmeta` and the top-level `.rlib` but not
+/// the unit-owned `.rlib` or `.rcgu.o` that `debug/deps` used to name.
+fn capture_live_artifacts(profile: &Path, reported: &[PathBuf]) -> Vec<LiveArtifact> {
+    // Cargo reports canonical paths, while `TempDir` may hand us the macOS
+    // `/var` alias. Compare canonical spellings or every reported artifact
+    // looks unrelated to the fixture and the capture is silently empty.
+    let profile = fs::canonicalize(profile)
+        .unwrap_or_else(|error| panic!("canonicalize profile {}: {error}", profile.display()));
+    let mut paths = BTreeSet::new();
+    for path in reported {
+        if path.starts_with(&profile) && path.is_file() {
+            paths.insert(path.clone());
+            if let Some(unit_out) = modern_unit_out(&profile, path) {
+                for entry in fs::read_dir(&unit_out)
+                    .unwrap_or_else(|error| panic!("read {}: {error}", unit_out.display()))
+                    .flatten()
+                {
+                    if entry.path().is_file() {
+                        paths.insert(entry.path());
+                    }
+                }
+            }
+        }
+    }
+
+    // Legacy Cargo JSON does not name the sibling rlib or codegen object.
+    let deps = profile.join("deps");
+    if deps.is_dir() {
+        for entry in fs::read_dir(&deps)
+            .unwrap_or_else(|error| panic!("read {}: {error}", deps.display()))
+            .flatten()
+        {
+            let path = entry.path();
+            if path.is_file() && is_codegen_output(&path) {
+                paths.insert(path);
+            }
+        }
+    }
+    assert!(
+        !paths.is_empty(),
+        "Cargo rebuild must leave real artifact files under {}",
+        profile.display()
+    );
+    paths
+        .into_iter()
+        .map(|path| LiveArtifact {
+            bytes: fs::read(&path)
+                .unwrap_or_else(|error| panic!("read {}: {error}", path.display())),
+            modified: fs::metadata(&path)
+                .unwrap_or_else(|error| panic!("stat {}: {error}", path.display()))
+                .modified()
+                .unwrap_or_else(|error| panic!("modified {}: {error}", path.display())),
+            path,
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn modern_unit_out(profile: &Path, path: &Path) -> Option<PathBuf> {
+    // Expect: profile/build/<package>/<16 hex>/out/<artifact>
+    let relative = path.strip_prefix(profile).ok()?;
+    let components = relative.components().collect::<Vec<_>>();
+    let [
+        Component::Normal(build),
+        Component::Normal(package),
+        Component::Normal(hash),
+        Component::Normal(out),
+        ..,
+    ] = components.as_slice()
+    else {
+        return None;
+    };
+    if build.to_str() != Some("build") || out.to_str() != Some("out") {
+        return None;
+    }
+    let hash = hash.to_str()?;
+    if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(profile.join("build").join(package).join(hash).join("out"))
+}
+
+#[cfg(unix)]
+fn is_codegen_output(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|extension| extension.to_str()),
+        Some("rlib" | "rmeta" | "o")
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -219,14 +356,173 @@ fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Node> {
     result
 }
 
-fn fingerprint_dirs(target: &Path) -> BTreeSet<PathBuf> {
-    let root = target.join("debug/.fingerprint");
-    fs::read_dir(&root)
-        .unwrap()
+/// Which per-unit layout Cargo used for the disposable fixture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CargoUnitLayout {
+    /// Cargo before 1.100: `debug/.fingerprint/<package>-<hash>` plus `debug/deps/`.
+    Legacy,
+    /// Cargo 1.100+: `debug/build/<package>/<hash>/{fingerprint,out}` and no `deps/`.
+    Modern,
+}
+
+/// Snapshot Cargo's real per-unit fingerprint directories in either layout.
+///
+/// Cargo 1.100 moved fingerprints from `debug/.fingerprint/<pkg>-<hash>` to
+/// `debug/build/<pkg>/<hash>/fingerprint` and stopped creating `debug/deps`
+/// for the co-located layout. Reading only one location silently reports zero
+/// units (and then an `unwrap` on `read_dir`) on the other toolchain, so the
+/// test must discover whichever generation produced the fixture.
+fn fingerprint_dirs(target: &Path) -> (CargoUnitLayout, BTreeSet<PathBuf>) {
+    let profile = target.join("debug");
+    let legacy_root = profile.join(".fingerprint");
+    if legacy_root.is_dir() {
+        let dirs = fs::read_dir(&legacy_root)
+            .unwrap_or_else(|error| panic!("read {}: {error}", legacy_root.display()))
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        return (CargoUnitLayout::Legacy, dirs);
+    }
+
+    let build = profile.join("build");
+    let mut dirs = BTreeSet::new();
+    for package in fs::read_dir(&build)
+        .unwrap_or_else(|error| panic!("read {}: {error}", build.display()))
         .flatten()
-        .filter(|entry| entry.path().is_dir())
+    {
+        if !package.path().is_dir() {
+            continue;
+        }
+        for unit in fs::read_dir(package.path())
+            .unwrap_or_else(|error| panic!("read {}: {error}", package.path().display()))
+            .flatten()
+        {
+            let name = unit.file_name();
+            let name = name.to_string_lossy();
+            if name.len() != 16 || !name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                continue;
+            }
+            let fingerprint = unit.path().join("fingerprint");
+            if fingerprint.is_dir() {
+                dirs.insert(fingerprint);
+            }
+        }
+    }
+    assert!(
+        !dirs.is_empty(),
+        "no Cargo unit fingerprints under {} in either layout",
+        profile.display()
+    );
+    (CargoUnitLayout::Modern, dirs)
+}
+
+/// The real hash and every emitted artifact path of one per-unit directory.
+struct UnitArtifacts {
+    unit_dir: PathBuf,
+    hash: String,
+    rlib: PathBuf,
+}
+
+fn unit_artifacts(layout: CargoUnitLayout, fingerprint: &Path, target: &Path) -> UnitArtifacts {
+    match layout {
+        CargoUnitLayout::Legacy => {
+            let name = fingerprint.file_name().unwrap().to_string_lossy();
+            let (_, hash) = name
+                .rsplit_once('-')
+                .expect("legacy fingerprint directory has a package-hash suffix");
+            let rlib = rlib_for_hash(&target.join("debug/deps"), hash);
+            UnitArtifacts {
+                unit_dir: fingerprint.to_path_buf(),
+                hash: hash.to_owned(),
+                rlib,
+            }
+        }
+        CargoUnitLayout::Modern => {
+            let unit_dir = fingerprint
+                .parent()
+                .expect("modern fingerprint lives inside its unit directory")
+                .to_path_buf();
+            let hash = unit_dir.file_name().unwrap().to_string_lossy().into_owned();
+            let rlib = rlib_for_hash(&unit_dir.join("out"), &hash);
+            UnitArtifacts {
+                unit_dir,
+                hash,
+                rlib,
+            }
+        }
+    }
+}
+
+/// Exactly one `lib<crate>-<hash>.rlib` in the unit's artifact directory.
+fn rlib_for_hash(dir: &Path, hash: &str) -> PathBuf {
+    let mut matches = fs::read_dir(dir)
+        .unwrap_or_else(|error| panic!("read {}: {error}", dir.display()))
+        .flatten()
         .map(|entry| entry.path())
-        .collect()
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension == "rlib")
+                && path.file_stem().is_some_and(|stem| {
+                    stem.to_string_lossy()
+                        .rsplit_once('-')
+                        .is_some_and(|(_, candidate)| candidate == hash)
+                })
+        })
+        .collect::<Vec<_>>();
+    matches.sort();
+    assert_eq!(
+        matches.len(),
+        1,
+        "expected exactly one rlib for unit hash {hash} in {}: {matches:?}",
+        dir.display()
+    );
+    matches.pop().unwrap()
+}
+
+/// Legacy `deps/*.rcgu.o` files that match Ferun's report-only loose-object
+/// shape: a single-link object with a real sibling rlib.
+#[cfg(unix)]
+fn single_link_deps_objects(deps: &Path) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let mut objects = fs::read_dir(deps)
+        .unwrap_or_else(|error| panic!("read {}: {error}", deps.display()))
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                return false;
+            };
+            if !name.ends_with(".rcgu.o") {
+                return false;
+            }
+            let Some((base, rest)) = name.split_once('.') else {
+                return false;
+            };
+            if !rest.contains("-cgu.") {
+                return false;
+            }
+            let Some((crate_name, hash)) = base.rsplit_once('-') else {
+                return false;
+            };
+            if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return false;
+            }
+            let sibling = path
+                .parent()
+                .unwrap()
+                .join(format!("lib{crate_name}-{hash}.rlib"));
+            if !sibling.is_file() {
+                return false;
+            }
+            fs::symlink_metadata(path)
+                .is_ok_and(|metadata| metadata.is_file() && metadata.nlink() == 1)
+        })
+        .collect::<Vec<_>>();
+    objects.sort();
+    objects
 }
 
 fn assert_no_evictions(report: &Value) {
@@ -308,28 +604,24 @@ fn real_cargo_ab_a_keeps_healthy_legacy_units_and_loose_objects() {
     create_ab_project(&project);
 
     cargo_build(&project, &["build", "--offline"]);
-    let a_fingerprints = fingerprint_dirs(&project.join("target"));
+    let (layout, a_fingerprints) = fingerprint_dirs(&project.join("target"));
     cargo_build(&project, &["build", "--offline", "--features", "b"]);
-    let b_fingerprints = fingerprint_dirs(&project.join("target"))
+    let (layout_b, all_fingerprints) = fingerprint_dirs(&project.join("target"));
+    assert_eq!(
+        layout, layout_b,
+        "feature switch must not change Cargo's profile layout"
+    );
+    let b_fingerprints = all_fingerprints
         .difference(&a_fingerprints)
         .cloned()
         .collect::<Vec<_>>();
     assert_eq!(
         b_fingerprints.len(),
         1,
-        "expected exactly one new legacy unit for feature b, found {b_fingerprints:?}"
+        "expected exactly one new per-unit fingerprint for feature b, found {b_fingerprints:?}"
     );
     let b_fingerprint = b_fingerprints[0].clone();
-    let b_hash = b_fingerprint
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .rsplit_once('-')
-        .map(|(_, hash)| hash.to_owned())
-        .expect("legacy fingerprint directory has a hash suffix");
-    let b_rlib = project
-        .join("target/debug/deps")
-        .join(format!("libgc_aba-{b_hash}.rlib"));
+    let b = unit_artifacts(layout, &b_fingerprint, &project.join("target"));
 
     // Finish on feature a. Feature b's unit is older but remains healthy and
     // must stay usable for an alternate feature selection.
@@ -349,10 +641,99 @@ fn real_cargo_ab_a_keeps_healthy_legacy_units_and_loose_objects() {
         b_fingerprint.display()
     );
     assert!(
-        b_rlib.is_file(),
-        "the older feature-b rlib must remain: {}",
-        b_rlib.display()
+        b.unit_dir.is_dir(),
+        "the feature-b unit directory {} (hash {}) must remain",
+        b.unit_dir.display(),
+        b.hash
     );
+    assert!(
+        b.rlib.is_file(),
+        "the older feature-b rlib {} (hash {}) must remain",
+        b.rlib.display(),
+        b.hash
+    );
+
+    // Complementary non-vacuous evidence per layout: Ferun sees the healthy
+    // units and classifies them report-only; nothing evicted nor planned.
+    let items = report["items"].as_array().unwrap();
+    match layout {
+        CargoUnitLayout::Legacy => {
+            let loose = single_link_deps_objects(&target.join("debug/deps"));
+            assert!(
+                !loose.is_empty(),
+                "legacy deps layout must expose at least one single-link unit object"
+            );
+            let reported = items
+                .iter()
+                .filter(|item| item["action"].as_str() == Some("remove-loose-object"))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                reported.len(),
+                loose.len(),
+                "every single-link legacy object must be reported report-only:\n{}",
+                serde_json::to_string_pretty(&report).unwrap()
+            );
+            for path in &loose {
+                let item = item_for(&report, path);
+                assert_eq!(item["status"].as_str(), Some("report-only"));
+                assert!(
+                    path.is_file(),
+                    "legacy loose object must not be deleted: {}",
+                    path.display()
+                );
+            }
+        }
+        CargoUnitLayout::Modern => {
+            let modern_items = items
+                .iter()
+                .filter(|item| item["action"].as_str() == Some("evict-modern-unit"))
+                .collect::<Vec<_>>();
+            assert!(
+                !modern_items.is_empty(),
+                "modern layout must report retained units as report-only candidates instead of silently skipping them:\n{}",
+                serde_json::to_string_pretty(&report).unwrap()
+            );
+            for item in &modern_items {
+                assert_eq!(item["status"].as_str(), Some("report-only"));
+            }
+            if let Some(item) = items.iter().find(|item| {
+                item["path"]
+                    .as_str()
+                    .map(|candidate| same_path(Path::new(candidate), &b.unit_dir))
+                    .unwrap_or(false)
+            }) {
+                assert_eq!(item["status"].as_str(), Some("report-only"));
+            }
+            // Modern unit-owned codegen objects are not legacy deps loose objects.
+            let modern_objects = before.keys().filter(|relative| {
+                relative.starts_with(Path::new("debug/build"))
+                    && relative.to_string_lossy().ends_with(".rcgu.o")
+            });
+            assert!(
+                modern_objects.clone().count() > 0,
+                "modern Cargo must produce unit-owned codegen objects under build/"
+            );
+            for relative in modern_objects {
+                let object = target.join(relative);
+                assert!(
+                    items.iter().all(|item| {
+                        item["action"].as_str() != Some("remove-loose-object")
+                            || !same_path(
+                                item["path"].as_str().unwrap_or_default().as_ref(),
+                                &object,
+                            )
+                    }),
+                    "modern unit-owned object {} must not be classified as a legacy deps loose object:\n{}",
+                    object.display(),
+                    serde_json::to_string_pretty(&report).unwrap()
+                );
+                assert!(
+                    object.is_file(),
+                    "modern object must survive gc:\n{object:?}"
+                );
+            }
+        }
+    }
     assert_no_evictions(&report);
 
     let b = cargo_build(&project, &["build", "--offline", "--features", "b"]);
@@ -526,7 +907,7 @@ fn real_kill_during_quarantine_rename_recovers_without_replaying_source_move() {
 
     // Cargo may rebuild at the original path before recovery runs. Recovery
     // must never move a quarantine payload back over this rebuilt path.
-    let _ = cargo_build_extra(
+    let (rebuild_stderr, reported) = cargo_build_json(
         &project,
         &["build", "--offline"],
         &[("CARGO_INCREMENTAL", "1")],
@@ -538,31 +919,16 @@ fn real_kill_during_quarantine_rename_recovers_without_replaying_source_move() {
 
     // Capture real fresh source outputs Cargo rebuilt before recovery. The
     // guard must leave these live artifacts exactly as Cargo wrote them.
-    let rebuilt_before = {
-        let deps = profile.join("deps");
-        let mut paths = fs::read_dir(&deps)
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "rlib")
-            })
-            .collect::<Vec<_>>();
-        paths.sort();
-        assert!(
-            !paths.is_empty(),
-            "Cargo rebuild after the kill must leave fresh rlib outputs"
-        );
-        paths
-            .into_iter()
-            .map(|path| {
-                let bytes = fs::read(&path).unwrap();
-                let modified = fs::metadata(&path).unwrap().modified().unwrap();
-                (path, bytes, modified)
-            })
-            .collect::<Vec<_>>()
-    };
+    let rebuilt_before = capture_live_artifacts(&profile, &reported);
+    assert!(
+        rebuilt_before.iter().any(|artifact| {
+            artifact
+                .path
+                .extension()
+                .is_some_and(|extension| extension == "rlib")
+        }),
+        "Cargo rebuild after the kill must leave fresh rlib outputs; stderr:\n{rebuild_stderr}"
+    );
 
     let report = ferun_gc_apply_with_idle(dir.path(), &target, 3650);
     assert!(
@@ -605,7 +971,12 @@ fn real_kill_during_quarantine_rename_recovers_without_replaying_source_move() {
 
     // Actual fresh Cargo outputs must be byte- and mtime-identical after the
     // guarded pass; a retained quarantine must not cost live build data.
-    for (path, bytes, modified) in &rebuilt_before {
+    for artifact in &rebuilt_before {
+        let LiveArtifact {
+            path,
+            bytes,
+            modified,
+        } = artifact;
         assert!(
             path.is_file(),
             "fresh Cargo output {} disappeared during guarded recovery",

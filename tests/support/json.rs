@@ -31,11 +31,10 @@ impl Json {
             }
             if let Some(object) = current.as_object() {
                 current = object.get(component)?;
-            } else if let Some(array) = current.as_array() {
+            } else {
+                let array = current.as_array()?;
                 let index: usize = component.parse().ok()?;
                 current = array.get(index)?;
-            } else {
-                return None;
             }
         }
         Some(current)

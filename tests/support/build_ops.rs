@@ -190,11 +190,19 @@ fn directory_children(root: &Path) -> Vec<PathBuf> {
 #[cfg(target_os = "macos")]
 pub fn add_large_duplicate(worktree: &Path, size: usize) -> Result<PathBuf, String> {
     let build_root = worktree.join("target/debug/build");
-    let out_dir = fs::read_dir(&build_root)
-        .map_err(|error| format!("read {}: {error}", build_root.display()))?
-        .flatten()
-        .map(|entry| entry.path().join("out"))
-        .find(|path| path.join("build-output.txt").is_file())
+    // Locate the real build-script OUT_DIR in either layout: legacy
+    // `build/<pkg>/<hash>/out` or Cargo 1.100+ `build/<pkg>/<meta>/out`
+    // (and the unit directory itself may be the metadata directory). The
+    // marker file is produced by the fixture build script, so finding it is
+    // stronger evidence than guessing the directory depth.
+    let out_dir = fsutil::walk_files(&build_root)
+        .into_iter()
+        .find(|path| {
+            path.file_name()
+                .map(|name| name == "build-output.txt")
+                .unwrap_or(false)
+        })
+        .and_then(|marker| marker.parent().map(Path::to_path_buf))
         .ok_or_else(|| {
             format!(
                 "no build-script OUT_DIR with build-output.txt under {}",
@@ -219,61 +227,180 @@ pub fn add_large_duplicate(worktree: &Path, size: usize) -> Result<PathBuf, Stri
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodegenLayout {
+    /// Pre-1.100 layout: loose object directly under `target/<profile>/deps/`.
+    LegacyDeps,
+    /// Cargo 1.100+ layout: per-unit object under
+    /// `target/<profile>/build/<pkg>/<meta>/out/`.
+    ModernUnitOut,
+}
+
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone)]
-pub struct RcguEvidence {
+pub struct CodegenObjectEvidence {
     pub object: PathBuf,
     pub rlib: PathBuf,
+    pub layout: CodegenLayout,
 }
 
 /// Find a real `CARGO_INCREMENTAL=0` codegen object with link count one and a
-/// sibling rlib. The specialist evidence for this fixture is that such an
-/// object can be removed while Cargo still reports every output fresh.
+/// sibling rlib from the same compilation unit. The specialist evidence for
+/// this fixture is that such an object can be removed while Cargo still
+/// reports every output fresh.
+///
+/// Cargo 1.100+ places per-unit artifacts under
+/// `target/<profile>/build/<pkg>/<meta>/out/` instead of `deps/`. This helper
+/// searches both layouts and records which one supplied the evidence so the
+/// caller can name modern and legacy evidence accurately instead of
+/// pretending one layout is the other.
 #[cfg(target_os = "macos")]
-pub fn find_nlink_one_rcgu(worktree: &Path) -> Result<RcguEvidence, String> {
-    let deps = worktree.join("target/debug/deps");
-    let mut objects = fsutil::walk_files(&deps)
-        .into_iter()
-        .filter(|path| {
-            path.file_name()
-                .map(|name| name.to_string_lossy().ends_with(".rcgu.o"))
-                .unwrap_or(false)
-        })
-        .collect::<Vec<_>>();
-    objects.sort();
+pub fn find_nlink_one_codegen_object(worktree: &Path) -> Result<CodegenObjectEvidence, String> {
+    let mut candidates = Vec::new();
 
-    for object in objects {
-        if let Ok(meta) = fsutil::file_meta(&object) {
-            if meta.nlink != 1 {
+    // Legacy (pre-1.100) layout: loose objects live directly under deps/.
+    let deps = worktree.join("target/debug/deps");
+    if deps.is_dir() {
+        for object in fixture_lib_rcgu_objects(&deps) {
+            candidates.push((CodegenLayout::LegacyDeps, object));
+        }
+    }
+
+    // Modern (1.100+) layout: per-unit objects are written into the build
+    // script's OUT_DIR alongside the rlib/rmeta. Walk only the fixture-lib
+    // build directories so we do not accidentally pick up unrelated crates.
+    let build_root = worktree.join("target/debug/build");
+    if build_root.is_dir()
+        && let Ok(entries) = fs::read_dir(&build_root)
+    {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.contains("fixture-lib") && !name.contains("fixture_lib") {
                 continue;
             }
-        } else {
-            continue;
+            let package_root = entry.path();
+            if package_root.is_dir() {
+                for object in fixture_lib_rcgu_objects(&package_root) {
+                    candidates.push((CodegenLayout::ModernUnitOut, object));
+                }
+            }
         }
-        let name = object.file_name().unwrap_or_default().to_string_lossy();
-        let crate_prefix = name.split('.').next().unwrap_or_default();
-        if !crate_prefix.contains("fixture_lib") {
-            continue;
+    }
+    candidates.sort_by(|left, right| left.1.cmp(&right.1));
+
+    // Prefer an object whose own unit directory also contains the fixture_lib
+    // rlib. In the modern layout the test binary's unit has a codegen object
+    // but no rlib, so pairing it with an unrelated unit's rlib would be
+    // misleading evidence.
+    let mut fallback = None;
+    for (layout, object) in candidates {
+        let meta = match fsutil::file_meta(&object) {
+            Ok(meta) if meta.nlink == 1 => meta,
+            _ => continue,
+        };
+        let _ = meta;
+        let parent = object.parent().unwrap_or(&build_root);
+        if let Some(rlib) = find_fixture_lib_rlib(parent) {
+            return Ok(CodegenObjectEvidence {
+                object,
+                rlib,
+                layout,
+            });
         }
-        let rlib = fs::read_dir(&deps)
-            .map_err(|error| format!("read {}: {error}", deps.display()))?
-            .flatten()
-            .map(|entry| entry.path())
-            .find(|path| {
-                let candidate = path.file_name().unwrap_or_default().to_string_lossy();
-                candidate.starts_with("libfixture_lib-") && candidate.ends_with(".rlib")
+        if fallback.is_none() {
+            fallback = Some((layout, object));
+        }
+    }
+
+    if let Some((layout, object)) = fallback {
+        let rlib = find_fixture_lib_rlib(&build_root)
+            .or_else(|| {
+                if layout == CodegenLayout::LegacyDeps {
+                    find_fixture_lib_rlib(&deps)
+                } else {
+                    None
+                }
             })
             .ok_or_else(|| {
                 format!(
-                    "found nlink=1 object {} but no sibling fixture_lib rlib",
-                    object.display()
+                    "found nlink=1 object {} but no fixture_lib rlib under {} or {}",
+                    object.display(),
+                    build_root.display(),
+                    deps.display()
                 )
             })?;
-        return Ok(RcguEvidence { object, rlib });
+        return Ok(CodegenObjectEvidence {
+            object,
+            rlib,
+            layout,
+        });
     }
+
     Err(format!(
-        "no nlink=1 fixture_lib .rcgu.o found under {}; CARGO_INCREMENTAL=0 is required",
-        deps.display()
+        "no nlink=1 fixture_lib .rcgu.o found under {} (searched legacy deps and modern build/out); \
+         CARGO_INCREMENTAL=0 is required",
+        worktree.join("target/debug").display()
     ))
+}
+
+#[cfg(target_os = "macos")]
+fn fixture_lib_rcgu_objects(root: &Path) -> Vec<PathBuf> {
+    let mut objects = fsutil::walk_files(root)
+        .into_iter()
+        .filter(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            name.ends_with(".rcgu.o")
+                && name
+                    .split('.')
+                    .next()
+                    .unwrap_or_default()
+                    .contains("fixture_lib")
+        })
+        .collect::<Vec<_>>();
+    objects.sort();
+    objects
+}
+
+/// Return a `libfixture_lib-*.rlib`. Search the directory directly and, when
+/// it is a package-level directory containing per-unit `out/` directories,
+/// descend one level so the modern Cargo 1.100+ build tree finds its sibling
+/// rlib.
+#[cfg(target_os = "macos")]
+fn find_fixture_lib_rlib(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    if let Some(rlib) = rlib_in_dir(dir) {
+        return Some(rlib);
+    }
+    let mut children = fs::read_dir(dir).ok()?.flatten().collect::<Vec<_>>();
+    children.sort_by_key(|entry| entry.file_name());
+    for entry in children {
+        if !entry
+            .file_type()
+            .ok()
+            .map(|kind| kind.is_dir())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Some(rlib) = rlib_in_dir(&entry.path()) {
+            return Some(rlib);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn rlib_in_dir(dir: &Path) -> Option<PathBuf> {
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            let candidate = path.file_name().unwrap_or_default().to_string_lossy();
+            candidate.starts_with("libfixture_lib-") && candidate.ends_with(".rlib")
+        })
 }
 
 #[cfg(target_os = "macos")]
