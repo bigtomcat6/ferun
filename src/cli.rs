@@ -53,7 +53,6 @@ struct Args {
 }
 
 /// Entry point used by `main`.
-#[must_use]
 pub fn main_entry() -> ExitCode {
     match parse(std::env::args_os().skip(1)) {
         Ok(ParseOutcome::Help) => {
