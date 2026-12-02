@@ -16,7 +16,9 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Stdio;
 use std::process::{Command, Output};
@@ -237,6 +239,7 @@ struct LiveArtifact {
 /// filenames alone are not enough on the modern layout: Cargo's artifact
 /// message names the co-located `.rmeta` and the top-level `.rlib` but not
 /// the unit-owned `.rlib` or `.rcgu.o` that `debug/deps` used to name.
+#[cfg(unix)]
 fn capture_live_artifacts(profile: &Path, reported: &[PathBuf]) -> Vec<LiveArtifact> {
     // Cargo reports canonical paths, while `TempDir` may hand us the macOS
     // `/var` alias. Compare canonical spellings or every reported artifact
@@ -482,6 +485,71 @@ fn rlib_for_hash(dir: &Path, hash: &str) -> PathBuf {
     matches.pop().unwrap()
 }
 
+/// Cargo 1.100 writes a nonempty rlib, rmeta, and dep-info file into each
+/// unit's `out/` directory. Require those real artifacts so a fixture that
+/// produces no unit output cannot pass the modern-layout checks vacuously.
+/// A unit-owned `.rcgu.o` is host-dependent and is checked separately from
+/// whatever this fixture actually produced.
+fn assert_modern_unit_artifacts(unit: &UnitArtifacts) {
+    let out = unit.unit_dir.join("out");
+    assert!(
+        out.is_dir(),
+        "modern unit {} must have a unit-owned out directory",
+        unit.unit_dir.display()
+    );
+    assert!(
+        unit.rlib.is_file(),
+        "modern unit {} must have a real unit-owned rlib: {}",
+        unit.unit_dir.display(),
+        unit.rlib.display()
+    );
+    assert!(
+        fs::metadata(&unit.rlib).unwrap().len() > 0,
+        "modern unit rlib must not be empty: {}",
+        unit.rlib.display()
+    );
+
+    let entries = fs::read_dir(&out)
+        .unwrap_or_else(|error| panic!("read {}: {error}", out.display()))
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .collect::<Vec<_>>();
+    assert!(
+        !entries.is_empty(),
+        "modern unit out directory must contain real artifacts: {}",
+        out.display()
+    );
+
+    for extension in ["rmeta", "d"] {
+        let mut matches = entries
+            .iter()
+            .filter(|path| {
+                path.extension().and_then(|candidate| candidate.to_str()) == Some(extension)
+                    && path.file_stem().is_some_and(|stem| {
+                        stem.to_string_lossy()
+                            .rsplit_once('-')
+                            .is_some_and(|(_, candidate)| candidate == unit.hash)
+                    })
+            })
+            .collect::<Vec<_>>();
+        matches.sort();
+        assert_eq!(
+            matches.len(),
+            1,
+            "expected exactly one .{extension} for unit hash {} in {}: {matches:?}",
+            unit.hash,
+            out.display()
+        );
+        let path = matches.pop().unwrap();
+        assert!(
+            fs::metadata(path).unwrap().len() > 0,
+            "modern unit .{extension} must not be empty: {}",
+            path.display()
+        );
+    }
+}
+
 /// Legacy `deps/*.rcgu.o` files that match Ferun's report-only loose-object
 /// shape: a single-link object with a real sibling rlib.
 #[cfg(unix)]
@@ -663,19 +731,33 @@ fn real_cargo_ab_a_keeps_healthy_legacy_units_and_loose_objects() {
                 !loose.is_empty(),
                 "legacy deps layout must expose at least one single-link unit object"
             );
+            // Loose-object planning is intentionally macOS-only: an nlink=1
+            // shape is not liveness evidence on Linux or Windows. Keep the
+            // refusal semantics on every platform, but require the report to
+            // name each object only where Ferun actually plans them.
             let reported = items
                 .iter()
                 .filter(|item| item["action"].as_str() == Some("remove-loose-object"))
                 .collect::<Vec<_>>();
-            assert_eq!(
-                reported.len(),
-                loose.len(),
-                "every single-link legacy object must be reported report-only:\n{}",
-                serde_json::to_string_pretty(&report).unwrap()
-            );
+            if cfg!(target_os = "macos") {
+                assert_eq!(
+                    reported.len(),
+                    loose.len(),
+                    "every single-link macOS object must be reported report-only:\n{}",
+                    serde_json::to_string_pretty(&report).unwrap()
+                );
+            } else {
+                assert!(
+                    reported.is_empty(),
+                    "non-macOS profiles must not plan loose objects for removal:\n{}",
+                    serde_json::to_string_pretty(&report).unwrap()
+                );
+            }
             for path in &loose {
-                let item = item_for(&report, path);
-                assert_eq!(item["status"].as_str(), Some("report-only"));
+                if cfg!(target_os = "macos") {
+                    let item = item_for(&report, path);
+                    assert_eq!(item["status"].as_str(), Some("report-only"));
+                }
                 assert!(
                     path.is_file(),
                     "legacy loose object must not be deleted: {}",
@@ -684,6 +766,10 @@ fn real_cargo_ab_a_keeps_healthy_legacy_units_and_loose_objects() {
             }
         }
         CargoUnitLayout::Modern => {
+            // Require a real, nonempty modern unit. Cargo 1.100 emits the
+            // unit-owned `.rlib`, `.rmeta`, and `.d` artifacts; asserting
+            // them keeps this branch from passing on an empty directory.
+            assert_modern_unit_artifacts(&b);
             let modern_items = items
                 .iter()
                 .filter(|item| item["action"].as_str() == Some("evict-modern-unit"))
@@ -704,15 +790,26 @@ fn real_cargo_ab_a_keeps_healthy_legacy_units_and_loose_objects() {
             }) {
                 assert_eq!(item["status"].as_str(), Some("report-only"));
             }
-            // Modern unit-owned codegen objects are not legacy deps loose objects.
-            let modern_objects = before.keys().filter(|relative| {
-                relative.starts_with(Path::new("debug/build"))
-                    && relative.to_string_lossy().ends_with(".rcgu.o")
-            });
-            assert!(
-                modern_objects.clone().count() > 0,
-                "modern Cargo must produce unit-owned codegen objects under build/"
-            );
+            // Modern unit-owned codegen objects are not legacy deps loose
+            // objects. Whether this tiny fixture retains an `.rcgu.o` is
+            // host/toolchain-dependent (macOS kept one here; the Linux
+            // container folded it into the rlib and kept none). Derive the
+            // check from the artifacts the fixture actually produced and
+            // assert the refusal semantics whenever an object is present.
+            let modern_objects = before
+                .keys()
+                .filter(|relative| {
+                    relative.starts_with(Path::new("debug/build"))
+                        && relative.to_string_lossy().ends_with(".rcgu.o")
+                })
+                .collect::<Vec<_>>();
+            if modern_objects.is_empty() {
+                eprintln!(
+                    "fixture Cargo kept no unit-owned .rcgu.o under build/; \
+                     the modern loose-object refusal path has no object to check \
+                     on this host"
+                );
+            }
             for relative in modern_objects {
                 let object = target.join(relative);
                 assert!(
@@ -1008,20 +1105,60 @@ fn real_kill_during_quarantine_rename_recovers_without_replaying_source_move() {
     );
 }
 
-#[cfg(not(windows))]
 #[cfg(windows)]
 #[test]
 fn windows_gc_apply_assertions_are_refused_by_the_cli_trial() {
     // The native ReFS/NTFS backend tests live in src/clone_backend/windows.rs and are
     // not replaced here. The synthetic GC safety fixtures above intentionally
     // drive `ferun gc --apply`; the CLI trial refuses every Windows apply before
-    // any write, so those e2e assertions cannot run here. tests/cli_safety.rs
-    // asserts that fail-closed refusal explicitly.
+    // any write, so this test records that refusal instead of asserting the
+    // Unix-only e2e path. tests/cli_safety.rs asserts the same boundary for the
+    // general CLI surface.
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("target");
+    let profile = target.join("debug");
+    fs::create_dir_all(profile.join("deps")).unwrap();
+    fs::write(target.join("CACHEDIR.TAG"), CACHEDIR_TAG).unwrap();
+    fs::write(profile.join(".cargo-lock"), b"").unwrap();
+    fs::write(profile.join("deps/artifact.rlib"), b"fixture artifact").unwrap();
+    let before = snapshot_tree(&target);
+    let config = write_gc_config(dir.path(), 0);
+    let audit = dir.path().join("gc-windows-audit.jsonl");
+
+    let output = ferun_command(dir.path())
+        .args(["gc", "--json", "--apply", "--audit"])
+        .arg(&audit)
+        .arg("--config")
+        .arg(&config)
+        .arg(&target)
+        .output()
+        .unwrap_or_else(|error| panic!("spawn ferun gc on Windows: {error}"));
+    assert!(
+        !output.status.success(),
+        "gc --apply must be refused on Windows\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--apply is unavailable on Windows"),
+        "Windows refusal must explain the fail-closed boundary:\n{stderr}"
+    );
+    assert!(
+        !audit.exists(),
+        "Windows refusal must happen before audit creation"
+    );
+    assert_eq!(
+        before,
+        snapshot_tree(&target),
+        "Windows refusal must leave the fixture tree untouched"
+    );
     eprintln!(
         "SKIP E2E WINDOWS GC APPLY ASSERTIONS: `ferun gc --apply` is refused before any          write pending audited-handle privacy; native ReFS block-clone positive and NTFS          negative backend tests remain in src/clone_backend/windows.rs."
     );
 }
 
+#[cfg(not(windows))]
 #[test]
 fn caller_created_quarantine_lookalike_is_never_deleted() {
     let dir = TempDir::new().unwrap();
