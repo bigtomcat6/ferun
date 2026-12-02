@@ -1,6 +1,4 @@
-# Ferun
-
-Ferun is an experimental project exploring a next-generation Rust build
+# Ferun is an experimental project exploring a next-generation Rust build
 toolchain for local development, AI coding agents, and CI runners. The intended
 scope is to reduce physical disk use, reuse compatible build work, shorten build
 latency, and support resource-aware CI workflows while staying compatible with
@@ -8,14 +6,283 @@ the native Cargo and rustc ecosystem.
 
 ## Status
 
-**Bootstrap (v0.1.0).** This repository currently contains only the initial Rust
-package: one library target and one binary target. It does not implement build
-execution, caching, garbage collection, scheduling, remote storage, CI
-integration, or any CLI commands. The binary only reports the package version.
+**v0.1 build-space manager.** The binary now implements read-only inventory,
+conservative stale-state garbage collection, and same-volume physical
+deduplication for Cargo target directories. It does not execute builds, wrap
+rustc, provide a daemon, share remote caches, schedule CI work, or replace
+Cargo. Native Cargo remains the source of build truth.
 
-No APIs, commands, repository layout, or milestones are stable. The project is at
-a pre-PoC stage; future direction will be driven by experiments and measured
-results, and no performance claims are made here.
+No API, command, report field, or on-disk format is stable yet. The project is
+at a pre-PoC stage; no performance claim is made here.
+
+## Commands
+
+```sh
+ferun du     [PATH ...] [--json] [--config FILE]
+ferun gc     [PATH ...] [--json] [--config FILE]
+ferun gc     TARGET ... --apply --audit FILE [--json] [--config FILE]
+ferun dedupe [PATH ...] [--json] [--config FILE]
+ferun dedupe TARGET ... --apply --audit FILE [--json] [--config FILE]
+```
+
+* `du` is strictly read-only. It performs no cache, lock, temporary, or audit
+  write. Each physical file is counted once, category totals are reported, and
+  known/unresolved paths are separate. Duplicate-content candidates are
+  reported in a separate `recoverable` object and are never folded into the
+  storage total.
+* `gc` plans the whole target first. Without `--apply` it only prints that plan.
+  It evicts complete, aged incremental cache directories through a same-volume
+  quarantine rename. On modern Cargo layouts, whole build-unit directories are
+  **report-only** in v0.1: a unit is never deleted merely because another hash
+  for the same crate/class exists or because no fingerprint edge points at it.
+  Legacy scattered artifacts, including a zero-length `lib-<crate>` marker, are
+  report-only too. Candidates may still be listed with the uncertainty that
+  makes them ineligible. A target whose newest build evidence is older than
+  `stale_days` is report-only. `--apply` requires a quiescent window for a
+  wholesale `cargo clean` or long-lived readers spawned by
+  `cargo run`/`cargo test`; Cargo's normal compilation locks cover ordinary
+  concurrent builds, not those actions. See **Cargo lock limits** below.
+* `dedupe` groups byte-identical regular files that share a volume, are at
+  least the configured floor (hard minimum 16 KiB), and are single-link. It
+  replaces destinations only with a verified native copy-on-write clone:
+  macOS APFS `clonefile`, Linux XFS/reflink or btrfs extent sharing, or the
+  validated Windows block-clone path. There is no hard-link or physical-copy
+  fallback. Unsupported filesystems are reported and left untouched.
+
+`--json` emits `ferun.report/v1`. Human output is deliberately small; the JSON
+report is authoritative. `--apply` must be the exact flag; `--apply=false` and
+any other `--apply=VALUE` spelling is rejected rather than treated as enabled.
+Mutation also requires an explicit scope: one or more already-tagged direct
+Cargo target roots as positional arguments, or a `--config FILE` that declares
+non-empty `roots` naming those direct target roots. When no positional roots are
+given, a config that omits `roots` does not implicitly authorize `.`. A project
+path is never expanded to its
+`target/` child for mutation, an implicit `.` scan is never performed, and an
+inherited `CARGO_TARGET_DIR`/`CARGO_BUILD_BUILD_DIR` or a narrower explicit
+ancestor cannot widen or reshape the applied plan. Read-only `du` and previews
+may still discover those paths. On Windows the CLI refuses `--apply` before any
+write pending audited-handle privacy; read-only previews and native backend
+tests remain available.
+
+Mutation path spellings are conservative: any `..` component is rejected before
+normalization, as is any symlink or reparse component in an existing prefix. A
+path such as `symlink/../target` is never accepted because lexical normalization
+could name a different tree than the filesystem resolves. The only alias
+allowance is macOS's documented system alias `/var` or `/tmp` →
+`/private/var` or `/private/tmp`, needed for the platform temp spelling; no
+other alias is accepted. `--audit FILE` is required with `--apply` and records
+JSONL for each attempted operation:
+
+```json
+{"schema":"ferun.audit/v1","ts_unix_ms":0,"command":"gc","action":"evict-incremental",
+ "status":"ok","path":"/target/debug/incremental/pkg-1abc","bytes":123,
+ "reason":"...","unit":{"stable_id":"incremental:pkg-1abc",
+ "package":"pkg","crate_name":"pkg","layout":"incremental",
+ "layout_hash":"1abc","artifact_paths":["..."]}}
+```
+
+`bytes` in the audit is logical file length. Successful records may also carry
+`reclaimable_bytes` and `reclaim_basis`; those are allocated-block estimates,
+and they are never included for failed operations. `totals.reclaimed` in
+reports is likewise an estimate and is never claimed for a failed operation.
+The CLI requires `--audit FILE` at apply time; it does not invent a default
+destination. The parent directory must already exist and must resolve outside
+every authorized target root. Audit validation in the CLI is non-mutating: it
+does not create the parent, touch the audit file, or weaken the audit owner's
+checks. Externally supplied audit files must also be regular, single-link,
+user-owned, non-symlink, and outside target roots.
+
+## Configuration
+
+Flat TOML, relative paths resolved against the config file's directory:
+
+```toml
+roots = ["."]
+excludes = ["/home/me/not-a-cargo-target"]
+idle_days = 7
+stale_days = 30
+min_file_size = "16KiB"
+audit = "/home/me/.local/state/ferun/audit.jsonl"
+```
+
+Defaults are `idle_days = 7`, `stale_days = 30`, `min_file_size = 16 KiB`, and
+`roots = ["."]`. Age `0` is valid and means immediately eligible. A configured
+file size below 16 KiB is clamped up to the hard dedupe floor. CLI paths take
+precedence over configured `roots`.
+
+The default `roots = ["."]` is a read-only convenience. Mutation does not use it
+implicitly: `--apply` without positional target roots requires an explicit
+`--config FILE`, and every configured root must itself be a direct Cargo target
+directory with Cargo's exact `CACHEDIR.TAG` signature. A configured project
+directory, profile directory, or `.cargo/config` target-dir lookup is not
+expanded for mutation. When previewing an apply, pass the same explicit target
+root paths; a project-root preview can discover a different set of trees and is
+not a prediction of the applied plan.
+
+## Safety model
+
+Ferun mutates only positively recognized, co-located Cargo profiles whose
+`CACHEDIR.TAG` has Cargo's exact signature and whose layout is unambiguous.
+Network, unknown, split, mixed, unreadable, symlinked, or report-only roots are
+left untouched. Excludes are honored. Symlinks are never followed by the
+scanner or the platform backends.
+
+Apply is additionally scoped before any planning or write. Every mutation root
+must be a direct, already-tagged Cargo target directory; project roots, profile
+roots, and selected ancestors are not expanded. Inherited Cargo directory
+overrides are ignored for mutation, so a `CARGO_TARGET_DIR`,
+`CARGO_BUILD_BUILD_DIR`, or `.cargo/config*` entry cannot add a tree the caller
+did not name. Any `..` component and any actual symlink/reparse prefix is
+rejected before lexical normalization. The platform spelling documented in
+**Commands** is the only alias allowance, so a macOS temp target may be named
+`/var/...` or `/tmp/...`; all other aliases must be spelled canonically.
+Invalid scope, a missing/invalid `--audit` destination, or a Windows CLI apply
+refusal stops before inventory, locks, quarantine, staging, or audit writes.
+
+Before an apply, affected profile locks are opened without creating,
+truncating, or following them, acquired non-blocking and exclusively, and every
+candidate is revalidated under those locks. Cross-profile dedupe groups lock
+both the source and destination profiles; unrelated profiles are not held. A
+busy lock is reported as a skipped/refused operation, never waited on.
+
+Lock eligibility is decided centrally from the lock files Cargo has already
+left in the profile:
+
+* **Legacy** profiles take an exclusive lock on an already-present
+  `.cargo-lock` (plus `.cargo-artifact-lock` when Cargo left one).
+* **Co-located modern** profiles require **all three** of
+  `.cargo-build-lock`, `.cargo-lock`, and `.cargo-artifact-lock` to already
+  exist, and take them exclusively in that order. A modern profile missing
+  any of them is reported as uncertain and skipped: build + target locks
+  without the artifact gate can be a check-only run or real mixed 1.91/1.100
+  evidence, not a confirmed split profile, and a lone `.cargo-build-lock`
+  without `.cargo-lock` is a *split build directory* (Cargo's
+  `CARGO_BUILD_BUILD_DIR` / `build-dir`, including the old Cargo 1.100
+  marker). Cargo 1.91 uses `.cargo-lock` in that same directory while Cargo
+  1.100 uses only `.cargo-build-lock`, so no lock combination serializes both:
+  Ferun reports the profile and skips it instead of treating partial lock
+  evidence as writable.
+
+Required locks must already exist; Ferun never creates one to make a profile
+appear safe. Missing, incomplete, ambiguous, symlinked, or otherwise suspicious
+evidence is reported and skipped. Every acquired lock is checked against the
+identity observed during inspection (and, on Unix, against the path itself),
+and the lock layout is re-observed once all locks are held, so a lock that
+appears, disappears, is replaced, or changes layout mid-acquisition aborts the
+profile. Read-only planning uses the same inspection rule, so a preview and an
+apply agree on which profiles are lockable.
+
+Modern Cargo layouts (`build/<package>/<unit-hash>/...` plus
+`.cargo-build-lock`) are **report-only** in v0.1. A newer unit for the same
+crate and class, or the absence of a fingerprint edge, is not proof that an
+older unit is dead: alternate features, flags, targets, or profiles can still
+reuse a healthy cached unit. Missing, unreadable, or incomplete fingerprint
+evidence likewise retains it. The report lists aged candidates with the
+uncertainty and zero claimed reclaim. Cargo writes fingerprint unit hashes as
+little-endian `u64` hex; Ferun parses that form for diagnostics, but an
+incomplete graph is never used as deletion authority.
+
+Legacy scattered artifacts, including a zero-length `lib-<crate>` fingerprint
+marker, are also report-only. Whole legacy incremental directories remain
+eligible because they are self-contained caches; their age uses the newest file
+mtime as well as the directory mtime, so a recently used cache with an old
+directory timestamp is not called idle.
+
+Loose `.rcgu.o` objects are report-only. The previous macOS-only `nlink=1`
+plus sibling-rlib shape was based on one local probe; that shape is not proof
+of disuse and is no longer accepted as deletion authority.
+
+GC quarantine entries are never deleted from a `ferun-` name prefix alone. During the same
+apply process that created an entry, only a payload with exact exclude-aware
+file membership and directory identity proof is reclaimed. A quarantine entry that
+already exists before this invocation—including one left by an interrupted
+run—is always **report-only**: the manifest is a diagnostic record, not
+ownership authority, and Ferun performs no automatic cross-run reclamation,
+repair, or replay. Unrecognized, altered, or caller-created lookalikes are left
+in place and reported as report-only diagnostics. Recovery never moves anything
+back to a Cargo path because Cargo may have rebuilt it. APFS dedupe has its own
+distinct identity-verified transaction recovery; it is not the GC quarantine
+policy described here.
+
+### Cargo lock limits
+
+Ferun holds the lock files Cargo itself leaves in a profile, so it does not
+block or delete from a normal concurrent Cargo compilation. It does **not**
+cover a wholesale `cargo clean` racing the plan, or arbitrary file readers a
+`cargo run`/`cargo test` process keeps open after compilation. A split build
+directory (`.cargo-build-lock` without `.cargo-lock`) is left untouched because
+it cannot be locked against a concurrent older Cargo, and a modern profile
+without all three existing locks (for example build + target locks from a
+check-only or mixed-generation run) is likewise report-only. `--apply`
+therefore requires that the uncovered actions are quiescent. A skipped or busy
+lock is reported truthfully; no universal guarantee is implied.
+
+If any planned operation fails or is skipped after planning, the report is
+marked incomplete and the process exits non-zero. Planned, evicted, physically
+reclaimed, and failed bytes are distinct counters.
+
+Dedupe staging cleanup is apply-only and nonrecursive. The core passes only
+parent directories of Ferun staging entries observed by the current inventory
+scan, each under its own profile lock. It never derives cleanup directories
+from arbitrary roots or descends excluded subtrees, symlinks/reparse points, or
+nested Cargo roots. If an approved parent directory disappeared between scan
+and apply, the report records that no residue is claimed; if the parent still
+exists, cleanup is attempted even when the staging pair itself has already
+vanished. Staging cleanup failures are audited as failed attempts. Residue
+whose directory is no longer represented by an approved inventory entry is not
+enumerated or claimed by the core; only entries visible directly in an approved
+parent can be handled by the nonrecursive backend.
+
+Byte comparison and scans can update access times (atime). The native clone
+transaction preserves destination content, permissions, modification time, and
+extended attributes; atime is not part of the dedupe equality or retention
+claim.
+
+## Known limitations
+
+* The v0.1 GC intentionally does not remove legacy scattered `.rlib`/`.rmeta`/
+  `.o`/fingerprint artifacts even when aged; it reports them. A zero-length
+  `lib-<crate>` marker is evidence of Cargo invalidity, not proof that every
+  associated metadata-only output can be removed without a trusted journal and
+  crash-recovery proof, so that narrow exception remains report-only.
+* Modern whole-unit directories and loose `.rcgu.o` objects are likewise
+  report-only in v0.1. Healthy old-hash units may still be current for
+  alternate features, flags, targets, or profiles, and a fingerprint scan can
+  omit evidence (for example a binary unit in another profile). Report-only
+  candidates are shown with their bytes and uncertainty, but they are never
+  counted as planned, evicted, or reclaimed.
+* Modern layout handling follows Cargo 1.100+ build-directory rules. Legacy
+  targets are recognized and their incremental cache directories may be
+  reclaimed, but their scattered artifacts and healthy unit hashes remain
+  report-only.
+* A split build directory (`CARGO_BUILD_BUILD_DIR`/`build-dir` with only
+  `.cargo-build-lock`) is recognized but report-only, even though co-located
+  modern profiles can be garbage-collected. Cargo 1.91 and 1.100 use disjoint
+  lock files in that directory, so Ferun cannot make it writable safely.
+* A modern profile that has `.cargo-build-lock` and `.cargo-lock` but lacks
+  `.cargo-artifact-lock` is also report-only. That evidence can come from a
+  check-only run or a real mixed 1.91-then-1.100 history, so it is not treated
+  as a confirmed split profile or a writable modern profile.
+* An interrupted modern or legacy unit quarantine is always report-only across runs.
+  Only the same apply process that staged a payload, after exact exclude-aware
+  file membership and directory identity proof, reclaims it. A preexisting
+  manifest is diagnostic only; prefix-only or modified entries are left with a
+  diagnostic, and there is no automatic cross-run reclamation, repair, or replay
+  of unknown residue. APFS dedupe recovery is a separate identity-verified
+  transaction and is not this GC policy.
+* Native clone support depends on the filesystem and platform. Unsupported
+  filesystems, read-only volumes, multi-link files, and cross-volume groups are
+  skipped with an explicit reason.
+* Deduplication reclaim counters are estimates; filesystems may already share
+  extents or account allocation in ways Ferun cannot observe portably.
+* Windows native block cloning and identity support are compiled only on
+  Windows. In this v0.1 trial the Windows CLI refuses `--apply` before any write
+  because audited-handle privacy is not implemented; that is a CLI trial
+  limitation, not a claim that the native backend is absent. Read-only previews
+  remain available on Windows, and the native backend tests remain available for
+  direct exercise. Linux cross-checks are performed with the installed Rust 1.91
+  toolchain, and macOS behavior is exercised with the local APFS fixture.
+* There is no daemon, remote cache, CI runner, or build scheduler yet.
 
 ## License
 

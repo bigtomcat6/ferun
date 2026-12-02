@@ -1,0 +1,272 @@
+# Ferun verification.
+#
+# Every job runs the standard `cargo test` and
+# `cargo clippy --all-targets -- -D warnings` on a GitHub-hosted runner.
+# Filesystem fixtures are provisioned by .github/scripts and exported to the
+# test process as FERUN_FIXTURE_ROOT and FERUN_FIXTURE_EXPECT_COW (yes/no).
+#
+# Fixture matrix:
+#   - Ubuntu: XFS loop image with reflink=1 and Btrfs loop image (CoW yes).
+#     The negative (no CoW) case is ext4 on the runner's own root filesystem,
+#     using a plain directory rather than a loop image: the job asserts `/` is
+#     ext4 and that the fixture directory shares the root mount, and fails
+#     honestly if the hosted root is not ext4. Because that job never formats
+#     or mounts anything, its cleanup only removes the fixture directory.
+#   - macOS: APFS sparse disk image (CoW yes).
+#   - Windows: ReFS VHDX formatted as a Dev Drive (CoW yes) and an explicit
+#     NTFS VHDX as the negative case (CoW no).
+#
+# MergeSpan v0.1 creates mergespan/queue/<n> at the base commit (a push with
+# github.event.created == true) and then pushes the candidate (created ==
+# false). Only the candidate push should produce verification checks. The
+# concurrency group includes `created` so the branch-creation push cannot
+# cancel the candidate run.
+#
+# No secrets or self-hosted runners are used, and the workflow is read-only.
+# Job names below are the intended check-run contexts; they are not proven
+# MergeSpan candidate contexts until observed on a real candidate SHA.
+
+name: verify
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - "mergespan/queue/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  # `created` is a distinct group for the branch-creation push; a later
+  # candidate push still cancels an older candidate run on the same ref.
+  group: verify-${{ github.event_name }}-${{ github.ref }}-${{ github.event.created }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-linux-xfs:
+    name: verify-linux-xfs
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      FERUN_FIXTURE_FS: xfs
+      FERUN_FIXTURE_EXPECT_COW: "yes"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Rust toolchain
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+          cargo clippy --version
+      - name: Provision XFS fixture (reflink=1)
+        shell: bash
+        run: bash .github/scripts/linux-fixture.sh provision
+      - name: Lint with clippy
+        shell: bash
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run cargo test
+        shell: bash
+        run: cargo test
+      - name: Clean up fixture
+        if: always()
+        shell: bash
+        run: bash .github/scripts/linux-fixture.sh cleanup
+
+  verify-linux-btrfs:
+    name: verify-linux-btrfs
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      FERUN_FIXTURE_FS: btrfs
+      FERUN_FIXTURE_EXPECT_COW: "yes"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Rust toolchain
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+          cargo clippy --version
+      - name: Provision Btrfs fixture
+        shell: bash
+        run: bash .github/scripts/linux-fixture.sh provision
+      - name: Lint with clippy
+        shell: bash
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run cargo test
+        shell: bash
+        run: cargo test
+      - name: Clean up fixture
+        if: always()
+        shell: bash
+        run: bash .github/scripts/linux-fixture.sh cleanup
+
+  verify-linux-ext4:
+    name: verify-linux-ext4
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      FERUN_FIXTURE_FS: ext4
+      FERUN_FIXTURE_EXPECT_COW: "no"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Rust toolchain
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+          cargo clippy --version
+      - name: Provision ext4 root fixture (negative case, no loop/mount)
+        shell: bash
+        run: bash .github/scripts/linux-fixture.sh provision
+      - name: Lint with clippy
+        shell: bash
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run cargo test
+        shell: bash
+        run: cargo test
+      - name: Clean up fixture
+        if: always()
+        shell: bash
+        run: bash .github/scripts/linux-fixture.sh cleanup
+
+  verify-macos-apfs:
+    name: verify-macos-apfs
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/'))
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    env:
+      FERUN_FIXTURE_FS: apfs
+      FERUN_FIXTURE_EXPECT_COW: "yes"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Rust toolchain
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+          cargo clippy --version
+      - name: Provision APFS fixture
+        shell: bash
+        run: bash .github/scripts/macos-fixture.sh provision
+      - name: Lint with clippy
+        shell: bash
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run cargo test
+        shell: bash
+        run: cargo test
+      - name: Clean up fixture
+        if: always()
+        shell: bash
+        run: bash .github/scripts/macos-fixture.sh cleanup
+
+  verify-windows-refs:
+    name: verify-windows-refs
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/'))
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      FERUN_FIXTURE_FS: refs
+      FERUN_FIXTURE_EXPECT_COW: "yes"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Rust toolchain
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+          cargo clippy --version
+      - name: Provision ReFS Dev Drive VHDX
+        shell: pwsh
+        run: pwsh -NoProfile -File .github/scripts/windows-fixture.ps1 -Action provision -FileSystem ReFS -DevDrive
+      - name: Lint with clippy
+        shell: pwsh
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run cargo test
+        shell: pwsh
+        run: cargo test
+      - name: Clean up fixture
+        if: always()
+        shell: pwsh
+        run: pwsh -NoProfile -File .github/scripts/windows-fixture.ps1 -Action cleanup -FileSystem ReFS -DevDrive
+
+  verify-windows-ntfs:
+    name: verify-windows-ntfs
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/'))
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      FERUN_FIXTURE_FS: ntfs
+      FERUN_FIXTURE_EXPECT_COW: "no"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Rust toolchain
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+          cargo clippy --version
+      - name: Provision NTFS VHDX (negative case)
+        shell: pwsh
+        run: pwsh -NoProfile -File .github/scripts/windows-fixture.ps1 -Action provision -FileSystem NTFS
+      - name: Lint with clippy
+        shell: pwsh
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run cargo test
+        shell: pwsh
+        run: cargo test
+      - name: Clean up fixture
+        if: always()
+        shell: pwsh
+        run: pwsh -NoProfile -File .github/scripts/windows-fixture.ps1 -Action cleanup -FileSystem NTFS
