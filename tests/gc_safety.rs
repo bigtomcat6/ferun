@@ -932,11 +932,44 @@ fn real_cargo_ab_a_keeps_healthy_legacy_units_and_loose_objects() {
     let items = report["items"].as_array().unwrap();
     match layout {
         CargoUnitLayout::Legacy => {
-            let loose = single_link_deps_objects(&target.join("debug/deps"));
-            assert!(
-                !loose.is_empty(),
-                "legacy deps layout must expose at least one single-link unit object"
+            // The healthy legacy unit is the platform-independent evidence:
+            // Cargo keeps the feature-b `.fingerprint` directory and its rlib
+            // after the A/B/A sequence, so Ferun must surface that real unit
+            // as report-only. This keeps the legacy branch non-vacuous on
+            // hosts where no loose codegen object is produced.
+            let b_item = item_for(&report, &b_fingerprint);
+            assert_eq!(
+                b_item["action"].as_str(),
+                Some("legacy-unit"),
+                "the healthy feature-b unit must be classified as a legacy unit:\n{}",
+                serde_json::to_string_pretty(&report).unwrap()
             );
+            assert_eq!(
+                b_item["status"].as_str(),
+                Some("report-only"),
+                "the healthy feature-b unit must never be planned for deletion:\n{}",
+                serde_json::to_string_pretty(&report).unwrap()
+            );
+
+            let loose = single_link_deps_objects(&target.join("debug/deps"));
+            // Whether a default library build leaves loose `.rcgu.o` files in
+            // `deps/` is host/toolchain-dependent: macOS APFS with Cargo
+            // 1.91.1 keeps at least one, while Linux with the same Cargo folds
+            // the codegen output into the rlib and keeps none. Only the macOS
+            // positive path can require a real object. Linux still requires
+            // that no removal is claimed and that any object that does exist
+            // survives untouched; the full tree snapshot covers the bytes.
+            if cfg!(target_os = "macos") {
+                assert!(
+                    !loose.is_empty(),
+                    "macOS legacy deps layout must expose at least one single-link unit object"
+                );
+            } else if loose.is_empty() {
+                eprintln!(
+                    "fixture Cargo kept no loose .rcgu.o under debug/deps; the macOS-only \
+                     positive loose-object path has no object to check on this host"
+                );
+            }
             // Loose-object planning is intentionally macOS-only: an nlink=1
             // shape is not liveness evidence on Linux or Windows. Keep the
             // refusal semantics on every platform, but require the report to
