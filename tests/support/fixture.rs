@@ -375,6 +375,7 @@ impl Fixture {
 
     /// Run a specific Cargo binary for this fixture (used when one test needs
     /// two real Cargo generations while keeping every setting local).
+    #[cfg(target_os = "macos")]
     pub fn cargo_at(
         &self,
         cargo: &Path,
@@ -719,9 +720,11 @@ pub enum CargoLockEra {
     /// Transitional complete-lock pipeline that still retains the legacy
     /// `deps`/`.fingerprint` artifact tree (verified with 1.96.0 and 1.99.0
     /// on macOS APFS).
+    #[cfg(target_os = "macos")]
     TransitionalLegacyTree,
     /// Complete-lock pipeline with a modern per-unit `build/…/out` tree
     /// (verified with 1.100.1 on macOS APFS).
+    #[cfg(target_os = "macos")]
     ModernCompleteTree,
 }
 
@@ -729,7 +732,9 @@ impl CargoLockEra {
     fn accepts(self, major: u64, minor: u64) -> bool {
         match self {
             Self::LegacyOnly => major > 0 && minor < 96,
+            #[cfg(target_os = "macos")]
             Self::TransitionalLegacyTree => major > 0 && (96..=99).contains(&minor),
+            #[cfg(target_os = "macos")]
             Self::ModernCompleteTree => major > 0 && minor >= 100,
         }
     }
@@ -740,7 +745,9 @@ impl CargoLockEra {
     pub fn override_variable(self) -> &'static str {
         match self {
             Self::LegacyOnly => "FERUN_FIXTURE_LEGACY_CARGO",
+            #[cfg(target_os = "macos")]
             Self::TransitionalLegacyTree => "FERUN_FIXTURE_TRANSITIONAL_CARGO",
+            #[cfg(target_os = "macos")]
             Self::ModernCompleteTree => "FERUN_FIXTURE_MODERN_CARGO",
         }
     }
@@ -748,9 +755,11 @@ impl CargoLockEra {
     pub fn description(self) -> &'static str {
         match self {
             Self::LegacyOnly => "legacy-only .cargo-lock",
+            #[cfg(target_os = "macos")]
             Self::TransitionalLegacyTree => {
                 "transitional complete three-lock (legacy artifact tree)"
             }
+            #[cfg(target_os = "macos")]
             Self::ModernCompleteTree => "complete three-lock (modern per-unit tree)",
         }
     }

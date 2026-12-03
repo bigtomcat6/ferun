@@ -2576,7 +2576,7 @@ fn legacy_fixture(label: &str) -> Option<Fixture> {
     )
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn fixture_with_cargo(label: &str, cargo: PathBuf) -> Fixture {
     Fixture::new_with_cargo(label, Some(cargo))
         .unwrap_or_else(|error| panic!("create fixture {label} with cargo: {error}"))

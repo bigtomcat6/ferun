@@ -55,6 +55,7 @@ pub fn cargo_build_json_in(
 /// so one test can compare two real Cargo generations on identical state.
 /// `CARGO_BUILD_BUILD_DIR` may be passed here for the disposable fixture only;
 /// no global Cargo setting is written.
+#[cfg(target_os = "macos")]
 pub fn cargo_build_json_with(
     fixture: &Fixture,
     cargo: &Path,

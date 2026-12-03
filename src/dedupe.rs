@@ -1644,6 +1644,8 @@ mod tests {
             targets: vec![target],
             unresolved: Vec::new(),
         };
+        let source_before = crate::hash::stamp(&deps.join("one.rlib")).unwrap();
+        let destination_before = crate::hash::stamp(&deps.join("two.rlib")).unwrap();
         let report = run(&resolved, &config, false, None);
         assert_eq!(report.mode, Mode::DryRun);
         let support = crate::clone_backend::support(&deps);
@@ -1651,19 +1653,54 @@ mod tests {
             Ok(()) => {
                 assert_eq!(report.totals.planned.items, 1);
                 assert_eq!(report.totals.planned.bytes, 32 * 1024);
+                assert_eq!(report.items.len(), 1, "{:#?}", report.items);
+                assert_eq!(report.items[0].status, "planned");
             }
             Err(error) => {
+                // The backend refuses the whole group before planning.
+                // Compare the rejection contract instead of the backend
+                // error text: that text embeds the probed path, and Windows
+                // accepts `/` and `\` as separators, so the independent
+                // probe here and the inventory's entry parents can spell the
+                // same directory differently without any behaviour change.
+                assert_eq!(error.kind(), io::ErrorKind::Unsupported);
                 assert_eq!(report.totals.planned.items, 0);
-                assert!(report.items.iter().any(|item| {
-                    item.status == "unsupported"
-                        && item
-                            .reason
-                            .as_deref()
-                            .unwrap_or("")
-                            .contains(&error.to_string())
-                }));
+                assert_eq!(report.totals.planned.bytes, 0);
+                assert_eq!(report.items.len(), 1, "{:#?}", report.items);
+                let item = &report.items[0];
+                assert_eq!(item.status, "unsupported");
+                assert_eq!(item.action, "dedupe-clone");
+                assert!(item.source.is_none(), "{item:#?}");
+                assert_eq!(item.bytes, 32 * 1024);
+                assert_eq!(item.reclaimable_bytes, 0);
+                assert_eq!(item.reclaim_basis, ReclaimBasis::Logical);
+                assert_eq!(item.path, deps.join("two.rlib"), "{:#?}", report.items);
+                let reason = item.reason.as_deref().unwrap_or_default();
+                assert!(reason.starts_with("native clone unsupported; "), "{reason}");
+                assert!(reason.ends_with(". Candidate left untouched."), "{reason}");
+                // Re-probe the reported destination parent independently: the
+                // refusal must be the backend capability gate, not a generic
+                // skip for an unrelated reason.
+                assert_eq!(
+                    crate::clone_backend::support(
+                        item.path.parent().expect("destination has a parent")
+                    )
+                    .unwrap_err()
+                    .kind(),
+                    io::ErrorKind::Unsupported
+                );
             }
         }
+        // Planning is read-only on either path: the dry run must not clone,
+        // replace, rename, or alter either member of the untouched group.
+        assert_eq!(fs::read(deps.join("one.rlib")).unwrap(), bytes);
+        assert_eq!(fs::read(deps.join("two.rlib")).unwrap(), bytes);
+        let source_after = crate::hash::stamp(&deps.join("one.rlib")).unwrap();
+        let destination_after = crate::hash::stamp(&deps.join("two.rlib")).unwrap();
+        assert_eq!(source_after.key, source_before.key);
+        assert_eq!(destination_after.key, destination_before.key);
+        assert_eq!(source_after.hard_links, 1);
+        assert_eq!(destination_after.hard_links, 1);
     }
 
     #[cfg(unix)]
