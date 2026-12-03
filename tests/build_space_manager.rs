@@ -1422,10 +1422,20 @@ fn interrupted_in_place_dedupe_is_observed_and_recovered() {
     // worker that performs the real ioctl, writes a checkpoint after the kernel
     // confirms shared bytes, and is then killed externally while it waits. The
     // assertions below verify the real post-ioctl state, not a timing guess.
-    let fixture = fixture("portable-kill");
+    //
+    // The recovery apply must be genuinely allowed after the interruption. A
+    // modern complete three-lock profile is report-only in v0.1, so the
+    // ambient toolchain would only prove a truthful refusal, not recovery.
+    // Build with the real legacy-only `.cargo-lock` Cargo and assert the
+    // detected protocol on disk, exactly like the other positive mutation
+    // fixtures.
+    let Some(fixture) = required_legacy_fixture("portable-kill") else {
+        return;
+    };
     fixture
         .build_and_test_all()
         .unwrap_or_else(|error| panic!("build fixture: {error}"));
+    assert_legacy_lock_fixture(&fixture);
     let expectation = cow::expectation(&fixture.root);
     let roots = target_roots(&fixture);
     if !expectation.is_yes() {
@@ -2566,6 +2576,57 @@ fn legacy_fixture(label: &str) -> Option<Fixture> {
             eprintln!(
                 "LIMITATION: no real legacy-lock Cargo available for {label}; \
                  positive mutation coverage is not exercised: {error}"
+            );
+            return None;
+        }
+    };
+    Some(
+        Fixture::new_with_cargo(label, Some(cargo))
+            .unwrap_or_else(|error| panic!("create fixture {label} with legacy cargo: {error}")),
+    )
+}
+
+/// Whether this run explicitly requires real legacy-Cargo coverage. The hosted
+/// workflow exports the pinned binary and also lists it in
+/// `REQUIRED_CARGO_VARIABLES`; GitHub Actions itself is treated as a required
+/// host so a missing pinned toolchain fails loudly instead of silently
+/// selecting ambient Cargo, which would only prove a report-only refusal.
+#[cfg(target_os = "linux")]
+fn legacy_cargo_required() -> bool {
+    if std::env::var_os("FERUN_FIXTURE_LEGACY_CARGO").is_some() {
+        return true;
+    }
+    if std::env::var("REQUIRED_CARGO_VARIABLES")
+        .map(|value| {
+            value
+                .split_whitespace()
+                .any(|name| name == "FERUN_FIXTURE_LEGACY_CARGO")
+        })
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
+/// Like [`legacy_fixture`], but a missing toolchain is a hard failure when the
+/// environment explicitly requires legacy coverage. Used by the Linux
+/// interruption test so it can never fall back to an ambient complete-lock
+/// Cargo whose apply is correctly refused.
+#[cfg(target_os = "linux")]
+fn required_legacy_fixture(label: &str) -> Option<Fixture> {
+    let cargo = match support::fixture::select_cargo(support::fixture::CargoLockEra::LegacyOnly) {
+        Ok(cargo) => cargo,
+        Err(error) if legacy_cargo_required() => panic!(
+            "no usable real legacy-lock Cargo for required {label} coverage \
+             (GITHUB_ACTIONS={:?}, FERUN_FIXTURE_LEGACY_CARGO={:?}): {error}",
+            std::env::var("GITHUB_ACTIONS").ok(),
+            std::env::var_os("FERUN_FIXTURE_LEGACY_CARGO")
+        ),
+        Err(error) => {
+            eprintln!(
+                "LIMITATION: no real legacy-lock Cargo available for {label}; \
+                 the native interruption/recovery path is not exercised: {error}"
             );
             return None;
         }

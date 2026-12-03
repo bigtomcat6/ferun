@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -141,6 +141,7 @@ impl Fixture {
 
         let wt_a = self.root.join("wt-a");
         let wt_b = self.root.join("wt-b");
+        let wt_a_arg = git_arg_path(&main, &wt_a)?;
         git_ok(
             &main,
             &[
@@ -149,7 +150,7 @@ impl Fixture {
                 "-q",
                 "-b",
                 "fixture-worktree-a",
-                wt_a.to_str().expect("UTF-8 fixture path"),
+                &wt_a_arg,
                 "main",
             ],
         )?;
@@ -166,6 +167,7 @@ impl Fixture {
             ],
         )?;
 
+        let wt_b_arg = git_arg_path(&main, &wt_b)?;
         git_ok(
             &main,
             &[
@@ -174,7 +176,7 @@ impl Fixture {
                 "-q",
                 "-b",
                 "fixture-worktree-b",
-                wt_b.to_str().expect("UTF-8 fixture path"),
+                &wt_b_arg,
                 "main",
             ],
         )?;
@@ -593,6 +595,70 @@ fn git_ok(cwd: &Path, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// Spell a fixture path as a Git CLI argument relative to `cwd`, the fixture
+/// repository directory the Git process runs in.
+///
+/// Fixture paths stay canonical so Ferun, Cargo, and the outside-target audit
+/// all see the same physical directory. On Windows `fs::canonicalize` returns
+/// verbatim `\\?\…` paths, which Git for Windows rejects as arguments
+/// ("could not create leading directories"). Git resolves relative arguments
+/// against its own working directory, so the worktree still lands exactly at
+/// the canonical fixture path without the verbatim prefix crossing the CLI.
+fn git_arg_path(cwd: &Path, path: &Path) -> Result<String, String> {
+    let cwd_components: Vec<Component<'_>> = cwd.components().collect();
+    let path_components: Vec<Component<'_>> = path.components().collect();
+    let common = cwd_components
+        .iter()
+        .zip(&path_components)
+        .take_while(|(cwd_component, path_component)| cwd_component == path_component)
+        .count();
+    if common == 0 {
+        return Err(format!(
+            "fixture path {} and Git cwd {} share no filesystem root",
+            path.display(),
+            cwd.display()
+        ));
+    }
+
+    let mut parts = Vec::new();
+    for component in &cwd_components[common..] {
+        match component {
+            Component::Normal(_) => parts.push("..".to_owned()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "Git cwd {} is not a normalized fixture directory",
+                    cwd.display()
+                ));
+            }
+        }
+    }
+    for component in &path_components[common..] {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => parts.push("..".to_owned()),
+            Component::Normal(part) => {
+                let part = part
+                    .to_str()
+                    .ok_or_else(|| format!("fixture path {} is not UTF-8", path.display()))?;
+                parts.push(part.to_owned());
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "fixture path {} has an absolute component after Git cwd {}",
+                    path.display(),
+                    cwd.display()
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        Ok(".".to_owned())
+    } else {
+        Ok(parts.join("/"))
+    }
+}
+
 fn git_output(cwd: &Path, args: &[&str]) -> Result<String, String> {
     let mut command = Command::new("git");
     let hooks = format!("core.hooksPath={}", null_device());
@@ -812,4 +878,43 @@ fn truncate(value: &str, limit: usize) -> String {
         end -= 1;
     }
     format!("{}... <truncated>", &value[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::git_arg_path;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn git_arguments_stay_relative_to_the_fixture_repository() {
+        let (root, cwd) = if cfg!(windows) {
+            (
+                PathBuf::from(r"\\?\E:\ferun-fixtures\fixture"),
+                PathBuf::from(r"\\?\E:\ferun-fixtures\fixture\main"),
+            )
+        } else {
+            (
+                PathBuf::from("/tmp/ferun-fixtures/fixture"),
+                PathBuf::from("/tmp/ferun-fixtures/fixture/main"),
+            )
+        };
+        for name in ["wt-a", "wt-b"] {
+            let path = root.join(name);
+            let argument = git_arg_path(&cwd, &path)
+                .unwrap_or_else(|error| panic!("worktree argument for {name}: {error}"));
+            assert_eq!(argument, format!("../{name}"));
+            assert!(
+                !argument.starts_with(r"\\?\") && !argument.starts_with("//?/"),
+                "Git must never receive a verbatim path, got {argument}"
+            );
+        }
+        assert_eq!(git_arg_path(&cwd, &cwd), Ok(".".to_owned()));
+        if cfg!(windows) {
+            assert!(git_arg_path(&cwd, Path::new(r"\\?\D:\outside")).is_err());
+        } else {
+            let outside = git_arg_path(&cwd, Path::new("/outside"))
+                .unwrap_or_else(|error| panic!("outside relative argument: {error}"));
+            assert!(!outside.starts_with('/'));
+        }
+    }
 }
