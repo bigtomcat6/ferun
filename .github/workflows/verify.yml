@@ -5,6 +5,15 @@
 # Filesystem fixtures are provisioned by .github/scripts and exported to the
 # test process as FERUN_FIXTURE_ROOT and FERUN_FIXTURE_EXPECT_COW (yes/no).
 #
+# Unix jobs install exact pinned Cargo eras in the ephemeral runner and export
+# their absolute binaries to the test process: FERUN_FIXTURE_LEGACY_CARGO
+# (1.91.1) on every Unix job, plus FERUN_FIXTURE_TRANSITIONAL_CARGO (1.99.0)
+# and FERUN_FIXTURE_MODERN_CARGO (1.100.1) on the macOS job. The fixture test
+# step fails if a required variable is missing, so real native coverage cannot
+# silently degrade to a LIMITATION-only skip. The runner's ambient Cargo
+# remains the toolchain for the main `cargo test` and strict Clippy steps; no
+# rustup default or override is written.
+#
 # Fixture matrix:
 #   - Ubuntu: XFS loop image with reflink=1 and Btrfs loop image (CoW yes).
 #     The negative (no CoW) case is ext4 on the runner's own root filesystem,
@@ -72,6 +81,23 @@ jobs:
           rustc --version
           cargo --version
           cargo clippy --version
+      - name: Install pinned legacy Cargo 1.91.1 for native fixtures
+        shell: bash
+        run: |
+          # The shared fixture helper reads installed rustup toolchains. The
+          # hosted runner's ambient Cargo is not legacy, so positive
+          # legacy-lock fixtures would otherwise print a LIMITATION and skip.
+          rustup toolchain install 1.91.1 --profile minimal
+          legacy_cargo="$(rustup which --toolchain 1.91.1 cargo)"
+          legacy_version="$("$legacy_cargo" --version)"
+          case "$legacy_version" in
+            "cargo 1.91.1 "*) ;;
+            *)
+              printf 'error: expected cargo 1.91.1, got %s\n' "$legacy_version" >&2
+              exit 1
+              ;;
+          esac
+          printf 'FERUN_FIXTURE_LEGACY_CARGO=%s\n' "$legacy_cargo" >>"$GITHUB_ENV"
       - name: Provision XFS fixture (reflink=1)
         shell: bash
         run: bash .github/scripts/linux-fixture.sh provision
@@ -80,7 +106,22 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Run cargo test
         shell: bash
-        run: cargo test
+        env:
+          REQUIRED_CARGO_VARIABLES: FERUN_FIXTURE_LEGACY_CARGO
+        run: |
+          # The fixture tests treat a missing era binary as a LIMITATION and
+          # skip. On this job that would silently drop real native mutation
+          # coverage, so require every pinned variable and a runnable binary
+          # before the suite starts.
+          for variable in $REQUIRED_CARGO_VARIABLES; do
+            binary="${!variable:?$variable must be exported by the pinned Cargo step}"
+            if [[ ! -x "$binary" ]]; then
+              printf 'error: %s=%s is not an executable Cargo binary\n' "$variable" "$binary" >&2
+              exit 1
+            fi
+            "$binary" --version
+          done
+          cargo test
       - name: Clean up fixture
         if: always()
         shell: bash
@@ -109,6 +150,23 @@ jobs:
           rustc --version
           cargo --version
           cargo clippy --version
+      - name: Install pinned legacy Cargo 1.91.1 for native fixtures
+        shell: bash
+        run: |
+          # The shared fixture helper reads installed rustup toolchains. The
+          # hosted runner's ambient Cargo is not legacy, so positive
+          # legacy-lock fixtures would otherwise print a LIMITATION and skip.
+          rustup toolchain install 1.91.1 --profile minimal
+          legacy_cargo="$(rustup which --toolchain 1.91.1 cargo)"
+          legacy_version="$("$legacy_cargo" --version)"
+          case "$legacy_version" in
+            "cargo 1.91.1 "*) ;;
+            *)
+              printf 'error: expected cargo 1.91.1, got %s\n' "$legacy_version" >&2
+              exit 1
+              ;;
+          esac
+          printf 'FERUN_FIXTURE_LEGACY_CARGO=%s\n' "$legacy_cargo" >>"$GITHUB_ENV"
       - name: Provision Btrfs fixture
         shell: bash
         run: bash .github/scripts/linux-fixture.sh provision
@@ -117,7 +175,22 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Run cargo test
         shell: bash
-        run: cargo test
+        env:
+          REQUIRED_CARGO_VARIABLES: FERUN_FIXTURE_LEGACY_CARGO
+        run: |
+          # The fixture tests treat a missing era binary as a LIMITATION and
+          # skip. On this job that would silently drop real native mutation
+          # coverage, so require every pinned variable and a runnable binary
+          # before the suite starts.
+          for variable in $REQUIRED_CARGO_VARIABLES; do
+            binary="${!variable:?$variable must be exported by the pinned Cargo step}"
+            if [[ ! -x "$binary" ]]; then
+              printf 'error: %s=%s is not an executable Cargo binary\n' "$variable" "$binary" >&2
+              exit 1
+            fi
+            "$binary" --version
+          done
+          cargo test
       - name: Clean up fixture
         if: always()
         shell: bash
@@ -146,6 +219,23 @@ jobs:
           rustc --version
           cargo --version
           cargo clippy --version
+      - name: Install pinned legacy Cargo 1.91.1 for native fixtures
+        shell: bash
+        run: |
+          # The shared fixture helper reads installed rustup toolchains. The
+          # hosted runner's ambient Cargo is not legacy, so positive
+          # legacy-lock fixtures would otherwise print a LIMITATION and skip.
+          rustup toolchain install 1.91.1 --profile minimal
+          legacy_cargo="$(rustup which --toolchain 1.91.1 cargo)"
+          legacy_version="$("$legacy_cargo" --version)"
+          case "$legacy_version" in
+            "cargo 1.91.1 "*) ;;
+            *)
+              printf 'error: expected cargo 1.91.1, got %s\n' "$legacy_version" >&2
+              exit 1
+              ;;
+          esac
+          printf 'FERUN_FIXTURE_LEGACY_CARGO=%s\n' "$legacy_cargo" >>"$GITHUB_ENV"
       - name: Provision ext4 root fixture (negative case, no loop/mount)
         shell: bash
         run: bash .github/scripts/linux-fixture.sh provision
@@ -154,7 +244,22 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Run cargo test
         shell: bash
-        run: cargo test
+        env:
+          REQUIRED_CARGO_VARIABLES: FERUN_FIXTURE_LEGACY_CARGO
+        run: |
+          # The fixture tests treat a missing era binary as a LIMITATION and
+          # skip. On this job that would silently drop real native mutation
+          # coverage, so require every pinned variable and a runnable binary
+          # before the suite starts.
+          for variable in $REQUIRED_CARGO_VARIABLES; do
+            binary="${!variable:?$variable must be exported by the pinned Cargo step}"
+            if [[ ! -x "$binary" ]]; then
+              printf 'error: %s=%s is not an executable Cargo binary\n' "$variable" "$binary" >&2
+              exit 1
+            fi
+            "$binary" --version
+          done
+          cargo test
       - name: Clean up fixture
         if: always()
         shell: bash
@@ -183,6 +288,34 @@ jobs:
           rustc --version
           cargo --version
           cargo clippy --version
+      - name: Install pinned Cargo eras for native fixtures
+        shell: bash
+        run: |
+          # Install one exact, verified binary for each real era the macOS
+          # fixture tests select. These are ephemeral runner toolchains only:
+          # no rustup default/override is written, so the main `cargo test`
+          # and strict Clippy steps keep the ambient runner Cargo.
+          for toolchain in 1.91.1 1.99.0 1.100.1; do
+            rustup toolchain install "$toolchain" --profile minimal
+          done
+          for binding in \
+            FERUN_FIXTURE_LEGACY_CARGO:1.91.1 \
+            FERUN_FIXTURE_TRANSITIONAL_CARGO:1.99.0 \
+            FERUN_FIXTURE_MODERN_CARGO:1.100.1
+          do
+            variable="${binding%%:*}"
+            toolchain="${binding#*:}"
+            cargo="$(rustup which --toolchain "$toolchain" cargo)"
+            version="$("$cargo" --version)"
+            case "$version" in
+              "cargo $toolchain "*) ;;
+              *)
+                printf 'error: expected cargo %s, got %s\n' "$toolchain" "$version" >&2
+                exit 1
+                ;;
+            esac
+            printf '%s=%s\n' "$variable" "$cargo" >>"$GITHUB_ENV"
+          done
       - name: Provision APFS fixture
         shell: bash
         run: bash .github/scripts/macos-fixture.sh provision
@@ -191,7 +324,25 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Run cargo test
         shell: bash
-        run: cargo test
+        env:
+          REQUIRED_CARGO_VARIABLES: >-
+            FERUN_FIXTURE_LEGACY_CARGO
+            FERUN_FIXTURE_TRANSITIONAL_CARGO
+            FERUN_FIXTURE_MODERN_CARGO
+        run: |
+          # The fixture tests treat a missing era binary as a LIMITATION and
+          # skip. On this job that would silently drop the real transitional
+          # and modern report-only coverage, so require every pinned variable
+          # and a runnable binary before the suite starts.
+          for variable in $REQUIRED_CARGO_VARIABLES; do
+            binary="${!variable:?$variable must be exported by the pinned Cargo step}"
+            if [[ ! -x "$binary" ]]; then
+              printf 'error: %s=%s is not an executable Cargo binary\n' "$variable" "$binary" >&2
+              exit 1
+            fi
+            "$binary" --version
+          done
+          cargo test
       - name: Clean up fixture
         if: always()
         shell: bash

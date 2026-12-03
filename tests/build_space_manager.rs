@@ -25,6 +25,7 @@ use std::time::Duration;
 
 #[cfg(not(windows))]
 use support::build_ops;
+#[cfg(not(windows))]
 use support::cow;
 #[cfg(not(windows))]
 use support::cow::CowExpectation;
@@ -281,12 +282,16 @@ fn du_honors_idle_and_stale_configuration() {
 // dedupe: dry-run, apply, and byte/metadata preservation
 // ---------------------------------------------------------------------------
 
+#[cfg(not(windows))]
 #[test]
 fn dedupe_dry_run_plans_without_changing_bytes_or_metadata() {
-    let fixture = fixture("dedupe-dry-run");
+    let Some(fixture) = legacy_fixture("dedupe-dry-run") else {
+        return;
+    };
     fixture
         .build_and_test_all()
         .unwrap_or_else(|error| panic!("build fixture: {error}"));
+    assert_legacy_lock_fixture(&fixture);
     let expectation = cow::expectation(&fixture.root);
 
     let roots = target_roots(&fixture);
@@ -341,10 +346,13 @@ fn dedupe_dry_run_plans_without_changing_bytes_or_metadata() {
 #[cfg(not(windows))]
 #[test]
 fn dedupe_apply_replaces_a_real_duplicate_and_preserves_metadata() {
-    let fixture = fixture("dedupe-apply");
+    let Some(fixture) = legacy_fixture("dedupe-apply") else {
+        return;
+    };
     fixture
         .build_and_test_all()
         .unwrap_or_else(|error| panic!("build fixture: {error}"));
+    assert_legacy_lock_fixture(&fixture);
     let expectation = cow::expectation(&fixture.root);
     let roots = target_roots(&fixture);
     if !expectation.is_yes() {
@@ -570,10 +578,13 @@ fn dedupe_apply_replaces_a_real_duplicate_and_preserves_metadata() {
 #[cfg(not(windows))]
 #[test]
 fn gc_dry_run_never_removes_and_apply_reports_truthful_evictions() {
-    let fixture = fixture("gc-apply");
+    let Some(fixture) = legacy_fixture("gc-apply") else {
+        return;
+    };
     fixture
         .build_and_test_all()
         .unwrap_or_else(|error| panic!("build fixture: {error}"));
+    assert_legacy_lock_fixture(&fixture);
 
     // Create a real stale unit using a different rustc fingerprint, then
     // restore the normal build. The stale artifacts stay on disk.
@@ -721,10 +732,13 @@ fn gc_dry_run_never_removes_and_apply_reports_truthful_evictions() {
 #[cfg(not(windows))]
 #[test]
 fn gc_attributes_every_recompile_and_distinguishes_incremental_limits() {
-    let fixture = fixture("gc-recompile");
+    let Some(fixture) = legacy_fixture("gc-recompile") else {
+        return;
+    };
     fixture
         .build_and_test_all()
         .unwrap_or_else(|error| panic!("build fixture: {error}"));
+    assert_legacy_lock_fixture(&fixture);
 
     // Warm state before the GC run so any `Compiling` line afterwards is a
     // genuine invalidation, not first-time noise.
@@ -817,10 +831,13 @@ fn gc_attributes_every_recompile_and_distinguishes_incremental_limits() {
 #[cfg(not(windows))]
 #[test]
 fn gc_incremental_only_eviction_is_real_and_outputs_fresh() {
-    let fixture = fixture("gc-incremental-only");
+    let Some(fixture) = legacy_fixture("gc-incremental-only") else {
+        return;
+    };
     fixture
         .build_and_test_all()
         .unwrap_or_else(|error| panic!("build fixture: {error}"));
+    assert_legacy_lock_fixture(&fixture);
     let stale = build_ops::create_stale_units(&fixture, &fixture.main)
         .unwrap_or_else(|error| panic!("create stale units: {error}"));
     assert!(
@@ -1099,10 +1116,13 @@ fn gc_apply_skips_while_a_real_cargo_build_holds_the_lock() {
 fn external_sigkill_after_real_macos_staging_is_cleaned_up() {
     use std::collections::BTreeSet;
 
-    let fixture = fixture("macos-kill");
+    let Some(fixture) = legacy_fixture("macos-kill") else {
+        return;
+    };
     fixture
         .build_and_test_all()
         .unwrap_or_else(|error| panic!("build fixture: {error}"));
+    assert_legacy_lock_fixture(&fixture);
     let expectation = cow::expectation(&fixture.root);
     let roots = target_roots(&fixture);
     if !expectation.is_yes() {
@@ -1644,11 +1664,343 @@ fn windows_cli_apply_is_refused_before_any_write() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn macos_transitional_complete_lock_profile_refusal_is_real_and_no_operations() {
+    // A real transitional Cargo (1.96-1.99) writes the complete three-lock
+    // protocol while retaining the legacy `deps`/`.fingerprint` artifact tree.
+    // Cargo 1.99 has also been observed leaving all three locks in a reused
+    // co-located build directory. The settled v0.1 rule is: without proof of
+    // active co-location, such a profile is report-only. This test builds the
+    // genuine transitional fixture with independently verified candidates and
+    // proves GC and dedupe refuse with the truthful reason, change no bytes or
+    // identities, and perform zero operations. A refused no-op is never counted
+    // as a successful GC/dedupe claim.
+    let cargo = match support::fixture::select_cargo(
+        support::fixture::CargoLockEra::TransitionalLegacyTree,
+    ) {
+        Ok(cargo) => cargo,
+        Err(error) => {
+            // No host toolchain writes this real transitional shape. That is
+            // an explicit coverage limitation, not a pass: no fixture is
+            // built and nothing is claimed about refusal behaviour.
+            eprintln!("LIMITATION: cannot construct the real transitional fixture: {error}");
+            return;
+        }
+    };
+    eprintln!("transitional fixture Cargo: {}", cargo.display());
+    let fixture = fixture_with_cargo("macos-transitional-locks", cargo);
+    fixture
+        .build_and_test_all()
+        .unwrap_or_else(|error| panic!("build transitional fixture: {error}"));
+    build_ops::assert_lock_protocol(
+        &fixture.main.join("target/debug"),
+        &[".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"],
+    )
+    .unwrap_or_else(|error| panic!("transitional fixture lock evidence: {error}"));
+    // The transitional build still has the legacy artifact tree; assert that
+    // independently so the refusal is tested against the settled shape rather
+    // than a modern layout that would be refused for a different reason.
+    let deps = fixture.main.join("target/debug/deps");
+    let fingerprint = fixture.main.join("target/debug/.fingerprint");
+    assert!(
+        deps.is_dir() && fingerprint.is_dir(),
+        "the transitional fixture must retain the legacy deps/.fingerprint tree"
+    );
+    assert!(
+        fs::read_dir(&deps)
+            .map(|entries| entries
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().ends_with(".rlib")))
+            .unwrap_or(false),
+        "the transitional fixture must contain real legacy rlibs"
+    );
+
+    // Independent candidate evidence: a real single-link fixture_lib codegen
+    // object whose sibling rlib carries the same Cargo unit hash. The product
+    // must not delete it while co-location is unproven.
+    let evidence = build_ops::find_nlink_one_codegen_object(&fixture.main)
+        .unwrap_or_else(|error| panic!("locate transitional codegen evidence: {error}"));
+    let object_before = fsutil::file_meta(&evidence.object).expect("stat transitional object");
+    assert_eq!(object_before.nlink, 1);
+    eprintln!(
+        "transitional codegen evidence layout: {:?} (object {})",
+        evidence.layout,
+        evidence.object.display()
+    );
+
+    // A second independent candidate: real byte-identical 96 KiB build-script
+    // outputs inside the transitional profile. Cargo writes one OUT_DIR copy
+    // per build-unit hash, so this pair is a genuine dedupe-shaped duplicate.
+    let roots = vec![
+        fixture
+            .canonical_target_root(&fixture.main)
+            .unwrap_or_else(|error| panic!("canonical transitional target: {error}")),
+    ];
+    let groups = fsutil::duplicate_artifact_groups(&roots);
+    let (source, destination) = groups
+        .iter()
+        .filter(|group| group.len >= 16 * 1024)
+        .find_map(|group| {
+            let pair = group.representative_pair();
+            (fsutil::is_artifact_candidate(&pair.0) && fsutil::is_artifact_candidate(&pair.1))
+                .then_some(pair)
+        })
+        .unwrap_or_else(|| {
+            panic!("the transitional fixture produced no real byte-identical artifact pair")
+        });
+    let source_before = fsutil::file_meta(&source).expect("stat dedupe source");
+    let destination_before = fsutil::file_meta(&destination).expect("stat dedupe destination");
+    assert_eq!(
+        fs::read(&source).expect("read source bytes"),
+        fs::read(&destination).expect("read destination bytes"),
+        "the transitional dedupe candidate must be byte-identical before the run"
+    );
+    eprintln!(
+        "transitional dedupe candidate: {} <-> {}",
+        source.display(),
+        destination.display()
+    );
+
+    let before = fsutil::snapshot_many(&roots);
+
+    let ferun = Ferun::new();
+    let gc_audit = fixture.audit("transitional-gc");
+    // A co-location-unproven profile must not be promoted to success: the
+    // product refuses apply, exits non-zero, and performs zero operations.
+    let gc = ferun.gc_allow_incomplete(
+        &fixture,
+        &roots,
+        true,
+        Some(&gc_audit),
+        Some(&fixture.config),
+        &[],
+    );
+    assert_eq!(
+        gc.get("status").and_then(Json::as_str),
+        Some("refused"),
+        "GC apply over a co-location-unproven profile must refuse:\n{}",
+        gc.to_pretty_string()
+    );
+    assert_eq!(
+        gc.get("complete").and_then(Json::as_bool),
+        Some(false),
+        "a refused GC must not report complete:\n{}",
+        gc.to_pretty_string()
+    );
+    assert_eq!(
+        gc.get("totals")
+            .and_then(|totals| totals.get("planned"))
+            .and_then(|planned| planned.get("items"))
+            .and_then(Json::as_u64),
+        Some(0),
+        "GC must plan zero operations for a co-location-unproven profile:\n{}",
+        gc.to_pretty_string()
+    );
+    assert_eq!(
+        gc.get("totals")
+            .and_then(|totals| totals.get("evicted"))
+            .and_then(|evicted| evicted.get("items"))
+            .and_then(Json::as_u64),
+        Some(0),
+        "GC must evict zero paths for a co-location-unproven profile:\n{}",
+        gc.to_pretty_string()
+    );
+    assert_transitional_refusal(&gc, &fixture.main.join("target/debug"));
+
+    let after_gc = fsutil::snapshot_many(&roots);
+    assert_eq!(
+        before, after_gc,
+        "GC on a co-location-unproven profile must not change any bytes, identity, or mtime"
+    );
+    assert!(
+        evidence.object.is_file(),
+        "GC must leave the real transitional codegen object on disk: {}",
+        evidence.object.display()
+    );
+    let object_after =
+        fsutil::file_meta(&evidence.object).expect("stat transitional object after gc");
+    assert_eq!(
+        object_before, object_after,
+        "the transitional codegen object's identity must be unchanged by a refused GC"
+    );
+    assert!(
+        !gc_audit.exists()
+            || fs::read_to_string(&gc_audit)
+                .unwrap_or_default()
+                .trim()
+                .is_empty(),
+        "a refused GC must not claim an audited mutation: {}",
+        gc_audit.display()
+    );
+
+    let dedupe_audit = fixture.audit("transitional-dedupe");
+    let dedupe = ferun.dedupe_allow_incomplete(
+        &fixture,
+        &roots,
+        true,
+        Some(&dedupe_audit),
+        Some(&fixture.config),
+    );
+    assert_eq!(
+        dedupe.get("status").and_then(Json::as_str),
+        Some("refused"),
+        "dedupe apply over a co-location-unproven profile must refuse:\n{}",
+        dedupe.to_pretty_string()
+    );
+    assert_eq!(
+        dedupe.get("complete").and_then(Json::as_bool),
+        Some(false),
+        "a refused dedupe must not report complete:\n{}",
+        dedupe.to_pretty_string()
+    );
+    assert_eq!(
+        dedupe
+            .get("totals")
+            .and_then(|totals| totals.get("planned"))
+            .and_then(|planned| planned.get("items"))
+            .and_then(Json::as_u64),
+        Some(0),
+        "dedupe must plan zero clones for a co-location-unproven profile:\n{}",
+        dedupe.to_pretty_string()
+    );
+    assert_eq!(
+        dedupe
+            .get("totals")
+            .and_then(|totals| totals.get("evicted"))
+            .and_then(|evicted| evicted.get("items"))
+            .and_then(Json::as_u64),
+        Some(0),
+        "dedupe must replace zero paths for a co-location-unproven profile:\n{}",
+        dedupe.to_pretty_string()
+    );
+    assert_transitional_refusal(&dedupe, &fixture.main.join("target/debug"));
+    assert!(
+        !dedupe_audit.exists()
+            || fs::read_to_string(&dedupe_audit)
+                .unwrap_or_default()
+                .trim()
+                .is_empty(),
+        "a refused dedupe must not claim an audited clone: {}",
+        dedupe_audit.display()
+    );
+
+    let after = fsutil::snapshot_many(&roots);
+    assert_eq!(
+        before, after,
+        "dedupe on a co-location-unproven profile must not change bytes, identity, or mtime"
+    );
+    for (path, meta) in [
+        (&source, &source_before),
+        (&destination, &destination_before),
+    ] {
+        let after = fsutil::file_meta(path).expect("stat dedupe candidate after");
+        assert_eq!(meta, &after, "the refused dedupe must not touch {path:?}");
+    }
+
+    // Cargo must still see the whole fixture as fresh: a refusal is not
+    // permission to disturb fingerprints, lock files, or live outputs.
+    let refreshed =
+        build_ops::cargo_build_json_with(&fixture, &fixture.cargo_program(), &fixture.main, &[])
+            .unwrap_or_else(|error| panic!("post-refusal Cargo build: {error}"));
+    assert!(
+        refreshed.iter().all(|artifact| artifact.fresh),
+        "Cargo must report every artifact fresh after the refused runs; non-fresh: {:?}",
+        refreshed
+            .iter()
+            .filter(|artifact| !artifact.fresh)
+            .map(|artifact| &artifact.target_name)
+            .collect::<Vec<_>>()
+    );
+    build_ops::assert_lock_protocol(
+        &fixture.main.join("target/debug"),
+        &[".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"],
+    )
+    .unwrap_or_else(|error| panic!("locks changed by a refused run: {error}"));
+}
+
+#[cfg(target_os = "macos")]
+fn assert_transitional_refusal(report: &Json, profile: &Path) {
+    // The refusal must name the real reason, not a generic failure. Search the
+    // structured `unresolved`/layout reasons so a schema rename produces a
+    // readable failure instead of a false pass.
+    let mut reasons = Vec::new();
+    if let Some(unresolved) = report.get("unresolved").and_then(Json::as_array) {
+        for note in unresolved {
+            if note
+                .get("path")
+                .and_then(Json::as_str)
+                .map(|path| fsutil::same_path(Path::new(path), profile))
+                .unwrap_or(false)
+                && let Some(reason) = note.get("reason").and_then(Json::as_str)
+            {
+                reasons.push(reason.to_owned());
+            }
+        }
+    }
+    if let Some(layouts) = report.get("layouts").and_then(Json::as_array) {
+        for layout in layouts {
+            if layout
+                .get("path")
+                .and_then(Json::as_str)
+                .map(|path| fsutil::same_path(Path::new(path), profile))
+                .unwrap_or(false)
+            {
+                for reason in layout
+                    .get("reasons")
+                    .and_then(Json::as_array)
+                    .unwrap_or(&[])
+                {
+                    if let Some(reason) = reason.as_str() {
+                        reasons.push(reason.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(errors) = report.get("errors").and_then(Json::as_array) {
+        for error in errors {
+            if let Some(error) = error.as_str() {
+                reasons.push(error.to_owned());
+            }
+        }
+    }
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.contains("co-location unproven")),
+        "the refusal must state that build/target co-location is unproven, got {reasons:?}:\n{}",
+        report.to_pretty_string()
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn macos_gc_preserves_debug_info_and_backtrace_source_line() {
-    let fixture = fixture("macos-debuginfo");
+    // The loose-object/debug-info regression is only exercised under the
+    // positively mutating legacy-only `.cargo-lock` protocol: complete
+    // three-lock profiles are settled report-only because co-location is
+    // unproven. Select a real Cargo that writes the legacy protocol for the
+    // fixture build, without touching rustup or any global Cargo setting.
+    // The resulting protocol is asserted from the files Cargo actually wrote,
+    // never inferred from the version probe alone.
+    let cargo = match support::fixture::select_cargo(support::fixture::CargoLockEra::LegacyOnly) {
+        Ok(cargo) => cargo,
+        Err(error) => {
+            // No host toolchain writes the positively mutating legacy protocol.
+            // Do not fake the regression against a complete-lock profile that
+            // would be refused; record the missing coverage explicitly.
+            eprintln!(
+                "LIMITATION: cannot exercise the positive legacy loose-object regression: {error}"
+            );
+            return;
+        }
+    };
+    eprintln!("macOS legacy-lock fixture Cargo: {}", cargo.display());
+    let fixture = fixture_with_cargo("macos-debuginfo", cargo);
     fixture
         .build_and_test_all()
         .unwrap_or_else(|error| panic!("build fixture: {error}"));
+    build_ops::assert_lock_protocol(&fixture.main.join("target/debug"), &[".cargo-lock"])
+        .unwrap_or_else(|error| panic!("legacy-lock fixture evidence: {error}"));
     let evidence = build_ops::find_nlink_one_codegen_object(&fixture.main)
         .unwrap_or_else(|error| panic!("locate codegen evidence: {error}"));
     eprintln!(
@@ -1694,68 +2046,46 @@ fn macos_gc_preserves_debug_info_and_backtrace_source_line() {
                 dry.to_pretty_string()
             )
         });
-    let loose_item = items.iter().find(|item| {
-        item.get("path")
-            .and_then(Json::as_str)
-            .map(|path| fsutil::same_path(Path::new(path), &evidence.object))
-            .unwrap_or(false)
-    });
+
     match evidence.layout {
-        build_ops::CodegenLayout::LegacyDeps => {
-            let item = loose_item.unwrap_or_else(|| {
-                panic!(
-                    "legacy loose object {} must be reported by GC:\n{}",
-                    evidence.object.display(),
-                    dry.to_pretty_string()
-                )
-            });
-            assert_eq!(
-                item.get("action").and_then(Json::as_str),
-                Some("remove-loose-object"),
-                "legacy deps object must be classified as a loose object:\n{}",
-                item.to_pretty_string()
-            );
-            assert_eq!(
-                item.get("status").and_then(Json::as_str),
-                Some("report-only"),
-                "legacy loose object must be report-only, never evicted:\n{}",
-                item.to_pretty_string()
-            );
-            assert!(
-                evidence.object.is_file() && evidence.rlib.is_file(),
-                "GC dry-run must leave the loose object and its rlib on disk"
-            );
-        }
-        build_ops::CodegenLayout::ModernUnitOut => {
-            assert!(
-                loose_item.is_none(),
-                "Cargo 1.100+ per-unit object {} is not a legacy deps loose object and \
-                 must not be reported as one:\n{}",
+        build_ops::CodegenLayout::LegacyDeps => {}
+        build_ops::CodegenLayout::ModernUnitOut => panic!(
+            "the positively mutating fixture must use a legacy Cargo and produce the legacy \
+             deps layout, got a modern per-unit object {}",
+            evidence.object.display()
+        ),
+    }
+    let item = items
+        .iter()
+        .find(|item| {
+            item.get("path")
+                .and_then(Json::as_str)
+                .map(|path| fsutil::same_path(Path::new(path), &evidence.object))
+                .unwrap_or(false)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "legacy loose object {} must be reported by GC:\n{}",
                 evidence.object.display(),
                 dry.to_pretty_string()
-            );
-            assert!(
-                evidence.object.is_file() && evidence.rlib.is_file(),
-                "GC dry-run must leave the modern per-unit object and its rlib on disk"
-            );
-            // Positive non-empty modern evidence, not an empty-set pass: the
-            // codegen object is a real single-link file in Cargo's modern
-            // per-unit OUT_DIR and is still present after the dry-run.
-            let meta = fsutil::file_meta(&evidence.object).expect("stat modern codegen object");
-            assert_eq!(
-                meta.nlink, 1,
-                "modern evidence must be a single-link object"
-            );
-            assert!(
-                evidence
-                    .object
-                    .to_string_lossy()
-                    .replace('\\', "/")
-                    .contains("/build/"),
-                "modern codegen evidence must live under Cargo's build directory"
-            );
-        }
-    }
+            )
+        });
+    assert_eq!(
+        item.get("action").and_then(Json::as_str),
+        Some("remove-loose-object"),
+        "legacy deps object must be classified as a loose object:\n{}",
+        item.to_pretty_string()
+    );
+    assert_eq!(
+        item.get("status").and_then(Json::as_str),
+        Some("report-only"),
+        "legacy loose object must be report-only, never evicted:\n{}",
+        item.to_pretty_string()
+    );
+    assert!(
+        evidence.object.is_file() && evidence.rlib.is_file(),
+        "GC dry-run must leave the loose object and its rlib on disk"
+    );
 
     // Baseline backtrace before any Ferun mutation.
     let baseline = fixture
@@ -1864,6 +2194,212 @@ fn macos_gc_preserves_debug_info_and_backtrace_source_line() {
         }
         Err(error) => panic!("LLDB probe failed; evidence is required: {error}"),
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_modern_complete_lock_profile_keeps_debug_info_and_refuses_mutation() {
+    // A real Cargo 1.100.1 fixture writes the complete three-lock protocol and
+    // the modern per-unit `build/<pkg>/<meta>/out` artifact tree. That profile
+    // is settled report-only because active co-location is unproven, so GC and
+    // dedupe must refuse with zero operations. Debug evidence must survive the
+    // refusal: a real nlink=1 unit-owned codegen object, RUST_BACKTRACE, and an
+    // LLDB breakpoint must all resolve the fixture lib.rs source line.
+    let cargo =
+        match support::fixture::select_cargo(support::fixture::CargoLockEra::ModernCompleteTree) {
+            Ok(cargo) => cargo,
+            Err(error) => {
+                eprintln!(
+                    "LIMITATION: cannot exercise the modern complete-lock debug evidence: {error}"
+                );
+                return;
+            }
+        };
+    eprintln!("modern complete-lock fixture Cargo: {}", cargo.display());
+    let fixture = fixture_with_cargo("macos-modern-debuginfo", cargo);
+    fixture
+        .build_and_test_all()
+        .unwrap_or_else(|error| panic!("build modern fixture: {error}"));
+    build_ops::assert_lock_protocol(
+        &fixture.main.join("target/debug"),
+        &[".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"],
+    )
+    .unwrap_or_else(|error| panic!("modern fixture lock evidence: {error}"));
+    let evidence = build_ops::find_nlink_one_codegen_object(&fixture.main)
+        .unwrap_or_else(|error| panic!("locate modern codegen evidence: {error}"));
+    assert_eq!(
+        evidence.layout,
+        build_ops::CodegenLayout::ModernUnitOut,
+        "a modern Cargo fixture must produce a unit-owned object under build/out, not a legacy          deps object: {}",
+        evidence.object.display()
+    );
+    let object_before = fsutil::file_meta(&evidence.object).expect("stat modern object");
+    assert_eq!(object_before.nlink, 1);
+    assert!(
+        evidence
+            .object
+            .to_string_lossy()
+            .replace('\\', "/")
+            .contains("/build/"),
+        "modern codegen evidence must live under Cargo's build directory"
+    );
+    eprintln!(
+        "modern codegen evidence: object {}, rlib {}",
+        evidence.object.display(),
+        evidence.rlib.display()
+    );
+
+    // GC dry-run must not misclassify the unit-owned object as a legacy loose
+    // object. The profile is now withheld entirely, so assert the structured
+    // refusal reason and a zero-item plan rather than requiring a specific
+    // item entry.
+    let dry = Ferun::new().gc(
+        &fixture,
+        &target_roots(&fixture),
+        false,
+        None,
+        Some(&fixture.config),
+        &[],
+    );
+    assert_eq!(
+        dry.get("status").and_then(Json::as_str),
+        Some("dry-run"),
+        "gc dry-run must still report dry-run mode:\n{}",
+        dry.to_pretty_string()
+    );
+    assert_eq!(
+        dry.get("totals")
+            .and_then(|totals| totals.get("planned"))
+            .and_then(|planned| planned.get("items"))
+            .and_then(Json::as_u64),
+        Some(0),
+        "GC must plan zero operations on a complete-lock modern profile:\n{}",
+        dry.to_pretty_string()
+    );
+    assert_transitional_refusal(&dry, &fixture.main.join("target/debug"));
+    let items = dry.get("items").and_then(Json::as_array);
+    assert!(
+        items
+            .map(|items| items.iter().all(|item| {
+                !item
+                    .get("path")
+                    .and_then(Json::as_str)
+                    .map(|path| fsutil::same_path(Path::new(path), &evidence.object))
+                    .unwrap_or(false)
+                    || item.get("action").and_then(Json::as_str) != Some("remove-loose-object")
+            }))
+            .unwrap_or(true),
+        "a unit-owned modern object must never be reported as a legacy loose object:\n{}",
+        dry.to_pretty_string()
+    );
+
+    // Refused apply: zero operations and unchanged identity.
+    let before = fsutil::snapshot_many(&target_roots(&fixture));
+    let audit = fixture.audit("modern-debuginfo");
+    let ferun = Ferun::new();
+    let gc = ferun.gc_allow_incomplete(
+        &fixture,
+        &target_roots(&fixture),
+        true,
+        Some(&audit),
+        Some(&fixture.config),
+        &[],
+    );
+    assert_eq!(
+        gc.get("status").and_then(Json::as_str),
+        Some("refused"),
+        "GC apply on a modern complete-lock profile must refuse:\n{}",
+        gc.to_pretty_string()
+    );
+    assert_eq!(
+        gc.get("totals")
+            .and_then(|totals| totals.get("evicted"))
+            .and_then(|evicted| evicted.get("items"))
+            .and_then(Json::as_u64),
+        Some(0),
+        "a refused GC must evict zero paths:\n{}",
+        gc.to_pretty_string()
+    );
+    let after = fsutil::snapshot_many(&target_roots(&fixture));
+    assert_eq!(
+        before, after,
+        "a refused GC must not change any bytes or identity"
+    );
+    let object_after = fsutil::file_meta(&evidence.object).expect("stat modern object after gc");
+    assert_eq!(
+        object_before, object_after,
+        "the modern codegen object must be untouched by a refused GC"
+    );
+
+    // Backtrace evidence: the linked binary still resolves the panic source
+    // line after the refusal, before and after comparison included.
+    let baseline = fixture
+        .run_app(
+            &fixture.main,
+            &[("FIXTURE_PANIC".to_owned(), "1".to_owned())],
+        )
+        .unwrap_or_else(|error| panic!("run modern fixture app: {error}"));
+    let baseline_stderr = String::from_utf8_lossy(&baseline.stderr).into_owned();
+    assert!(!baseline.status.success());
+    assert!(
+        baseline_stderr.contains("ferun-fixture-panic-marker"),
+        "modern baseline backtrace must contain the panic marker:\n{baseline_stderr}"
+    );
+    let baseline_line = backtrace_source_line(&baseline_stderr, "fixture_lib::panic_from_fixture");
+    assert!(
+        baseline_line.is_some(),
+        "modern baseline backtrace must include a fixture_lib source line:\n{baseline_stderr}"
+    );
+    let after_panic = fixture
+        .run_app(
+            &fixture.main,
+            &[("FIXTURE_PANIC".to_owned(), "1".to_owned())],
+        )
+        .unwrap_or_else(|error| panic!("run modern fixture app after refusal: {error}"));
+    let after_stderr = String::from_utf8_lossy(&after_panic.stderr).into_owned();
+    let after_line = backtrace_source_line(&after_stderr, "fixture_lib::panic_from_fixture");
+    assert_eq!(
+        baseline_line, after_line,
+        "a refused run must not change the modern resolved source line"
+    );
+
+    match run_lldb_breakpoint_probe(&fixture, evidence.object.parent().unwrap_or(&fixture.main)) {
+        Ok(Some(line)) => {
+            let expected = build_ops::panic_source_line();
+            assert_eq!(
+                line, expected,
+                "LLDB breakpoint source line must match the fixture panic line in the modern layout"
+            );
+        }
+        Ok(None) => {
+            if std::env::var_os("FERUN_FIXTURE_LLDB_UNAVAILABLE").is_none() {
+                panic!(
+                    "LLDB evidence is missing for the modern layout; this is not a pass. Set \
+                     FERUN_FIXTURE_LLDB_UNAVAILABLE=1 only when the hosted environment forbids \
+                     debugger attach."
+                );
+            }
+            eprintln!(
+                "LIMITATION: LLDB evidence explicitly unavailable \
+                 (FERUN_FIXTURE_LLDB_UNAVAILABLE=1); modern source-line covered by backtrace"
+            );
+        }
+        Err(error) => panic!("modern LLDB probe failed; evidence is required: {error}"),
+    }
+
+    // Cargo must still see the fixture as fresh after the refused run.
+    let refreshed =
+        build_ops::cargo_build_json_with(&fixture, &fixture.cargo_program(), &fixture.main, &[])
+            .unwrap_or_else(|error| panic!("post-refusal modern Cargo build: {error}"));
+    assert!(
+        refreshed.iter().all(|artifact| artifact.fresh),
+        "Cargo must report every artifact fresh after the modern refusal; non-fresh: {:?}",
+        refreshed
+            .iter()
+            .filter(|artifact| !artifact.fresh)
+            .map(|artifact| &artifact.target_name)
+            .collect::<Vec<_>>()
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -2017,6 +2553,35 @@ fn fixture(label: &str) -> Fixture {
     Fixture::new(label).unwrap_or_else(|error| panic!("create fixture {label}: {error}"))
 }
 
+/// A fixture whose native Cargo writes only `.cargo-lock` (the positively
+/// mutating v0.1 protocol). A complete three-lock profile is settled
+/// report-only, so positive clone/eviction/kill fixtures must use a real
+/// legacy-lock Cargo rather than whatever toolchain runs the test binary.
+/// The real protocol on disk is asserted by each positive test.
+#[cfg(not(windows))]
+fn legacy_fixture(label: &str) -> Option<Fixture> {
+    let cargo = match support::fixture::select_cargo(support::fixture::CargoLockEra::LegacyOnly) {
+        Ok(cargo) => cargo,
+        Err(error) => {
+            eprintln!(
+                "LIMITATION: no real legacy-lock Cargo available for {label}; \
+                 positive mutation coverage is not exercised: {error}"
+            );
+            return None;
+        }
+    };
+    Some(
+        Fixture::new_with_cargo(label, Some(cargo))
+            .unwrap_or_else(|error| panic!("create fixture {label} with legacy cargo: {error}")),
+    )
+}
+
+#[cfg(not(windows))]
+fn fixture_with_cargo(label: &str, cargo: PathBuf) -> Fixture {
+    Fixture::new_with_cargo(label, Some(cargo))
+        .unwrap_or_else(|error| panic!("create fixture {label} with cargo: {error}"))
+}
+
 fn target_roots(fixture: &Fixture) -> Vec<PathBuf> {
     fixture
         .canonical_target_roots()
@@ -2135,6 +2700,22 @@ fn assert_unsupported_apply(fixture: &Fixture, report: &Json, expectation: CowEx
                 path.display()
             );
         }
+    }
+}
+
+/// Assert the positive fixture really carries the positively mutating
+/// legacy-only `.cargo-lock` protocol (no build/artifact lock), so a clone or
+/// eviction test cannot pass vacuously on a report-only complete-lock profile.
+#[cfg(not(windows))]
+fn assert_legacy_lock_fixture(fixture: &Fixture) {
+    for worktree in &fixture.worktrees {
+        build_ops::assert_lock_protocol(&worktree.join("target/debug"), &[".cargo-lock"])
+            .unwrap_or_else(|error| {
+                panic!(
+                    "positive fixture {} is not legacy-lock: {error}",
+                    worktree.display()
+                )
+            });
     }
 }
 

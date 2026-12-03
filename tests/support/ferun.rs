@@ -153,6 +153,48 @@ impl Ferun {
             .unwrap_or_else(|error| panic!("spawn ferun dedupe: {error}"))
     }
 
+    /// Like [`Self::gc`], but accepts a nonzero exit when the JSON report
+    /// explicitly says the run was refused/incomplete. A refusal over a
+    /// co-location-unproven profile is a truthful safety outcome, never a
+    /// successful no-op; callers still assert the structured refusal fields.
+    #[cfg(target_os = "macos")]
+    pub fn gc_allow_incomplete(
+        &self,
+        fixture: &Fixture,
+        roots: &[PathBuf],
+        apply: bool,
+        audit: Option<&Path>,
+        config: Option<&Path>,
+        extra_env: &[(String, String)],
+    ) -> Json {
+        require_apply_audit(apply, audit);
+        let mut args = vec!["gc".to_owned(), "--json".to_owned()];
+        if apply {
+            args.push("--apply".to_owned());
+        }
+        if let Some(audit) = audit {
+            args.push("--audit".to_owned());
+            args.push(audit.display().to_string());
+        }
+        if let Some(config) = config {
+            args.push("--config".to_owned());
+            args.push(config.display().to_string());
+        }
+        args.extend(roots.iter().map(|root| root.display().to_string()));
+        let borrowed = args.iter().map(String::as_str).collect::<Vec<_>>();
+        let output = self
+            .run(fixture, &fixture.main, &borrowed, extra_env)
+            .unwrap_or_else(|error| panic!("spawn ferun gc: {error}"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        json::extract(&stdout).unwrap_or_else(|error| {
+            panic!(
+                "ferun gc did not emit parseable JSON: {error}\nstatus: {}\nstdout:\n{stdout}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+    }
+
     pub fn gc(
         &self,
         fixture: &Fixture,

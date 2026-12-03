@@ -30,16 +30,105 @@ use std::time::SystemTime;
 
 use tempfile::TempDir;
 
+/// Only the small real-Cargo selection helper from the shared support tree is
+/// needed here. Importing `support::mod` would compile the entire unrelated
+/// fixture harness into this test binary; these two modules contain the
+/// version probe and the single filesystem helper it uses.
+#[allow(dead_code)]
+#[path = "support/fixture.rs"]
+mod fixture;
+#[allow(dead_code)]
+#[path = "support/fsutil.rs"]
+mod fsutil;
+
 const CACHEDIR_TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
-fn cargo_program() -> PathBuf {
-    env::var_os("CARGO")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("cargo"))
+/// Whether this run explicitly requires real legacy-Cargo coverage. Besides an
+/// explicit binary, the hosted workflow marks the same requirement through its
+/// `REQUIRED_CARGO_VARIABLES` contract; GitHub Actions is also treated as a
+/// required host so a missing pinned toolchain cannot silently downgrade the
+/// mutation tests to a limitation pass.
+fn legacy_cargo_required() -> bool {
+    if env::var_os("FERUN_FIXTURE_LEGACY_CARGO").is_some() {
+        return true;
+    }
+    if env::var("REQUIRED_CARGO_VARIABLES")
+        .map(|value| {
+            value
+                .split_whitespace()
+                .any(|name| name == "FERUN_FIXTURE_LEGACY_CARGO")
+        })
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    env::var("GITHUB_ACTIONS").is_ok_and(|value| value.eq_ignore_ascii_case("true"))
 }
 
-fn cargo(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
-    let mut command = Command::new(cargo_program());
+/// Select a real installed Cargo that writes the legacy-only `.cargo-lock`
+/// protocol, which is the only positively mutating v0.1 profile. The runner's
+/// own Cargo is accepted when it is legacy; otherwise this reads the installed
+/// rustup toolchains (or `FERUN_FIXTURE_LEGACY_CARGO`) without running rustup
+/// or changing any Cargo setting. The real lock protocol is asserted on disk
+/// after the fixture build, so a mislabelled binary fails loudly.
+///
+/// A missing legacy toolchain is reported as an explicit limitation only when
+/// the environment did not require one. Setting `FERUN_FIXTURE_LEGACY_CARGO`
+/// (or listing it in `REQUIRED_CARGO_VARIABLES`) is a required expectation: an
+/// unusable value fails the test instead of passing vacuously.
+fn legacy_cargo(test: &str) -> Option<PathBuf> {
+    match fixture::select_cargo(fixture::CargoLockEra::LegacyOnly) {
+        Ok(cargo) => {
+            eprintln!("{test}: legacy fixture Cargo: {}", cargo.display());
+            Some(cargo)
+        }
+        Err(error) => {
+            if legacy_cargo_required() {
+                panic!(
+                    "{test}: no usable real legacy-only Cargo for a hosted/required run \
+                     (GITHUB_ACTIONS={:?}, FERUN_FIXTURE_LEGACY_CARGO={:?}): {error}",
+                    env::var("GITHUB_ACTIONS").ok(),
+                    env::var_os("FERUN_FIXTURE_LEGACY_CARGO")
+                );
+            }
+            eprintln!(
+                "LIMITATION: {test}: no real legacy-only Cargo is available, so the positive \
+                 mutation path is not exercised: {error}"
+            );
+            None
+        }
+    }
+}
+
+/// The positively mutating v0.1 protocol is legacy-only: `.cargo-lock` exists
+/// and neither build lock exists. Assert the files Cargo really wrote rather
+/// than inferring the protocol from the version probe.
+fn assert_legacy_lock_protocol(profile: &Path) {
+    let build_lock = profile.join(".cargo-build-lock");
+    let artifact_lock = profile.join(".cargo-artifact-lock");
+    // Inspect without following links: Cargo writes regular files, and the
+    // product treats a symlink or directory at a lock name as unsafe.
+    let regular_file = |path: &Path| {
+        fs::symlink_metadata(path)
+            .map(|metadata| metadata.file_type().is_file())
+            .unwrap_or(false)
+    };
+    let present = |path: &Path| fs::symlink_metadata(path).is_ok();
+    assert!(
+        regular_file(&profile.join(".cargo-lock")),
+        "legacy fixture profile {} is missing a regular .cargo-lock",
+        profile.display()
+    );
+    assert!(
+        !present(&build_lock) && !present(&artifact_lock),
+        "legacy fixture profile {} unexpectedly carries a complete lock protocol: {:?}",
+        profile.display(),
+        [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"]
+    );
+}
+
+fn cargo(program: &Path, dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(program);
     command
         .args(args)
         .current_dir(dir)
@@ -75,14 +164,19 @@ fn cargo(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     output
 }
 
-fn cargo_build(dir: &Path, args: &[&str]) -> String {
-    let output = cargo(dir, args, &[]);
+fn cargo_build(program: &Path, dir: &Path, args: &[&str]) -> String {
+    let output = cargo(program, dir, args, &[]);
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
 #[cfg(unix)]
-fn cargo_build_extra(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> String {
-    let output = cargo(dir, args, extra_env);
+fn cargo_build_extra(
+    program: &Path,
+    dir: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> String {
+    let output = cargo(program, dir, args, extra_env);
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
@@ -131,6 +225,50 @@ fn write_gc_config(root: &Path, idle_days: u64) -> PathBuf {
 
 fn ferun_gc_apply(root: &Path, target: &Path) -> Value {
     ferun_gc_apply_with_idle(root, target, 0)
+}
+
+/// Like [`ferun_gc_apply_with_idle`], but accepts a refusal only when the
+/// JSON report explicitly says the run was refused. Used by fixtures whose
+/// complete three-lock evidence is settled report-only: a refusal is never
+/// reinterpreted as a successful no-op.
+fn ferun_gc_apply_allow_refused(root: &Path, target: &Path) -> Value {
+    let root = fs::canonicalize(root).unwrap_or_else(|error| panic!("canonicalize root: {error}"));
+    let target =
+        fs::canonicalize(target).unwrap_or_else(|error| panic!("canonicalize target: {error}"));
+    let config = write_gc_config(&root, 0);
+    let audit = root.join("gc-audit-refused.jsonl");
+    assert!(!audit.starts_with(&target));
+    let output = ferun_command(&root)
+        .args(["gc", "--json", "--apply", "--audit"])
+        .arg(&audit)
+        .arg("--config")
+        .arg(&config)
+        .arg(&target)
+        .output()
+        .unwrap_or_else(|error| panic!("spawn ferun gc: {error}"));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "ferun gc did not emit parseable JSON: {error}\nstdout:\n{}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    if output.status.success() {
+        assert_ne!(
+            report["status"].as_str(),
+            Some("refused"),
+            "a refused report must exit non-zero:\n{}",
+            serde_json::to_string_pretty(&report).unwrap()
+        );
+        return report;
+    }
+    assert_eq!(
+        report["status"].as_str(),
+        Some("refused"),
+        "a nonzero gc --apply exit must be a structured refusal, not a crash:\n{}",
+        serde_json::to_string_pretty(&report).unwrap()
+    );
+    assert_eq!(report["complete"].as_bool(), Some(false));
+    report
 }
 
 fn ferun_gc_apply_with_idle(root: &Path, target: &Path, idle_days: u64) -> Value {
@@ -193,6 +331,7 @@ fn ferun_command(root: &Path) -> Command {
 
 #[cfg(unix)]
 fn cargo_build_json(
+    program: &Path,
     dir: &Path,
     args: &[&str],
     extra_env: &[(&str, &str)],
@@ -204,7 +343,7 @@ fn cargo_build_json(
     let mut owned = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
     owned.push("--message-format=json".to_owned());
     let borrowed = owned.iter().map(String::as_str).collect::<Vec<_>>();
-    let output = cargo(dir, &borrowed, extra_env);
+    let output = cargo(program, dir, &borrowed, extra_env);
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let mut files = Vec::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
@@ -593,6 +732,53 @@ fn single_link_deps_objects(deps: &Path) -> Vec<PathBuf> {
     objects
 }
 
+/// A profile entry in the report, compared with the same macOS `/var` alias
+/// handling as the rest of the fixture.
+fn layout_for<'a>(report: &'a Value, path: &Path) -> &'a Value {
+    report["layouts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|layout| {
+            layout["path"]
+                .as_str()
+                .map(|candidate| same_path(Path::new(candidate), path))
+                .unwrap_or(false)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "report has no layout for {}:\n{}",
+                path.display(),
+                serde_json::to_string_pretty(report).unwrap()
+            )
+        })
+}
+
+/// The target was positively admitted to the mutating path. A complete
+/// three-lock profile instead reports `unsafe` and refuses apply.
+fn assert_mutation_safe_profile(report: &Value, profile: &Path) {
+    let layout = layout_for(report, profile);
+    assert_eq!(
+        layout["status"].as_str(),
+        Some("known"),
+        "profile {} must be recognized as mutation-safe, not skipped:\n{}",
+        profile.display(),
+        serde_json::to_string_pretty(layout).unwrap()
+    );
+    assert_eq!(
+        report["status"].as_str(),
+        Some("applied"),
+        "gc --apply over a legacy-only profile must complete, not refuse:\n{}",
+        serde_json::to_string_pretty(report).unwrap()
+    );
+    assert_eq!(
+        report["complete"].as_bool(),
+        Some(true),
+        "gc --apply must report completion:\n{}",
+        serde_json::to_string_pretty(report).unwrap()
+    );
+}
+
 fn assert_no_evictions(report: &Value) {
     assert_eq!(
         report["totals"]["evicted"]["items"].as_u64(),
@@ -604,6 +790,12 @@ fn assert_no_evictions(report: &Value) {
         report["totals"]["planned"]["items"].as_u64(),
         Some(0),
         "no healthy unit should be planned for deletion:\n{}",
+        serde_json::to_string_pretty(report).unwrap()
+    );
+    assert_eq!(
+        report["totals"]["reclaimed"]["items"].as_u64(),
+        Some(0),
+        "nothing may be physically reclaimed by a no-op apply:\n{}",
         serde_json::to_string_pretty(report).unwrap()
     );
 }
@@ -667,13 +859,16 @@ fn set_mtime(path: &Path, time: SystemTime) {
 #[cfg(not(windows))]
 #[test]
 fn real_cargo_ab_a_keeps_healthy_legacy_units_and_loose_objects() {
+    let Some(cargo) = legacy_cargo("real_cargo_ab_a") else {
+        return;
+    };
     let dir = TempDir::new().unwrap();
     let project = dir.path().join("project");
     create_ab_project(&project);
 
-    cargo_build(&project, &["build", "--offline"]);
+    cargo_build(&cargo, &project, &["build", "--offline"]);
     let (layout, a_fingerprints) = fingerprint_dirs(&project.join("target"));
-    cargo_build(&project, &["build", "--offline", "--features", "b"]);
+    cargo_build(&cargo, &project, &["build", "--offline", "--features", "b"]);
     let (layout_b, all_fingerprints) = fingerprint_dirs(&project.join("target"));
     assert_eq!(
         layout, layout_b,
@@ -693,12 +888,23 @@ fn real_cargo_ab_a_keeps_healthy_legacy_units_and_loose_objects() {
 
     // Finish on feature a. Feature b's unit is older but remains healthy and
     // must stay usable for an alternate feature selection.
-    cargo_build(&project, &["build", "--offline"]);
+    cargo_build(&cargo, &project, &["build", "--offline"]);
 
     let target = project.join("target");
+    // Legacy-only Cargo writes only `.cargo-lock`. The complete three-lock
+    // protocol is report-only and would refuse apply, so require the real
+    // mutating protocol from the files Cargo actually produced before asking
+    // Ferun to apply.
+    assert_eq!(
+        layout,
+        CargoUnitLayout::Legacy,
+        "a legacy-only Cargo must produce the legacy deps/.fingerprint layout"
+    );
+    assert_legacy_lock_protocol(&target.join("debug"));
     let before = snapshot_tree(&target);
     let report = ferun_gc_apply(dir.path(), &target);
     let after = snapshot_tree(&target);
+    assert_mutation_safe_profile(&report, &target.join("debug"));
     assert_eq!(
         before, after,
         "gc --apply must not remove or replace any healthy A/B/A artifact"
@@ -833,13 +1039,13 @@ fn real_cargo_ab_a_keeps_healthy_legacy_units_and_loose_objects() {
     }
     assert_no_evictions(&report);
 
-    let b = cargo_build(&project, &["build", "--offline", "--features", "b"]);
+    let b = cargo_build(&cargo, &project, &["build", "--offline", "--features", "b"]);
     assert!(
         !b.lines()
             .any(|line| line.trim_start().starts_with("Compiling ")),
         "feature b must still be warm after gc; stderr:\n{b}"
     );
-    let a = cargo_build(&project, &["build", "--offline"]);
+    let a = cargo_build(&cargo, &project, &["build", "--offline"]);
     assert!(
         !a.lines()
             .any(|line| line.trim_start().starts_with("Compiling ")),
@@ -849,7 +1055,7 @@ fn real_cargo_ab_a_keeps_healthy_legacy_units_and_loose_objects() {
 
 #[cfg(not(windows))]
 #[test]
-fn modern_old_unit_is_reported_but_never_evicted() {
+fn modern_old_unit_is_never_evicted_under_unproven_colocation() {
     let dir = TempDir::new().unwrap();
     let target = dir.path().join("target");
     let profile = target.join("debug");
@@ -873,41 +1079,73 @@ fn modern_old_unit_is_reported_but_never_evicted() {
     let old = SystemTime::now() - Duration::from_secs(40 * 24 * 60 * 60);
     set_mtime(&old_dir, old);
 
-    let report = ferun_gc_apply(dir.path(), &target);
+    let before = snapshot_tree(&target);
+    // The complete three-lock protocol is settled report-only because Cargo
+    // build/target co-location is unproven. A modern profile is therefore
+    // refused wholesale rather than yielding a report-only unit item. The
+    // safety invariant still holds: nothing may be planned, evicted, or
+    // removed, and the refusal must name the real reason.
+    let report = ferun_gc_apply_allow_refused(dir.path(), &target);
+    let after = snapshot_tree(&target);
+    assert_eq!(
+        before,
+        after,
+        "a refused complete-lock profile must leave every byte and entry unchanged:\n{}",
+        serde_json::to_string_pretty(&report).unwrap()
+    );
+    assert!(
+        !dir.path().join("gc-audit-refused.jsonl").exists(),
+        "a refused complete-lock profile must perform no operation, including audit creation"
+    );
     assert!(
         old_dir.is_dir(),
         "a healthy modern unit with no fingerprint edge is not proven dead"
     );
     assert!(new_dir.is_dir(), "the newer modern unit must remain");
     assert_no_evictions(&report);
-    let item = item_for(&report, &old_dir);
     assert_eq!(
-        item["status"].as_str(),
-        Some("report-only"),
-        "modern candidate must be report-only:\n{}",
-        serde_json::to_string_pretty(&item).unwrap()
+        report["status"].as_str(),
+        Some("refused"),
+        "a complete-lock modern profile must be refused, not silently skipped:\n{}",
+        serde_json::to_string_pretty(&report).unwrap()
     );
-    assert_eq!(item["action"].as_str(), Some("evict-modern-unit"));
-    let reason = item["reason"].as_str().unwrap_or_default();
+    assert_eq!(
+        report["complete"].as_bool(),
+        Some(false),
+        "a refused report must not claim completion:\n{}",
+        serde_json::to_string_pretty(&report).unwrap()
+    );
+    let reason = report["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|error| error.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
     assert!(
-        reason.contains("not proof") || reason.contains("uncertain") || reason.contains("no proof"),
-        "report must state the uncertainty, not claim safety: {reason}"
+        reason.contains("co-location unproven"),
+        "report must state the co-location uncertainty, not claim safety: {reason}"
     );
 }
 
 #[cfg(unix)]
 #[test]
 fn real_kill_during_quarantine_rename_recovers_without_replaying_source_move() {
+    let Some(cargo) = legacy_cargo("real_kill_during_rename") else {
+        return;
+    };
     let dir = TempDir::new().unwrap();
     let project = dir.path().join("project");
     create_ab_project(&project);
     cargo_build_extra(
+        &cargo,
         &project,
         &["build", "--offline"],
         &[("CARGO_INCREMENTAL", "1")],
     );
     let target = project.join("target");
     let profile = target.join("debug");
+    assert_legacy_lock_protocol(&profile);
     let incremental_root = profile.join("incremental");
     let candidate = fs::read_dir(&incremental_root)
         .unwrap()
@@ -1005,6 +1243,7 @@ fn real_kill_during_quarantine_rename_recovers_without_replaying_source_move() {
     // Cargo may rebuild at the original path before recovery runs. Recovery
     // must never move a quarantine payload back over this rebuilt path.
     let (rebuild_stderr, reported) = cargo_build_json(
+        &cargo,
         &project,
         &["build", "--offline"],
         &[("CARGO_INCREMENTAL", "1")],
@@ -1028,6 +1267,7 @@ fn real_kill_during_quarantine_rename_recovers_without_replaying_source_move() {
     );
 
     let report = ferun_gc_apply_with_idle(dir.path(), &target, 3650);
+    assert_mutation_safe_profile(&report, &profile);
     assert!(
         candidate.join("rebuilt").is_file(),
         "recovery must not replay a source-path move over Cargo's rebuilt path"
@@ -1093,6 +1333,7 @@ fn real_kill_during_quarantine_rename_recovers_without_replaying_source_move() {
         );
     }
     let warm = cargo_build_extra(
+        &cargo,
         &project,
         &["build", "--offline"],
         &[("CARGO_INCREMENTAL", "1")],

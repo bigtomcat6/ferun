@@ -112,11 +112,21 @@
 //! `FSCTL_GET_INTEGRITY_INFORMATION_BUFFER` and `DUPLICATE_EXTENTS_DATA`.
 //! `DUPLICATE_EXTENTS_DATA` is passed as the native 64-bit structure; this
 //! crate's Windows CI target is `x86_64-pc-windows-msvc`.
+//!
+//! `FILE_REMOTE_PROTOCOL_INFO` is requested through an 8-byte-aligned buffer
+//! whose documented `StructureVersion` (2, Windows 8 or later) and
+//! `StructureSize` (`sizeof(FILE_REMOTE_PROTOCOL_INFO)`) are filled in before
+//! the call. The Rust layout is only 4-byte aligned, while the kernel probe
+//! for this information class requires 8-byte alignment; a 4-aligned buffer is
+//! refused with `ERROR_NOACCESS` (998) without returning any protocol
+//! information. That error means "cannot verify", never "local": only the
+//! documented class-unsupported answers are treated as a positive local
+//! result.
 
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
-use std::mem::size_of;
+use std::mem::{align_of, size_of};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
@@ -125,9 +135,9 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
     ERROR_BUSY, ERROR_CALL_NOT_IMPLEMENTED, ERROR_DISK_FULL, ERROR_FILE_TOO_LARGE,
-    ERROR_HANDLE_DISK_FULL, ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION, ERROR_LOCK_VIOLATION,
-    ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION, ERROR_WRITE_PROTECT,
-    HANDLE,
+    ERROR_HANDLE_DISK_FULL, ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
+    ERROR_LOCK_VIOLATION, ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION,
+    ERROR_WRITE_PROTECT, HANDLE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
@@ -456,40 +466,91 @@ fn query_integrity(handle: HANDLE) -> io::Result<FSCTL_GET_INTEGRITY_INFORMATION
     Ok(info)
 }
 
+/// An 8-byte-aligned `FILE_REMOTE_PROTOCOL_INFO` request buffer.
+///
+/// `windows-sys` models the structure with 4-byte alignment, but the kernel's
+/// probe for this information class requires an 8-byte-aligned user buffer.
+/// A 4-aligned buffer is refused with `ERROR_NOACCESS` (998) before any
+/// information is returned, with no protocol value to inspect. This wrapper
+/// raises the alignment without changing the field layout or the size passed
+/// to `GetFileInformationByHandleEx`.
+#[repr(C, align(8))]
+struct RemoteProtocolInfo(FILE_REMOTE_PROTOCOL_INFO);
+
+// `StructureSize` is the native structure size, and the buffer must meet the
+// kernel's alignment requirement for this class.
+const _: () = {
+    assert!(align_of::<RemoteProtocolInfo>() >= 8);
+    assert!(align_of::<RemoteProtocolInfo>() >= align_of::<FILE_REMOTE_PROTOCOL_INFO>());
+    assert!(size_of::<RemoteProtocolInfo>() >= size_of::<FILE_REMOTE_PROTOCOL_INFO>());
+};
+
+impl RemoteProtocolInfo {
+    /// The documented request fields, with every reserved byte zeroed.
+    ///
+    /// `FILE_REMOTE_PROTOCOL_INFO` is an input/output parameter: the caller
+    /// supplies `StructureVersion` (2 for Windows 8/Windows Server 2012 and
+    /// later) and `StructureSize` (`sizeof` of the structure) before the call.
+    /// Leaving those zeroed does not describe a valid request.
+    fn request() -> Self {
+        Self(FILE_REMOTE_PROTOCOL_INFO {
+            StructureVersion: 2,
+            StructureSize: u16::try_from(size_of::<FILE_REMOTE_PROTOCOL_INFO>())
+                .expect("FILE_REMOTE_PROTOCOL_INFO fits in a USHORT"),
+            ..FILE_REMOTE_PROTOCOL_INFO::default()
+        })
+    }
+}
+
+/// `true` only for the documented "this handle does not answer this class"
+/// answers, i.e. a positively local file.
+///
+/// `ERROR_NOACCESS` is deliberately absent: it reports that the request buffer
+/// itself was refused (typically because it was misaligned), so it proves
+/// nothing about locality and must stay fail-closed.
+fn remote_protocol_means_local(code: u32) -> bool {
+    matches!(
+        code,
+        ERROR_INVALID_FUNCTION
+            | ERROR_NOT_SUPPORTED
+            | ERROR_CALL_NOT_IMPLEMENTED
+            | ERROR_INVALID_PARAMETER
+    )
+}
+
 /// `true` only when the handle positively reports a remote protocol.
 ///
 /// Local files normally reject `FileRemoteProtocolInfo` with
 /// `ERROR_INVALID_PARAMETER`; a few local filesystems report unsupported
-/// instead. Any other failure is treated as "cannot verify", which is
-/// conservative (the caller returns `Unsupported`).
+/// instead. `ERROR_NOACCESS` is not one of those documented "this class is not
+/// supported here" answers, so it is reported as "cannot verify", never as a
+/// local file. Any other failure is likewise treated as "cannot verify", which
+/// is conservative (the caller returns `Unsupported`).
 fn is_remote(handle: HANDLE) -> io::Result<bool> {
-    let mut info = FILE_REMOTE_PROTOCOL_INFO::default();
-    // SAFETY: `info` is valid writable storage for the requested class. The
-    // handle remains owned by the caller.
+    let mut info = RemoteProtocolInfo::request();
+    // SAFETY: `info` is valid, 8-byte-aligned writable storage of at least the
+    // requested class's size, and the handle remains owned by the caller. The
+    // declared buffer size is the native structure size, matching
+    // `StructureSize`.
     let result = unsafe {
         GetFileInformationByHandleEx(
             handle,
             FileRemoteProtocolInfo,
-            (&mut info as *mut FILE_REMOTE_PROTOCOL_INFO).cast::<c_void>(),
+            (&raw mut info.0).cast::<c_void>(),
             buffer_size::<FILE_REMOTE_PROTOCOL_INFO>(),
         )
     };
     if result != 0 {
         // A successful query is only meaningful when it names a protocol. Some
         // local filesystems answer with a zeroed structure instead of failing.
-        return Ok(info.Protocol != 0);
+        return Ok(info.0.Protocol != 0);
     }
     let source = io::Error::last_os_error();
     match source
         .raw_os_error()
         .and_then(|code| u32::try_from(code).ok())
     {
-        Some(
-            ERROR_INVALID_FUNCTION
-            | ERROR_NOT_SUPPORTED
-            | ERROR_CALL_NOT_IMPLEMENTED
-            | windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER,
-        ) => Ok(false),
+        Some(code) if remote_protocol_means_local(code) => Ok(false),
         _ => Err(unsupported(format!(
             "cannot verify whether the filesystem is local: {source}"
         ))),
@@ -1709,6 +1770,62 @@ mod tests {
         let error = effect_unknown(invalid_data("content changed"));
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(error.to_string(), "content changed");
+    }
+
+    #[test]
+    fn remote_protocol_request_sets_documented_fields() {
+        let request = RemoteProtocolInfo::request();
+        assert_eq!(
+            request.0.StructureVersion, 2,
+            "StructureVersion must be 2 for Windows 8 / Server 2012 and later"
+        );
+        assert_eq!(
+            u32::from(request.0.StructureSize),
+            buffer_size::<FILE_REMOTE_PROTOCOL_INFO>(),
+            "StructureSize must equal sizeof(FILE_REMOTE_PROTOCOL_INFO)"
+        );
+        assert!(
+            align_of::<RemoteProtocolInfo>() >= 8,
+            "FileRemoteProtocolInfo requires an 8-byte-aligned request buffer"
+        );
+    }
+
+    #[test]
+    fn noaccess_is_never_treated_as_a_local_answer() {
+        // ERROR_NOACCESS (998) is the kernel's refusal of the request buffer,
+        // not the documented "this class is unsupported here" local answer.
+        assert!(
+            !remote_protocol_means_local(windows_sys::Win32::Foundation::ERROR_NOACCESS),
+            "ERROR_NOACCESS must stay fail-closed, not accept the path as local"
+        );
+        for code in [
+            ERROR_INVALID_PARAMETER,
+            ERROR_INVALID_FUNCTION,
+            ERROR_NOT_SUPPORTED,
+            ERROR_CALL_NOT_IMPLEMENTED,
+        ] {
+            assert!(
+                remote_protocol_means_local(code),
+                "{code} is a documented local answer"
+            );
+        }
+    }
+
+    #[test]
+    fn is_remote_reports_a_local_file_without_error() {
+        let dir = TestDir::new();
+        let path = dir.path().join("local-probe");
+        write_file(&path, b"local");
+        let file = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&path)
+            .expect("open local probe file");
+        // Before the alignment fix this regressed to ERROR_NOACCESS (998) on
+        // both native ReFS and NTFS runners, even though the file is local.
+        let remote = is_remote(file.as_raw_handle() as HANDLE)
+            .expect("local file must produce a verifiable locality answer");
+        assert!(!remote, "a local file must not report a remote protocol");
     }
 
     #[test]

@@ -3,29 +3,42 @@
 //! Ferun never creates, truncates, or follows a lock file. It takes an
 //! exclusive `flock` on every lock file that already exists in a profile
 //! directory, but only when the observed evidence names an unambiguous Cargo
-//! layout that Cargo itself serializes:
+//! lock protocol that Cargo itself serializes. The lock protocol is evidence
+//! about serialization, not proof of the artifact layout:
 //!
-//! * **legacy**: `.cargo-lock` is already present and there is no
+//! * **legacy protocol**: `.cargo-lock` is already present and there is no
 //!   `.cargo-build-lock`; `.cargo-artifact-lock` is also held when it exists.
-//! * **co-located modern**: `.cargo-build-lock`, `.cargo-lock`, and
-//!   `.cargo-artifact-lock` are **all** already present and are acquired in
-//!   that order. A modern profile missing any one of these three is uncertain
-//!   (for example a mixed 1.91+1.100 workspace or a check-only run that did
-//!   not create the artifact gate) and is report-only rather than lockable.
+//! * **complete three-lock protocol**: `.cargo-build-lock`, `.cargo-lock`, and
+//!   `.cargo-artifact-lock` are **all** already present and would be acquired
+//!   in that order if mutation were authorized. In v0.1 this protocol is
+//!   **report-only** for both modern and legacy artifact layouts: Cargo 1.99
+//!   has been observed writing all three locks while reusing a colocated
+//!   directory as a split `CARGO_BUILD_BUILD_DIR`, and a mixed 1.91+1.100
+//!   workspace can also leave all three behind. Without reliable active
+//!   co-location evidence the complete set is necessary for mutation safety
+//!   but is not sufficient, so Ferun refuses rather than promotes by version,
+//!   layout marker, or stale artifact. The legacy-only + legacy lock path
+//!   remains the only positively recognized mutable protocol in v0.1.
 //!
-//! A `.cargo-build-lock` without `.cargo-lock` is the split/old Cargo 1.100
-//! build-directory marker. It is ambiguous rather than lockable: an older
-//! Cargo can create `.cargo-lock` in the same directory and build concurrently
-//! while Ferun holds only the build lock. Ambiguous, missing, or suspicious
-//! evidence is reported and the profile is skipped; Ferun never creates the
-//! missing lock to make the profile appear safe.
+//! A partial three-lock set (build + target without the artifact gate, or a
+//! lone `.cargo-build-lock`) is uncertain and is report-only rather than
+//! lockable, because a check-only or mixed-generation run can leave it and no
+//! lock combination then serializes every Cargo generation that may write the
+//! profile. A `.cargo-build-lock` without `.cargo-lock` is the split/old Cargo
+//! 1.100 build-directory marker: an older Cargo can create `.cargo-lock` in
+//! the same directory and build concurrently while Ferun holds only the build
+//! lock. Ambiguous, missing, partial, or suspicious evidence is reported and
+//! the profile is skipped; Ferun never creates the missing lock to make the
+//! profile appear safe.
 //!
-//! All required locks are acquired non-blocking and exclusively. Each opened
-//! file is checked against the identity observed during read-only inspection
-//! (and, on Unix, re-checked against its path), and the lock layout is
-//! re-observed after acquisition. A lock that appears, disappears, is
-//! replaced, or changes layout while Ferun is acquiring aborts the whole
-//! profile.
+//! Apply acquires only the exact existing locks named by planning evidence, in
+//! Cargo order, non-blocking and exclusively. Live evidence must still equal
+//! the carried plan before any lock is opened. Each opened file is checked
+//! against the identity observed during planning (and, on Unix, re-checked
+//! against its path), and the whole set is re-observed after acquisition and
+//! immediately before every write. A lock that appears, disappears, is
+//! replaced, or changes protocol refuses the operation; there is no fallback
+//! and no lock is created.
 //!
 //! This covers normal concurrent Cargo compilation. It does **not** cover a
 //! wholesale `cargo clean`, nor arbitrary readers spawned by `cargo run` /
@@ -49,16 +62,22 @@ pub enum LockError {
         profile: PathBuf,
     },
     /// The lock evidence is incomplete or names a split build directory or an
-    /// old Cargo 1.100 marker. A legacy Cargo could still create
-    /// `.cargo-lock` concurrently, or a modern profile may be check-only or
-    /// mixed-generation, so the profile is report-only rather than
-    /// mutation-safe.
+    /// old Cargo marker. A legacy Cargo could still create `.cargo-lock`
+    /// concurrently, or the profile may be check-only or mixed-generation, so
+    /// the profile is report-only rather than mutation-safe.
     Ambiguous {
         profile: PathBuf,
         reason: String,
     },
     Busy {
         path: PathBuf,
+    },
+    /// The evidence observed during planning no longer matches live evidence.
+    /// Ferun refuses without falling back, acquiring a different set, or
+    /// creating a lock.
+    Changed {
+        profile: PathBuf,
+        reason: String,
     },
     Unsafe {
         path: PathBuf,
@@ -84,6 +103,11 @@ impl std::fmt::Display for LockError {
                 profile.display()
             ),
             Self::Busy { path } => write!(f, "Cargo lock is busy: {}", path.display()),
+            Self::Changed { profile, reason } => write!(
+                f,
+                "Cargo lock evidence changed in {}: {reason}",
+                profile.display()
+            ),
             Self::Unsafe { path, reason } => {
                 write!(f, "unsafe Cargo lock {}: {reason}", path.display())
             }
@@ -365,6 +389,18 @@ impl LockEvidence {
             .chain(self.artifact.as_deref())
     }
 
+    /// Whether this evidence positively authorizes mutation in v0.1.
+    ///
+    /// Only the established legacy-only + legacy lock path qualifies. A
+    /// complete three-lock set is recognized and acquirable as evidence, but
+    /// it is report-only because reliable active build/target co-location is
+    /// unproven. Callers must not promote it by artifact layout, Cargo
+    /// version, lock marker, or stale artifact age.
+    #[must_use]
+    pub fn mutation_safe(&self) -> bool {
+        self.kind == ProfileLockKind::Legacy
+    }
+
     /// The identity observed for one of this profile's lock paths.
     fn expected(&self, path: &Path) -> Option<FileStamp> {
         if self.required.iter().any(|required| required == path) {
@@ -391,21 +427,26 @@ impl LockEvidence {
     fn describe(&self) -> String {
         let kind = match self.kind {
             ProfileLockKind::Legacy => "legacy",
-            ProfileLockKind::ColocatedModern => "co-located modern",
+            ProfileLockKind::Complete => "complete three-lock",
         };
         format!("{kind} ({})", describe_lock_names(self.shape().names()))
     }
 }
 
-/// The Cargo lock generation observed in one profile directory.
+/// The Cargo lock protocol observed in one profile directory.
+///
+/// This classifies only lock evidence, not artifact layout. Inventory remains
+/// the authority for `legacy` vs `modern` artifact trees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileLockKind {
     /// One target directory using `.cargo-lock`.
     Legacy,
-    /// Colocated build and target directories using `.cargo-build-lock`, then
-    /// `.cargo-lock`, then `.cargo-artifact-lock`. All three must already
-    /// exist for the profile to be mutation-safe.
-    ColocatedModern,
+    /// Complete three-lock protocol: `.cargo-build-lock`, then `.cargo-lock`,
+    /// then `.cargo-artifact-lock`. All three must already exist to acquire
+    /// this recognized set. v0.1 does not treat it as mutation-safe: Cargo
+    /// 1.99 can write all three while keeping a legacy artifact tree or after
+    /// reusing a colocated directory as a split build directory.
+    Complete,
 }
 
 /// A held set of locks for one profile directory.
@@ -413,6 +454,7 @@ pub enum ProfileLockKind {
 pub struct ProfileLock {
     profile: PathBuf,
     kind: ProfileLockKind,
+    evidence: LockEvidence,
     files: Vec<(PathBuf, File)>,
 }
 
@@ -422,7 +464,7 @@ impl ProfileLock {
         &self.profile
     }
 
-    /// The lock generation that was verified under these locks.
+    /// The lock protocol that was verified under these locks.
     #[must_use]
     pub fn kind(&self) -> ProfileLockKind {
         self.kind
@@ -430,6 +472,23 @@ impl ProfileLock {
 
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
         self.files.iter().map(|(path, _)| path.as_path())
+    }
+
+    fn shape(&self) -> LockShape {
+        LockShape {
+            build: self
+                .files
+                .iter()
+                .any(|(path, _)| path.ends_with(".cargo-build-lock")),
+            target: self
+                .files
+                .iter()
+                .any(|(path, _)| path.ends_with(".cargo-lock")),
+            artifact: self
+                .files
+                .iter()
+                .any(|(path, _)| path.ends_with(".cargo-artifact-lock")),
+        }
     }
 }
 
@@ -498,19 +557,30 @@ pub fn inspect(profile: &Path) -> Result<LockEvidence, LockError> {
                 artifact_presence.is_some().then_some(artifact_path),
             )
         }
-        (true, true, true) => (
-            ProfileLockKind::ColocatedModern,
-            vec![build_path.clone(), target_path.clone()],
-            Some(artifact_path),
-        ),
+        (true, true, true) => {
+            // All three locks present. This covers both co-located modern
+            // profiles and legacy-artifact-layout profiles built by Cargo
+            // versions that write all three locks but keep the legacy
+            // deps/.fingerprint tree. Cargo 1.99 can also retain all three
+            // after reusing a colocated directory as a split build directory.
+            // The complete protocol is necessary for acquisition order but is
+            // not sufficient for v0.1 mutation safety; GC/dedupe classify it
+            // report-only. Unknown/mixed/split/incomplete evidence is still
+            // rejected by earlier arms.
+            (
+                ProfileLockKind::Complete,
+                vec![build_path.clone(), target_path.clone()],
+                Some(artifact_path),
+            )
+        }
         (true, true, false) => {
-            // A modern profile that has both older locks but no artifact gate
-            // is uncertain rather than confirmed split: it may be a mixed
-            // 1.91+1.100 workspace, a check-only run that did not create the
-            // artifact lock, or another transitional state. Report-only.
+            // Both older locks without the artifact gate is uncertain rather
+            // than confirmed split: it may be a check-only run that did not
+            // create the artifact gate, a mixed 1.91+1.100 workspace, or
+            // another transitional state. Report-only.
             return Err(LockError::Ambiguous {
                 profile: profile.to_path_buf(),
-                reason: "modern profile is missing .cargo-artifact-lock; check-only or mixed-generation evidence is report-only"
+                reason: "profile is missing .cargo-artifact-lock; check-only or mixed-generation evidence is report-only"
                     .to_owned(),
             });
         }
@@ -528,13 +598,28 @@ pub fn inspect(profile: &Path) -> Result<LockEvidence, LockError> {
     })
 }
 
-/// Lock one profile according to the lock evidence already present.
+/// Lock one profile according to freshly inspected lock evidence.
 ///
-/// The profile is refused, not made lockable, when only a split/old Cargo
-/// 1.100 `.cargo-build-lock` exists, when a required lock is missing, or when
-/// any evidence is a symlink or other non-regular file. No lock is created.
+/// This is a convenience for callers that have no separately carried planning
+/// evidence. Apply paths must use [`lock_profiles_with`] so the acquisition is
+/// bound to the exact evidence observed while planning.
 pub fn lock_profile(profile: &Path) -> Result<ProfileLock, LockError> {
     let evidence = inspect(profile)?;
+    lock_profile_with_evidence(profile, &evidence)
+}
+
+/// Acquire exactly the locks named by already carried planning evidence.
+///
+/// The live evidence must still equal the planned evidence exactly, and only
+/// the planned existing paths are opened, in Cargo order. A lock that
+/// appeared, disappeared, was replaced, or otherwise changed since planning
+/// is [`LockError::Changed`]; Ferun does not fall back to a different set and
+/// never creates a lock.
+fn lock_profile_with_evidence(
+    profile: &Path,
+    evidence: &LockEvidence,
+) -> Result<ProfileLock, LockError> {
+    confirm_evidence(profile, evidence)?;
     let mut files = Vec::new();
     for path in evidence.paths() {
         let expected = evidence.expected(path);
@@ -546,45 +631,172 @@ pub fn lock_profile(profile: &Path) -> Result<ProfileLock, LockError> {
         verify_handle(path, &file, expected.as_ref())?;
         files.push((path.to_path_buf(), file));
     }
-    // Recheck every held lock and re-observe the layout after all locks are
-    // held. A modern build lock appearing during a legacy acquisition, a lock
-    // being replaced, or an optional artifact lock appearing means this
-    // acquisition no longer matches the evidence it was based on.
+    // Recheck every held lock and re-observe the whole evidence after all
+    // locks are held. A modern build lock appearing during a legacy
+    // acquisition, a lock being replaced, or an optional artifact lock
+    // appearing means this acquisition no longer matches the plan.
     for (path, file) in &files {
         let expected = evidence.expected(path);
         verify_handle(path, file, expected.as_ref())?;
     }
-    let confirmed_shape = lock_shape(profile)?;
-    if confirmed_shape != evidence.shape() {
-        return Err(LockError::Ambiguous {
-            profile: profile.to_path_buf(),
-            reason: format!(
-                "lock evidence changed while acquiring: planned {}, found {}",
-                evidence.describe(),
-                describe_lock_names(confirmed_shape.names())
-            ),
-        });
-    }
-    Ok(ProfileLock {
+    let lock = ProfileLock {
         profile: profile.to_path_buf(),
         kind: evidence.kind,
+        evidence: evidence.clone(),
         files,
-    })
+    };
+    // Post-acquisition reobservation must use metadata only: on Windows the
+    // held exclusive handles deny Ferun's own re-open.
+    confirm_held_evidence(&lock)?;
+    Ok(lock)
 }
 
-/// Lock several profiles in deterministic path order.
+/// Lock several profiles in deterministic path order from freshly inspected
+/// evidence.
 ///
-/// All locks are acquired before any mutation. If one profile cannot be
-/// locked, previously acquired locks are released and nothing is mutated.
+/// Apply paths should use [`lock_profiles_with`] instead so acquisition is
+/// bound to the evidence observed while planning.
 pub fn lock_profiles(profiles: &[PathBuf]) -> Result<Vec<ProfileLock>, LockError> {
     let mut sorted = profiles.to_vec();
     sorted.sort();
     sorted.dedup();
-    let mut locks = Vec::with_capacity(sorted.len());
-    for profile in sorted {
-        locks.push(lock_profile(&profile)?);
+    let planned: Vec<(PathBuf, LockEvidence)> = sorted
+        .into_iter()
+        .map(|profile| {
+            let evidence = inspect(&profile)?;
+            Ok((profile, evidence))
+        })
+        .collect::<Result<_, LockError>>()?;
+    lock_profiles_with(&planned)
+}
+
+/// Lock several profiles from the exact evidence carried from planning.
+///
+/// All planned evidence is rechecked before any lock is opened, and each
+/// profile is then acquired with only its planned existing locks in Cargo
+/// order. After all locks are held, every profile is re-inspected (native
+/// identities where the platform permits a metadata read while holding) and
+/// its held handles are revalidated, so a profile whose evidence changed while
+/// a later profile was being acquired refuses the whole set. If one profile
+/// cannot be locked, previously acquired locks are released and nothing is
+/// mutated. A mismatch is a nonblocking refusal; Ferun never falls back to
+/// another set or creates a missing lock.
+pub fn lock_profiles_with(
+    planned: &[(PathBuf, LockEvidence)],
+) -> Result<Vec<ProfileLock>, LockError> {
+    let mut sorted = planned.to_vec();
+    sorted.sort_by(|left, right| left.0.cmp(&right.0));
+    // Duplicate planning entries for one profile must agree exactly. Silent
+    // deduplication of conflicting evidence would let acquisition choose one
+    // plan arbitrarily, so a conflict refuses.
+    for pair in sorted.windows(2) {
+        if pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1 {
+            return Err(LockError::Changed {
+                profile: pair[0].0.clone(),
+                reason: "conflicting planning evidence for the same profile".to_owned(),
+            });
+        }
     }
+    sorted.dedup_by(|left, right| left.0 == right.0);
+    // Recheck every planned profile against live evidence before opening any
+    // lock, so one stale plan cannot lead to a partial acquisition.
+    for (profile, evidence) in &sorted {
+        confirm_evidence(profile, evidence).map_err(|error| match error {
+            LockError::Changed { reason, .. } => LockError::Changed {
+                profile: profile.clone(),
+                reason: format!("before acquisition: {reason}"),
+            },
+            other => other,
+        })?;
+    }
+    let mut locks = Vec::with_capacity(sorted.len());
+    for (profile, evidence) in &sorted {
+        locks.push(lock_profile_with_evidence(profile, evidence)?);
+    }
+    // Re-observe every involved profile under the complete held set using
+    // metadata only (Windows cannot re-open a lock it holds exclusively). A
+    // lock appearing, disappearing, being replaced, or changing layout while
+    // a later profile was acquired means the acquisition no longer matches
+    // the evidence the plan was based on. Refuse before any mutation.
+    revalidate_held_set(&locks)?;
     Ok(locks)
+}
+
+/// Recheck that live evidence still equals the carried plan exactly.
+fn confirm_evidence(profile: &Path, evidence: &LockEvidence) -> Result<(), LockError> {
+    let live = inspect(profile).map_err(|error| LockError::Changed {
+        profile: profile.to_path_buf(),
+        reason: format!(
+            "planned {}, live inspection refused: {error}",
+            evidence.describe()
+        ),
+    })?;
+    if &live == evidence {
+        Ok(())
+    } else {
+        Err(LockError::Changed {
+            profile: profile.to_path_buf(),
+            reason: format!("planned {}, found {}", evidence.describe(), live.describe()),
+        })
+    }
+}
+
+/// Revalidate every held profile lock against the evidence its plan carried.
+///
+/// Only metadata is read here; on Windows the held exclusive handles deny a
+/// re-open. A lock that appeared, disappeared, was replaced, or changed
+/// protocol refuses the held set.
+fn revalidate_held_set(locks: &[ProfileLock]) -> Result<(), LockError> {
+    for lock in locks {
+        confirm_held_evidence(lock)?;
+    }
+    Ok(())
+}
+
+/// Revalidate one held profile against its carried planning evidence.
+pub fn revalidate_held_set_before_write(locks: &[ProfileLock]) -> Result<(), LockError> {
+    revalidate_held_set(locks)
+}
+
+fn confirm_held_evidence(lock: &ProfileLock) -> Result<(), LockError> {
+    let confirmed = lock_shape(lock.profile())?;
+    if confirmed != lock.shape() {
+        return Err(LockError::Changed {
+            profile: lock.profile().to_path_buf(),
+            reason: format!(
+                "planned {}, found {}",
+                describe_lock_names(lock.shape().names()),
+                describe_lock_names(confirmed.names())
+            ),
+        });
+    }
+    #[cfg(unix)]
+    for path in lock.evidence.paths() {
+        let expected = lock.evidence.expected(path);
+        match present_stamp(path)? {
+            Some(stamp)
+                if expected.as_ref().is_some_and(|expected| {
+                    stamp.key.volume == expected.key.volume
+                        && stamp.key.file_id == expected.key.file_id
+                }) => {}
+            Some(_) => {
+                return Err(LockError::Changed {
+                    profile: lock.profile().to_path_buf(),
+                    reason: "a planned lock file was replaced".to_owned(),
+                });
+            }
+            None => {
+                return Err(LockError::Changed {
+                    profile: lock.profile().to_path_buf(),
+                    reason: "a planned lock file disappeared".to_owned(),
+                });
+            }
+        }
+    }
+    for (path, file) in &lock.files {
+        verify_handle(path, file, lock.evidence.expected(path).as_ref())?;
+    }
+    Ok(())
 }
 
 fn open_lock(path: &Path) -> Result<File, LockError> {
@@ -796,6 +1008,305 @@ mod tests {
     }
 
     #[test]
+    fn legacy_artifact_profile_with_all_three_locks_is_acquirable_but_v01_report_only() {
+        // Real Cargo 1.98/1.99 on macOS APFS: legacy `deps`/`.fingerprint` artifact
+        // tree with `.cargo-build-lock`, `.cargo-lock`, and
+        // `.cargo-artifact-lock` all present. The complete protocol is
+        // acquirable in Cargo order and does not imply a modern artifact
+        // layout, but v0.1 callers must treat it as report-only because it is
+        // not reliable active co-location evidence. This low-level API does
+        // not itself promote or demote; the GC/dedupe gates do.
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path().join("debug");
+        fs::create_dir_all(profile.join("deps")).unwrap();
+        fs::create_dir_all(profile.join(".fingerprint/probe-0123456789abcdef")).unwrap();
+        fs::write(profile.join(".cargo-build-lock"), b"").unwrap();
+        fs::write(profile.join(".cargo-lock"), b"").unwrap();
+        fs::write(profile.join(".cargo-artifact-lock"), b"").unwrap();
+
+        let evidence = inspect(&profile).unwrap();
+        assert_eq!(evidence.kind(), ProfileLockKind::Complete);
+        assert!(profile.join("deps").is_dir());
+        let lock = lock_profile(&profile).unwrap();
+        assert_eq!(
+            names(&lock),
+            vec![
+                ".cargo-build-lock".to_owned(),
+                ".cargo-lock".to_owned(),
+                ".cargo-artifact-lock".to_owned(),
+            ],
+            "the complete protocol must be acquired in build -> target -> artifact order"
+        );
+        assert_eq!(lock.kind(), ProfileLockKind::Complete);
+        drop(lock);
+        // Neither classification nor locking may create or remove a lock.
+        for name in LOCK_NAMES {
+            assert!(profile.join(name).is_file(), "{name} must still exist");
+        }
+    }
+
+    #[test]
+    fn only_legacy_protocol_is_mutation_safe_in_v01() {
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path().join("debug");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join(".cargo-lock"), b"").unwrap();
+        let legacy = inspect(&profile).unwrap();
+        assert!(legacy.mutation_safe());
+
+        fs::write(profile.join(".cargo-build-lock"), b"").unwrap();
+        fs::write(profile.join(".cargo-artifact-lock"), b"").unwrap();
+        let complete = inspect(&profile).unwrap();
+        assert!(
+            !complete.mutation_safe(),
+            "a complete three-lock set must never be promoted to v0.1 mutation safety"
+        );
+    }
+
+    #[test]
+    fn complete_protocol_is_not_proof_of_colocation() {
+        // The same complete lock set covers a modern artifact tree. Lock
+        // evidence alone must not be read as layout evidence; callers use
+        // inventory layout for that decision.
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path().join("debug");
+        fs::create_dir_all(profile.join("build/pkg/0123456789abcdef/fingerprint")).unwrap();
+        for name in LOCK_NAMES {
+            fs::write(profile.join(name), b"").unwrap();
+        }
+        let evidence = inspect(&profile).unwrap();
+        assert_eq!(evidence.kind(), ProfileLockKind::Complete);
+        assert!(!profile.join("deps").exists());
+        assert!(!profile.join(".fingerprint").exists());
+    }
+
+    #[test]
+    fn partial_and_split_protocols_stay_excluded_without_lock_creation() {
+        // Each partial/split/contradictory combination must remain refused,
+        // and Ferun must never create a missing lock to make it look safe.
+        type Case<'a> = (&'a [&'a str], fn(&LockError) -> bool);
+        let cases: Vec<Case<'_>> = vec![
+            // build + target, no artifact gate
+            (&[".cargo-build-lock", ".cargo-lock"], |error| {
+                matches!(error, LockError::Ambiguous { .. })
+            }),
+            // build only: split/old 1.100 marker
+            (&[".cargo-build-lock"], |error| {
+                matches!(error, LockError::Ambiguous { .. })
+            }),
+            // build + artifact, no target: still missing `.cargo-lock`
+            (&[".cargo-build-lock", ".cargo-artifact-lock"], |error| {
+                matches!(error, LockError::Ambiguous { .. })
+            }),
+            // artifact only: not a lockable profile
+            (&[".cargo-artifact-lock"], |error| {
+                matches!(error, LockError::Unsafe { .. })
+            }),
+        ];
+        for (present, expected) in cases {
+            let dir = TempDir::new().unwrap();
+            let profile = dir.path().join("debug");
+            fs::create_dir_all(&profile).unwrap();
+            for name in present {
+                fs::write(profile.join(name), b"").unwrap();
+            }
+            let err = lock_profile(&profile).unwrap_err();
+            assert!(expected(&err), "{present:?}: unexpected error {err:?}");
+            for name in LOCK_NAMES {
+                assert_eq!(
+                    profile.join(name).is_file(),
+                    present.contains(&name),
+                    "{present:?}: lock {name} presence changed"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lock_profiles_revalidates_the_complete_set_before_mutation() {
+        // Two profiles, both legacy artifacts with the complete protocol.
+        // While acquiring the second, the first is held; the set is then
+        // re-observed. Both locks must be held simultaneously and neither
+        // profile may gain a lock Ferun created.
+        let dir = TempDir::new().unwrap();
+        let first = dir.path().join("a/debug");
+        let second = dir.path().join("b/debug");
+        for profile in [&first, &second] {
+            fs::create_dir_all(profile.join("deps")).unwrap();
+            for name in LOCK_NAMES {
+                fs::write(profile.join(name), b"").unwrap();
+            }
+        }
+        let locks = lock_profiles(&[second.clone(), first.clone()]).unwrap();
+        assert_eq!(locks.len(), 2);
+        assert_eq!(locks[0].profile(), first.as_path());
+        assert_eq!(locks[1].profile(), second.as_path());
+        for lock in &locks {
+            assert_eq!(lock.paths().count(), 3);
+            assert_eq!(lock.kind(), ProfileLockKind::Complete);
+        }
+        // While both are held, a direct acquisition of either is busy.
+        for profile in [&first, &second] {
+            let err = lock_profile(profile).unwrap_err();
+            assert!(matches!(err, LockError::Busy { .. }), "{err:?}");
+        }
+        drop(locks);
+        for profile in [&first, &second] {
+            lock_profile(profile).unwrap();
+            for name in LOCK_NAMES {
+                assert!(profile.join(name).is_file());
+            }
+        }
+    }
+
+    #[test]
+    fn held_set_revalidation_detects_a_lock_that_appears_late() {
+        // A profile legitimately locked under the legacy protocol must abort
+        // the multi-profile set if a build lock appears while a later profile
+        // is acquired. This preserves split/mixed rejection instead of
+        // treating the first profile's evidence as frozen.
+        let dir = TempDir::new().unwrap();
+        let legacy = dir.path().join("legacy");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join(".cargo-lock"), b"").unwrap();
+        let lock = lock_profile(&legacy).unwrap();
+        fs::write(legacy.join(".cargo-build-lock"), b"").unwrap();
+
+        let err = revalidate_held_set(std::slice::from_ref(&lock)).unwrap_err();
+        assert!(matches!(err, LockError::Changed { .. }), "{err:?}");
+        // The held `.cargo-lock` handle still pins the original target lock.
+        assert!(legacy.join(".cargo-lock").is_file());
+        assert!(
+            legacy.join(".cargo-build-lock").is_file(),
+            "revalidation must not remove a lock that appeared"
+        );
+        drop(lock);
+
+        // Fresh inspection can still classify the now-complete evidence, but
+        // v0.1 refuses to promote it to mutation safety: the complete set is
+        // not proof of co-location. Re-inspection must not create a lock.
+        fs::write(legacy.join(".cargo-artifact-lock"), b"").unwrap();
+        let evidence = inspect(&legacy).unwrap();
+        assert_eq!(evidence.kind(), ProfileLockKind::Complete);
+        assert_eq!(evidence.paths().count(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn carried_plan_refuses_replaced_lock_before_acquisition() {
+        // Planning observed one native lock identity. If the path is replaced
+        // before acquisition, lock_profiles_with must refuse instead of
+        // re-inspecting the replacement and accepting it as the plan.
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path().join("debug");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join(".cargo-lock"), b"").unwrap();
+        let evidence = inspect(&profile).unwrap();
+        fs::remove_file(profile.join(".cargo-lock")).unwrap();
+        fs::write(profile.join(".cargo-lock"), b"").unwrap();
+
+        let err = lock_profiles_with(&[(profile.clone(), evidence.clone())]).unwrap_err();
+        assert!(matches!(err, LockError::Changed { .. }), "{err:?}");
+        assert!(profile.join(".cargo-lock").is_file());
+        assert!(!profile.join(".cargo-build-lock").exists());
+        assert!(!profile.join(".cargo-artifact-lock").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn carried_plan_refuses_disappeared_lock_before_acquisition() {
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path().join("debug");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join(".cargo-lock"), b"").unwrap();
+        fs::write(profile.join(".cargo-artifact-lock"), b"").unwrap();
+        let evidence = inspect(&profile).unwrap();
+        fs::remove_file(profile.join(".cargo-lock")).unwrap();
+
+        let err = lock_profiles_with(&[(profile.clone(), evidence)]).unwrap_err();
+        assert!(matches!(err, LockError::Changed { .. }), "{err:?}");
+        assert!(!profile.join(".cargo-lock").exists());
+        assert!(profile.join(".cargo-artifact-lock").is_file());
+    }
+
+    #[test]
+    fn carried_plan_refuses_a_late_lock_without_acquiring_it() {
+        // The plan named only `.cargo-lock`. A `.cargo-build-lock` appearing
+        // before acquisition makes the live evidence differ; Ferun refuses
+        // and must not fall back to locking the new path or promoting the
+        // resulting complete set.
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path().join("debug");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join(".cargo-lock"), b"").unwrap();
+        let evidence = inspect(&profile).unwrap();
+        fs::write(profile.join(".cargo-build-lock"), b"").unwrap();
+
+        let err = lock_profiles_with(&[(profile.clone(), evidence)]).unwrap_err();
+        assert!(matches!(err, LockError::Changed { .. }), "{err:?}");
+        // The late lock was not created by Ferun and remains unheld.
+        let late = open_lock(&profile.join(".cargo-build-lock")).unwrap();
+        acquire(&late, &profile.join(".cargo-build-lock")).unwrap();
+    }
+
+    #[test]
+    fn carried_plan_acquires_only_planned_existing_locks_in_cargo_order() {
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path().join("debug");
+        fs::create_dir_all(profile.join("deps")).unwrap();
+        fs::write(profile.join(".cargo-lock"), b"").unwrap();
+        let evidence = inspect(&profile).unwrap();
+        let locks = lock_profiles_with(&[(profile.clone(), evidence)]).unwrap();
+        assert_eq!(locks.len(), 1);
+        assert_eq!(names(&locks[0]), vec![".cargo-lock".to_owned()]);
+        assert_eq!(locks[0].kind(), ProfileLockKind::Legacy);
+        // No missing lock was invented to make the profile look complete.
+        assert!(!profile.join(".cargo-build-lock").exists());
+        assert!(!profile.join(".cargo-artifact-lock").exists());
+        drop(locks);
+        lock_profile(&profile).unwrap();
+    }
+
+    #[test]
+    fn held_set_revalidation_detects_replaced_lock_identity() {
+        #[cfg(unix)]
+        {
+            let dir = TempDir::new().unwrap();
+            let profile = dir.path().join("debug");
+            fs::create_dir_all(&profile).unwrap();
+            fs::write(profile.join(".cargo-lock"), b"").unwrap();
+            let lock = lock_profile(&profile).unwrap();
+            fs::remove_file(profile.join(".cargo-lock")).unwrap();
+            fs::write(profile.join(".cargo-lock"), b"").unwrap();
+
+            let err = revalidate_held_set(std::slice::from_ref(&lock)).unwrap_err();
+            assert!(matches!(err, LockError::Changed { .. }), "{err:?}");
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows' held exclusive handle denies replacement; there is no
+            // portable path operation to simulate a replaced lock here.
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn held_set_revalidation_detects_a_lock_that_disappeared() {
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path().join("debug");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join(".cargo-lock"), b"").unwrap();
+        fs::write(profile.join(".cargo-artifact-lock"), b"").unwrap();
+        let lock = lock_profile(&profile).unwrap();
+        fs::remove_file(profile.join(".cargo-lock")).unwrap();
+
+        let err = revalidate_held_set(std::slice::from_ref(&lock)).unwrap_err();
+        assert!(matches!(err, LockError::Changed { .. }), "{err:?}");
+        assert!(!profile.join(".cargo-lock").exists());
+        assert!(profile.join(".cargo-artifact-lock").is_file());
+    }
+
+    #[test]
     fn evidence_reports_layout_and_presence_without_holding_locks() {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join(".cargo-lock"), b"").unwrap();
@@ -812,7 +1323,7 @@ mod tests {
         fs::write(dir.path().join(".cargo-build-lock"), b"").unwrap();
         fs::write(dir.path().join(".cargo-artifact-lock"), b"").unwrap();
         let evidence = inspect(dir.path()).unwrap();
-        assert_eq!(evidence.kind(), ProfileLockKind::ColocatedModern);
+        assert_eq!(evidence.kind(), ProfileLockKind::Complete);
         assert_eq!(
             names_from_paths(evidence.paths()),
             vec![
@@ -997,7 +1508,7 @@ mod tests {
             "every real Cargo profile must take its target lock"
         );
         let expected = if modern {
-            ProfileLockKind::ColocatedModern
+            ProfileLockKind::Complete
         } else {
             ProfileLockKind::Legacy
         };

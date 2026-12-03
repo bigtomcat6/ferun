@@ -1,7 +1,10 @@
 //! Conservative `ferun gc` planning and application.
 //!
 //! Safety model:
-//! * only positively recognized, non-mixed Cargo profiles are eligible;
+//! * only positively recognized, non-mixed Cargo profiles are eligible, and
+//!   in v0.1 mutation additionally requires the legacy-only `.cargo-lock`
+//!   protocol with a legacy artifact tree; complete three-lock evidence is
+//!   report-only because active build/target co-location is unproven;
 //! * legacy and modern build-unit hashes are report-only unless actual liveness
 //!   can be proven; an older hash may still be current for alternate features,
 //!   flags, targets, or profiles, and a missing fingerprint edge is not proof;
@@ -33,7 +36,9 @@ use crate::audit::{
 use crate::config::Config;
 use crate::hash::{FileKey, FileStamp};
 use crate::inventory::{self, Entry, LayoutKind, Profile, Target};
-use crate::lock::{LockError, ProfileLock, lock_profiles};
+use crate::lock::{
+    LockError, LockEvidence, ProfileLock, lock_profiles_with, revalidate_held_set_before_write,
+};
 use crate::report::{
     Command, CommandReport, ConfigSummary, ItemReport, LayoutReport, Mode, ReclaimBasis, RunStatus,
     UnitReport, UnresolvedReport,
@@ -134,7 +139,14 @@ pub fn run(
     }
 
     let mut plan = Vec::new();
-    let mut safe_profiles = BTreeSet::new();
+    // Exact planning evidence per profile, carried to apply. A profile is
+    // added only when its planned evidence positively authorizes mutation.
+    let mut safe_profiles: BTreeMap<PathBuf, LockEvidence> = BTreeMap::new();
+    // Recognized profiles withheld because build/target co-location is
+    // unproven. They are never promoted by version, layout marker, or a stale
+    // artifact, and an apply that does nothing must not present them as a
+    // successful no-op.
+    let mut co_location_unproven: BTreeSet<PathBuf> = BTreeSet::new();
     for target in &inventory.targets {
         let target_report_index = report.layouts.len();
         report_target_layout(&mut report, target, config, now);
@@ -183,11 +195,24 @@ pub fn run(
                     bytes: None,
                 });
             }
+            if profile_state.co_location_unproven {
+                co_location_unproven.insert(profile.path.clone());
+            }
             if !profile_state.safe_for_mutation {
                 let _ = profile_report_index;
                 continue;
             }
-            safe_profiles.insert(profile.path.clone());
+            let Some(evidence) = profile_state.evidence else {
+                // Defensive: a mutation-safe profile must always carry the
+                // exact evidence its gate accepted.
+                report.unresolved.push(UnresolvedReport {
+                    path: profile.path.clone(),
+                    reason: "mutation-safe profile has no carried lock evidence".to_owned(),
+                    bytes: None,
+                });
+                continue;
+            };
+            safe_profiles.insert(profile.path.clone(), evidence);
 
             plan_profile(&mut plan, &mut report, target, profile, config, now, stale);
         }
@@ -207,23 +232,53 @@ pub fn run(
         return Ok(report);
     }
 
+    // Applying over profiles whose build/target co-location is unproven is
+    // not a successful no-op. Refuse truthfully and exit non-zero instead of
+    // claiming success or promoting the report-only evidence.
+    if plan.iter().all(|item| item.report.status != "planned") && !co_location_unproven.is_empty() {
+        report.status = RunStatus::Refused;
+        report.complete = false;
+        report.errors.push(format!(
+            "no profile is mutation-safe: Cargo build/target co-location unproven for {}",
+            co_location_unproven
+                .iter()
+                .map(|profile| profile.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        return Ok(report);
+    }
+
     // A profile with no planned items can still be mid-build. Probe its lock
     // so an apply never silently claims success over an active Cargo build.
+    // Only the exact planning evidence is acquired; a changed profile refuses
+    // rather than falling back to live evidence.
     if plan.iter().all(|item| item.report.status != "planned") {
-        for profile in &safe_profiles {
-            if let Err(error) = crate::lock::lock_profile(profile) {
-                report.status = RunStatus::Refused;
-                report.complete = false;
-                report
-                    .errors
-                    .push(format!("preflight lock failure: {error}"));
-                report.totals.skipped.add(0);
-                return Ok(report);
-            }
+        let planned: Vec<(PathBuf, LockEvidence)> = safe_profiles.clone().into_iter().collect();
+        if let Err(error) = lock_profiles_with(&planned) {
+            report.status = RunStatus::Refused;
+            report.complete = false;
+            report
+                .errors
+                .push(format!("preflight lock failure: {error}"));
+            return Ok(report);
         }
     }
 
-    apply_plan(&mut report, plan, options, config)
+    if !co_location_unproven.is_empty() {
+        // Some profiles were withheld as report-only while other planned work
+        // still runs. Do not claim a complete successful apply.
+        report.mark_incomplete(format!(
+            "profiles withheld because Cargo build/target co-location is unproven: {}",
+            co_location_unproven
+                .iter()
+                .map(|profile| profile.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+
+    apply_plan(&mut report, plan, options, config, &safe_profiles)
 }
 
 struct ProfileState {
@@ -232,6 +287,8 @@ struct ProfileState {
     status: String,
     reasons: Vec<String>,
     skip_reason: Option<String>,
+    evidence: Option<LockEvidence>,
+    co_location_unproven: bool,
 }
 
 fn profile_state(
@@ -262,6 +319,8 @@ fn profile_state(
     }
 
     let mut lock_problem = None;
+    let mut evidence = None;
+    let mut co_location_unproven = false;
     for name in crate::lock::LOCK_NAMES {
         match fs::symlink_metadata(profile.path.join(name)) {
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -273,26 +332,35 @@ fn profile_state(
             _ => {}
         }
     }
-    // Use the same read-only lock inspection that gates apply. A modern layout
-    // needs all three existing locks; build-only, build+target, and lone
-    // target evidence are report-only rather than mutation-safe.
+    // Use the same read-only lock inspection that gates apply. In v0.1 only
+    // the legacy-only + legacy lock path is positively recognized as mutable.
+    // The complete three-lock protocol is report-only for both modern and
+    // legacy artifact layouts: Cargo 1.99 has been observed writing all three
+    // locks while reusing a colocated directory as a split
+    // `CARGO_BUILD_BUILD_DIR`, and mixed-generation histories can also leave
+    // all three behind. Without reliable active co-location evidence the
+    // complete set is necessary but not sufficient, so Ferun refuses with a
+    // truthful reason rather than promoting by version, layout marker, or
+    // stale artifact. Partial, split, missing, or contradictory evidence
+    // already failed inspection and stays report-only without creating a lock.
     if matches!(profile.layout, LayoutKind::Legacy | LayoutKind::Modern) {
         match crate::lock::inspect(&profile.path) {
-            Ok(evidence) => {
-                let expected = match profile.layout {
-                    LayoutKind::Modern => Some(crate::lock::ProfileLockKind::ColocatedModern),
-                    LayoutKind::Legacy => Some(crate::lock::ProfileLockKind::Legacy),
-                    _ => None,
-                };
-                if let Some(expected) = expected
-                    && evidence.kind() != expected
-                {
+            Ok(planned) => {
+                if !planned.mutation_safe() {
+                    co_location_unproven = true;
+                    lock_problem.get_or_insert_with(|| {
+                        "Cargo build/target co-location unproven; complete three-lock protocol is report-only in v0.1"
+                            .to_owned()
+                    });
+                } else if profile.layout == LayoutKind::Modern {
                     lock_problem.get_or_insert_with(|| {
                         format!(
                             "profile layout {} disagrees with existing Cargo lock evidence",
                             layout_name(profile.layout)
                         )
                     });
+                } else {
+                    evidence = Some(planned);
                 }
             }
             Err(error) => {
@@ -321,6 +389,8 @@ fn profile_state(
             Some(reasons.join("; "))
         },
         reasons,
+        evidence,
+        co_location_unproven,
     }
 }
 
@@ -1769,22 +1839,57 @@ fn apply_plan(
     mut plan: Vec<PlanItem>,
     options: &GcOptions,
     config: &Config,
+    planned_evidence: &BTreeMap<PathBuf, LockEvidence>,
 ) -> Result<CommandReport, GcError> {
-    let profiles: Vec<PathBuf> = plan
-        .iter()
-        .filter(|item| item.report.status == "planned")
-        .map(|item| item.profile.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    // Only profiles that own a planned item are acquired, and only with the
+    // exact evidence carried from planning. Report-only items never become
+    // lock or mutation authority. A planned profile without carried evidence
+    // is an internal mismatch and refuses instead of re-inspecting.
+    let mut affected: BTreeMap<PathBuf, LockEvidence> = BTreeMap::new();
+    for item in plan.iter().filter(|item| item.report.status == "planned") {
+        match planned_evidence.get(&item.profile) {
+            Some(evidence) => {
+                affected.insert(item.profile.clone(), evidence.clone());
+            }
+            None => {
+                report.status = RunStatus::Refused;
+                report.complete = false;
+                report.errors.push(format!(
+                    "planned profile {} has no carried lock evidence; refusing",
+                    item.profile.display()
+                ));
+                mark_planned_skipped(
+                    report,
+                    &mut plan,
+                    "planned profile lock evidence was not carried",
+                );
+                return Ok(report.clone());
+            }
+        }
+    }
+    let planned: Vec<(PathBuf, LockEvidence)> = affected.into_iter().collect();
 
-    let locks: Vec<ProfileLock> = match lock_profiles(&profiles) {
+    let locks: Vec<ProfileLock> = match lock_profiles_with(&planned) {
         Ok(locks) => locks,
         Err(error) => {
             refuse_locked(report, &mut plan, &error);
             return Ok(report.clone());
         }
     };
+
+    // The audit log is the first apply-time write outside the targets. Recheck
+    // the held bindings immediately before it too, so a lock that changed
+    // after acquisition refuses before any side effect.
+    if let Err(error) = revalidate_held_set_before_write(&locks) {
+        drop(locks);
+        report.status = RunStatus::Refused;
+        report.complete = false;
+        report
+            .errors
+            .push(format!("lock evidence changed before apply: {error}"));
+        mark_planned_skipped(report, &mut plan, "lock evidence changed before apply");
+        return Ok(report.clone());
+    }
 
     let audit_path = match options.audit.clone().or_else(|| config.audit.clone()) {
         Some(path) => path,
@@ -1832,6 +1937,17 @@ fn apply_plan(
         if let Err(reason) = revalidation {
             item.report.status = "skipped".to_owned();
             item.report.reason = Some(reason);
+            report.totals.skipped.add(item.report.bytes);
+            skipped = true;
+            continue;
+        }
+
+        // Revalidate the whole held lock set from carried evidence
+        // immediately before the write. A lock that appeared, disappeared, or
+        // was replaced refuses this item; no fallback or lock creation.
+        if let Err(error) = revalidate_held_set_before_write(&locks) {
+            item.report.status = "skipped".to_owned();
+            item.report.reason = Some(format!("lock evidence changed before mutation: {error}"));
             report.totals.skipped.add(item.report.bytes);
             skipped = true;
             continue;
@@ -1886,9 +2002,8 @@ fn apply_plan(
 
     if failed || skipped {
         report.mark_incomplete("one or more planned operations did not complete");
-    } else {
+    } else if report.complete {
         report.status = RunStatus::Applied;
-        report.complete = true;
     }
     sync_plan_statuses(report, &plan);
     Ok(report.clone())
@@ -1912,23 +2027,25 @@ fn refuse_locked(report: &mut CommandReport, plan: &mut [PlanItem], error: &Lock
     report
         .errors
         .push(format!("preflight lock failure: {error}"));
-    for item in plan {
+    for item in plan.iter_mut() {
         if item.report.status == "planned" {
             item.report.status = "skipped".to_owned();
             item.report.reason = Some(format!("skip locked: {error}"));
             report.totals.skipped.add(item.report.bytes);
         }
     }
+    sync_plan_statuses(report, plan);
 }
 
 fn mark_planned_skipped(report: &mut CommandReport, plan: &mut [PlanItem], reason: &str) {
-    for item in plan {
+    for item in plan.iter_mut() {
         if item.report.status == "planned" {
             item.report.status = "skipped".to_owned();
             item.report.reason = Some(reason.to_owned());
             report.totals.skipped.add(item.report.bytes);
         }
     }
+    sync_plan_statuses(report, plan);
 }
 
 fn revalidate_item(item: &PlanItem, config: &Config) -> Result<(), String> {
@@ -2660,17 +2777,42 @@ mod tests {
     }
 
     fn set_mtime(path: &Path, time: SystemTime) {
-        if fs::symlink_metadata(path)
+        let is_dir = fs::symlink_metadata(path)
             .map(|meta| meta.is_dir())
-            .unwrap_or(false)
-        {
+            .unwrap_or(false);
+        if is_dir {
             for entry in fs::read_dir(path).unwrap() {
                 set_mtime(&entry.unwrap().path(), time);
             }
         }
-        let file = fs::OpenOptions::new().read(true).open(path).unwrap();
-        file.set_times(fs::FileTimes::new().set_modified(time))
-            .unwrap();
+        // A read-only handle cannot set timestamps. Some platforms require
+        // write-attributes access for both files and directories; Windows
+        // directories additionally need backup semantics. Never truncate or
+        // write data: these handles are disposable test fixtures only.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+                FILE_WRITE_ATTRIBUTES, SYNCHRONIZE,
+            };
+            let mut options = fs::OpenOptions::new();
+            options
+                .access_mode(FILE_WRITE_ATTRIBUTES | SYNCHRONIZE)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+            if is_dir {
+                options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+            }
+            let file = options.open(path).unwrap();
+            file.set_times(fs::FileTimes::new().set_modified(time))
+                .unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            let file = fs::OpenOptions::new().read(true).open(path).unwrap();
+            file.set_times(fs::FileTimes::new().set_modified(time))
+                .unwrap();
+        }
     }
 
     fn run(resolved: &ResolvedRoots, config: &Config, apply: bool) -> CommandReport {
@@ -2804,6 +2946,8 @@ mod tests {
             false,
         );
         assert!(plan.iter().any(|i| i.report.status == "planned"));
+        let evidence = crate::lock::inspect(&profile).unwrap();
+        let planned_evidence = BTreeMap::from([(profile.clone(), evidence)]);
 
         fs::rename(&base, dir.path().join("old-base")).unwrap();
         fs::create_dir(&base).unwrap();
@@ -2816,6 +2960,7 @@ mod tests {
                 audit: Some(audit.clone()),
             },
             &config,
+            &planned_evidence,
         )
         .unwrap();
         assert!(
@@ -2828,26 +2973,93 @@ mod tests {
         assert!(fs::read(audit).unwrap().is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn apply_refuses_replaced_lock_from_carried_plan_without_mutation() {
+        // Planning carries exact lock evidence. If the target lock is
+        // replaced before acquisition, apply must refuse rather than
+        // re-inspecting and accepting the replacement as the plan.
+        let (dir, target, config) = legacy_fixture(7);
+        let profile = target.join("debug");
+        let inventory = inventory::discover(std::slice::from_ref(&target), &[]).unwrap();
+        let target = &inventory.targets[0];
+        let resolved = ResolvedRoots {
+            targets: vec![target.root.clone()],
+            unresolved: Vec::new(),
+        };
+        let mut report = run(&resolved, &config, false);
+        let mut plan = Vec::new();
+        plan_profile(
+            &mut plan,
+            &mut report,
+            target,
+            &target.profiles[0],
+            &config,
+            SystemTime::now(),
+            false,
+        );
+        assert!(plan.iter().any(|i| i.report.status == "planned"));
+        let planned_evidence =
+            BTreeMap::from([(profile.clone(), crate::lock::inspect(&profile).unwrap())]);
+        fs::remove_file(profile.join(".cargo-lock")).unwrap();
+        fs::write(profile.join(".cargo-lock"), b"").unwrap();
+
+        let audit = dir.path().join("replaced-lock-audit.jsonl");
+        let report = apply_plan(
+            &mut report,
+            plan,
+            &GcOptions {
+                apply: true,
+                audit: Some(audit.clone()),
+            },
+            &config,
+            &planned_evidence,
+        )
+        .unwrap();
+        assert_eq!(report.status, RunStatus::Refused, "{report:#?}");
+        assert_eq!(report.totals.evicted.items, 0, "{report:#?}");
+        assert!(
+            profile
+                .join("incremental/foo-0123456789abcdef/s-abc/dep-graph.bin")
+                .is_file(),
+            "a replaced lock must prevent mutation"
+        );
+        assert!(!audit.exists(), "refusal must precede any audit write");
+        assert!(profile.join(".cargo-lock").is_file());
+    }
+
     #[test]
     fn apply_evicts_old_complete_incremental_under_lock_and_audits() {
-        let (dir, target, config) = legacy_fixture(7);
-        let audit = dir.path().join("audit.jsonl");
+        let (_dir, target, config) = legacy_fixture(7);
         let resolved = ResolvedRoots {
             targets: vec![target.clone()],
             unresolved: Vec::new(),
         };
-        let report = run_with_audit(&resolved, &config, true, Some(audit.clone())).unwrap();
-        assert_eq!(report.status, RunStatus::Applied, "{:?}", report.errors);
+        let preview = run(&resolved, &config, false);
+        assert_eq!(preview.totals.planned.items, 1, "{preview:#?}");
         assert!(
-            !target
+            target
                 .join("debug/incremental/foo-0123456789abcdef")
                 .exists()
         );
-        assert!(target.join("debug/.cargo-lock").exists());
-        let text = fs::read_to_string(&audit).unwrap();
-        assert!(text.contains("evict-incremental"));
-        let record: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
-        assert_eq!(record["schema"], "ferun.audit/v1");
+        // Successful apply/audit requires the Unix audit-log backend.
+        #[cfg(unix)]
+        {
+            let audit = _dir.path().join("audit.jsonl");
+            let report = run_with_audit(&resolved, &config, true, Some(audit.clone())).unwrap();
+            assert_eq!(report.status, RunStatus::Applied, "{:?}", report.errors);
+            assert!(
+                !target
+                    .join("debug/incremental/foo-0123456789abcdef")
+                    .exists()
+            );
+            assert!(target.join("debug/.cargo-lock").exists());
+            let text = fs::read_to_string(&audit).unwrap();
+            assert!(text.contains("evict-incremental"));
+            let record: serde_json::Value =
+                serde_json::from_str(text.lines().next().unwrap()).unwrap();
+            assert_eq!(record["schema"], "ferun.audit/v1");
+        }
     }
 
     #[test]
@@ -3006,7 +3218,12 @@ mod tests {
     }
 
     #[test]
-    fn old_modern_unit_is_report_only_even_without_reference_edge() {
+    fn modern_complete_profile_is_report_only_before_unit_planning() {
+        // A modern artifact tree with the complete three-lock protocol is
+        // report-only: Cargo 1.99 can leave all three locks after reusing a
+        // colocated directory as a split build directory, so the complete set
+        // is not reliable active co-location evidence. No unit item may be
+        // planned or claimed from such a profile in v0.1.
         let (dir, target, _) = modern_fixture(false, false);
         let profile = target.join("debug");
         let config = Config {
@@ -3019,11 +3236,17 @@ mod tests {
             targets: vec![target.clone()],
             unresolved: Vec::new(),
         };
-        let audit = dir.path().join("audit.jsonl");
-        let report = run_with_audit(&resolved, &config, true, Some(audit.clone())).unwrap();
-        assert_eq!(report.status, RunStatus::Applied, "{:?}", report.errors);
+        let report = run(&resolved, &config, false);
         assert_eq!(report.totals.planned.items, 0);
         assert_eq!(report.totals.evicted.items, 0);
+        assert!(
+            report
+                .unresolved
+                .iter()
+                .any(|note| note.path == profile && note.reason.contains("co-location unproven")),
+            "the profile-level refusal must be reported: {:?}",
+            report.unresolved
+        );
         assert!(
             profile.join("build/pkg/0123456789abcdef").exists(),
             "a healthy old modern unit must be retained"
@@ -3032,21 +3255,21 @@ mod tests {
             profile.join("build/pkg/fedcba9876543210").exists(),
             "new modern unit must survive"
         );
-        let item = report
-            .items
-            .iter()
-            .find(|item| item.action == "evict-modern-unit")
-            .expect("old unit candidate should be reported");
-        assert_eq!(item.status, "report-only");
+        // Apply must not reinterpret the no-op as success and must not create
+        // any lock or delete any artifact.
+        let audit = dir.path().join("audit.jsonl");
+        let report = run_with_audit(&resolved, &config, true, Some(audit.clone())).unwrap();
+        assert_eq!(report.status, RunStatus::Refused, "{report:#?}");
+        assert!(!report.complete);
         assert!(
-            item.reason
-                .as_deref()
-                .is_some_and(|reason| reason.contains("not proof")),
-            "reason must state the missing liveness proof: {:?}",
-            item.reason
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("co-location unproven")),
+            "{:?}",
+            report.errors
         );
-        let audit_text = fs::read_to_string(&audit).unwrap();
-        assert!(!audit_text.contains("evict-unit"));
+        assert!(!audit.exists(), "refusal must precede any audit write");
     }
 
     #[test]
@@ -3063,14 +3286,274 @@ mod tests {
             targets: vec![target.clone()],
             unresolved: Vec::new(),
         };
-        let audit = dir.path().join("referenced-modern-audit.jsonl");
-        let report = run_with_audit(&resolved, &config, true, Some(audit)).unwrap();
+        let report = run(&resolved, &config, false);
         assert_eq!(report.totals.planned.items, 0);
-        assert_eq!(report.status, RunStatus::Applied);
         assert!(
             profile.join("build/pkg/0123456789abcdef").exists(),
             "fingerprint-referenced unit {old_value} must be retained"
         );
+        let audit = dir.path().join("referenced-modern-audit.jsonl");
+        let report = run_with_audit(&resolved, &config, true, Some(audit)).unwrap();
+        assert_eq!(report.totals.planned.items, 0);
+        assert_eq!(report.status, RunStatus::Refused);
+        assert!(profile.join("build/pkg/0123456789abcdef").exists());
+    }
+
+    #[test]
+    fn legacy_artifact_layout_with_complete_lock_set_is_report_only() {
+        // Cargo 1.98/1.99 writes all three lock files while keeping the legacy
+        // deps/.fingerprint artifact tree (verified with `cargo +1.99.0 build`).
+        // Cargo 1.99 can also retain all three after reusing a colocated
+        // directory as a split CARGO_BUILD_BUILD_DIR, so the complete set is
+        // necessary but not sufficient. v0.1 refuses with a truthful reason
+        // instead of promoting it by version or stale artifact.
+        let (dir, target, config) = legacy_fixture(7);
+        let profile = target.join("debug");
+        fs::write(profile.join(".cargo-build-lock"), b"").unwrap();
+        fs::write(profile.join(".cargo-artifact-lock"), b"").unwrap();
+        let resolved = ResolvedRoots {
+            targets: vec![target.clone()],
+            unresolved: Vec::new(),
+        };
+        let preview = run(&resolved, &config, false);
+        assert_eq!(preview.status, RunStatus::DryRun, "{:?}", preview.errors);
+        assert_eq!(preview.totals.planned.items, 0, "{preview:#?}");
+        assert!(
+            preview.unresolved.iter().any(|note| note.path == profile
+                && note
+                    .reason
+                    .contains("Cargo build/target co-location unproven")),
+            "{:?}",
+            preview.unresolved
+        );
+        assert!(
+            profile.join("incremental/foo-0123456789abcdef").exists(),
+            "report-only evidence must not authorize mutation"
+        );
+        let audit = dir.path().join("legacy-complete-lock-audit.jsonl");
+        let report = run_with_audit(&resolved, &config, true, Some(audit.clone())).unwrap();
+        assert_eq!(
+            report.status,
+            RunStatus::Refused,
+            "complete three-lock evidence must not be promoted to mutation safety: {:?}",
+            report.errors
+        );
+        assert_eq!(report.totals.evicted.items, 0, "{report:#?}");
+        assert!(
+            profile.join("incremental/foo-0123456789abcdef").exists(),
+            "no stale incremental cache may be evicted from report-only evidence"
+        );
+        assert!(!audit.exists(), "refusal must precede any audit write");
+        for name in super::super::lock::LOCK_NAMES {
+            assert!(
+                profile.join(name).is_file(),
+                "Ferun must not remove or create Cargo lock {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn reused_split_build_dir_with_complete_locks_is_not_promoted() {
+        // Actual Cargo 1.99 observation: after a normal build, pointing
+        // CARGO_BUILD_BUILD_DIR at the same target/debug leaves all three
+        // locks in the profile and adds a nested build profile with only
+        // `.cargo-build-lock`. The outer complete set is not empty-lock
+        // sufficiency evidence and must stay report-only.
+        let (dir, target, config) = legacy_fixture(7);
+        let profile = target.join("debug");
+        fs::write(profile.join(".cargo-build-lock"), b"").unwrap();
+        fs::write(profile.join(".cargo-artifact-lock"), b"").unwrap();
+        fs::create_dir_all(profile.join("debug")).unwrap();
+        fs::write(profile.join("debug/.cargo-build-lock"), b"").unwrap();
+        let resolved = ResolvedRoots {
+            targets: vec![target.clone()],
+            unresolved: Vec::new(),
+        };
+        let report = run_with_audit(
+            &resolved,
+            &config,
+            true,
+            Some(dir.path().join("reused-split-audit.jsonl")),
+        )
+        .unwrap();
+        assert_eq!(report.totals.planned.items, 0, "{report:#?}");
+        assert_eq!(report.totals.evicted.items, 0, "{report:#?}");
+        assert_eq!(report.status, RunStatus::Refused, "{report:#?}");
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("Cargo build/target co-location unproven")),
+            "the refusal must state why complete locks are not sufficient: {:?}",
+            report.errors
+        );
+        assert!(
+            profile.join("incremental/foo-0123456789abcdef").exists(),
+            "complete locks over a reused split build directory must not authorize mutation"
+        );
+        assert!(
+            profile.join("debug/.cargo-build-lock").is_file(),
+            "Ferun must not remove the nested split marker"
+        );
+    }
+
+    #[test]
+    fn legacy_artifact_layout_with_incomplete_lock_set_is_report_only() {
+        // Build + target locks without the artifact gate remain incomplete
+        // even when the artifact tree is legacy. No artifact lock may be
+        // invented to make the profile appear safe.
+        let (dir, target, config) = legacy_fixture(7);
+        let profile = target.join("debug");
+        fs::write(profile.join(".cargo-build-lock"), b"").unwrap();
+        let resolved = ResolvedRoots {
+            targets: vec![target.clone()],
+            unresolved: Vec::new(),
+        };
+        let audit = dir.path().join("legacy-incomplete-lock-audit.jsonl");
+        let report = run_with_audit(&resolved, &config, true, Some(audit)).unwrap();
+        assert_eq!(report.totals.planned.items, 0, "{report:#?}");
+        assert_eq!(report.totals.evicted.items, 0, "{report:#?}");
+        assert!(
+            profile.join("incremental/foo-0123456789abcdef").exists(),
+            "an incomplete three-lock set must not authorize mutation"
+        );
+        assert!(
+            !profile.join(".cargo-artifact-lock").exists(),
+            "Ferun must never create the missing artifact lock"
+        );
+        assert!(
+            report
+                .unresolved
+                .iter()
+                .any(|note| note.path == profile && note.reason.contains("artifact")),
+            "the incomplete artifact gate must be reported: {:?}",
+            report.unresolved
+        );
+    }
+
+    #[test]
+    fn legacy_artifact_layout_with_split_build_lock_is_report_only() {
+        // Only `.cargo-build-lock` with no `.cargo-lock`: a split/old 1.100
+        // marker. A legacy Cargo could create `.cargo-lock` concurrently,
+        // so the profile stays report-only and Ferun creates no lock.
+        let (dir, target, config) = legacy_fixture(7);
+        let profile = target.join("debug");
+        fs::remove_file(profile.join(".cargo-lock")).unwrap();
+        fs::write(profile.join(".cargo-build-lock"), b"").unwrap();
+        let resolved = ResolvedRoots {
+            targets: vec![target.clone()],
+            unresolved: Vec::new(),
+        };
+        let audit = dir.path().join("legacy-split-lock-audit.jsonl");
+        let report = run_with_audit(&resolved, &config, true, Some(audit)).unwrap();
+        assert_eq!(report.totals.planned.items, 0, "{report:#?}");
+        assert_eq!(report.totals.evicted.items, 0, "{report:#?}");
+        assert!(
+            profile.join("incremental/foo-0123456789abcdef").exists(),
+            "a split build lock must not authorize mutation"
+        );
+        assert!(
+            !profile.join(".cargo-lock").exists(),
+            "Ferun must never create the missing target lock"
+        );
+        assert!(
+            report
+                .unresolved
+                .iter()
+                .any(|note| note.path == profile && note.reason.contains("split")),
+            "the split build directory must be reported: {:?}",
+            report.unresolved
+        );
+    }
+
+    #[test]
+    fn modern_artifact_layout_with_only_target_lock_is_report_only() {
+        // A modern artifact tree with only `.cargo-lock` is contradictory:
+        // the modern Cargo generation that wrote build units also takes the
+        // build and artifact locks. The layout remains authoritative and the
+        // profile must not be mutated.
+        let (dir, target, _) = modern_fixture(false, false);
+        let profile = target.join("debug");
+        fs::remove_file(profile.join(".cargo-build-lock")).unwrap();
+        fs::remove_file(profile.join(".cargo-artifact-lock")).unwrap();
+        fs::create_dir_all(profile.join("incremental/foo-0123456789abcdef/s-abc")).unwrap();
+        fs::write(
+            profile.join("incremental/foo-0123456789abcdef/s-abc/dep-graph.bin"),
+            b"graph",
+        )
+        .unwrap();
+        let old = SystemTime::now() - Duration::from_secs(10 * 24 * 60 * 60);
+        set_mtime(&profile.join("incremental/foo-0123456789abcdef"), old);
+        let config = Config {
+            roots: vec![dir.path().to_path_buf()],
+            idle_days: 0,
+            stale_days: 3650,
+            ..Config::default()
+        };
+        let resolved = ResolvedRoots {
+            targets: vec![target.clone()],
+            unresolved: Vec::new(),
+        };
+        let audit = dir.path().join("modern-legacy-lock-audit.jsonl");
+        let report = run_with_audit(&resolved, &config, true, Some(audit)).unwrap();
+        assert_eq!(report.totals.planned.items, 0, "{report:#?}");
+        assert_eq!(report.totals.evicted.items, 0, "{report:#?}");
+        assert!(
+            profile.join("incremental/foo-0123456789abcdef").exists(),
+            "contradictory modern layout / legacy lock evidence must not mutate"
+        );
+        assert!(
+            !profile.join(".cargo-build-lock").exists()
+                && !profile.join(".cargo-artifact-lock").exists(),
+            "Ferun must never create locks to make a contradictory profile safe"
+        );
+        assert!(
+            report
+                .unresolved
+                .iter()
+                .any(|note| note.path == profile && note.reason.contains("disagrees")),
+            "the contradictory layout/lock pairing must be reported: {:?}",
+            report.unresolved
+        );
+    }
+
+    #[test]
+    fn mixed_artifact_layout_with_complete_lock_set_is_report_only() {
+        // All three locks never override a mixed artifact tree: both
+        // `deps`/`.fingerprint` and modern build units are present, so the
+        // profile is not positively recognized and must not be mutated.
+        let (dir, target, config) = legacy_fixture(7);
+        let profile = target.join("debug");
+        fs::create_dir_all(profile.join("build/pkg/0123456789abcdef/fingerprint")).unwrap();
+        fs::write(profile.join(".cargo-build-lock"), b"").unwrap();
+        fs::write(profile.join(".cargo-artifact-lock"), b"").unwrap();
+        let resolved = ResolvedRoots {
+            targets: vec![target.clone()],
+            unresolved: Vec::new(),
+        };
+        let audit = dir.path().join("mixed-complete-lock-audit.jsonl");
+        let report = run_with_audit(&resolved, &config, true, Some(audit)).unwrap();
+        assert_eq!(report.totals.planned.items, 0, "{report:#?}");
+        assert_eq!(report.totals.evicted.items, 0, "{report:#?}");
+        assert!(
+            profile.join("incremental/foo-0123456789abcdef").exists(),
+            "a mixed artifact tree must not be mutated even under the complete lock set"
+        );
+        assert_eq!(report.layouts[1].layout, "mixed", "{:#?}", report.layouts);
+        assert!(
+            report
+                .unresolved
+                .iter()
+                .any(|note| note.reason.contains("mixed legacy/modern target")),
+            "the mixed target must be reported: {:?}",
+            report.unresolved
+        );
+        for name in super::super::lock::LOCK_NAMES {
+            assert!(
+                profile.join(name).is_file(),
+                "Ferun must not remove or create Cargo lock {name}"
+            );
+        }
     }
 
     #[test]
@@ -3155,11 +3638,16 @@ mod tests {
         };
         let audit = dir.path().join("stale-modern-audit.jsonl");
         let report = run_with_audit(&resolved, &config, true, Some(audit)).unwrap();
+        assert_eq!(report.totals.planned.items, 0, "{report:#?}");
+        assert_eq!(report.totals.evicted.items, 0, "{report:#?}");
+        assert_eq!(report.status, RunStatus::Refused, "{report:#?}");
         assert!(
             report
-                .items
+                .unresolved
                 .iter()
-                .any(|item| item.status == "report-only" && item.action == "evict-modern-unit")
+                .any(|note| note.path == profile && note.reason.contains("co-location unproven")),
+            "stale target must not override the co-location refusal: {:?}",
+            report.unresolved
         );
         assert!(profile.join("build/pkg/0123456789abcdef").exists());
     }

@@ -121,11 +121,15 @@ not a prediction of the applied plan.
 
 ## Safety model
 
-Ferun mutates only positively recognized, co-located Cargo profiles whose
-`CACHEDIR.TAG` has Cargo's exact signature and whose layout is unambiguous.
-Network, unknown, split, mixed, unreadable, symlinked, or report-only roots are
-left untouched. Excludes are honored. Symlinks are never followed by the
-scanner or the platform backends.
+Ferun mutates only positively recognized Cargo profiles whose artifact layout
+is unambiguous and whose `CACHEDIR.TAG` has Cargo's exact signature. In v0.1
+the only positively recognized mutation protocol is a legacy
+`deps`/`.fingerprint` tree with legacy-only `.cargo-lock` (plus
+`.cargo-artifact-lock` when Cargo left one). Modern artifact trees and any
+complete three-lock set are report-only because active build/target
+co-location is unproven. Network, unknown, split, mixed, unreadable,
+symlinked, or report-only roots are left untouched. Excludes are honored.
+Symlinks are never followed by the scanner or the platform backends.
 
 Apply is additionally scoped before any planning or write. Every mutation root
 must be a direct, already-tagged Cargo target directory; project roots, profile
@@ -146,16 +150,28 @@ both the source and destination profiles; unrelated profiles are not held. A
 busy lock is reported as a skipped/refused operation, never waited on.
 
 Lock eligibility is decided centrally from the lock files Cargo has already
-left in the profile:
+left in the profile; the lock protocol is not used to infer the artifact
+layout. `du`/GC/dedupe take the inventory's artifact-layout classification as
+the authority for `legacy` (`deps`/`.fingerprint`) versus modern
+(`build/<package>/<hash>`) content:
 
-* **Legacy** profiles take an exclusive lock on an already-present
-  `.cargo-lock` (plus `.cargo-artifact-lock` when Cargo left one).
-* **Co-located modern** profiles require **all three** of
-  `.cargo-build-lock`, `.cargo-lock`, and `.cargo-artifact-lock` to already
-  exist, and take them exclusively in that order. A modern profile missing
-  any of them is reported as uncertain and skipped: build + target locks
-  without the artifact gate can be a check-only run or real mixed 1.91/1.100
-  evidence, not a confirmed split profile, and a lone `.cargo-build-lock`
+* **Legacy lock protocol**: `.cargo-lock` is already present without
+  `.cargo-build-lock`; `.cargo-artifact-lock` is also held when Cargo left
+  one.
+* **Complete three-lock protocol**: `.cargo-build-lock`, `.cargo-lock`, and
+  `.cargo-artifact-lock` are **all** already present. In v0.1 this protocol is
+  **report-only** for both modern and legacy artifact layouts: Cargo 1.99 has
+  been observed writing all three locks while reusing a colocated directory as
+  a split `CARGO_BUILD_BUILD_DIR`, and a mixed 1.91/1.100 history can also
+  leave all three behind. Without reliable active co-location evidence all
+  three locks are necessary but not sufficient; Ferun refuses with
+  `Cargo build/target co-location unproven` rather than promoting by version,
+  layout marker, or stale artifact.
+* A modern artifact layout with only `.cargo-lock` is contradictory evidence
+  and is reported and skipped. A partial three-lock set (build + target
+  without the artifact gate) is uncertain: it can be a check-only run or real
+  mixed-generation evidence, and no lock combination then serializes every
+  Cargo generation that may write the profile. A lone `.cargo-build-lock`
   without `.cargo-lock` is a *split build directory* (Cargo's
   `CARGO_BUILD_BUILD_DIR` / `build-dir`, including the old Cargo 1.100
   marker). Cargo 1.91 uses `.cargo-lock` in that same directory while Cargo
@@ -165,12 +181,21 @@ left in the profile:
 
 Required locks must already exist; Ferun never creates one to make a profile
 appear safe. Missing, incomplete, ambiguous, symlinked, or otherwise suspicious
-evidence is reported and skipped. Every acquired lock is checked against the
-identity observed during inspection (and, on Unix, against the path itself),
-and the lock layout is re-observed once all locks are held, so a lock that
-appears, disappears, is replaced, or changes layout mid-acquisition aborts the
-profile. Read-only planning uses the same inspection rule, so a preview and an
-apply agree on which profiles are lockable.
+evidence is reported and skipped. In v0.1 the only positively recognized
+protocol that authorizes mutation is legacy artifacts with the legacy-only
+`.cargo-lock` (plus `.cargo-artifact-lock` when Cargo left one). A profile whose
+existing evidence is the complete three-lock protocol is report-only even when
+its artifact tree is legacy or modern, because Cargo 1.99 can retain all three
+locks after reusing a colocated directory as a split build directory; the
+refusal reason is `Cargo build/target co-location unproven`. Every acquired
+lock is checked against the exact inspection evidence carried from planning
+(and, on Unix, against the path itself), and the whole held set is re-observed
+immediately after acquisition and immediately before every write, so a lock
+that appears, disappears, is replaced, or changes layout mid-acquisition
+refuses the affected operation. The whole held set is released when the run
+ends, and is never used for a fallback or to create a missing lock. Read-only
+planning uses the same inspection rule, so a preview and an apply agree on
+which profiles are lockable.
 
 Modern Cargo layouts (`build/<package>/<unit-hash>/...` plus
 `.cargo-build-lock`) are **report-only** in v0.1. A newer unit for the same
@@ -211,15 +236,20 @@ block or delete from a normal concurrent Cargo compilation. It does **not**
 cover a wholesale `cargo clean` racing the plan, or arbitrary file readers a
 `cargo run`/`cargo test` process keeps open after compilation. A split build
 directory (`.cargo-build-lock` without `.cargo-lock`) is left untouched because
-it cannot be locked against a concurrent older Cargo, and a modern profile
-without all three existing locks (for example build + target locks from a
-check-only or mixed-generation run) is likewise report-only. `--apply`
-therefore requires that the uncovered actions are quiescent. A skipped or busy
-lock is reported truthfully; no universal guarantee is implied.
+it cannot be locked against a concurrent older Cargo. A complete three-lock set
+is also report-only in v0.1: Cargo 1.99 can keep all three locks after reusing
+a colocated directory as a split build directory, so build/target co-location
+is unproven even when the artifact tree looks consistent. `--apply` therefore
+requires that the uncovered actions are quiescent. A skipped or busy lock is
+reported truthfully; no universal guarantee is implied.
 
-If any planned operation fails or is skipped after planning, the report is
-marked incomplete and the process exits non-zero. Planned, evicted, physically
-reclaimed, and failed bytes are distinct counters.
+If any recognized profile is withheld by the Cargo lock gate, `--apply` does
+not reinterpret the resulting no-op as success: when nothing remains planned
+it refuses and exits non-zero with the truthful reason, and when other planned
+work completes it marks the report incomplete. If any planned operation fails
+or is skipped after planning, the report is likewise marked incomplete and
+the process exits non-zero. Planned, evicted, physically reclaimed, and failed
+bytes are distinct counters.
 
 Dedupe staging cleanup is apply-only and nonrecursive. The core passes only
 parent directories of Ferun staging entries observed by the current inventory
@@ -251,18 +281,26 @@ claim.
   omit evidence (for example a binary unit in another profile). Report-only
   candidates are shown with their bytes and uncertainty, but they are never
   counted as planned, evicted, or reclaimed.
-* Modern layout handling follows Cargo 1.100+ build-directory rules. Legacy
-  targets are recognized and their incremental cache directories may be
-  reclaimed, but their scattered artifacts and healthy unit hashes remain
-  report-only.
+* Modern layout handling follows Cargo 1.100+ build-directory rules. Modern
+  targets are recognized and reported, but v0.1 refuses mutation because
+  reliable active build/target co-location is unproven. Legacy targets whose
+  only lock evidence is the legacy-only `.cargo-lock` may have their complete,
+  aged incremental cache directories reclaimed; their scattered artifacts and
+  healthy unit hashes remain report-only.
 * A split build directory (`CARGO_BUILD_BUILD_DIR`/`build-dir` with only
-  `.cargo-build-lock`) is recognized but report-only, even though co-located
-  modern profiles can be garbage-collected. Cargo 1.91 and 1.100 use disjoint
-  lock files in that directory, so Ferun cannot make it writable safely.
+  `.cargo-build-lock`) is recognized but report-only. Cargo 1.91 and 1.100 use
+  disjoint lock files in that directory, and Cargo 1.99 can leave all three
+  outer locks after reusing a colocated directory as a split build dir, so
+  neither a sole build lock nor a complete outer set makes it writable safely.
 * A modern profile that has `.cargo-build-lock` and `.cargo-lock` but lacks
   `.cargo-artifact-lock` is also report-only. That evidence can come from a
   check-only run or a real mixed 1.91-then-1.100 history, so it is not treated
-  as a confirmed split profile or a writable modern profile.
+  as a confirmed split profile or a writable modern profile. A legacy
+  `deps`/`.fingerprint` profile with all three locks is likewise report-only in
+  v0.1 (`Cargo build/target co-location unproven`): Cargo 1.99 can keep legacy
+  artifacts while writing the complete protocol after reusing a colocated
+  directory as a split build directory, so the complete set is not reliable
+  active co-location evidence and is not promoted by version or layout marker.
 * An interrupted modern or legacy unit quarantine is always report-only across runs.
   Only the same apply process that staged a payload, after exact exclude-aware
   file membership and directory identity proof, reclaims it. A preexisting

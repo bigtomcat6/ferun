@@ -51,6 +51,67 @@ pub fn cargo_build_json_in(
     )))
 }
 
+/// Build with JSON Cargo messages, running an explicitly selected Cargo binary
+/// so one test can compare two real Cargo generations on identical state.
+/// `CARGO_BUILD_BUILD_DIR` may be passed here for the disposable fixture only;
+/// no global Cargo setting is written.
+pub fn cargo_build_json_with(
+    fixture: &Fixture,
+    cargo: &Path,
+    worktree: &Path,
+    extra_env: &[(String, String)],
+) -> Result<Vec<CargoArtifact>, String> {
+    let args = [
+        "build",
+        "--workspace",
+        "--all-targets",
+        "--locked",
+        "--offline",
+        "--message-format=json",
+    ];
+    let output = fixture.cargo_at(cargo, worktree, &args, extra_env)?;
+    assert_success(&output, &args);
+    Ok(process::parse_cargo_artifacts(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+/// Assert that the profile directory carries exactly the expected Cargo lock
+/// protocol. This is independent evidence about the fixture's real Cargo
+/// output, not a guess from the Cargo version.
+pub fn assert_lock_protocol(profile: &Path, expected: &[&str]) -> Result<(), String> {
+    let mut present = Vec::new();
+    for name in crate_visible_lock_names() {
+        if fs::metadata(profile.join(name))
+            .map(|meta| meta.is_file())
+            .unwrap_or(false)
+        {
+            present.push(name);
+        }
+    }
+    present.sort();
+    let mut expected = expected
+        .iter()
+        .map(|name| name.to_owned())
+        .collect::<Vec<_>>();
+    expected.sort();
+    if present != expected {
+        return Err(format!(
+            "profile {} has Cargo locks {:?}, expected {:?}",
+            profile.display(),
+            present,
+            expected
+        ));
+    }
+    Ok(())
+}
+
+/// The three known Cargo lock names, duplicated here because the test crate
+/// must not depend on product internals for independent evidence.
+fn crate_visible_lock_names() -> [&'static str; 3] {
+    [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"]
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct StaleUnits {
     pub files: Vec<PathBuf>,
@@ -244,6 +305,52 @@ pub struct CodegenObjectEvidence {
     pub layout: CodegenLayout,
 }
 
+#[cfg(target_os = "macos")]
+fn object_unit_hash(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    // Object filename: fixture_lib-<16-hex-hash>.fixture_lib.<cguhash>-cgu.0.rcgu.o
+    let (base, _) = name.split_once('.')?;
+    let (_, hash) = base.rsplit_once('-')?;
+    if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(hash.to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn fixture_lib_rlib_with_hash(dir: &Path, hash: &str) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    // The only correct sibling is `libfixture_lib-<same-unit-hash>.rlib`. Do
+    // not guess another unit's rlib: Cargo 1.99 can emit a test-lib unit and a
+    // lib unit with different hashes in the same `deps/` directory.
+    let expected = format!("libfixture_lib-{hash}.rlib");
+    let direct = dir.join(&expected);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    // Modern Cargo 1.100+ may place the unit rlib under the package-level
+    // directory or its per-unit `out/` child; search only for the exact name.
+    let mut children = fs::read_dir(dir).ok()?.flatten().collect::<Vec<_>>();
+    children.sort_by_key(|entry| entry.file_name());
+    for entry in children {
+        if !entry
+            .file_type()
+            .ok()
+            .map(|kind| kind.is_dir())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let candidate = entry.path().join(&expected);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Find a real `CARGO_INCREMENTAL=0` codegen object with link count one and a
 /// sibling rlib from the same compilation unit. The specialist evidence for
 /// this fixture is that such an object can be removed while Cargo still
@@ -254,6 +361,12 @@ pub struct CodegenObjectEvidence {
 /// searches both layouts and records which one supplied the evidence so the
 /// caller can name modern and legacy evidence accurately instead of
 /// pretending one layout is the other.
+///
+/// The pair must share one Cargo unit hash. Cargo 1.99 can emit a test-lib
+/// unit and a lib unit in the same `deps/` directory; only the lib unit has an
+/// rlib. Pairing an arbitrary first object with that rlib would name a
+/// non-existent relationship and make the downstream "loose object" assertion
+/// misclassify real Cargo output.
 #[cfg(target_os = "macos")]
 pub fn find_nlink_one_codegen_object(worktree: &Path) -> Result<CodegenObjectEvidence, String> {
     let mut candidates = Vec::new();
@@ -288,58 +401,51 @@ pub fn find_nlink_one_codegen_object(worktree: &Path) -> Result<CodegenObjectEvi
     }
     candidates.sort_by(|left, right| left.1.cmp(&right.1));
 
-    // Prefer an object whose own unit directory also contains the fixture_lib
-    // rlib. In the modern layout the test binary's unit has a codegen object
-    // but no rlib, so pairing it with an unrelated unit's rlib would be
-    // misleading evidence.
-    let mut fallback = None;
+    // Only accept an object whose own unit directory also contains the exact
+    // fixture_lib rlib with the same Cargo unit hash. This avoids pairing a
+    // test-lib object (which has no matching rlib) with a lib rlib of a
+    // different hash, which produces misleading evidence in the 1.99
+    // dual-lib output layout. There is deliberately no unpaired fallback:
+    // an object without its real sibling is not usable evidence.
+    let mut unpaired = Vec::new();
     for (layout, object) in candidates {
         let meta = match fsutil::file_meta(&object) {
             Ok(meta) if meta.nlink == 1 => meta,
             _ => continue,
         };
         let _ = meta;
+
+        // Parse the Cargo unit hash from the object filename.
+        let Some(object_hash) = object_unit_hash(&object) else {
+            continue;
+        };
         let parent = object.parent().unwrap_or(&build_root);
-        if let Some(rlib) = find_fixture_lib_rlib(parent) {
+        if let Some(rlib) = fixture_lib_rlib_with_hash(parent, &object_hash) {
             return Ok(CodegenObjectEvidence {
                 object,
                 rlib,
                 layout,
             });
         }
-        if fallback.is_none() {
-            fallback = Some((layout, object));
-        }
-    }
-
-    if let Some((layout, object)) = fallback {
-        let rlib = find_fixture_lib_rlib(&build_root)
-            .or_else(|| {
-                if layout == CodegenLayout::LegacyDeps {
-                    find_fixture_lib_rlib(&deps)
-                } else {
-                    None
-                }
-            })
-            .ok_or_else(|| {
-                format!(
-                    "found nlink=1 object {} but no fixture_lib rlib under {} or {}",
-                    object.display(),
-                    build_root.display(),
-                    deps.display()
-                )
-            })?;
-        return Ok(CodegenObjectEvidence {
-            object,
-            rlib,
-            layout,
-        });
+        unpaired.push(object);
     }
 
     Err(format!(
-        "no nlink=1 fixture_lib .rcgu.o found under {} (searched legacy deps and modern build/out); \
-         CARGO_INCREMENTAL=0 is required",
-        worktree.join("target/debug").display()
+        "no nlink=1 fixture_lib .rcgu.o with a same-hash sibling rlib found under {} \
+         (searched legacy deps and modern build/out); CARGO_INCREMENTAL=0 is required{}",
+        worktree.join("target/debug").display(),
+        if unpaired.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; objects without their real rlib pair: {}",
+                unpaired
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
     ))
 }
 
@@ -359,48 +465,6 @@ fn fixture_lib_rcgu_objects(root: &Path) -> Vec<PathBuf> {
         .collect::<Vec<_>>();
     objects.sort();
     objects
-}
-
-/// Return a `libfixture_lib-*.rlib`. Search the directory directly and, when
-/// it is a package-level directory containing per-unit `out/` directories,
-/// descend one level so the modern Cargo 1.100+ build tree finds its sibling
-/// rlib.
-#[cfg(target_os = "macos")]
-fn find_fixture_lib_rlib(dir: &Path) -> Option<PathBuf> {
-    if !dir.is_dir() {
-        return None;
-    }
-    if let Some(rlib) = rlib_in_dir(dir) {
-        return Some(rlib);
-    }
-    let mut children = fs::read_dir(dir).ok()?.flatten().collect::<Vec<_>>();
-    children.sort_by_key(|entry| entry.file_name());
-    for entry in children {
-        if !entry
-            .file_type()
-            .ok()
-            .map(|kind| kind.is_dir())
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        if let Some(rlib) = rlib_in_dir(&entry.path()) {
-            return Some(rlib);
-        }
-    }
-    None
-}
-
-#[cfg(target_os = "macos")]
-fn rlib_in_dir(dir: &Path) -> Option<PathBuf> {
-    fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .find(|path| {
-            let candidate = path.file_name().unwrap_or_default().to_string_lossy();
-            candidate.starts_with("libfixture_lib-") && candidate.ends_with(".rlib")
-        })
 }
 
 #[cfg(target_os = "macos")]

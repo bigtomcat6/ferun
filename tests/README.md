@@ -45,6 +45,8 @@ is warm (no `Compiling` lines).
 | `FERUN_FIXTURE_EXPECT_COW` | `yes` or `no`. When set, the suite requires a real clone or requires a reported limitation with no mutation. When unset, the fixture probes the local filesystem with `cp -c` (macOS), `cp --reflink=always` (Linux), or `fsutil fsinfo volumeinfo` block-cloning capability (Windows). |
 | `FERUN_FIXTURE_KEEP` | Keep fixture directories for inspection. The path is printed at test end. |
 | `FERUN_FIXTURE_LLDB_UNAVAILABLE` | Explicit opt-out for the macOS LLDB evidence check. Missing LLDB is **not** treated as a pass without this flag. |
+| `FERUN_FIXTURE_LEGACY_CARGO` | Optional absolute path to a real Cargo binary that writes only `.cargo-lock` (pre-1.96 pipeline). Used by the positive clone/eviction/kill fixtures when the runner toolchain is not legacy. No rustup or Cargo config is changed. |
+| `FERUN_FIXTURE_TRANSITIONAL_CARGO` | Optional absolute path to a real Cargo binary that writes the complete three-lock protocol while keeping the legacy `deps`/`.fingerprint` tree (1.96–1.99). Used by the transitional refusal fixture. |
 
 The fixture sets an isolated `CARGO_HOME`, `CARGO_NET_OFFLINE=true`,
 `CARGO_INCREMENTAL=0`, and removes inherited target/build-dir, wrapper, and
@@ -144,7 +146,17 @@ cargo test --test build_space_manager
   backend never creates.
 - macOS debug info: after removing a real `CARGO_INCREMENTAL=0` `nlink=1`
   `.rcgu.o`, Cargo must report all artifacts fresh and both `RUST_BACKTRACE=full`
-  and an LLDB breakpoint must resolve the fixture `lib.rs` source line.
+  and an LLDB breakpoint must resolve the fixture `lib.rs` source line. The
+  positive fixture is built with a real legacy-only `.cargo-lock` Cargo so the
+  loose-object path is actually exercised; a complete three-lock profile is
+  settled report-only and would make the assertion vacuous.
+- macOS transitional locks: a real Cargo 1.96–1.99 complete three-lock profile
+  (legacy `deps`/`.fingerprint` tree) is built with an independently verified
+  `nlink=1` object/rlib pair and a real 96 KiB duplicate. `gc --apply` and
+  `dedupe --apply` must refuse with the "co-location unproven" reason, exit
+  non-zero, perform zero operations, and leave every byte, inode, link count,
+  mtime, and lock protocol unchanged. A refused no-op is never counted as a
+  successful GC/dedupe claim.
 
 ## Notes and limits
 
@@ -170,7 +182,10 @@ cargo test --test build_space_manager
   limitation; do not silently claim LLDB evidence.
 - Dedupe can report unsupported on filesystems without a verified clone
   backend. `FERUN_FIXTURE_EXPECT_COW=no` covers that negative case; a `yes`
-  expectation never passes without a real change.
+  expectation never passes without a real change. Filesystem type detection
+  uses `statfs(2)`/`fsutil`, never `stat -f %T` (which is a file type on
+  macOS); an explicitly required positive fixture fails rather than reporting
+  an unknown filesystem as a pass.
 - On Windows, `FERUN_FIXTURE_EXPECT_COW=yes` verifies that the fixture volume
   advertises ReFS/Dev Drive block cloning via `fsutil fsinfo volumeinfo`; the
   actual clone is exercised by the platform module tests, not by CLI apply.

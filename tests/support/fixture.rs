@@ -37,6 +37,11 @@ pub struct Fixture {
     pub main: PathBuf,
     pub worktrees: Vec<PathBuf>,
     pub cargo_home: PathBuf,
+    /// Cargo binary used for this fixture's own builds. `None` means the same
+    /// Cargo that launched the test (the standard suite path). A test may
+    /// select a specific toolchain for a native positive/negative fixture
+    /// without touching rustup, Cargo config, or any global setting.
+    pub cargo: Option<PathBuf>,
     pub config: PathBuf,
     pub audit_dir: PathBuf,
     pub handshake_dir: PathBuf,
@@ -45,6 +50,12 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new(label: &str) -> Result<Self, String> {
+        Self::new_with_cargo(label, None)
+    }
+
+    /// Create a fixture whose native Cargo builds use `cargo` (an absolute
+    /// binary path or a name on `PATH`). No global override is written.
+    pub fn new_with_cargo(label: &str, cargo: Option<PathBuf>) -> Result<Self, String> {
         let parent = fixture_parent()?;
         fs::create_dir_all(&parent)
             .map_err(|error| format!("create fixture parent {}: {error}", parent.display()))?;
@@ -92,6 +103,7 @@ impl Fixture {
             main,
             worktrees: Vec::new(),
             cargo_home,
+            cargo,
             config: PathBuf::new(),
             audit_dir,
             handshake_dir,
@@ -325,7 +337,7 @@ impl Fixture {
         args: &[&str],
         extra_env: &[(String, String)],
     ) -> Result<Output, String> {
-        let mut command = Command::new(cargo_program());
+        let mut command = Command::new(self.cargo_program());
         command.args(args).current_dir(worktree);
         self.configure_command(&mut command, extra_env);
         command.output().map_err(|error| {
@@ -349,7 +361,7 @@ impl Fixture {
             .map_err(|error| format!("create {}: {error}", stdout.display()))?;
         let stderr = fs::File::create(stderr)
             .map_err(|error| format!("create {}: {error}", stderr.display()))?;
-        let mut command = Command::new(cargo_program());
+        let mut command = Command::new(self.cargo_program());
         command
             .args(args)
             .current_dir(worktree)
@@ -359,6 +371,33 @@ impl Fixture {
         command
             .spawn()
             .map_err(|error| format!("spawn cargo {}: {error}", args.join(" ")))
+    }
+
+    /// Run a specific Cargo binary for this fixture (used when one test needs
+    /// two real Cargo generations while keeping every setting local).
+    pub fn cargo_at(
+        &self,
+        cargo: &Path,
+        worktree: &Path,
+        args: &[&str],
+        extra_env: &[(String, String)],
+    ) -> Result<Output, String> {
+        let mut command = Command::new(cargo);
+        command.args(args).current_dir(worktree);
+        self.configure_command(&mut command, extra_env);
+        command.output().map_err(|error| {
+            format!(
+                "run {} {} in {}: {error}",
+                cargo.display(),
+                args.join(" "),
+                worktree.display()
+            )
+        })
+    }
+
+    /// The Cargo binary this fixture uses for native builds.
+    pub fn cargo_program(&self) -> PathBuf {
+        self.cargo.clone().unwrap_or_else(cargo_program_from_env)
     }
 
     fn configure_command(&self, command: &mut Command, extra_env: &[(String, String)]) {
@@ -584,10 +623,158 @@ fn git_output(cwd: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn cargo_program() -> PathBuf {
+fn cargo_program_from_env() -> PathBuf {
     env::var_os("CARGO")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("cargo"))
+}
+
+/// Interpret a Cargo version string like `cargo 1.99.0 (5f94df478 2026-08-27)`.
+fn cargo_version(cargo: &Path) -> Result<(u64, u64, u64), String> {
+    let output = Command::new(cargo)
+        .arg("--version")
+        .output()
+        .map_err(|error| format!("run {} --version: {error}", cargo.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} --version exited with {}",
+            cargo.display(),
+            output.status
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    cargo_version_text(&text).ok_or_else(|| format!("unexpected cargo version output: {text}"))
+}
+
+/// Find a locally installed Cargo that writes the requested Cargo lock
+/// protocol. This reads the installed rustup toolchains only; it never runs
+/// `rustup`, never installs a toolchain, and never writes Cargo or rustup
+/// configuration.
+///
+/// The boundary is empirical, not a product promise: a plain fixture build on
+/// macOS APFS wrote only `.cargo-lock` with Cargo 1.91.1 and 1.94.0, and all
+/// three locks with 1.96.0, 1.99.0, and 1.100.1. Callers additionally verify
+/// the real protocol on disk after the build, so a version that lands on a
+/// different boundary fails loudly instead of silently changing coverage.
+pub fn installed_cargo(kind: CargoLockEra) -> Result<Option<PathBuf>, String> {
+    if let Some(path) = env::var_os(kind.override_variable()) {
+        let path = PathBuf::from(path);
+        if !path.is_file() {
+            return Err(format!(
+                "{}={} is not a Cargo binary",
+                kind.override_variable(),
+                path.display()
+            ));
+        }
+        return Ok(Some(path));
+    }
+    let home = env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".rustup")));
+    let Some(home) = home else {
+        return Ok(None);
+    };
+    let toolchains = home.join("toolchains");
+    let Ok(entries) = fs::read_dir(&toolchains) else {
+        return Ok(None);
+    };
+    let mut candidates = Vec::new();
+    for entry in entries.flatten() {
+        let version = Command::new(entry.path().join("bin/cargo"))
+            .arg("--version")
+            .output()
+            .ok()
+            .and_then(|output| output.status.success().then_some(output.stdout))
+            .and_then(|stdout| cargo_version_text(&String::from_utf8_lossy(&stdout)));
+        let Some(version) = version else {
+            continue;
+        };
+        if kind.accepts(version.0, version.1) {
+            let path = entry.path().join("bin/cargo");
+            if path.is_file() {
+                candidates.push((version, path));
+            }
+        }
+    }
+    candidates.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
+    Ok(candidates.into_iter().next().map(|(_, path)| path))
+}
+
+/// Parse `cargo 1.99.0 (...)` into `(major, minor, patch)`.
+fn cargo_version_text(text: &str) -> Option<(u64, u64, u64)> {
+    let version = text.split_whitespace().nth(1)?;
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+/// Which real Cargo lock era a native fixture build needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CargoLockEra {
+    /// Pre-complete-lock pipeline: only `.cargo-lock` is written (verified
+    /// with 1.91.1 and 1.94.0 on macOS APFS).
+    LegacyOnly,
+    /// Transitional complete-lock pipeline that still retains the legacy
+    /// `deps`/`.fingerprint` artifact tree (verified with 1.96.0 and 1.99.0
+    /// on macOS APFS).
+    TransitionalLegacyTree,
+    /// Complete-lock pipeline with a modern per-unit `build/…/out` tree
+    /// (verified with 1.100.1 on macOS APFS).
+    ModernCompleteTree,
+}
+
+impl CargoLockEra {
+    fn accepts(self, major: u64, minor: u64) -> bool {
+        match self {
+            Self::LegacyOnly => major > 0 && minor < 96,
+            Self::TransitionalLegacyTree => major > 0 && (96..=99).contains(&minor),
+            Self::ModernCompleteTree => major > 0 && minor >= 100,
+        }
+    }
+
+    /// Environment override naming an exact Cargo binary, for hosts whose
+    /// toolchains are outside the rustup layout. Explicit binary only: no
+    /// global toolchain selector and no rustup invocation.
+    pub fn override_variable(self) -> &'static str {
+        match self {
+            Self::LegacyOnly => "FERUN_FIXTURE_LEGACY_CARGO",
+            Self::TransitionalLegacyTree => "FERUN_FIXTURE_TRANSITIONAL_CARGO",
+            Self::ModernCompleteTree => "FERUN_FIXTURE_MODERN_CARGO",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::LegacyOnly => "legacy-only .cargo-lock",
+            Self::TransitionalLegacyTree => {
+                "transitional complete three-lock (legacy artifact tree)"
+            }
+            Self::ModernCompleteTree => "complete three-lock (modern per-unit tree)",
+        }
+    }
+}
+
+/// The runner's own Cargo when it satisfies the requested era, else the
+/// newest installed Cargo that does.
+pub fn select_cargo(kind: CargoLockEra) -> Result<PathBuf, String> {
+    let runner = cargo_program_from_env();
+    if let Ok((major, minor, _)) = cargo_version(&runner)
+        && kind.accepts(major, minor)
+    {
+        return Ok(runner);
+    }
+    if let Some(path) = installed_cargo(kind)? {
+        return Ok(path);
+    }
+    Err(format!(
+        "no Cargo producing {} lock evidence is available: the runner uses {} and no matching \
+         rustup toolchain was found. Point {} at a real Cargo binary to run this fixture.",
+        kind.description(),
+        runner.display(),
+        kind.override_variable()
+    ))
 }
 
 fn null_device() -> &'static str {

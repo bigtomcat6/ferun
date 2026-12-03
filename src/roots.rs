@@ -729,50 +729,107 @@ fn windows_filesystem_check(path: &Path) -> std::io::Result<FilesystemCheck> {
     Ok(classify_fs_name(&filesystem))
 }
 
+/// `true` only for the documented "this handle does not answer this class"
+/// answers, i.e. a positively local file.
+///
+/// `ERROR_NOACCESS` is deliberately absent: it reports that the request buffer
+/// itself was refused (typically because it was misaligned), so it proves
+/// nothing about locality and must stay fail-closed.
+#[cfg(windows)]
+fn remote_protocol_means_local(code: u32) -> bool {
+    matches!(
+        code,
+        windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER
+            | windows_sys::Win32::Foundation::ERROR_INVALID_FUNCTION
+            | windows_sys::Win32::Foundation::ERROR_NOT_SUPPORTED
+            | windows_sys::Win32::Foundation::ERROR_CALL_NOT_IMPLEMENTED
+    )
+}
+
+/// An 8-byte-aligned `FILE_REMOTE_PROTOCOL_INFO` request buffer.
+///
+/// `windows-sys` models the structure with 4-byte alignment, but the kernel's
+/// probe for this information class requires an 8-byte-aligned user buffer.
+/// A 4-aligned buffer is rejected with `ERROR_NOACCESS` (998) before any
+/// information is returned. This wrapper raises the alignment without changing
+/// the field layout or the size passed to `GetFileInformationByHandleEx`.
+#[cfg(windows)]
+#[repr(C, align(8))]
+struct RemoteProtocolInfo(windows_sys::Win32::Storage::FileSystem::FILE_REMOTE_PROTOCOL_INFO);
+
+#[cfg(windows)]
+const _: () = {
+    assert!(std::mem::align_of::<RemoteProtocolInfo>() >= 8);
+    assert!(
+        std::mem::align_of::<RemoteProtocolInfo>()
+            >= std::mem::align_of::<
+                windows_sys::Win32::Storage::FileSystem::FILE_REMOTE_PROTOCOL_INFO,
+            >()
+    );
+    assert!(
+        std::mem::size_of::<RemoteProtocolInfo>()
+            >= std::mem::size_of::<
+                windows_sys::Win32::Storage::FileSystem::FILE_REMOTE_PROTOCOL_INFO,
+            >()
+    );
+};
+
+#[cfg(windows)]
+impl RemoteProtocolInfo {
+    /// The documented request fields, with every reserved byte zeroed.
+    ///
+    /// `FILE_REMOTE_PROTOCOL_INFO` is an input/output parameter: the caller
+    /// supplies `StructureVersion` (2 for Windows 8/Windows Server 2012 and
+    /// later) and `StructureSize` (`sizeof` of the structure) before the call.
+    fn request() -> Self {
+        use windows_sys::Win32::Storage::FileSystem::FILE_REMOTE_PROTOCOL_INFO;
+        Self(FILE_REMOTE_PROTOCOL_INFO {
+            StructureVersion: 2,
+            StructureSize: u16::try_from(std::mem::size_of::<FILE_REMOTE_PROTOCOL_INFO>())
+                .expect("FILE_REMOTE_PROTOCOL_INFO fits in a USHORT"),
+            ..FILE_REMOTE_PROTOCOL_INFO::default()
+        })
+    }
+}
+
 /// `true` only when the open handle positively reports a remote protocol.
 ///
 /// Local files normally reject `FileRemoteProtocolInfo` with
 /// `ERROR_INVALID_PARAMETER`; a few local filesystems report a different
-/// unsupported error. Any other failure is treated as "cannot verify" and is
-/// propagated so the caller fails closed.
+/// unsupported error. `ERROR_NOACCESS` is not a documented "this class is not
+/// supported here" answer, so it is treated as "cannot verify" and propagated
+/// so the caller fails closed.
 #[cfg(windows)]
 fn windows_is_remote(handle: windows_sys::Win32::Foundation::HANDLE) -> std::io::Result<bool> {
     use std::ffi::c_void;
     use std::mem::size_of;
-    use windows_sys::Win32::Foundation::{
-        ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
-        ERROR_NOT_SUPPORTED,
-    };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_REMOTE_PROTOCOL_INFO, FileRemoteProtocolInfo, GetFileInformationByHandleEx,
     };
 
-    let mut info = FILE_REMOTE_PROTOCOL_INFO::default();
-    // SAFETY: `info` is valid writable storage for the requested class, and
-    // the handle remains owned by the caller.
+    let mut info = RemoteProtocolInfo::request();
+    // SAFETY: `info` is valid, 8-byte-aligned writable storage of at least the
+    // requested class's size, and the handle remains owned by the caller. The
+    // declared buffer size is the native structure size, matching
+    // `StructureSize`.
     let result = unsafe {
         GetFileInformationByHandleEx(
             handle,
             FileRemoteProtocolInfo,
-            (&mut info as *mut FILE_REMOTE_PROTOCOL_INFO).cast::<c_void>(),
+            (&raw mut info.0).cast::<c_void>(),
             u32::try_from(size_of::<FILE_REMOTE_PROTOCOL_INFO>())
                 .expect("FILE_REMOTE_PROTOCOL_INFO fits in a DWORD"),
         )
     };
     if result != 0 {
-        return Ok(info.Protocol != 0);
+        return Ok(info.0.Protocol != 0);
     }
     let source = std::io::Error::last_os_error();
     match source
         .raw_os_error()
         .and_then(|code| u32::try_from(code).ok())
     {
-        Some(
-            ERROR_INVALID_PARAMETER
-            | ERROR_INVALID_FUNCTION
-            | ERROR_NOT_SUPPORTED
-            | ERROR_CALL_NOT_IMPLEMENTED,
-        ) => Ok(false),
+        Some(code) if remote_protocol_means_local(code) => Ok(false),
         _ => Err(source),
     }
 }
@@ -929,6 +986,71 @@ mod tests {
         let check = filesystem_check(&missing);
         assert_eq!(check.safety, FilesystemSafety::Unknown, "{check:?}");
         assert!(check.detail.is_some(), "{check:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_remote_protocol_rejects_noaccess_and_accepts_local_answers() {
+        use windows_sys::Win32::Foundation::ERROR_NOACCESS;
+
+        // ERROR_NOACCESS (998) is the kernel refusing the request buffer, not
+        // a documented "this class is unsupported here" local answer. Before
+        // the fix, both native ReFS and NTFS runners stopped here with 998.
+        assert!(
+            !remote_protocol_means_local(ERROR_NOACCESS),
+            "ERROR_NOACCESS must stay fail-closed, never classify the path as local"
+        );
+        for code in [
+            windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER,
+            windows_sys::Win32::Foundation::ERROR_INVALID_FUNCTION,
+            windows_sys::Win32::Foundation::ERROR_NOT_SUPPORTED,
+            windows_sys::Win32::Foundation::ERROR_CALL_NOT_IMPLEMENTED,
+        ] {
+            assert!(
+                remote_protocol_means_local(code),
+                "{code} is a documented local answer"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_remote_protocol_request_sets_documented_fields() {
+        let request = RemoteProtocolInfo::request();
+        assert_eq!(
+            request.0.StructureVersion, 2,
+            "StructureVersion must be 2 for Windows 8 / Server 2012 and later"
+        );
+        assert_eq!(
+            usize::from(request.0.StructureSize),
+            std::mem::size_of::<windows_sys::Win32::Storage::FileSystem::FILE_REMOTE_PROTOCOL_INFO>(
+            ),
+            "StructureSize must equal sizeof(FILE_REMOTE_PROTOCOL_INFO)"
+        );
+        assert!(
+            std::mem::align_of::<RemoteProtocolInfo>() >= 8,
+            "FileRemoteProtocolInfo requires an 8-byte-aligned request buffer"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_local_probe_uses_handle_based_remote_protocol_query() {
+        use std::os::windows::io::AsRawHandle;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("local-probe");
+        fs::write(&path, b"local").unwrap();
+        let file = fs::File::open(&path).unwrap();
+        // The direct classifier must return Local with no error evidence; a
+        // 998 here regressed every nested target into Unknown on NTFS and ReFS.
+        let check = filesystem_check(&path);
+        assert_eq!(check.safety, FilesystemSafety::Local, "{check:?}");
+        assert!(check.detail.is_none(), "{check:?}");
+        let remote =
+            windows_is_remote(file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE)
+                .expect("local file must produce a verifiable locality answer");
+        assert!(!remote, "a local file must not report a remote protocol");
     }
 
     #[cfg(windows)]
