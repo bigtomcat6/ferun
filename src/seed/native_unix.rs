@@ -389,8 +389,7 @@ fn os_error(context: &str) -> io::Error {
 // into the production path.
 #[cfg(test)]
 thread_local! {
-    static AFTER_NATIVE_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
-        const { std::cell::RefCell::new(None) };
+    static AFTER_NATIVE_RENAME: CloneHook = const { std::cell::RefCell::new(None) };
     static BEFORE_STAGING_CLONE: CloneHook = const { std::cell::RefCell::new(None) };
     static AFTER_STAGING_CLONE: CloneHook = const { std::cell::RefCell::new(None) };
 }
@@ -598,7 +597,7 @@ fn stat_device(stat: &libc::stat) -> u64 {
 }
 
 fn stat_inode_u64(stat: &libc::stat) -> u64 {
-    stat.st_ino as u64
+    stat.st_ino
 }
 
 fn stat_inode(stat: &libc::stat) -> u128 {

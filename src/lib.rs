@@ -20,6 +20,11 @@ pub(crate) mod inventory;
 pub mod lock;
 pub mod report;
 pub mod roots;
+#[cfg(all(
+    feature = "hosted-trial",
+    any(target_os = "macos", target_os = "linux")
+))]
+pub mod seed;
 pub mod util;
 
 /// Returns the crate version reported by Cargo at build time.
