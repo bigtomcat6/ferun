@@ -1,8 +1,24 @@
-//! Ferun is an experimental Rust build and storage toolchain.
+//! Ferun build-space inspection, conservative GC, and physical deduplication.
 //!
-//! This crate is the v0.1.0 bootstrap package. It intentionally exposes no
-//! build-tool functionality yet. See the repository README for the intended
-//! scope and current status.
+//! This crate is the v0.1 implementation surface for the build-space manager.
+//! Public modules are intentionally small and versioned so other Ferun workers
+//! can depend on stable types (audit schema, report schema, inventory shapes)
+//! without coupling to CLI parsing or platform backends that are not yet
+//! integrated.
+
+pub mod audit;
+pub mod cli;
+pub mod clone_backend;
+pub mod config;
+pub mod dedupe;
+pub mod du;
+pub mod gc;
+pub mod hash;
+pub(crate) mod inventory;
+pub mod lock;
+pub mod report;
+pub mod roots;
+pub mod util;
 
 /// Returns the crate version reported by Cargo at build time.
 #[must_use]

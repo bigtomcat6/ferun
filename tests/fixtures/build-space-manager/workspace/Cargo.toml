@@ -1,0 +1,25 @@
+# Real, dependency-free Cargo workspace used by the Ferun build-space
+# integration tests. It is deliberately small so that a full build plus test
+# run stays cheap, but it exercises every artifact shape that matters for the
+# v0.1 space manager: build scripts with OUT_DIR output, a proc-macro crate,
+# an ordinary binary + library, path dependencies, and an integration test
+# that resolves data through CARGO_MANIFEST_DIR at runtime.
+#
+# Nothing here may depend on crates.io or the network. Tests copy this tree to
+# a disposable temporary root, initialize Git, create three worktrees at
+# different commits, and build each one with an isolated CARGO_HOME.
+[workspace]
+resolver = "2"
+members = ["crates/app", "crates/lib", "crates/macros"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85.0"
+license = "Apache-2.0"
+
+[profile.dev]
+# Keep debug info on: the macOS regression test uses a source line in a
+# backtrace, and the fixture must model a normal developer build rather than a
+# stripped one.
+debug = 2

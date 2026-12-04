@@ -1,0 +1,423 @@
+# Ferun verification.
+#
+# Every job runs the standard `cargo test` and
+# `cargo clippy --all-targets -- -D warnings` on a GitHub-hosted runner.
+# Filesystem fixtures are provisioned by .github/scripts and exported to the
+# test process as FERUN_FIXTURE_ROOT and FERUN_FIXTURE_EXPECT_COW (yes/no).
+#
+# Unix jobs install exact pinned Cargo eras in the ephemeral runner and export
+# their absolute binaries to the test process: FERUN_FIXTURE_LEGACY_CARGO
+# (1.91.1) on every Unix job, plus FERUN_FIXTURE_TRANSITIONAL_CARGO (1.99.0)
+# and FERUN_FIXTURE_MODERN_CARGO (1.100.1) on the macOS job. The fixture test
+# step fails if a required variable is missing, so real native coverage cannot
+# silently degrade to a LIMITATION-only skip. The runner's ambient Cargo
+# remains the toolchain for the main `cargo test` and strict Clippy steps; no
+# rustup default or override is written.
+#
+# Fixture matrix:
+#   - Ubuntu: XFS loop image with reflink=1 and Btrfs loop image (CoW yes).
+#     The negative (no CoW) case is ext4 on the runner's own root filesystem,
+#     using a plain directory rather than a loop image: the job asserts `/` is
+#     ext4 and that the fixture directory shares the root mount, and fails
+#     honestly if the hosted root is not ext4. Because that job never formats
+#     or mounts anything, its cleanup only removes the fixture directory.
+#   - macOS: APFS sparse disk image (CoW yes).
+#   - Windows: ReFS VHDX formatted as a Dev Drive (CoW yes) and an explicit
+#     NTFS VHDX as the negative case (CoW no).
+#
+# MergeSpan v0.1 creates mergespan/queue/<n> at the base commit (a push with
+# github.event.created == true) and then pushes the candidate (created ==
+# false). Only the candidate push should produce verification checks. The
+# concurrency group includes `created` so the branch-creation push cannot
+# cancel the candidate run.
+#
+# No secrets or self-hosted runners are used, and the workflow is read-only.
+# Job names below are the intended check-run contexts; they are not proven
+# MergeSpan candidate contexts until observed on a real candidate SHA.
+
+name: verify
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - "mergespan/queue/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  # `created` is a distinct group for the branch-creation push; a later
+  # candidate push still cancels an older candidate run on the same ref.
+  group: verify-${{ github.event_name }}-${{ github.ref }}-${{ github.event.created }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-linux-xfs:
+    name: verify-linux-xfs
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      FERUN_FIXTURE_FS: xfs
+      FERUN_FIXTURE_EXPECT_COW: "yes"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Rust toolchain
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+          cargo clippy --version
+      - name: Install pinned legacy Cargo 1.91.1 for native fixtures
+        shell: bash
+        run: |
+          # The shared fixture helper reads installed rustup toolchains. The
+          # hosted runner's ambient Cargo is not legacy, so positive
+          # legacy-lock fixtures would otherwise print a LIMITATION and skip.
+          rustup toolchain install 1.91.1 --profile minimal
+          legacy_cargo="$(rustup which --toolchain 1.91.1 cargo)"
+          legacy_version="$("$legacy_cargo" --version)"
+          case "$legacy_version" in
+            "cargo 1.91.1 "*) ;;
+            *)
+              printf 'error: expected cargo 1.91.1, got %s\n' "$legacy_version" >&2
+              exit 1
+              ;;
+          esac
+          printf 'FERUN_FIXTURE_LEGACY_CARGO=%s\n' "$legacy_cargo" >>"$GITHUB_ENV"
+      - name: Provision XFS fixture (reflink=1)
+        shell: bash
+        run: bash .github/scripts/linux-fixture.sh provision
+      - name: Lint with clippy
+        shell: bash
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run cargo test
+        shell: bash
+        env:
+          REQUIRED_CARGO_VARIABLES: FERUN_FIXTURE_LEGACY_CARGO
+        run: |
+          # The fixture tests treat a missing era binary as a LIMITATION and
+          # skip. On this job that would silently drop real native mutation
+          # coverage, so require every pinned variable and a runnable binary
+          # before the suite starts.
+          for variable in $REQUIRED_CARGO_VARIABLES; do
+            binary="${!variable:?$variable must be exported by the pinned Cargo step}"
+            if [[ ! -x "$binary" ]]; then
+              printf 'error: %s=%s is not an executable Cargo binary\n' "$variable" "$binary" >&2
+              exit 1
+            fi
+            "$binary" --version
+          done
+          cargo test
+      - name: Clean up fixture
+        if: always()
+        shell: bash
+        run: bash .github/scripts/linux-fixture.sh cleanup
+
+  verify-linux-btrfs:
+    name: verify-linux-btrfs
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      FERUN_FIXTURE_FS: btrfs
+      FERUN_FIXTURE_EXPECT_COW: "yes"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Rust toolchain
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+          cargo clippy --version
+      - name: Install pinned legacy Cargo 1.91.1 for native fixtures
+        shell: bash
+        run: |
+          # The shared fixture helper reads installed rustup toolchains. The
+          # hosted runner's ambient Cargo is not legacy, so positive
+          # legacy-lock fixtures would otherwise print a LIMITATION and skip.
+          rustup toolchain install 1.91.1 --profile minimal
+          legacy_cargo="$(rustup which --toolchain 1.91.1 cargo)"
+          legacy_version="$("$legacy_cargo" --version)"
+          case "$legacy_version" in
+            "cargo 1.91.1 "*) ;;
+            *)
+              printf 'error: expected cargo 1.91.1, got %s\n' "$legacy_version" >&2
+              exit 1
+              ;;
+          esac
+          printf 'FERUN_FIXTURE_LEGACY_CARGO=%s\n' "$legacy_cargo" >>"$GITHUB_ENV"
+      - name: Provision Btrfs fixture
+        shell: bash
+        run: bash .github/scripts/linux-fixture.sh provision
+      - name: Lint with clippy
+        shell: bash
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run cargo test
+        shell: bash
+        env:
+          REQUIRED_CARGO_VARIABLES: FERUN_FIXTURE_LEGACY_CARGO
+        run: |
+          # The fixture tests treat a missing era binary as a LIMITATION and
+          # skip. On this job that would silently drop real native mutation
+          # coverage, so require every pinned variable and a runnable binary
+          # before the suite starts.
+          for variable in $REQUIRED_CARGO_VARIABLES; do
+            binary="${!variable:?$variable must be exported by the pinned Cargo step}"
+            if [[ ! -x "$binary" ]]; then
+              printf 'error: %s=%s is not an executable Cargo binary\n' "$variable" "$binary" >&2
+              exit 1
+            fi
+            "$binary" --version
+          done
+          cargo test
+      - name: Clean up fixture
+        if: always()
+        shell: bash
+        run: bash .github/scripts/linux-fixture.sh cleanup
+
+  verify-linux-ext4:
+    name: verify-linux-ext4
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      FERUN_FIXTURE_FS: ext4
+      FERUN_FIXTURE_EXPECT_COW: "no"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Rust toolchain
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+          cargo clippy --version
+      - name: Install pinned legacy Cargo 1.91.1 for native fixtures
+        shell: bash
+        run: |
+          # The shared fixture helper reads installed rustup toolchains. The
+          # hosted runner's ambient Cargo is not legacy, so positive
+          # legacy-lock fixtures would otherwise print a LIMITATION and skip.
+          rustup toolchain install 1.91.1 --profile minimal
+          legacy_cargo="$(rustup which --toolchain 1.91.1 cargo)"
+          legacy_version="$("$legacy_cargo" --version)"
+          case "$legacy_version" in
+            "cargo 1.91.1 "*) ;;
+            *)
+              printf 'error: expected cargo 1.91.1, got %s\n' "$legacy_version" >&2
+              exit 1
+              ;;
+          esac
+          printf 'FERUN_FIXTURE_LEGACY_CARGO=%s\n' "$legacy_cargo" >>"$GITHUB_ENV"
+      - name: Provision ext4 root fixture (negative case, no loop/mount)
+        shell: bash
+        run: bash .github/scripts/linux-fixture.sh provision
+      - name: Lint with clippy
+        shell: bash
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run cargo test
+        shell: bash
+        env:
+          REQUIRED_CARGO_VARIABLES: FERUN_FIXTURE_LEGACY_CARGO
+        run: |
+          # The fixture tests treat a missing era binary as a LIMITATION and
+          # skip. On this job that would silently drop real native mutation
+          # coverage, so require every pinned variable and a runnable binary
+          # before the suite starts.
+          for variable in $REQUIRED_CARGO_VARIABLES; do
+            binary="${!variable:?$variable must be exported by the pinned Cargo step}"
+            if [[ ! -x "$binary" ]]; then
+              printf 'error: %s=%s is not an executable Cargo binary\n' "$variable" "$binary" >&2
+              exit 1
+            fi
+            "$binary" --version
+          done
+          cargo test
+      - name: Clean up fixture
+        if: always()
+        shell: bash
+        run: bash .github/scripts/linux-fixture.sh cleanup
+
+  verify-macos-apfs:
+    name: verify-macos-apfs
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/'))
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    env:
+      FERUN_FIXTURE_FS: apfs
+      FERUN_FIXTURE_EXPECT_COW: "yes"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Rust toolchain
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+          cargo clippy --version
+      - name: Install pinned Cargo eras for native fixtures
+        shell: bash
+        run: |
+          # Install one exact, verified binary for each real era the macOS
+          # fixture tests select. These are ephemeral runner toolchains only:
+          # no rustup default/override is written, so the main `cargo test`
+          # and strict Clippy steps keep the ambient runner Cargo.
+          for toolchain in 1.91.1 1.99.0 1.100.1; do
+            rustup toolchain install "$toolchain" --profile minimal
+          done
+          for binding in \
+            FERUN_FIXTURE_LEGACY_CARGO:1.91.1 \
+            FERUN_FIXTURE_TRANSITIONAL_CARGO:1.99.0 \
+            FERUN_FIXTURE_MODERN_CARGO:1.100.1
+          do
+            variable="${binding%%:*}"
+            toolchain="${binding#*:}"
+            cargo="$(rustup which --toolchain "$toolchain" cargo)"
+            version="$("$cargo" --version)"
+            case "$version" in
+              "cargo $toolchain "*) ;;
+              *)
+                printf 'error: expected cargo %s, got %s\n' "$toolchain" "$version" >&2
+                exit 1
+                ;;
+            esac
+            printf '%s=%s\n' "$variable" "$cargo" >>"$GITHUB_ENV"
+          done
+      - name: Provision APFS fixture
+        shell: bash
+        run: bash .github/scripts/macos-fixture.sh provision
+      - name: Lint with clippy
+        shell: bash
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run cargo test
+        shell: bash
+        env:
+          REQUIRED_CARGO_VARIABLES: >-
+            FERUN_FIXTURE_LEGACY_CARGO
+            FERUN_FIXTURE_TRANSITIONAL_CARGO
+            FERUN_FIXTURE_MODERN_CARGO
+        run: |
+          # The fixture tests treat a missing era binary as a LIMITATION and
+          # skip. On this job that would silently drop the real transitional
+          # and modern report-only coverage, so require every pinned variable
+          # and a runnable binary before the suite starts.
+          for variable in $REQUIRED_CARGO_VARIABLES; do
+            binary="${!variable:?$variable must be exported by the pinned Cargo step}"
+            if [[ ! -x "$binary" ]]; then
+              printf 'error: %s=%s is not an executable Cargo binary\n' "$variable" "$binary" >&2
+              exit 1
+            fi
+            "$binary" --version
+          done
+          cargo test
+      - name: Clean up fixture
+        if: always()
+        shell: bash
+        run: bash .github/scripts/macos-fixture.sh cleanup
+
+  verify-windows-refs:
+    name: verify-windows-refs
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/'))
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      FERUN_FIXTURE_FS: refs
+      FERUN_FIXTURE_EXPECT_COW: "yes"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Rust toolchain
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+          cargo clippy --version
+      - name: Provision ReFS Dev Drive VHDX
+        shell: pwsh
+        run: pwsh -NoProfile -File .github/scripts/windows-fixture.ps1 -Action provision -FileSystem ReFS -DevDrive
+      - name: Lint with clippy
+        shell: pwsh
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run cargo test
+        shell: pwsh
+        run: cargo test
+      - name: Clean up fixture
+        if: always()
+        shell: pwsh
+        run: pwsh -NoProfile -File .github/scripts/windows-fixture.ps1 -Action cleanup -FileSystem ReFS -DevDrive
+
+  verify-windows-ntfs:
+    name: verify-windows-ntfs
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/'))
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      FERUN_FIXTURE_FS: ntfs
+      FERUN_FIXTURE_EXPECT_COW: "no"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Rust toolchain
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+          cargo clippy --version
+      - name: Provision NTFS VHDX (negative case)
+        shell: pwsh
+        run: pwsh -NoProfile -File .github/scripts/windows-fixture.ps1 -Action provision -FileSystem NTFS
+      - name: Lint with clippy
+        shell: pwsh
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run cargo test
+        shell: pwsh
+        run: cargo test
+      - name: Clean up fixture
+        if: always()
+        shell: pwsh
+        run: pwsh -NoProfile -File .github/scripts/windows-fixture.ps1 -Action cleanup -FileSystem NTFS

@@ -1,0 +1,8 @@
+# Disposable build output. Never commit generated Cargo state; each of the
+# three test worktrees keeps its own target directory.
+/target
+
+# Test harness scratch state, if a test asks Cargo to use a target directory
+# inside this tree.
+/target-*
+/.cargo-home

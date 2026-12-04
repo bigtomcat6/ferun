@@ -1,6 +1,3 @@
-fn main() {
-    println!(
-        "ferun {} (bootstrap; no commands implemented)",
-        ferun::version()
-    );
+fn main() -> std::process::ExitCode {
+    ferun::cli::main_entry()
 }
