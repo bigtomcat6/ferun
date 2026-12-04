@@ -51,8 +51,9 @@ is warm (no `Compiling` lines).
 The fixture sets an isolated `CARGO_HOME`, `CARGO_NET_OFFLINE=true`,
 `CARGO_INCREMENTAL=0`, and removes inherited target/build-dir, wrapper, and
 Rust flag settings for every Cargo and Ferun child. It does not change any
-global Cargo or rustup state. Every mutation passes an explicit `--audit`; the
-product has no implicit audit destination.
+global Cargo or rustup state. Every test mutation passes an explicit
+`--audit`; tests never exercise the product's account-derived default
+destination, which would write outside the disposable fixture.
 
 Every mutating test (`gc --apply`, `dedupe --apply`) passes:
 - canonical, fixture-owned Cargo target directories (never a project root and

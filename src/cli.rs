@@ -25,9 +25,11 @@ Options:
                       stale_days, min_file_size, audit)
   --apply             gc/dedupe only: perform the plan. The exact flag takes
                       no value. Requires explicit direct Cargo target roots
-                      (positional or --config roots) and --audit FILE.
-  --audit FILE        Required with --apply: JSONL audit destination outside
-                      target roots with an existing parent
+                      (positional or --config roots). Without --audit the
+                      trusted account state path is used on Unix.
+  --audit FILE        Optional with --apply: JSONL audit destination outside
+                      target roots with an existing parent. Overrides the
+                      default audit path.
   -h, --help          Show this help
   -V, --version       Show the package version
 
@@ -171,9 +173,6 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<ParseOutcome, Strin
     if matches!(command, CommandKind::Du) && audit.is_some() {
         return Err("du is read-only; --audit is not allowed".to_owned());
     }
-    if apply && audit.is_none() {
-        return Err("--apply requires an explicit --audit FILE".to_owned());
-    }
     if apply && paths.is_empty() && config.is_none() {
         return Err(
             "--apply requires explicit Cargo target roots or --config with direct target roots; \
@@ -225,11 +224,19 @@ fn run(args: Args) -> ExitCode {
                 return ExitCode::from(2);
             }
         }
-    } else {
+    } else if preview_scope_is_explicit(&args) {
+        // Explicit positional paths and config-declared roots may name an
+        // ancestor workspace. Read-only previews expose every Cargo-tagged
+        // target below it; mutation never uses this resolver.
         roots::resolve(&config.roots)
+    } else {
+        // The implicit `.` convenience keeps its documented top-level scope.
+        roots::resolve_default(&config.roots)
     };
-    // The CLI requires the explicit flag; library callers may fall back to
-    // the configured path, which is checked by AuditLog::open as well.
+    // An explicit --audit path is preflighted here. Without one, gc/dedupe
+    // resolve the trusted account state path inside the apply path, after all
+    // planning and lock preflight, and AuditLog::open creates only that
+    // default's missing standard state components. Previews never reach it.
     let audit = match args.audit.as_deref() {
         Some(path) if args.apply => match validate_audit_destination(path, &resolved.targets) {
             Ok(path) => Some(path),
@@ -318,6 +325,23 @@ fn resolve_apply_scope(args: &Args, config: &Config) -> Result<ResolvedRoots, St
     roots::resolve_for_apply(&config.roots).map_err(|error| error.to_string())
 }
 
+/// Whether the preview root set was supplied explicitly.
+///
+/// Positional paths are always explicit. A config file only makes its roots
+/// explicit when it actually declares a non-empty `roots` array; the built-in
+/// `roots = ["."]` default is a top-level read-only convenience, not
+/// authorization to recursively walk the current directory. Configuration has
+/// already been loaded successfully, so a read failure here degrades to the
+/// conservative default rather than widening the scan.
+fn preview_scope_is_explicit(args: &Args) -> bool {
+    if !args.paths.is_empty() {
+        return true;
+    }
+    args.config
+        .as_deref()
+        .is_some_and(|path| config_declares_roots(path).unwrap_or(false))
+}
+
 fn config_declares_roots(path: &Path) -> Result<bool, String> {
     let text = fs::read_to_string(path)
         .map_err(|source| format!("cannot read config {}: {source}", path.display()))?;
@@ -330,12 +354,15 @@ fn config_declares_roots(path: &Path) -> Result<bool, String> {
         .is_some_and(|roots| !roots.is_empty()))
 }
 
-/// Early, non-mutating audit-path acceptance.
+/// Early, non-mutating explicit-audit-path acceptance.
 ///
-/// The CLI requires `--audit FILE` with an already-existing parent outside every
-/// authorized target root. It never creates, opens, truncates, or inspects the
-/// audit file itself; the audit owner enforces ownership, permissions,
-/// link-count, no-symlink, and handle-relative privacy rules at apply time.
+/// An explicit `--audit FILE` must have an already-existing parent outside
+/// every authorized target root. Without the flag, gc/dedupe use the trusted
+/// account state path instead; that path is resolved and securely created only
+/// in the apply path. This validator never creates, opens, truncates, or
+/// inspects the audit file itself; the audit owner enforces ownership,
+/// permissions, link-count, no-symlink, and handle-relative privacy rules at
+/// apply time.
 fn validate_audit_destination(path: &Path, targets: &[PathBuf]) -> Result<PathBuf, String> {
     crate::audit::validate_raw_path(path).map_err(|error| error.to_string())?;
     let normalized = std::path::absolute(path)
@@ -492,9 +519,12 @@ mod tests {
     }
 
     #[test]
-    fn apply_requires_explicit_roots_or_config_and_audit() {
-        // Missing audit is rejected even with an explicit root.
-        assert!(parse_args(&["gc", "--apply", "target"]).is_err());
+    fn apply_requires_explicit_scope_and_accepts_an_optional_audit() {
+        // The trusted account state destination is the default when --audit is
+        // omitted; it is resolved only by the apply path, never by parsing.
+        assert!(parse_args(&["gc", "--apply", "target"]).is_ok());
+        assert!(parse_args(&["dedupe", "--apply", "target"]).is_ok());
+        assert!(parse_args(&["gc", "--apply", "--config", "c.toml"]).is_ok());
         // Audit given but no root/config is rejected; implicit "." is not
         // authorization to mutate.
         assert!(parse_args(&["gc", "--apply", "--audit", "a.jsonl"]).is_err());

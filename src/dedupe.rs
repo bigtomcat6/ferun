@@ -687,17 +687,30 @@ fn apply_plan(
         return Ok(report.clone());
     }
 
-    let audit_path = match options.audit.clone().or_else(|| config.audit.clone()) {
-        Some(path) => path,
-        None => crate::audit::default_audit_path().map_err(DedupeError::AuditDefault)?,
+    let explicit_audit = options.audit.clone().or_else(|| config.audit.clone());
+    // Protect every resolved target root that planning or discovery observed,
+    // plus the configured exclusions. This intentionally includes skipped,
+    // unresolved, and uninventoried target paths; an automatic audit write
+    // must not land inside any of them. Config roots are not repeated here:
+    // read-only config roots may be broad ancestors while only the resolved
+    // target set is managed.
+    let mut protected_paths = Vec::new();
+    protected_paths.extend(config.excludes.iter().cloned());
+    protected_paths.extend(report.roots.iter().cloned());
+    protected_paths.extend(
+        report
+            .layouts
+            .iter()
+            .map(|layout| layout.target_root.clone()),
+    );
+    protected_paths.extend(report.unresolved.iter().map(|note| note.path.clone()));
+    protected_paths.sort();
+    protected_paths.dedup();
+    let audit_result = match explicit_audit.as_deref() {
+        Some(path) => AuditLog::open_explicit(path, &protected_paths),
+        None => AuditLog::open_default(&protected_paths),
     };
-    let target_dirs: Vec<PathBuf> = report
-        .layouts
-        .iter()
-        .filter(|layout| layout.path == layout.target_root)
-        .map(|layout| layout.target_root.clone())
-        .collect();
-    let mut audit = match AuditLog::open(&audit_path, &target_dirs) {
+    let mut audit = match audit_result {
         Ok(audit) => audit,
         Err(error) => {
             drop(locks);

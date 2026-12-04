@@ -1,11 +1,12 @@
 //! CLI fail-closed regressions for the mutation trial.
 //!
 //! The v0.1 trial only permits `--apply` against explicitly named direct Cargo
-//! target roots (positional paths or explicit config roots) with an explicit
-//! `--audit` outside those roots. It must refuse implicit "." scans, project
-//! directories, untagged directories, missing audit paths, audit paths inside a
-//! target, and every Windows apply before any config load, lock, audit creation,
-//! or filesystem mutation.
+//! target roots (positional paths or explicit config roots). An explicit
+//! `--audit` outside those roots is optional; when omitted, the trusted account
+//! state path is used. It must refuse implicit "." scans, project directories,
+//! untagged directories, missing/invalid explicit audit paths, audit paths
+//! inside a target, and every Windows apply before any config load, lock, audit
+//! creation, or filesystem mutation.
 //!
 //! These tests build no Cargo project. They create a synthetic tagged Cargo
 //! target inside a disposable temp directory, snapshot it, and prove the refusal
@@ -130,7 +131,7 @@ fn apply_refuses_implicit_scope_audit_and_untagged_roots() {
 
     let cases: Vec<(&str, Vec<String>)> = vec![
         (
-            "gc --apply without --audit",
+            "gc --apply without roots or --audit",
             vec!["gc".into(), "--json".into(), "--apply".into()],
         ),
         (

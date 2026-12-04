@@ -20,9 +20,9 @@ at a pre-PoC stage; no performance claim is made here.
 ```sh
 ferun du     [PATH ...] [--json] [--config FILE]
 ferun gc     [PATH ...] [--json] [--config FILE]
-ferun gc     TARGET ... --apply --audit FILE [--json] [--config FILE]
+ferun gc     TARGET ... --apply [--audit FILE] [--json] [--config FILE]
 ferun dedupe [PATH ...] [--json] [--config FILE]
-ferun dedupe TARGET ... --apply --audit FILE [--json] [--config FILE]
+ferun dedupe TARGET ... --apply [--audit FILE] [--json] [--config FILE]
 ```
 
 * `du` is strictly read-only. It performs no cache, lock, temporary, or audit
@@ -70,7 +70,7 @@ path such as `symlink/../target` is never accepted because lexical normalization
 could name a different tree than the filesystem resolves. The only alias
 allowance is macOS's documented system alias `/var` or `/tmp` →
 `/private/var` or `/private/tmp`, needed for the platform temp spelling; no
-other alias is accepted. `--audit FILE` is required with `--apply` and records
+other alias is accepted. `--audit FILE` is optional with `--apply` and records
 JSONL for each attempted operation:
 
 ```json
@@ -85,12 +85,22 @@ JSONL for each attempted operation:
 `reclaimable_bytes` and `reclaim_basis`; those are allocated-block estimates,
 and they are never included for failed operations. `totals.reclaimed` in
 reports is likewise an estimate and is never claimed for a failed operation.
-The CLI requires `--audit FILE` at apply time; it does not invent a default
-destination. The parent directory must already exist and must resolve outside
-every authorized target root. Audit validation in the CLI is non-mutating: it
-does not create the parent, touch the audit file, or weaken the audit owner's
-checks. Externally supplied audit files must also be regular, single-link,
-user-owned, non-symlink, and outside target roots.
+An explicit `--audit FILE` overrides the destination. Its parent directory must
+already exist and must resolve outside every authorized target root. CLI
+validation of that path is non-mutating: it does not create the parent, touch
+the audit file, or weaken the audit owner's checks. Externally supplied audit
+files must also be regular, single-link, user-owned, non-symlink, and outside
+target roots. When `--audit` is omitted, apply uses a trusted account-derived
+default rather than inventing a path: `~/.local/state/ferun/audit.jsonl` on
+Linux and `~/Library/Application Support/ferun/audit.jsonl` on macOS, derived
+from the effective account record rather than `HOME` or another inherited
+state variable. Missing standard state directories below the account home may
+be created privately (mode 0700), only for an apply whose explicit or
+configured direct target roots were accepted, while opening the default log;
+previews never create or write an audit log, and a missing parent of an explicit
+`--audit` path is never created. The Windows CLI resolves a LocalAppData default
+path but still refuses `--apply` before any write, so that resolver does not
+make the CLI writable.
 
 ## Configuration
 
@@ -140,8 +150,9 @@ did not name. Any `..` component and any actual symlink/reparse prefix is
 rejected before lexical normalization. The platform spelling documented in
 **Commands** is the only alias allowance, so a macOS temp target may be named
 `/var/...` or `/tmp/...`; all other aliases must be spelled canonically.
-Invalid scope, a missing/invalid `--audit` destination, or a Windows CLI apply
-refusal stops before inventory, locks, quarantine, staging, or audit writes.
+Invalid scope, a missing or invalid explicit `--audit` destination, or a
+Windows CLI apply refusal stops before inventory, locks, quarantine, staging, or
+audit writes.
 
 Before an apply, affected profile locks are opened without creating,
 truncating, or following them, acquired non-blocking and exclusively, and every
