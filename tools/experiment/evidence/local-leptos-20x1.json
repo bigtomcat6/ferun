@@ -1,0 +1,613 @@
+{
+  "arms": [
+    {
+      "arm": "a",
+      "audit_totals": {
+        "actions": {},
+        "by_status": {},
+        "bytes": 0,
+        "records": 0
+      },
+      "build_faults": {
+        "attempts": [
+          {
+            "activity_observed": true,
+            "alive_at_kill": true,
+            "exit_code": -9,
+            "killed": true,
+            "kind": "build",
+            "landed": true,
+            "step": 5
+          }
+        ],
+        "label": "build-kill",
+        "landed": 1,
+        "landed_steps": [
+          5
+        ],
+        "ok": true,
+        "required": 1
+      },
+      "cargo_failures": 0,
+      "compiled_artifacts": 520,
+      "dedupe_faults": {
+        "applicable": false,
+        "attempts": [],
+        "label": "dedupe-kill",
+        "landed": 0,
+        "landed_steps": [],
+        "ok": true,
+        "required": 0
+      },
+      "df": {
+        "error": null,
+        "final_free_bytes": 95067664384,
+        "final_used_bytes": 1900098072576,
+        "initial_free_bytes": 96103964672,
+        "initial_used_bytes": 1899061772288,
+        "minimum_free_bytes": 95060328448,
+        "path": "<redacted>",
+        "peak_used_bytes": 1900105408512,
+        "samples": 297
+      },
+      "exit_codes": {
+        "-9": 1,
+        "0": 12
+      },
+      "failures": [],
+      "fresh_artifacts": 2213,
+      "maintenance_ms": 0.0,
+      "status": "ok",
+      "step_count": 20,
+      "tests_failed": 0,
+      "tests_passed": 10,
+      "total_step_ms": 63321.6,
+      "uncertainties": [],
+      "wall_ms": 61823
+    },
+    {
+      "arm": "b",
+      "audit_totals": {
+        "actions": {
+          "dedupe-clone": 32,
+          "evict-unit": 27
+        },
+        "by_status": {
+          "failed": 0,
+          "ok": 59,
+          "skipped": 0
+        },
+        "bytes": 0,
+        "records": 59
+      },
+      "build_faults": {
+        "attempts": [
+          {
+            "activity_observed": true,
+            "alive_at_kill": true,
+            "exit_code": -9,
+            "killed": true,
+            "kind": "build",
+            "landed": true,
+            "step": 5
+          }
+        ],
+        "label": "build-kill",
+        "landed": 1,
+        "landed_steps": [
+          5
+        ],
+        "ok": true,
+        "required": 1
+      },
+      "cargo_failures": 0,
+      "compiled_artifacts": 520,
+      "dedupe_faults": {
+        "applicable": true,
+        "attempts": [
+          {
+            "activity_observed": true,
+            "alive_at_kill": true,
+            "audit_uncertain": false,
+            "exit_code": -9,
+            "killed": true,
+            "landed": true,
+            "step": 5
+          },
+          {
+            "activity_observed": true,
+            "alive_at_kill": true,
+            "audit_uncertain": false,
+            "exit_code": -9,
+            "killed": true,
+            "landed": true,
+            "step": 7
+          }
+        ],
+        "label": "dedupe-kill",
+        "landed": 2,
+        "landed_steps": [
+          5,
+          7
+        ],
+        "ok": true,
+        "required": 2
+      },
+      "df": {
+        "error": null,
+        "final_free_bytes": 94829539328,
+        "final_used_bytes": 1900336197632,
+        "initial_free_bytes": 95757287424,
+        "initial_used_bytes": 1899408449536,
+        "minimum_free_bytes": 94829539328,
+        "path": "<redacted>",
+        "peak_used_bytes": 1900336197632,
+        "samples": 340
+      },
+      "exit_codes": {
+        "-9": 1,
+        "0": 12
+      },
+      "failures": [],
+      "fresh_artifacts": 2213,
+      "maintenance_ms": 18415.8,
+      "status": "ok",
+      "step_count": 20,
+      "tests_failed": 0,
+      "tests_passed": 10,
+      "total_step_ms": 58393.8,
+      "uncertainties": [],
+      "wall_ms": 70862
+    }
+  ],
+  "dedupe_only": {
+    "after": [
+      {
+        "exit_code": 0,
+        "worktree": 0,
+        "zero_rebuild": {
+          "artifacts": 226,
+          "compiled_artifacts": 0,
+          "errors": [],
+          "finished": {
+            "success": true
+          },
+          "fresh_artifacts": 226,
+          "ok": true
+        }
+      },
+      {
+        "exit_code": 0,
+        "worktree": 1,
+        "zero_rebuild": {
+          "artifacts": 226,
+          "compiled_artifacts": 0,
+          "errors": [],
+          "finished": {
+            "success": true
+          },
+          "fresh_artifacts": 226,
+          "ok": true
+        }
+      },
+      {
+        "exit_code": 0,
+        "worktree": 2,
+        "zero_rebuild": {
+          "artifacts": 229,
+          "compiled_artifacts": 0,
+          "errors": [],
+          "finished": {
+            "success": true
+          },
+          "fresh_artifacts": 229,
+          "ok": true
+        }
+      },
+      {
+        "exit_code": 0,
+        "worktree": 3,
+        "zero_rebuild": {
+          "artifacts": 228,
+          "compiled_artifacts": 0,
+          "errors": [],
+          "finished": {
+            "success": true
+          },
+          "fresh_artifacts": 228,
+          "ok": true
+        }
+      },
+      {
+        "exit_code": 0,
+        "worktree": 4,
+        "zero_rebuild": {
+          "artifacts": 226,
+          "compiled_artifacts": 0,
+          "errors": [],
+          "finished": {
+            "success": true
+          },
+          "fresh_artifacts": 226,
+          "ok": true
+        }
+      }
+    ],
+    "all_zero_rebuild": true,
+    "audit_ok": true,
+    "audit_records": 1,
+    "status": "ok"
+  },
+  "iterations": 20,
+  "mode": "local",
+  "note": "Sanitized extract from a local run. Raw logs/artifacts are not committed. Arm B and dedupe-only used the generated test-only stub-ferun.py because Task 1 is not merged. The df.path value is replaced with a literal <redacted> placeholder; no absolute filesystem paths are recorded.",
+  "pairs": [
+    {
+      "a": {
+        "arm": "a",
+        "audit_totals": {
+          "actions": {},
+          "by_status": {},
+          "bytes": 0,
+          "records": 0
+        },
+        "audit_uncertain": [],
+        "build_faults": {
+          "attempts": [
+            {
+              "activity_observed": true,
+              "alive_at_kill": true,
+              "exit_code": -9,
+              "killed": true,
+              "kind": "build",
+              "landed": true,
+              "step": 5
+            }
+          ],
+          "label": "build-kill",
+          "landed": 1,
+          "landed_steps": [
+            5
+          ],
+          "ok": true,
+          "required": 1
+        },
+        "cargo_failures": 0,
+        "compiled_artifacts": 520,
+        "concurrent_maintenance": 0,
+        "dedupe_faults": {
+          "applicable": false,
+          "attempts": [],
+          "label": "dedupe-kill",
+          "landed": 0,
+          "landed_steps": [],
+          "ok": true,
+          "required": 0
+        },
+        "df": {
+          "error": null,
+          "final_free_bytes": 95067664384,
+          "final_used_bytes": 1900098072576,
+          "initial_free_bytes": 96103964672,
+          "initial_used_bytes": 1899061772288,
+          "minimum_free_bytes": 95060328448,
+          "path": "<redacted>",
+          "peak_used_bytes": 1900105408512,
+          "samples": 297
+        },
+        "exit_codes": {
+          "-9": 1,
+          "0": 12
+        },
+        "failures": [],
+        "fresh_artifacts": 2213,
+        "maintenance_invocations": 0,
+        "maintenance_ms": 0.0,
+        "repeat": 0,
+        "status": "ok",
+        "step_count": 20,
+        "step_ms_by_kind": {
+          "build": {
+            "median": 928.8110835030675,
+            "n": 2,
+            "p95": 1440.3368461497128
+          },
+          "check": {
+            "median": 5446.977041006088,
+            "n": 5,
+            "p95": 11358.806374803184
+          },
+          "clean_parallel": {
+            "median": 8025.8442499786615,
+            "n": 1,
+            "p95": 8025.8442499786615
+          },
+          "edit": {
+            "median": 0.0,
+            "n": 3,
+            "p95": 0.0
+          },
+          "history": {
+            "median": 0.0,
+            "n": 1,
+            "p95": 0.0
+          },
+          "release": {
+            "median": 18675.833749994636,
+            "n": 1,
+            "p95": 18675.833749994636
+          },
+          "revert": {
+            "median": 0.0,
+            "n": 3,
+            "p95": 0.0
+          },
+          "revert_history": {
+            "median": 0.0,
+            "n": 1,
+            "p95": 0.0
+          },
+          "revert_update": {
+            "median": 0.0,
+            "n": 1,
+            "p95": 0.0
+          },
+          "test": {
+            "median": 885.024124994874,
+            "n": 1,
+            "p95": 885.024124994874
+          },
+          "update": {
+            "median": 362.63058400154114,
+            "n": 1,
+            "p95": 362.63058400154114
+          }
+        },
+        "tests_failed": 0,
+        "tests_passed": 10,
+        "total_step_ms": 63321.64287598431,
+        "total_work_ms": 63321.64287598431,
+        "uncertainties": [],
+        "wall_ms": 61823
+      },
+      "available": true,
+      "b": {
+        "arm": "b",
+        "audit_totals": {
+          "actions": {
+            "dedupe-clone": 32,
+            "evict-unit": 27
+          },
+          "by_status": {
+            "failed": 0,
+            "ok": 59,
+            "skipped": 0
+          },
+          "bytes": 0,
+          "records": 59
+        },
+        "audit_uncertain": [],
+        "build_faults": {
+          "attempts": [
+            {
+              "activity_observed": true,
+              "alive_at_kill": true,
+              "exit_code": -9,
+              "killed": true,
+              "kind": "build",
+              "landed": true,
+              "step": 5
+            }
+          ],
+          "label": "build-kill",
+          "landed": 1,
+          "landed_steps": [
+            5
+          ],
+          "ok": true,
+          "required": 1
+        },
+        "cargo_failures": 0,
+        "compiled_artifacts": 520,
+        "concurrent_maintenance": 14,
+        "dedupe_faults": {
+          "applicable": true,
+          "attempts": [
+            {
+              "activity_observed": true,
+              "alive_at_kill": true,
+              "audit_uncertain": false,
+              "exit_code": -9,
+              "killed": true,
+              "landed": true,
+              "step": 5
+            },
+            {
+              "activity_observed": true,
+              "alive_at_kill": true,
+              "audit_uncertain": false,
+              "exit_code": -9,
+              "killed": true,
+              "landed": true,
+              "step": 7
+            }
+          ],
+          "label": "dedupe-kill",
+          "landed": 2,
+          "landed_steps": [
+            5,
+            7
+          ],
+          "ok": true,
+          "required": 2
+        },
+        "df": {
+          "error": null,
+          "final_free_bytes": 94829539328,
+          "final_used_bytes": 1900336197632,
+          "initial_free_bytes": 95757287424,
+          "initial_used_bytes": 1899408449536,
+          "minimum_free_bytes": 94829539328,
+          "path": "<redacted>",
+          "peak_used_bytes": 1900336197632,
+          "samples": 340
+        },
+        "exit_codes": {
+          "-9": 1,
+          "0": 12
+        },
+        "failures": [],
+        "fresh_artifacts": 2213,
+        "maintenance_invocations": 40,
+        "maintenance_ms": 18415.77683196962,
+        "repeat": 0,
+        "status": "ok",
+        "step_count": 20,
+        "step_ms_by_kind": {
+          "build": {
+            "median": 909.6060619950294,
+            "n": 2,
+            "p95": 1396.8542305886747
+          },
+          "check": {
+            "median": 4871.948624998331,
+            "n": 5,
+            "p95": 10355.019049996135
+          },
+          "clean_parallel": {
+            "median": 7082.246332958341,
+            "n": 1,
+            "p95": 7082.246332958341
+          },
+          "edit": {
+            "median": 0.0,
+            "n": 3,
+            "p95": 0.0
+          },
+          "history": {
+            "median": 0.0,
+            "n": 1,
+            "p95": 0.0
+          },
+          "release": {
+            "median": 16935.984875008464,
+            "n": 1,
+            "p95": 16935.984875008464
+          },
+          "revert": {
+            "median": 0.0,
+            "n": 3,
+            "p95": 0.0
+          },
+          "revert_history": {
+            "median": 0.0,
+            "n": 1,
+            "p95": 0.0
+          },
+          "revert_update": {
+            "median": 0.0,
+            "n": 1,
+            "p95": 0.0
+          },
+          "test": {
+            "median": 920.6124999970198,
+            "n": 1,
+            "p95": 920.6124999970198
+          },
+          "update": {
+            "median": 317.60004200041294,
+            "n": 1,
+            "p95": 317.60004200041294
+          }
+        },
+        "tests_failed": 0,
+        "tests_passed": 10,
+        "total_step_ms": 58393.82616494596,
+        "total_work_ms": 76809.60299691558,
+        "uncertainties": [],
+        "wall_ms": 70862
+      },
+      "order": "manual",
+      "regressions": [],
+      "repeat": 0,
+      "total_ratio_b_over_a": 0.9221780028561561
+    }
+  ],
+  "pin_repo": {
+    "commits": [
+      {
+        "build_rs": [
+          "leptos/build.rs"
+        ],
+        "proc_macro_manifest": [
+          "leptos_macro/Cargo.toml"
+        ],
+        "sha": "b54f80f5291d4b7a8f976f708981e57bd0f6940f",
+        "tag": "v0.8.8"
+      },
+      {
+        "build_rs": [
+          "leptos/build.rs"
+        ],
+        "proc_macro_manifest": [
+          "leptos_macro/Cargo.toml"
+        ],
+        "sha": "646cfc12ed1c9fc46a4057b367a18be48eb11aa3",
+        "tag": "v0.8.9"
+      },
+      {
+        "build_rs": [
+          "leptos/build.rs"
+        ],
+        "proc_macro_manifest": [
+          "leptos_macro/Cargo.toml"
+        ],
+        "sha": "bbf5bf9170aa862053619f5c939fc885beaa7e99",
+        "tag": "v0.8.10"
+      },
+      {
+        "build_rs": [
+          "leptos/build.rs"
+        ],
+        "proc_macro_manifest": [
+          "leptos_macro/Cargo.toml"
+        ],
+        "sha": "0edbd9b3b5e2745d9bea9949c11ea056e9dc83b3",
+        "tag": "v0.8.11"
+      },
+      {
+        "build_rs": [
+          "leptos/build.rs"
+        ],
+        "proc_macro_manifest": [
+          "leptos_macro/Cargo.toml"
+        ],
+        "sha": "7f4b5eb4d1f89ab8fadfa1adca6b2acb7557e66d",
+        "tag": "v0.8.12"
+      }
+    ],
+    "name": "leptos",
+    "url": "https://github.com/leptos-rs/leptos.git"
+  },
+  "regressions": [],
+  "repeats": 1,
+  "schedule_sha256": "52bf71a80f3f6de1a5b232a3184bc8b12d633ba9e2f1c40d085c77c22c3577a3",
+  "schema": "ferun.experiment/v1",
+  "seed": 20261203,
+  "snapshot": {
+    "counts": {
+      "entries": 67755,
+      "file_bytes": 5592954459
+    },
+    "method": "clonefile",
+    "probe": {
+      "filesystem": "apfs",
+      "method": "clonefile",
+      "reason": "native clone probe succeeded",
+      "supported": true
+    },
+    "structural_sha256": "9fc95ae6a0b6d7e33d7d1d30e82bd5e1283fdc78e9a1485c1d1f40c8e2d2590e"
+  },
+  "status": "ok",
+  "uncertain": []
+}
