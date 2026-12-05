@@ -122,13 +122,499 @@ FIXTURE_MOUNT=""
 FIXTURE_IMAGE=""
 METADATA_DELTA_KIB=0
 WORKFLOW_RESTORE_COMMIT="b014193be5f18131207c86645b07c84690f79570"
+MANIFEST_HELPER="$BASE/manifest-delta.py"
+FIXTURE_EXPECTED_IGNORED_CASES=3
 
 mkdir -p "$BASE" "$REPORT_DIR" "$LOGS" "$RAW_DIR/logs" "$REPORT_DIR/builds" \
-  "$REPORT_DIR/seed" "$REPORT_DIR/gc" "$REPORT_DIR/df"
+  "$REPORT_DIR/seed" "$REPORT_DIR/gc" "$REPORT_DIR/df" "$REPORT_DIR/manifests"
 
 log() { printf '%s\n' "$*"; }
 note() { printf '%s\n' "$*" >> "$REPORT_DIR/notes.txt"; }
 note "temporary scenario-one push trigger restored from $WORKFLOW_RESTORE_COMMIT; Ferun arms pin A commit $FERUN_A_COMMIT."
+
+cat > "$MANIFEST_HELPER" <<'PY'
+#!/usr/bin/env python3
+"""Focused before/after stat manifests for scenario-one build evidence.
+
+Only lstat is used; file contents are never read and symlinks are never
+followed.  Outputs live outside the measured APFS image.  Identities are
+(dev, ino) and are counted once, so hardlinks collapse.  New/rewritten files
+are identified by dev/ino/mtime_ns/ctime_ns/size.  Read-only dependency
+routes are snapshotted but excluded from retained counts.  This is logical
+stat evidence; it is not write traffic, physical APFS allocation, and not
+anything created and deleted between snapshots.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import stat
+import sys
+import time
+
+CATEGORIES = [
+    "dsym",
+    "incremental",
+    "fingerprint_depinfo",
+    "target_debug_uplift",
+    "rlib_rmeta_dylib",
+    "loose_object",
+    "unclassified",
+]
+
+CATEGORY_PRECEDENCE = [
+    "dsym: any path component ends with .dSYM",
+    "incremental: path contains /incremental/",
+    "fingerprint_depinfo: path contains a .fingerprint component or basename ends with .d",
+    "target_debug_uplift: regular file directly inside an actual Cargo profile root (worktree target/debug or a fork build dir's <workspace>/debug or shared-deps/debug)",
+    "rlib_rmeta_dylib: basename ends with .rlib, .rmeta, or .dylib",
+    "loose_object: basename ends with .o outside incremental and outside an uplift path",
+    "unclassified: anything else",
+]
+
+LIMITATIONS = [
+    "Logical stat sizes only; not physical APFS allocation and not write traffic.",
+    "Objects created and deleted between snapshots are unmeasured, not zero.",
+    "Read-only registry/git dependency routes are snapshotted but excluded from retained counts.",
+    "Identity is (dev, ino) and is counted once; hardlinks collapse.",
+    "Symlinks are never followed; only regular files are recorded; contents are not read.",
+    "Manifest capture writes only outside the measured APFS image.",
+]
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command", required=True)
+    snap = sub.add_parser("snapshot")
+    snap.add_argument("--entries", required=True)
+    snap.add_argument("--meta", required=True)
+    snap.add_argument("--arm", required=True)
+    snap.add_argument("--index", type=int, required=True)
+    snap.add_argument("--phase", required=True, choices=("before", "after"))
+    snap.add_argument("--worktree-target", required=True)
+    snap.add_argument("--fork-targets")
+    snap.add_argument("--tmp-dir", required=True)
+    snap.add_argument("--registry", required=True)
+    snap.add_argument("--git", required=True)
+    delta = sub.add_parser("diff")
+    delta.add_argument("--before", required=True)
+    delta.add_argument("--before-meta", required=True)
+    delta.add_argument("--after", required=True)
+    delta.add_argument("--after-meta", required=True)
+    delta.add_argument("--out", required=True)
+    delta.add_argument("--arm", required=True)
+    delta.add_argument("--index", type=int, required=True)
+    return parser.parse_args()
+
+
+def root_specs(args: argparse.Namespace) -> list[dict]:
+    roots = [
+        {
+            "kind": "worktree-target",
+            "path": args.worktree_target,
+            "counted": True,
+            "reason": None,
+        }
+    ]
+    if args.fork_targets:
+        roots.append(
+            {
+                "kind": "fork-shared-targets",
+                "path": args.fork_targets,
+                "counted": True,
+                "reason": None,
+            }
+        )
+    roots.extend(
+        [
+            {
+                "kind": "build-tmp",
+                "path": args.tmp_dir,
+                "counted": True,
+                "reason": None,
+            },
+            {
+                "kind": "dependency-registry",
+                "path": args.registry,
+                "counted": False,
+                "reason": (
+                    "read-only dependency download route after prefetch; "
+                    "not counted"
+                ),
+            },
+            {
+                "kind": "dependency-git",
+                "path": args.git,
+                "counted": False,
+                "reason": (
+                    "read-only dependency checkout route after prefetch; "
+                    "not counted"
+                ),
+            },
+        ]
+    )
+    return roots
+
+
+def profile_roots_for(kind: str, path: str) -> list[str]:
+    found = []
+    if not path or not os.path.isdir(path) or os.path.islink(path):
+        return found
+    if kind == "worktree-target":
+        candidate = os.path.join(path, "debug")
+        if os.path.isdir(candidate) and not os.path.islink(candidate):
+            found.append(candidate)
+    elif kind == "fork-shared-targets":
+        try:
+            names = sorted(os.listdir(path))
+        except OSError:
+            names = []
+        for name in names:
+            candidate = os.path.join(path, name, "debug")
+            if os.path.isdir(candidate) and not os.path.islink(candidate):
+                found.append(candidate)
+        candidate = os.path.join(path, "debug")
+        if os.path.isdir(candidate) and not os.path.islink(candidate):
+            found.append(candidate)
+    return found
+
+
+def collect_profile_roots(roots: list[dict]) -> set[str]:
+    found: set[str] = set()
+    for root in roots:
+        if isinstance(root, dict):
+            found.update(
+                profile_roots_for(str(root.get("kind")), str(root.get("path")))
+            )
+    return found
+
+
+def walk_regular(root: str):
+    if not root or not os.path.isdir(root) or os.path.islink(root):
+        return
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(
+            name
+            for name in dirnames
+            if not os.path.islink(os.path.join(dirpath, name))
+        )
+        for name in sorted(filenames):
+            path = os.path.join(dirpath, name)
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            yield {
+                "path": path,
+                "root": None,
+                "dev": int(info.st_dev),
+                "ino": int(info.st_ino),
+                "size": int(info.st_size),
+                "mtime_ns": int(info.st_mtime_ns),
+                "ctime_ns": int(info.st_ctime_ns),
+                "mode": int(info.st_mode),
+                "nlink": int(info.st_nlink),
+            }
+
+
+def snapshot(args: argparse.Namespace) -> int:
+    roots = root_specs(args)
+    entry_count = 0
+    identities: dict[tuple[int, int], dict] = {}
+    counted_ids: set[tuple[int, int]] = set()
+    excluded_ids: set[tuple[int, int]] = set()
+    with open(args.entries, "w", encoding="utf-8") as stream:
+        for spec in roots:
+            root = spec["path"]
+            exists = bool(root) and os.path.isdir(root) and not os.path.islink(root)
+            spec["exists"] = exists
+            spec["profile_roots"] = (
+                profile_roots_for(spec["kind"], root) if exists else []
+            )
+            spec["entry_count"] = 0
+            if not exists:
+                continue
+            for entry in walk_regular(root):
+                entry["root"] = spec["kind"]
+                stream.write(json.dumps(entry, sort_keys=True) + "\n")
+                entry_count += 1
+                spec["entry_count"] += 1
+                key = (entry["dev"], entry["ino"])
+                identities.setdefault(key, entry)
+                if spec["counted"]:
+                    counted_ids.add(key)
+                else:
+                    excluded_ids.add(key)
+    meta = {
+        "schema": "ferun.scenario-one.manifest/v1",
+        "schema_version": 1,
+        "arm": args.arm,
+        "index": args.index,
+        "phase": args.phase,
+        "generated_unix": time.time(),
+        "entries_path": os.path.abspath(args.entries),
+        "entry_count": entry_count,
+        "identity_count": len(identities),
+        "duplicate_identity_entries": entry_count - len(identities),
+        "logical_bytes_by_identity": sum(
+            entry["size"] for entry in identities.values()
+        ),
+        "logical_bytes_counted_roots": sum(
+            entry["size"]
+            for key, entry in identities.items()
+            if key in counted_ids
+        ),
+        "logical_bytes_excluded_read_only": sum(
+            entry["size"]
+            for key, entry in identities.items()
+            if key in excluded_ids
+        ),
+        "roots": roots,
+        "profile_roots": sorted(collect_profile_roots(roots)),
+        "identity_fields": ["dev", "ino", "mtime_ns", "ctime_ns", "size"],
+        "follows_symlinks": False,
+        "reads_file_contents": False,
+        "hardlinks_collapsed_by_identity": True,
+        "limitations": LIMITATIONS,
+    }
+    with open(args.meta, "w", encoding="utf-8") as stream:
+        stream.write(json.dumps(meta, indent=2, sort_keys=True) + "\n")
+    return 0
+
+
+def is_uplift(path: str, profile_roots: set[str]) -> bool:
+    return os.path.dirname(path) in profile_roots
+
+
+def prefer_entry(
+    current: dict,
+    candidate: dict,
+    counted: dict[str, bool],
+    profile_roots: set[str],
+) -> dict:
+    current_counted = bool(counted.get(current.get("root"), False))
+    candidate_counted = bool(counted.get(candidate.get("root"), False))
+    if current_counted != candidate_counted:
+        return candidate if candidate_counted else current
+    if is_uplift(current["path"], profile_roots) != is_uplift(
+        candidate["path"], profile_roots
+    ):
+        return (
+            candidate
+            if is_uplift(candidate["path"], profile_roots)
+            else current
+        )
+    if len(current["path"]) != len(candidate["path"]):
+        return candidate if len(candidate["path"]) < len(current["path"]) else current
+    return candidate if candidate["path"] < current["path"] else current
+
+
+def load_entries(
+    path: str, counted: dict[str, bool], profile_roots: set[str]
+) -> tuple[dict, int, int]:
+    entries: dict[tuple[int, int], dict] = {}
+    lines = 0
+    duplicates = 0
+    with open(path, encoding="utf-8") as stream:
+        for line in stream:
+            line = line.strip()
+            if not line:
+                continue
+            lines += 1
+            entry = json.loads(line)
+            key = (int(entry["dev"]), int(entry["ino"]))
+            if key in entries:
+                duplicates += 1
+                entries[key] = prefer_entry(
+                    entries[key], entry, counted, profile_roots
+                )
+            else:
+                entries[key] = entry
+    return entries, lines, duplicates
+
+
+def categorize(path: str, profile_roots: set[str]) -> str:
+    normalized = path.replace(os.sep, "/")
+    parts = [part for part in normalized.split("/") if part]
+    basename = parts[-1] if parts else ""
+    if any(part.endswith(".dSYM") for part in parts):
+        return "dsym"
+    if "/incremental/" in normalized:
+        return "incremental"
+    if any(part == ".fingerprint" for part in parts) or basename.endswith(".d"):
+        return "fingerprint_depinfo"
+    if is_uplift(path, profile_roots):
+        return "target_debug_uplift"
+    if basename.endswith((".rlib", ".rmeta", ".dylib")):
+        return "rlib_rmeta_dylib"
+    if basename.endswith(".o"):
+        return "loose_object"
+    return "unclassified"
+
+
+def empty_categories() -> dict[str, dict[str, int]]:
+    return {name: {"files": 0, "bytes": 0} for name in CATEGORIES}
+
+
+def diff(args: argparse.Namespace) -> int:
+    before_meta = json.load(open(args.before_meta, encoding="utf-8"))
+    after_meta = json.load(open(args.after_meta, encoding="utf-8"))
+    roots = after_meta.get("roots") or []
+    counted = {
+        str(root.get("kind")): bool(root.get("counted"))
+        for root in roots
+        if isinstance(root, dict)
+    }
+    profile_roots = {
+        str(path) for path in (after_meta.get("profile_roots") or [])
+    }
+    if not profile_roots:
+        profile_roots = collect_profile_roots(roots)
+    before, before_lines, before_duplicates = load_entries(
+        args.before, counted, profile_roots
+    )
+    after, after_lines, after_duplicates = load_entries(
+        args.after, counted, profile_roots
+    )
+
+    categories = empty_categories()
+    per_root: dict[str, dict[str, int]] = {}
+    new_files = new_bytes = 0
+    rewritten_files = rewritten_bytes = 0
+    removed_files = removed_bytes = 0
+    rewritten_by_fields: dict[str, int] = {}
+    excluded_new_files = excluded_new_bytes = 0
+    excluded_rewritten_files = excluded_rewritten_bytes = 0
+    retained_ids: set[tuple[int, int]] = set()
+
+    for root in roots:
+        if isinstance(root, dict) and root.get("kind"):
+            per_root[str(root["kind"])] = {"files": 0, "bytes": 0}
+
+    for key, entry in after.items():
+        is_counted = bool(counted.get(str(entry.get("root")), False))
+        previous = before.get(key)
+        if previous is None:
+            changed = None
+        else:
+            changed = tuple(
+                name
+                for name in ("size", "mtime_ns", "ctime_ns")
+                if int(previous.get(name, -1)) != int(entry.get(name, -2))
+            )
+        if not is_counted:
+            if previous is None:
+                excluded_new_files += 1
+                excluded_new_bytes += int(entry["size"])
+            elif changed:
+                excluded_rewritten_files += 1
+                excluded_rewritten_bytes += int(entry["size"])
+            continue
+        if previous is None:
+            new_files += 1
+            new_bytes += int(entry["size"])
+        elif changed:
+            rewritten_files += 1
+            rewritten_bytes += int(entry["size"])
+            key_name = "+".join(changed)
+            rewritten_by_fields[key_name] = rewritten_by_fields.get(key_name, 0) + 1
+        else:
+            continue
+        retained_ids.add(key)
+        category = categorize(entry["path"], profile_roots)
+        categories[category]["files"] += 1
+        categories[category]["bytes"] += int(entry["size"])
+        root_kind = str(entry.get("root"))
+        if root_kind in per_root:
+            per_root[root_kind]["files"] += 1
+            per_root[root_kind]["bytes"] += int(entry["size"])
+
+    for key, entry in before.items():
+        if not bool(counted.get(str(entry.get("root")), False)):
+            continue
+        if key not in after:
+            removed_files += 1
+            removed_bytes += int(entry["size"])
+
+    retained_bytes = sum(
+        int(after[key]["size"]) for key in retained_ids if key in after
+    )
+    payload = {
+        "schema": "ferun.scenario-one.manifest-delta/v1",
+        "schema_version": 1,
+        "arm": args.arm,
+        "index": args.index,
+        "delta_path": os.path.abspath(args.out),
+        "before": os.path.abspath(args.before),
+        "before_meta": os.path.abspath(args.before_meta),
+        "after": os.path.abspath(args.after),
+        "after_meta": os.path.abspath(args.after_meta),
+        "before_entry_lines": before_lines,
+        "after_entry_lines": after_lines,
+        "before_duplicate_identity_entries": before_duplicates,
+        "after_duplicate_identity_entries": after_duplicates,
+        "before_identity_count": len(before),
+        "after_identity_count": len(after),
+        "counted_roots": [
+            str(r.get("kind")) for r in roots if r.get("counted")
+        ],
+        "profile_roots": sorted(profile_roots),
+        "excluded_read_only_roots": [
+            str(r.get("kind")) for r in roots if not r.get("counted")
+        ],
+        "retained": {
+            "files": len(retained_ids),
+            "logical_bytes": retained_bytes,
+            "new_files": new_files,
+            "new_logical_bytes": new_bytes,
+            "rewritten_files": rewritten_files,
+            "rewritten_logical_bytes": rewritten_bytes,
+            "rewritten_by_changed_fields": rewritten_by_fields,
+        },
+        "removed_before_snapshot_identities": {
+            "files": removed_files,
+            "logical_bytes": removed_bytes,
+        },
+        "excluded_read_only_mutations": {
+            "new_files": excluded_new_files,
+            "new_logical_bytes": excluded_new_bytes,
+            "rewritten_files": excluded_rewritten_files,
+            "rewritten_logical_bytes": excluded_rewritten_bytes,
+        },
+        "categories": categories,
+        "per_counted_root": per_root,
+        "category_precedence": CATEGORY_PRECEDENCE,
+        "identity_fields": ["dev", "ino", "mtime_ns", "ctime_ns", "size"],
+        "follows_symlinks": False,
+        "reads_file_contents": False,
+        "hardlinks_collapsed_by_identity": True,
+        "logical_bytes_used_as_freed": False,
+        "unmeasured": {
+            "actual_write_traffic": "unmeasured",
+            "physical_allocation": "unmeasured",
+            "transient_or_deleted_during_build": "unmeasured",
+        },
+        "limitations": LIMITATIONS,
+    }
+    with open(args.out, "w", encoding="utf-8") as stream:
+        stream.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    return 0
+
+
+def main() -> int:
+    args = parse_args()
+    if args.command == "snapshot":
+        return snapshot(args)
+    return diff(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+PY
+chmod 0644 "$MANIFEST_HELPER"
 sha256_file() { shasum -a 256 "$1" | awk '{print $1}'; }
 stat_size() { stat -f '%z' "$1"; }
 free_mib() { df -kP "$1" | awk 'NR==2 {printf "%d", $4 / 1024}'; }
@@ -147,6 +633,50 @@ for item in sys.argv[2:]:
     extra[key] = value
 print(json.dumps({"ts_unix": time.time(), "event": sys.argv[1], **extra}, sort_keys=True))
 PY
+}
+
+manifest_enabled() {
+  local index="$1"
+  case "$ARM" in
+    fork|ferun-members) ;;
+    *) return 1 ;;
+  esac
+  [ "$index" -eq 0 ] || [ "$index" -eq 1 ]
+}
+
+manifest_snapshot() {
+  local index="$1" phase="$2" wt="$3"
+  local entries="$REPORT_DIR/manifests/$ARM-wt-$index-$phase.jsonl"
+  local meta="$REPORT_DIR/manifests/$ARM-wt-$index-$phase.json"
+  local -a argv=(snapshot --entries "$entries" --meta "$meta" --arm "$ARM"
+    --index "$index" --phase "$phase" --worktree-target "$wt/target"
+    --tmp-dir "$MEASURED_TMP" --registry "$MEASURED_CARGO_HOME/registry"
+    --git "$MEASURED_CARGO_HOME/git")
+  if [ "$ARM" = "fork" ]; then
+    argv+=(--fork-targets "$MEASURED_CARGO_HOME/targets")
+  fi
+  if ! "$PYTHON" "$MANIFEST_HELPER" "${argv[@]}"; then
+    note "manifest snapshot failed: arm=$ARM wt-$index phase=$phase"
+    emit manifest_error "arm=$ARM" "index=$index" "phase=$phase"
+    return 1
+  fi
+}
+
+manifest_diff() {
+  local index="$1"
+  local before="$REPORT_DIR/manifests/$ARM-wt-$index-before.jsonl"
+  local before_meta="$REPORT_DIR/manifests/$ARM-wt-$index-before.json"
+  local after="$REPORT_DIR/manifests/$ARM-wt-$index-after.jsonl"
+  local after_meta="$REPORT_DIR/manifests/$ARM-wt-$index-after.json"
+  local out="$REPORT_DIR/manifests/$ARM-wt-$index-delta.json"
+  if ! "$PYTHON" "$MANIFEST_HELPER" diff --before "$before" \
+    --before-meta "$before_meta" --after "$after" --after-meta "$after_meta" \
+    --out "$out" --arm "$ARM" --index "$index"; then
+    note "manifest delta failed: arm=$ARM wt-$index"
+    emit manifest_error "arm=$ARM" "index=$index" "phase=delta"
+    return 1
+  fi
+  emit manifest_delta "arm=$ARM" "index=$index" "path=$out"
 }
 
 block() {
@@ -265,6 +795,11 @@ seeds = [
 gcs = [
     x for x in load_many("gc")
     if isinstance(x, dict) and x.get("schema") == "ferun.scenario-one.gc/v1"
+]
+manifest_deltas = [
+    x for x in load_many("manifests")
+    if isinstance(x, dict)
+    and x.get("schema") == "ferun.scenario-one.manifest-delta/v1"
 ]
 
 def checkpoint_delta(record):
@@ -516,6 +1051,7 @@ payload = {
     "builds": builds,
     "seed": seeds,
     "gc": gcs,
+    "manifests": manifest_deltas,
     "timeline": timeline,
     "notes": notes,
 }
@@ -608,6 +1144,18 @@ if fixture:
         f"- Benchmark paths contaminated: `{fixture.get('benchmark_paths_contaminated')}`",
         f"- Positive ignored test evidence: `{fixture.get('positive_test_evidence')}` "
         f"(passed `{fixture.get('tests_passed')}`, failed `{fixture.get('tests_failed')}`)",
+        f"- Required ignored cases: `{fixture.get('expected_ignored_cases')}`; "
+        f"observed `{fixture.get('observed_ignored_cases')}`; "
+        f"all passed `{fixture.get('all_expected_ignored_cases_passed')}`; "
+        f"names `{fixture.get('ignored_case_names')}`",
+        f"- Test-volume env: `FERUN_HOSTED_TEST_VOLUME`=`{(fixture.get('test_volume_env') or {}).get('FERUN_HOSTED_TEST_VOLUME')}`; "
+        f"`FERUN_TEST_CARGO`=`{(fixture.get('test_volume_env') or {}).get('FERUN_TEST_CARGO')}`",
+        f"- Measured mount `{fixture.get('measured_mount')}` df around fixture: "
+        f"`{fixture.get('measured_mount_used_kib_before')}` -> "
+        f"`{fixture.get('measured_mount_used_kib_after')}` KiB, "
+        f"delta `{fixture.get('measured_mount_used_kib_delta')}` KiB "
+        f"(unchanged `{fixture.get('measured_mount_unchanged_during_fixture')}`); "
+        "recorded, not a pass/fail gate",
     ])
     if fixture.get("reason"):
         lines.append(f"- Reason: {fixture.get('reason')}")
@@ -692,6 +1240,46 @@ if physical.get("worktrees"):
         lines.append(
             "- Post-last-build tail in wt-4: "
             f"`{physical['donor_gc']['tail_after_last_worktree_kib']}` KiB."
+        )
+if manifest_deltas:
+    lines.extend([
+        "",
+        "## Focused build manifests (logical stat evidence; not physical APFS reclaim)",
+        "Captures wt-0 and wt-1 builds only for fork and ferun-members. Scope: "
+        "worktree target, fork shared targets (fork arm only), build tmp, and "
+        "read-only registry/git dependency routes (excluded from retained counts). "
+        "Identity is (dev, ino), counted once; symlinks not followed; contents not read.",
+        "| arm | wt | retained files | retained logical bytes | new | rewritten | removed | rlib/rmeta/dylib | loose .o | incremental | fingerprint/.d | dSYM | debug uplifts | unclassified |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ])
+    category_order = (
+        "rlib_rmeta_dylib", "loose_object", "incremental",
+        "fingerprint_depinfo", "dsym", "target_debug_uplift", "unclassified",
+    )
+    for item in manifest_deltas:
+        cats = item.get("categories") or {}
+        retained = item.get("retained") or {}
+        removed = item.get("removed_before_snapshot_identities") or {}
+        cells = []
+        for name in category_order:
+            value = cats.get(name) or {}
+            cells.append(
+                f"{value.get('files', 0)}/{value.get('bytes', 0)}B"
+            )
+        lines.append(
+            f"| {item.get('arm')} | {item.get('index')} | "
+            f"{retained.get('files', 0)} | {retained.get('logical_bytes', 0)} B | "
+            f"{retained.get('new_files', 0)} | {retained.get('rewritten_files', 0)} | "
+            f"{removed.get('files', 0)} | " + " | ".join(cells) + " |"
+        )
+        excl = item.get("excluded_read_only_mutations") or {}
+        lines.append(
+            f"- wt-{item.get('index')} delta `{item.get('delta_path')}`; "
+            f"counted roots `{item.get('counted_roots')}`; "
+            f"excluded read-only roots `{item.get('excluded_read_only_roots')}` "
+            f"({excl.get('new_files', 0)} new/{excl.get('rewritten_files', 0)} "
+            "rewritten entries, not retained); transient writes/deletes and "
+            "physical allocation are unmeasured, not zero."
         )
 seeds = payload.get("seed") or []
 if seeds:
@@ -1286,7 +1874,8 @@ fi
 measured_env+=(
   -u RUSTUP_HOME -u RUSTUP_TOOLCHAIN
   -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u RUSTC_WRAPPER
-  -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET -u SCCACHE_DIR -u SCCACHE_CACHE_SIZE
+  -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET -u CARGO_BUILD_BUILD_DIR
+  -u SCCACHE_DIR -u SCCACHE_CACHE_SIZE
   -u CARGO_INCREMENTAL -u __CARGO_FORK_DEFAULTS_OPT_OUT
   HOME="$MEASURED_HOME"
   CARGO_HOME="$MEASURED_CARGO_HOME"
@@ -1307,6 +1896,7 @@ measured_env+=(
   echo "rustc=$STOCK_RUSTC"
   echo "rustup_home=unset"
   echo "rustup_toolchain=unset"
+  echo "cargo_build_build_dir=unset"
   echo "compiler_dispatch=absolute:$STOCK_RUSTC"
   echo "harness_adds_rustc_bootstrap_or_z=no"
   case "$ARM" in
@@ -2247,6 +2837,13 @@ PY
   fi
 
   run_metadata "$WT" "$i"
+  manifest_this_build=0
+  manifest_before_ok=0
+  manifest_after_ok=0
+  if manifest_enabled "$i"; then
+    manifest_this_build=1
+    if manifest_snapshot "$i" before "$WT"; then manifest_before_ok=1; fi
+  fi
   used_before="$(used_kib "$MOUNT")"
   df_before="$(df -kP "$MOUNT")"
   printf '%s\n' "$df_before" > "$REPORT_DIR/df/build-$i-before.txt"
@@ -2260,6 +2857,14 @@ PY
   set -e
   end_ms="$(now_ms)"
   elapsed_ms=$((end_ms - start_ms))
+  if [ "$manifest_this_build" -eq 1 ]; then
+    if manifest_snapshot "$i" after "$WT"; then manifest_after_ok=1; fi
+    if [ "$manifest_before_ok" -eq 1 ] && [ "$manifest_after_ok" -eq 1 ]; then
+      manifest_diff "$i" || true
+    else
+      note "manifest delta skipped for arm=$ARM wt-$i: before_ok=$manifest_before_ok after_ok=$manifest_after_ok"
+    fi
+  fi
   used_after="$(used_kib "$MOUNT")"
   df -kP "$MOUNT" > "$REPORT_DIR/df/build-$i-after.txt"
   parse_build_json "$RAW_DIR/logs/build-$i.jsonl" \
@@ -2539,9 +3144,13 @@ if [ "$ARM" = "ferun-members" ]; then
   fixture_rc=""
   fixture_elapsed_ms=""
   fixture_test_result="none 0 0"
+  fixture_parse_json=""
   fixture_positive_evidence="false"
   fixture_tests_passed="0"
   fixture_tests_failed="0"
+  fixture_measured_used_before=""
+  fixture_measured_used_after=""
+  fixture_measured_df_delta=""
   fixture_clone="not_tested"
   fixture_head="$(git -C "$A_SRC" rev-parse HEAD 2>/dev/null || true)"
   fixture_test="$A_SRC/tests/hosted_seed_env.rs"
@@ -2582,11 +3191,18 @@ if [ "$ARM" = "ferun-members" ]; then
       if [ "$fixture_clone" != "yes" ]; then
         fixture_reason="separate fixture APFS volume failed the clonefile probe"
       else
+        # The benchmark final df is already captured above.  This fixture runs
+        # on its own APFS volume and its own HOME/CARGO_HOME/TMPDIR/target; the
+        # measured mount is only observed around the child to record that it
+        # did not change.  A non-zero observation is reported, not a new gate.
+        fixture_measured_used_before="$(used_kib "$MOUNT")"
         fixture_start_ms="$(now_ms)"
         set +e
         (
           cd "$A_SRC" || exit 1
           "${measured_env[@]}" \
+            FERUN_HOSTED_TEST_VOLUME="$FIXTURE_MOUNT" \
+            FERUN_TEST_CARGO="$STOCK_CARGO" \
             HOME="$FIXTURE_HOME" CARGO_HOME="$FIXTURE_CARGO_HOME" \
             TMPDIR="$FIXTURE_TMP" TMP="$FIXTURE_TMP" TEMP="$FIXTURE_TMP" \
             CARGO_TARGET_DIR="$FIXTURE_TARGET" \
@@ -2597,43 +3213,97 @@ if [ "$ARM" = "ferun-members" ]; then
         set -e
         fixture_end_ms="$(now_ms)"
         fixture_elapsed_ms=$((fixture_end_ms - fixture_start_ms))
+        fixture_measured_used_after="$(used_kib "$MOUNT")"
+        fixture_measured_df_delta=$((fixture_measured_used_after - fixture_measured_used_before))
+        fixture_parse_json="$REPORT_DIR/fixture/test-result.json"
         fixture_test_result="$("$PYTHON" - "$REPORT_DIR/fixture/stdout.log" \
-          "$REPORT_DIR/fixture/stderr.log" <<'PY'
-import re, sys
+          "$REPORT_DIR/fixture/stderr.log" "$FIXTURE_EXPECTED_IGNORED_CASES" \
+          "$fixture_parse_json" <<'PY'
+import json, re, sys
 raw = ""
 for path in sys.argv[1:3]:
     try:
         raw += open(path, encoding="utf-8", errors="replace").read() + "\n"
     except Exception:
         pass
-match = re.search(
-    r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed", raw
+expected = int(sys.argv[3])
+cases = []
+for match in re.finditer(
+    r"^test (\S+) \.\.\. (ok|FAILED|ignored)\s*$", raw, re.MULTILINE,
+):
+    cases.append({"name": match.group(1), "status": match.group(2)})
+summary = None
+for match in re.finditer(
+    r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed(?:; (\d+) ignored)?",
+    raw, re.MULTILINE,
+):
+    summary = {
+        "result": match.group(1).lower(),
+        "passed": int(match.group(2)),
+        "failed": int(match.group(3)),
+        "ignored": int(match.group(4)) if match.group(4) else None,
+    }
+case_names = [case["name"] for case in cases]
+passed_names = sorted(
+    case["name"] for case in cases if case["status"] == "ok"
 )
-if match:
-    print(f"{match.group(1).lower()} {int(match.group(2))} {int(match.group(3))}")
-else:
-    print("none 0 0")
+result_lines = [
+    line for line in raw.splitlines() if line.startswith("test result:")
+]
+all_passed = (
+    bool(cases)
+    and len(cases) == expected
+    and len(set(case_names)) == expected
+    and all(case["status"] == "ok" for case in cases)
+    and summary is not None
+    and len(result_lines) == 1
+    and summary["result"] == "ok"
+    and summary["passed"] == expected
+    and summary["failed"] == 0
+    and (summary["ignored"] == 0 or summary["ignored"] is None)
+)
+payload = {
+    "schema": "ferun.scenario-one.fixture-test-result/v1",
+    "expected_ignored_cases": expected,
+    "observed_ignored_case_count": len(cases),
+    "observed_ignored_case_names": sorted(case_names),
+    "observed_ignored_case_names_distinct": len(set(case_names)),
+    "passed_case_names": passed_names,
+    "case_statuses": {case["name"]: case["status"] for case in cases},
+    "result_lines": len(result_lines),
+    "summary": summary,
+    "all_expected_ignored_cases_passed": bool(all_passed),
+}
+open(sys.argv[4], "w", encoding="utf-8").write(
+    json.dumps(payload, indent=2, sort_keys=True) + "\n"
+)
+summary = payload["summary"] or {}
+print(f"{summary.get('result') or 'none'} "
+      f"{int(summary.get('passed') or 0)} "
+      f"{int(summary.get('failed') or 0)} "
+      f"{str(payload['all_expected_ignored_cases_passed']).lower()} "
+      f"{payload['observed_ignored_case_count']}")
 PY
 )"
-        fixture_result_word="${fixture_test_result%% *}"
-        fixture_rest="${fixture_test_result#* }"
-        fixture_tests_passed="${fixture_rest%% *}"
-        fixture_tests_failed="${fixture_rest#* }"
+        read -r fixture_result_word fixture_tests_passed \
+          fixture_tests_failed fixture_cases_ok fixture_case_count \
+          <<< "$fixture_test_result"
         fixture_positive_evidence="false"
-        if [ "$fixture_result_word" = "ok" ] && [ "$fixture_tests_passed" -gt 0 ] && [ "$fixture_tests_failed" -eq 0 ]; then
+        if [ "$fixture_result_word" = "ok" ] && \
+           [ "$fixture_cases_ok" = "true" ]; then
           fixture_positive_evidence="true"
         fi
         if [ "$fixture_rc" -eq 0 ] && [ "$fixture_positive_evidence" = "true" ]; then
           fixture_status="passed"
-          note "hosted_seed_env fixture passed in $fixture_elapsed_ms ms from A $fixture_head (tests passed=$fixture_tests_passed)."
+          note "hosted_seed_env fixture passed in $fixture_elapsed_ms ms from A $fixture_head (tests passed=$fixture_tests_passed, required ignored cases=$fixture_case_count/$fixture_case_count)."
         elif [ "$fixture_rc" -ne 0 ]; then
           fixture_status="failed"
           fixture_reason="hosted_seed_env exited $fixture_rc"
           note "hosted_seed_env fixture failed with exit $fixture_rc; raw stdout/stderr retained."
         else
           fixture_status="not_run"
-          fixture_reason="cargo exited 0 but no positive ignored hosted_seed_env test result was observed"
-          note "fixture not run: no positive ignored test result; raw output retained."
+          fixture_reason="cargo exited 0 but the required $FIXTURE_EXPECTED_IGNORED_CASES ignored hosted_seed_env cases did not all pass (observed $fixture_case_count, all ok=$fixture_cases_ok)"
+          note "fixture not run: $fixture_reason; raw output retained."
         fi
       fi
     fi
@@ -2644,17 +3314,30 @@ PY
   if [ "$fixture_status" = "not_run" ]; then
     note "fixture not run: ${fixture_reason:-unknown reason}; direct alternative: dispatch the same A fixture on a dedicated larger-headroom runner; no fixture result is claimed here."
   fi
+  if [ "$fixture_measured_df_delta" -ne 0 ]; then
+    note "fixture measured-mount df changed by $fixture_measured_df_delta KiB during the fixture child; recorded evidence, not a pass/fail gate."
+  fi
   "$PYTHON" - "$REPORT_DIR/fixture.json" "$fixture_status" "$fixture_reason" \
     "$fixture_rc" "$fixture_elapsed_ms" "$A_SRC" "$fixture_head" \
     "$A_SRC/tests/hosted_seed_env.rs" "$STOCK_CARGO" "$STOCK_RUSTC" \
     "$STOCK_RUSTDOC" "$FIXTURE_MOUNT" "$FIXTURE_IMAGE_SIZE" \
     "$REPORT_DIR/fixture/stdout.log" "$REPORT_DIR/fixture/stderr.log" \
-    "$fixture_test_result" "$fixture_positive_evidence" "$fixture_tests_passed" \
-    "$fixture_tests_failed" "$fixture_clone" <<'PY'
+    "$fixture_parse_json" "$fixture_test_result" "$fixture_positive_evidence" \
+    "$fixture_tests_passed" "$fixture_tests_failed" "$fixture_clone" \
+    "$MOUNT" "$fixture_measured_used_before" "$fixture_measured_used_after" \
+    "$fixture_measured_df_delta" <<'PY'
 import json, os, sys
 (out, status, reason, rc, elapsed, src, head, test_path, cargo, rustc,
- rustdoc, mount, image_size, stdout_path, stderr_path, test_result,
- positive, tests_passed, tests_failed, clone_probe) = sys.argv[1:21]
+ rustdoc, fixture_mount, image_size, stdout_path, stderr_path,
+ test_result_detail_path, test_result, positive, tests_passed, tests_failed,
+ clone_probe, measured_mount, measured_before, measured_after,
+ measured_delta) = sys.argv[1:26]
+try:
+    detail = json.load(open(test_result_detail_path, encoding="utf-8"))
+except Exception:
+    detail = {}
+if not isinstance(detail, dict):
+    detail = {}
 payload = {
     "schema": "ferun.scenario-one.fixture/v1",
     "status": status,
@@ -2665,7 +3348,23 @@ payload = {
     "exit_code": int(rc) if str(rc).isdigit() else None,
     "elapsed_ms": int(elapsed) if str(elapsed).isdigit() else None,
     "test_result": test_result,
+    "test_result_detail": detail,
     "positive_test_evidence": positive == "true",
+    "expected_ignored_cases": (
+        int(detail.get("expected_ignored_cases") or 0) if detail else 0
+    ),
+    "observed_ignored_cases": (
+        int(detail.get("observed_ignored_case_count") or 0) if detail else 0
+    ),
+    "ignored_case_names": detail.get("observed_ignored_case_names") or [],
+    "ignored_case_names_distinct": (
+        int(detail.get("observed_ignored_case_names_distinct") or 0)
+    ),
+    "ignored_case_statuses": detail.get("case_statuses") or {},
+    "test_result_summary": detail.get("summary") or {},
+    "all_expected_ignored_cases_passed": (
+        bool(detail.get("all_expected_ignored_cases_passed"))
+    ),
     "tests_passed": int(tests_passed) if str(tests_passed).isdigit() else 0,
     "tests_failed": int(tests_failed) if str(tests_failed).isdigit() else 0,
     "source_dir": src,
@@ -2678,7 +3377,7 @@ payload = {
     "toolchain": {"cargo": cargo, "rustc": rustc, "rustdoc": rustdoc,
                   "rustup_home": None, "rustup_toolchain": None,
                   "absolute_no_proxy_dispatch": True},
-    "separate_apfs": {"mount": mount, "requested_size": image_size,
+    "separate_apfs": {"mount": fixture_mount, "requested_size": image_size,
                       "clone_probe": clone_probe},
     "environment_reused_from_measured": True,
     "environment_overrides": ["HOME", "CARGO_HOME", "TMPDIR", "TMP", "TEMP",
@@ -2688,6 +3387,23 @@ payload = {
     "stdout_exists": os.path.isfile(stdout_path),
     "stderr_exists": os.path.isfile(stderr_path),
     "benchmark_paths_contaminated": False,
+    "environment_additions": ["FERUN_HOSTED_TEST_VOLUME", "FERUN_TEST_CARGO"],
+    "test_volume_env": {"FERUN_HOSTED_TEST_VOLUME": fixture_mount,
+                        "FERUN_TEST_CARGO": cargo},
+    "measured_mount": measured_mount,
+    "measured_mount_used_kib_before": (
+        int(measured_before) if str(measured_before).isdigit() else None
+    ),
+    "measured_mount_used_kib_after": (
+        int(measured_after) if str(measured_after).isdigit() else None
+    ),
+    "measured_mount_used_kib_delta": (
+        int(measured_delta) if str(measured_delta).lstrip("-").isdigit()
+        else None
+    ),
+    "measured_mount_unchanged_during_fixture": (
+        str(measured_delta).isdigit() and int(measured_delta) == 0
+    ),
     "not_run_alternative": (
         "Re-run on a dedicated larger-headroom runner with an A commit that "
         "contains tests/hosted_seed_env.rs; no fixture result is claimed when "
