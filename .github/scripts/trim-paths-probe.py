@@ -1683,14 +1683,13 @@ path = "src/main.rs"
                 cmd += ["--one-line", f"settings set target.source-map {pairs}"]
             # `settings set target.run-args` rejects bare `--version` on this
             # LLDB ("unknown or ambiguous option"), so pass arguments via
-            # `process launch -- <args>` instead. Disable ASLR to keep the
-            # breakpoint address stable across attempts; if the host denies it
-            # LLDB still launches, so we do not treat that as a hard failure.
+            # `process launch -- <args>` instead.  Do not pass `--disable-aslr`:
+            # this Xcode LLDB rejects the flag itself ("Invalid boolean value
+            # for disable-aslr option: '--'"), which aborted every launch.  ASLR
+            # is not needed for file:line breakpoint and source display.
             launch_cmd = "process launch"
             if run_args:
-                launch_cmd += " --disable-aslr -- " + " ".join(run_args)
-            else:
-                launch_cmd += " --disable-aslr"
+                launch_cmd += " -- " + " ".join(run_args)
             cmd += [
                 "--one-line",
                 f'breakpoint set --file "{file_spec}" --line {line}',
