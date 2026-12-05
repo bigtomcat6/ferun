@@ -109,8 +109,19 @@ jobs:
           esac
 
           beta_rustc="$(rustup which --toolchain beta rustc)"
-          "$beta_rustc" -vV
-          "$beta_rustc" -vV | grep -Fq 'host: x86_64-apple-darwin'
+          # Capture `rustc -vV` once. Piping it into `grep -q` lets grep exit on
+          # the first match; the still-writing rustc then dies of SIGPIPE
+          # (exit 141), which `pipefail` turns into a job failure. Match the
+          # captured text directly instead.
+          beta_rustc_version="$("$beta_rustc" -vV)"
+          printf '%s\n' "$beta_rustc_version"
+          case "$beta_rustc_version" in
+            *"host: x86_64-apple-darwin"*) ;;
+            *)
+              printf 'error: expected rustc host x86_64-apple-darwin, got:\n%s\n' "$beta_rustc_version" >&2
+              exit 1
+              ;;
+          esac
 
       - name: Prepare isolated Cargo home and run probe
         shell: bash
