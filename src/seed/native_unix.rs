@@ -8,8 +8,10 @@
 //!   `fclonefileat(2)` from an already-open source descriptor into a
 //!   directory descriptor and name; on Linux it is `FICLONE` from an open
 //!   source descriptor into a newly created, exclusively opened destination.
-//!   There is no byte-copy, hard-link, or `copy_file_range` fallback. A
-//!   filesystem that cannot clone yields [`io::ErrorKind::Unsupported`].
+//!   macOS also exposes [`NativeUnixBackend::clone_tree_no_copy_checked`] for
+//!   a whole directory hierarchy; it uses the same descriptor primitive and
+//!   has no path-based or byte-copy fallback. A filesystem that cannot clone
+//!   yields [`io::ErrorKind::Unsupported`].
 //! * **Publish** uses a native no-replace rename only. On macOS it is
 //!   `renameatx_np(..., RENAME_EXCL)`; on Linux it is the `renameat2`
 //!   syscall with `RENAME_NOREPLACE`. A plain `rename(2)` is never used as a
@@ -85,11 +87,11 @@
 //! The harness is compiled with `rustc --edition=2024 --test`; its inline
 //! tests exercise the common staging tests as well as the native backend.
 
-use std::ffi::{CString, OsStr};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -114,6 +116,28 @@ pub struct CheckedParent {
     directory: File,
 }
 
+/// The entry type observed through a checked parent descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChildKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+/// No-follow metadata for one entry, captured relative to a checked parent.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ChildSnapshot {
+    pub kind: ChildKind,
+    pub volume: u64,
+    pub file_id: u128,
+    pub size: u64,
+    pub mtime_ns: i128,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
 impl CheckedParent {
     /// Walk without following any links, except the two documented Darwin
     /// aliases, which are opened through their fixed /private spelling.
@@ -129,16 +153,27 @@ impl CheckedParent {
                 return Err(invalid_input("unsafe staging parent component"));
             };
             if index == 0 && super::staging::is_platform_temp_alias(&Path::new("/").join(part)) {
-                directory = open_directory_at(&directory, &CString::from(c"private"), "open /private")?;
+                directory =
+                    open_directory_at(&directory, &CString::from(c"private"), "open /private")?;
             }
-            directory = open_directory_at(&directory, &checked_component(part, "staging parent component")?, "open staging parent component")?;
+            directory = open_directory_at(
+                &directory,
+                &checked_component(part, "staging parent component")?,
+                "open staging parent component",
+            )?;
         }
         let identity = directory_identity_from_stat(&stat_from_fd(&directory)?)?;
         if identity != expected {
-            return Err(invalid_data("staging parent does not have the expected directory identity"));
+            return Err(invalid_data(
+                "staging parent does not have the expected directory identity",
+            ));
         }
         ensure_local_filesystem(&directory, "staging parent")?;
-        Ok(Self { path: path.to_path_buf(), identity, directory })
+        Ok(Self {
+            path: path.to_path_buf(),
+            identity,
+            directory,
+        })
     }
 
     /// Open `path` without following a final symlink and require it to be the
@@ -191,18 +226,28 @@ impl CheckedParent {
     }
 
     /// `None` is only for a name just created by successful mkdirat.
-    pub(super) fn open_child(&self, name: &OsStr, expected: Option<DirIdentity>) -> io::Result<Self> {
+    pub(super) fn open_child(
+        &self,
+        name: &OsStr,
+        expected: Option<DirIdentity>,
+    ) -> io::Result<Self> {
         let component = checked_component(name, "staging directory")?;
         let directory = open_directory_at(&self.directory, &component, "open staging directory")?;
         let identity = directory_identity_from_stat(&stat_from_fd(&directory)?)?;
-        if expected.is_some_and(|expected| identity != expected) || identity.volume != self.identity.volume {
+        if expected.is_some_and(|expected| identity != expected)
+            || identity.volume != self.identity.volume
+        {
             return Err(invalid_data("staging directory identity or volume changed"));
         }
         require_same_mount(&self.directory, &directory)?;
         #[cfg(target_os = "linux")]
         verify_named_mount(&self.directory, &component)?;
         verify_named_directory(&self.directory, &component, identity, "staging directory")?;
-        Ok(Self { path: self.path.join(name), identity, directory })
+        Ok(Self {
+            path: self.path.join(name),
+            identity,
+            directory,
+        })
     }
 
     pub(super) fn rmdir(&self, name: &OsStr, expected: DirIdentity) -> io::Result<()> {
@@ -212,11 +257,115 @@ impl CheckedParent {
         unlink_at(&self.directory, &name, libc::AT_REMOVEDIR)
     }
 
+    /// Enumerate child names through this checked directory descriptor.
+    pub(super) fn list_names(&self) -> io::Result<Vec<OsString>> {
+        // dup shares the directory offset, which would hide entries on a second scan.
+        let directory = open_directory_at(
+            &self.directory,
+            &CString::from(c"."),
+            "open directory stream",
+        )?;
+        if directory_identity_from_stat(&stat_from_fd(&directory)?)? != self.identity {
+            return Err(invalid_data("directory stream identity changed"));
+        }
+        require_same_mount(&self.directory, &directory)?;
+        directory_entry_names(directory)
+    }
+
+    /// No-follow snapshot of one child relative to this descriptor.
+    pub(super) fn child_snapshot(&self, name: &OsStr) -> io::Result<ChildSnapshot> {
+        let name = checked_component(name, "child entry")?;
+        let stat = stat_at(&self.directory, &name)?;
+        let kind = if stat_is_symlink(&stat) {
+            ChildKind::Symlink
+        } else if stat_is_directory(&stat) {
+            ChildKind::Directory
+        } else if stat_is_regular(&stat) {
+            ChildKind::File
+        } else {
+            ChildKind::Other
+        };
+        if stat_device(&stat) != self.identity.volume {
+            return Err(unsupported(
+                "child entry is not on the checked parent's volume",
+            ));
+        }
+        let size = u64::try_from(stat.st_size)
+            .map_err(|_| invalid_data("child entry has a negative size"))?;
+        Ok(ChildSnapshot {
+            kind,
+            volume: stat_device(&stat),
+            file_id: stat_inode(&stat),
+            size,
+            mtime_ns: stat_mtime_ns(&stat),
+            mode: permission_bits(&stat),
+            uid: stat.st_uid,
+            gid: stat.st_gid,
+        })
+    }
+
+    /// Read a symlink target through this descriptor without following it.
+    pub(super) fn child_link_text(&self, name: &OsStr) -> io::Result<PathBuf> {
+        use std::os::unix::ffi::OsStringExt;
+        let name = checked_component(name, "symlink entry")?;
+        let mut buffer = vec![0_u8; libc::PATH_MAX as usize];
+        // SAFETY: the descriptor and name are valid; readlinkat does not follow
+        // the final component and writes at most `buffer.len()` bytes.
+        let read = unsafe {
+            libc::readlinkat(
+                self.directory.as_raw_fd(),
+                name.as_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+            )
+        };
+        if read < 0 {
+            return Err(os_error("readlinkat"));
+        }
+        buffer.truncate(read as usize);
+        Ok(PathBuf::from(OsString::from_vec(buffer)))
+    }
+
+    /// Recursively remove one child using checked descriptors only.
+    ///
+    /// Every descent opens the child with `O_DIRECTORY | O_NOFOLLOW`, verifies
+    /// the same mount and local filesystem, and every removal is relative to a
+    /// checked descriptor. Symlinks are unlinked, never followed; hard-linked
+    /// files are unlinked, never rejected for their link count; a child on a
+    /// different mount or an unexpected type is refused so the caller can
+    /// report residue.
+    pub(super) fn remove_tree_entry(&self, name: &OsStr) -> io::Result<()> {
+        let name = checked_component(name, "prune entry")?;
+        let snapshot = self.child_snapshot(OsStr::from_bytes(name.as_bytes()))?;
+        match snapshot.kind {
+            ChildKind::File => {
+                let entry = open_regular_nofollow_at(&self.directory, &name, "prune file")?;
+                require_same_mount(&self.directory, &entry)?;
+                unlink_at(&self.directory, &name, 0)
+            }
+            ChildKind::Symlink => unlink_at(&self.directory, &name, 0),
+            ChildKind::Directory => {
+                let child = self.open_child(OsStr::from_bytes(name.as_bytes()), None)?;
+                require_same_mount(&self.directory, &child.directory)?;
+                for child_name in child.list_names()? {
+                    child.remove_tree_entry(&child_name)?;
+                }
+                // Re-open by the original descriptor and verify the directory
+                // identity and mount before the final rmdir.
+                self.rmdir(OsStr::from_bytes(name.as_bytes()), child.identity())
+            }
+            ChildKind::Other => Err(invalid_data(
+                "prune entry is not a regular file, directory, or symlink",
+            )),
+        }
+    }
+
     pub(super) fn unlink_file(&self, name: &OsStr, expected: FileIdentity) -> io::Result<()> {
         let name = checked_component(name, "staging file")?;
         #[cfg(target_os = "macos")]
         let _entry = {
-            let entry = open_regular_nofollow_at(&self.directory, &name, "open staged file for cleanup")?;
+            let entry =
+                open_regular_nofollow_at(&self.directory, &name, "open staged file for cleanup")?;
             require_same_mount(&self.directory, &entry)?;
             if !file_identity_from_stat(&stat_from_fd(&entry)?)?.same_snapshot(&expected) {
                 return Err(invalid_data("staged file identity changed"));
@@ -287,7 +436,103 @@ impl NativeUnixBackend {
             return Err(unsupported("staged parent is not on the donor volume"));
         }
         ensure_absent(parent.as_file(), &name, "staged clone")?;
-        clone_prepared(donor, staged, &source, &source_stat, &source_identity, parent.as_file(), &name)
+        clone_prepared(
+            donor,
+            staged,
+            &source,
+            &source_stat,
+            &source_identity,
+            parent.as_file(),
+            &name,
+        )
+    }
+
+    /// Clone a whole directory tree into an absent child of a checked parent.
+    ///
+    /// macOS APFS `fclonefileat(..., CLONE_ACL)` clones the directory
+    /// hierarchy as if each item were cloned individually: bytes, extended
+    /// attributes, ACLs, symlinks, timestamps and the root `CACHEDIR.TAG` are
+    /// preserved, and every object is a new inode. There is deliberately no
+    /// byte-copy or path-based fallback; an unavailable descriptor clone or a
+    /// source that is not a real directory is refused.
+    #[cfg(target_os = "macos")]
+    pub fn clone_tree_no_copy_checked(
+        &self,
+        donor: &Path,
+        expected: DirIdentity,
+        staged: &Path,
+        staged_parent: DirIdentity,
+    ) -> io::Result<DirIdentity> {
+        let (parent_path, name) = split_parent(staged)?;
+        let parent = CheckedParent::open_path(parent_path, staged_parent)?;
+        let source = open_directory_nofollow(donor, "donor tree")?;
+        let source_stat = stat_from_fd(&source)?;
+        let source_identity = directory_identity_from_stat(&source_stat)?;
+        if source_identity != expected {
+            return Err(invalid_data(
+                "donor tree does not have the approved directory identity",
+            ));
+        }
+        ensure_local_filesystem(&source, "donor tree")?;
+        ensure_local_filesystem(parent.as_file(), "staged parent")?;
+        if parent.identity().volume != source_identity.volume {
+            return Err(unsupported("staged parent is not on the donor volume"));
+        }
+        ensure_absent(parent.as_file(), &name, "staged tree")?;
+        // CLONE_ACL is the Darwin `sys/clonefile.h` flag (0x0004): copy the
+        // source ACLs in addition to the destination directory's inherited
+        // ACLs. Without it a donor ACL would be silently replaced by the
+        // staging parent's inherited ACL, which is not a metadata-preserving
+        // clone. libc does not expose the constant, so it is named here.
+        const CLONE_ACL: u32 = 0x0004;
+        // SAFETY: both descriptors are checked directories on the same local
+        // volume and `name` is a validated single component relative to the
+        // destination descriptor. fclonefileat clones the descriptor, it does
+        // not follow a source path.
+        let result = unsafe {
+            libc::fclonefileat(
+                source.as_raw_fd(),
+                parent.as_file().as_raw_fd(),
+                name.as_ptr(),
+                CLONE_ACL,
+            )
+        };
+        if result != 0 {
+            return Err(map_clone_error(
+                io::Error::last_os_error(),
+                "fclonefileat",
+                staged,
+            ));
+        }
+        self.verify_cloned_tree(parent.as_file(), &name, &source, expected, source_identity)
+    }
+
+    /// Verify a just-created directory clone and return its identity.
+    #[cfg(target_os = "macos")]
+    fn verify_cloned_tree(
+        &self,
+        parent: &File,
+        name: &CString,
+        source: &File,
+        expected: DirIdentity,
+        source_identity: DirIdentity,
+    ) -> io::Result<DirIdentity> {
+        let cloned = open_directory_at(parent, name, "cloned tree")?;
+        require_same_mount(parent, &cloned)?;
+        let cloned_identity = directory_identity_from_stat(&stat_from_fd(&cloned)?)?;
+        if cloned_identity.volume != source_identity.volume
+            || cloned_identity.file_id == source_identity.file_id
+        {
+            return Err(invalid_data(
+                "native directory clone did not create a new directory on the donor volume",
+            ));
+        }
+        // The clone must never mutate the donor root.
+        let source_now = directory_identity_from_stat(&stat_from_fd(source)?)?;
+        if source_now != expected {
+            return Err(invalid_data("donor tree changed during directory clone"));
+        }
+        Ok(cloned_identity)
     }
 
     /// Publish a staged directory to `target` with a native no-replace rename.
@@ -320,6 +565,30 @@ impl NativeUnixBackend {
     ) -> io::Result<()> {
         publish_no_replace_checked_impl(staged, staged_identity, target, destination_parent)
     }
+
+    /// Publish a staged tree whose private parent differs from the recipient
+    /// parent, binding both parents to opened descriptors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_tree_no_replace_checked(
+        &self,
+        staged: &Path,
+        staged_identity: DirIdentity,
+        staged_parent: &Path,
+        staged_parent_identity: DirIdentity,
+        target: &Path,
+        target_parent: &Path,
+        target_parent_identity: DirIdentity,
+    ) -> io::Result<()> {
+        publish_tree_no_replace_impl(
+            staged,
+            staged_identity,
+            staged_parent,
+            staged_parent_identity,
+            target,
+            target_parent,
+            target_parent_identity,
+        )
+    }
 }
 
 impl StagingBackend for NativeUnixBackend {
@@ -336,6 +605,17 @@ impl StagingBackend for NativeUnixBackend {
         #[cfg(test)]
         run_clone_hook(&AFTER_STAGING_CLONE, staged);
         Ok(result)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clone_tree_no_copy(
+        &self,
+        donor: &Path,
+        expected: DirIdentity,
+        staged: &Path,
+        staged_parent: DirIdentity,
+    ) -> io::Result<DirIdentity> {
+        self.clone_tree_no_copy_checked(donor, expected, staged, staged_parent)
     }
 
     fn publish_no_replace(
@@ -358,6 +638,27 @@ impl StagingBackend for NativeUnixBackend {
         publish_no_replace_anchored_impl(
             staged,
             staged_identity,
+            target,
+            target_parent,
+            target_parent_identity,
+        )
+    }
+
+    fn publish_tree_no_replace(
+        &self,
+        staged: &Path,
+        staged_identity: DirIdentity,
+        staged_parent: &Path,
+        staged_parent_identity: DirIdentity,
+        target: &Path,
+        target_parent: &Path,
+        target_parent_identity: DirIdentity,
+    ) -> io::Result<()> {
+        self.publish_tree_no_replace_checked(
+            staged,
+            staged_identity,
+            staged_parent,
+            staged_parent_identity,
             target,
             target_parent,
             target_parent_identity,
@@ -612,6 +913,67 @@ fn stat_is_directory(stat: &libc::stat) -> bool {
     stat.st_mode as u32 & libc::S_IFMT as u32 == libc::S_IFDIR as u32
 }
 
+fn stat_is_symlink(stat: &libc::stat) -> bool {
+    stat.st_mode as u32 & libc::S_IFMT as u32 == libc::S_IFLNK as u32
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn clear_errno() {
+    // SAFETY: `__error` returns the thread-local errno pointer on Darwin.
+    unsafe {
+        *libc::__error() = 0;
+    }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn clear_errno() {
+    // SAFETY: `__errno_location` returns the thread-local errno pointer on Linux.
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+}
+
+fn directory_entry_names(directory: File) -> io::Result<Vec<OsString>> {
+    use std::os::unix::ffi::OsStringExt;
+    // SAFETY: the owned directory fd is valid and fdopendir takes it on success.
+    let stream = unsafe { libc::fdopendir(directory.as_raw_fd()) };
+    if stream.is_null() {
+        return Err(os_error("fdopendir staging directory"));
+    }
+    let _ = directory.into_raw_fd();
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: readdir uses the valid directory stream; errno is cleared so
+        // a null result can be distinguished from an enumeration error.
+        unsafe {
+            clear_errno();
+        }
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error().unwrap_or(0) != 0 {
+                unsafe {
+                    libc::closedir(stream);
+                }
+                return Err(error);
+            }
+            break;
+        }
+        // SAFETY: `entry` is initialized for the duration of this iteration.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let bytes = name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        names.push(OsString::from_vec(bytes.to_vec()));
+    }
+    unsafe {
+        libc::closedir(stream);
+    }
+    names.sort();
+    Ok(names)
+}
+
 fn permission_bits(stat: &libc::stat) -> u32 {
     stat.st_mode as u32 & 0o7777
 }
@@ -716,7 +1078,9 @@ fn ensure_xattrs_absent(file: &File, role: &str) -> io::Result<()> {
     // the kernel for the required buffer size only.
     let size = unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0) };
     if size > 0 {
-        return Err(unsupported(format!("{role} has extended attributes or POSIX ACLs incompatible with FICLONE")));
+        return Err(unsupported(format!(
+            "{role} has extended attributes or POSIX ACLs incompatible with FICLONE"
+        )));
     }
     if size == 0 {
         return Ok(());
@@ -743,7 +1107,10 @@ fn ensure_acl_absent(file: &File, name: &std::ffi::CStr, role: &str) -> io::Resu
     let error = io::Error::last_os_error();
     match error.raw_os_error() {
         Some(libc::ENODATA | libc::ENOTSUP) => Ok(()),
-        _ => Err(io::Error::new(error.kind(), format!("cannot inspect {role} ACL: {error}"))),
+        _ => Err(io::Error::new(
+            error.kind(),
+            format!("cannot inspect {role} ACL: {error}"),
+        )),
     }
 }
 
@@ -868,8 +1235,12 @@ fn checked_staged_clone(
         ));
     }
     #[cfg(target_os = "linux")]
-    if cloned_stat.st_atime != source_stat.st_atime || cloned_stat.st_atime_nsec != source_stat.st_atime_nsec {
-        return Err(invalid_data("native clone access time does not match the donor"));
+    if cloned_stat.st_atime != source_stat.st_atime
+        || cloned_stat.st_atime_nsec != source_stat.st_atime_nsec
+    {
+        return Err(invalid_data(
+            "native clone access time does not match the donor",
+        ));
     }
     Ok(identity)
 }
@@ -953,7 +1324,10 @@ fn require_same_mount(parent: &File, entry: &File) -> io::Result<()> {
     fn mount(file: &File) -> io::Result<([i32; 2], [libc::c_char; libc::MAXPATHLEN as usize])> {
         let fs = local_filesystem(file, "staging entry")?;
         // SAFETY: Darwin fsid_t consists of exactly two 32-bit integers.
-        Ok((unsafe { std::mem::transmute::<libc::fsid_t, [i32; 2]>(fs.f_fsid) }, fs.f_mntonname))
+        Ok((
+            unsafe { std::mem::transmute::<libc::fsid_t, [i32; 2]>(fs.f_fsid) },
+            fs.f_mntonname,
+        ))
     }
     if mount(parent)? != mount(entry)? {
         return Err(unsupported("staging entry crosses a mount boundary"));
@@ -967,9 +1341,16 @@ fn mount_id_at(parent: &File, name: &std::ffi::CStr) -> io::Result<u64> {
     let mut stat = MaybeUninit::<libc::statx>::zeroed();
     // SAFETY: the fd and C string are valid and stat points to writable storage.
     if unsafe {
-        libc::syscall(libc::SYS_statx, parent.as_raw_fd(), name.as_ptr(),
-            libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW, STATX_MNT_ID, stat.as_mut_ptr())
-    } != 0 {
+        libc::syscall(
+            libc::SYS_statx,
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
+            STATX_MNT_ID,
+            stat.as_mut_ptr(),
+        )
+    } != 0
+    {
         return Err(os_error("statx staging mount"));
     }
     // SAFETY: statx succeeded and the struct was zero-initialized.
@@ -1116,15 +1497,24 @@ fn clone_prepared(
     parent: &File,
     name: &CString,
 ) -> io::Result<FileIdentity> {
-    ensure_acl_absent(parent, c"system.posix_acl_default", "staged parent (default ACL)")?;
+    ensure_acl_absent(
+        parent,
+        c"system.posix_acl_default",
+        "staged parent (default ACL)",
+    )?;
     let destination = create_clone_at(parent, name)?;
     let result = (|| {
         // 0600 can mask inherited POSIX ACL entries; fchmod can unmask them.
         let access_acl = c"system.posix_acl_access";
         ensure_acl_absent(&destination, access_acl, "fresh clone")?;
         // SAFETY: both descriptors are valid; the destination is exclusively created.
-        if unsafe { libc::ioctl(destination.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } == -1 {
-            return Err(map_clone_error(io::Error::last_os_error(), "FICLONE", staged));
+        if unsafe { libc::ioctl(destination.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } == -1
+        {
+            return Err(map_clone_error(
+                io::Error::last_os_error(),
+                "FICLONE",
+                staged,
+            ));
         }
         #[cfg(test)]
         run_after_ficlone_hook(staged);
@@ -1135,10 +1525,15 @@ fn clone_prepared(
         revalidate_source(source, donor, source_identity)?;
         checked_staged_clone(parent, name, &destination, source_stat, source_identity)
     })();
-    result.map_err(|error| match remove_created_entry(parent, name, &destination) {
-        Ok(()) => error,
-        Err(cleanup) => io::Error::new(error.kind(), format!("{error}; possible clone residue at {staged:?}: {cleanup}")),
-    })
+    result.map_err(
+        |error| match remove_created_entry(parent, name, &destination) {
+            Ok(()) => error,
+            Err(cleanup) => io::Error::new(
+                error.kind(),
+                format!("{error}; possible clone residue at {staged:?}: {cleanup}"),
+            ),
+        },
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -1249,7 +1644,9 @@ fn unlink_checked_file(parent: &File, name: &CString, expected: FileIdentity) ->
     verify_named_mount(parent, name)?;
     let actual = file_identity_from_stat(&stat_at(parent, name)?)?;
     if !actual.same_snapshot(&expected) || actual.hard_links != 1 || actual.volume != volume {
-        return Err(invalid_data("staged file identity, link count, or volume changed"));
+        return Err(invalid_data(
+            "staged file identity, link count, or volume changed",
+        ));
     }
     unlink_at(parent, name, 0)
 }
@@ -1312,6 +1709,61 @@ fn publish_no_replace_checked_impl(
         target,
         staged_parent_path,
         destination_parent,
+    )
+}
+
+/// Publish a clone from its private staging parent into the recipient parent.
+///
+/// Both parent directories are opened with `O_DIRECTORY | O_NOFOLLOW`, checked
+/// against the caller's planned identities, and verified to be on the same
+/// mount before the native no-replace rename. The names are resolved only
+/// relative to those descriptors.
+fn publish_tree_no_replace_impl(
+    staged: &Path,
+    staged_identity: DirIdentity,
+    staged_parent: &Path,
+    staged_parent_identity: DirIdentity,
+    target: &Path,
+    target_parent: &Path,
+    target_parent_identity: DirIdentity,
+) -> io::Result<()> {
+    let (computed_staged_parent, staged_name) = split_parent(staged)?;
+    if computed_staged_parent != staged_parent {
+        return Err(invalid_input(format!(
+            "staged {staged:?} is not a direct child of {staged_parent:?}"
+        )));
+    }
+    let (computed_target_parent, target_name) = split_parent(target)?;
+    if computed_target_parent != target_parent {
+        return Err(invalid_input(format!(
+            "target {target:?} is not a direct child of {target_parent:?}"
+        )));
+    }
+    let staged_parent =
+        CheckedParent::open(staged_parent, staged_parent_identity, "staged parent")?;
+    let target_parent =
+        CheckedParent::open(target_parent, target_parent_identity, "target parent")?;
+    require_same_mount(staged_parent.as_file(), target_parent.as_file())?;
+    verify_named_directory(
+        staged_parent.as_file(),
+        &staged_name,
+        staged_identity,
+        "staged name",
+    )?;
+    ensure_absent(target_parent.as_file(), &target_name, "publication target")?;
+    // Revalidate immediately before the rename; the no-replace primitive
+    // preserves a target that appears in the meantime.
+    verify_named_directory(
+        staged_parent.as_file(),
+        &staged_name,
+        staged_identity,
+        "staged name",
+    )?;
+    native_rename(
+        staged_parent.as_file(),
+        &staged_name,
+        target_parent.as_file(),
+        &target_name,
     )
 }
 
@@ -1446,7 +1898,12 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     impl NativeUnixBackend {
-        fn clone_fixture(&self, donor: &Path, expected: &FileIdentity, staged: &Path) -> io::Result<FileIdentity> {
+        fn clone_fixture(
+            &self,
+            donor: &Path,
+            expected: &FileIdentity,
+            staged: &Path,
+        ) -> io::Result<FileIdentity> {
             let parent = directory_identity_of(staged.parent().unwrap()).unwrap();
             self.clone_no_copy_checked(donor, expected, staged, parent)
         }
@@ -1454,6 +1911,25 @@ mod tests {
 
     fn test_time() -> SystemTime {
         UNIX_EPOCH + Duration::new(1_600_000_000, 123_456_789)
+    }
+
+    #[test]
+    fn checked_directory_lists_twice_from_its_held_descriptor() {
+        let fixture = Fixture::new("list-twice");
+        let directory = fixture.path("directory");
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("retained"), b"").unwrap();
+        let parent = CheckedParent::open(
+            &directory,
+            directory_identity_of(&directory).unwrap(),
+            "test directory",
+        )
+        .unwrap();
+        let expected = [OsString::from("retained")];
+        assert_eq!(parent.list_names().unwrap(), expected);
+        fs::rename(&directory, fixture.path("moved")).unwrap();
+        fs::create_dir(&directory).unwrap();
+        assert_eq!(parent.list_names().unwrap(), expected);
     }
 
     struct Fixture {
@@ -2182,8 +2658,13 @@ mod tests {
         // owning group r, mask r, other none. A 0600 creation masks but
         // does not drop this named entry; restoring 0640 would grant access.
         let mut acl = 2_u32.to_le_bytes().to_vec();
-        for (tag, perms, id) in [(1_u16, 7_u16, u32::MAX), (2, 4, 12345), (4, 4, u32::MAX),
-            (16, 4, u32::MAX), (32, 0, u32::MAX)] {
+        for (tag, perms, id) in [
+            (1_u16, 7_u16, u32::MAX),
+            (2, 4, 12345),
+            (4, 4, u32::MAX),
+            (16, 4, u32::MAX),
+            (32, 0, u32::MAX),
+        ] {
             acl.extend(tag.to_le_bytes());
             acl.extend(perms.to_le_bytes());
             acl.extend(id.to_le_bytes());
@@ -2191,7 +2672,13 @@ mod tests {
         let parent = File::open(&staged_parent).unwrap();
         // SAFETY: valid fd, NUL-terminated name and readable ACL buffer.
         let status = unsafe {
-            libc::fsetxattr(parent.as_raw_fd(), c"system.posix_acl_default".as_ptr(), acl.as_ptr().cast(), acl.len(), 0)
+            libc::fsetxattr(
+                parent.as_raw_fd(),
+                c"system.posix_acl_default".as_ptr(),
+                acl.as_ptr().cast(),
+                acl.len(),
+                0,
+            )
         };
         assert_eq!(status, 0, "{}", io::Error::last_os_error());
         let staged = staged_parent.join("clone");
@@ -2199,9 +2686,15 @@ mod tests {
         // (e.g. the automatic extent flag on ext4-backed overlayfs).
         let source = File::open(&donor).unwrap();
         let error = clone_prepared(
-            &donor, &staged, &source, &stat_from_fd(&source).unwrap(), &expected,
-            &parent, &CString::new("clone").unwrap(),
-        ).unwrap_err();
+            &donor,
+            &staged,
+            &source,
+            &stat_from_fd(&source).unwrap(),
+            &expected,
+            &parent,
+            &CString::new("clone").unwrap(),
+        )
+        .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
         assert!(error.to_string().contains("ACL"), "{error}");
         assert!(!staged.exists());

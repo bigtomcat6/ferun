@@ -17,11 +17,18 @@
 //!
 //! A unit is the complete `build/<package>/<hash>` directory plus the uplifted
 //! rlib or binary that Cargo checked and that is not itself a unit directory.
-//! The plan includes every regular file of an admitted unit, including
-//! `fingerprint/invoked.timestamp`, `fingerprint/dep-*`, `fingerprint/output-*`,
-//! object files, rmeta/rlib and the uplifted output. It deliberately does not
-//! copy `target` locks, `CACHEDIR.TAG`, incremental sessions, legacy `deps/` or
-//! `.fingerprint/` trees, symlinks, aliases, or Ferun dedupe/quarantine state.
+//! The plan includes every regular file of an admitted **local path** unit,
+//! including `fingerprint/invoked.timestamp`, `fingerprint/dep-*`,
+//! `fingerprint/output-*`, object files, rmeta/rlib and the uplifted output.
+//! Registry and git units are opaque terminal dependency endpoints: their
+//! files, build scripts, proc-macros, native inputs and symlinks are not
+//! filtered or inventoried as local work, and their freshness is deferred to
+//! the recipient Cargo invocation. They are preserved verbatim by the
+//! whole-target clone.
+//!
+//! The per-file plan deliberately does not copy `target` locks, `CACHEDIR.TAG`,
+//! incremental sessions, legacy `deps/` or `.fingerprint/` trees, symlinks,
+//! aliases, or Ferun dedupe/quarantine state.
 //!
 //! # Why an existing target is enough here, and what it does not prove
 //!
@@ -222,6 +229,8 @@ pub struct MetadataPackage {
 #[derive(Clone, Debug, Deserialize)]
 pub struct MetadataTarget {
     #[serde(default)]
+    pub name: String,
+    #[serde(default)]
     pub kind: Vec<String>,
 }
 
@@ -250,7 +259,7 @@ pub enum PackageOrigin {
 }
 
 impl PackageOrigin {
-    fn from_source(source: Option<&str>) -> Self {
+    pub(crate) fn from_source(source: Option<&str>) -> Self {
         match source {
             None => Self::LocalPath,
             Some(value) if value.starts_with("registry+") => Self::Registry,
@@ -279,6 +288,21 @@ pub struct AdmittedMember {
     pub files: usize,
     /// Sum of donor file sizes (logical bytes; CoW clones may share extents).
     pub bytes: u64,
+}
+
+/// Provenance of one modern unit, used by the whole-target clone arm.
+///
+/// Paths are relative to the donor target root. The whole-target planner needs
+/// the owning package, its origin, its unit directory, any uplifted aliases and
+/// the Cargo target name so it can prune only proven local outputs. It never
+/// applies the member admission filters to registry or git units.
+#[derive(Clone, Debug)]
+pub(crate) struct UnitFacts {
+    pub package: String,
+    pub hash: String,
+    pub origin: PackageOrigin,
+    pub directory: PathBuf,
+    pub uplift: Vec<PathBuf>,
 }
 
 /// One rejected unit. Consumers rejected because of it are `unresolved-dependency`.
@@ -329,6 +353,10 @@ pub struct MemberPlan {
     pub artifact_count: usize,
     /// Logical bytes in `plan`, or zero.
     pub bytes: u64,
+    /// Provenance of every modern unit observed in the donor, including units
+    /// the member rules rejected. The whole-target arm uses this to prune only
+    /// proven local units and preserve every registry/git unit verbatim.
+    pub(crate) units: Vec<UnitFacts>,
 }
 
 /// A stable, serializable view of the member plan counts for the hosted report.
@@ -367,6 +395,15 @@ impl MemberPlan {
         counts
     }
 
+    /// Exclusion reason counts as owned strings for the hosted JSON report.
+    #[must_use]
+    pub fn reason_map(&self) -> BTreeMap<String, usize> {
+        self.reason_counts()
+            .into_iter()
+            .map(|(reason, count)| (reason.to_owned(), count))
+            .collect()
+    }
+
     /// Clone the report fields for `serde` serialization by the hosted adapter.
     #[must_use]
     pub fn report(&self) -> MemberReport {
@@ -397,7 +434,7 @@ pub struct PlanError {
 }
 
 impl PlanError {
-    fn new(kind: &'static str, detail: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: &'static str, detail: impl Into<String>) -> Self {
         Self {
             kind,
             detail: detail.into(),
@@ -505,6 +542,7 @@ pub fn plan_existing_cache(
     reject_legacy_layout(&profile_root)?;
 
     let package_table = package_table(cargo_metadata)?;
+    let origins = package_origins(cargo_metadata);
     let context = ScanContext {
         profile_root: &profile_root,
         donor_target: &donor_target,
@@ -512,8 +550,50 @@ pub fn plan_existing_cache(
         donor_worktree: &donor_worktree,
         recipient_worktree: &recipient_worktree,
         packages: &package_table,
+        origins: &origins,
     };
-    let units = scan_units(&context)?;
+    let mut units = scan_units(&context)?;
+    for unit in &mut units {
+        if let Some(Some(origin)) = origins.get(&unit.package) {
+            unit.origin = *origin;
+            if *origin != PackageOrigin::LocalPath {
+                unit.failure = None;
+            }
+        }
+    }
+    let unit_facts = units
+        .iter()
+        .map(|unit| {
+            let uplift = unit
+                .uplift
+                .iter()
+                .map(|path| {
+                    path.strip_prefix(&donor_target)
+                        .map(Path::to_path_buf)
+                        .map_err(|_| {
+                            PlanError::new(
+                                "path",
+                                format!(
+                                    "uplift {} escapes the donor target {}",
+                                    path.display(),
+                                    donor_target.display()
+                                ),
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(UnitFacts {
+                package: unit.package.clone(),
+                hash: unit.hash.clone(),
+                origin: unit.origin,
+                directory: PathBuf::from(profile)
+                    .join("build")
+                    .join(&unit.package)
+                    .join(&unit.hash),
+                uplift,
+            })
+        })
+        .collect::<Result<Vec<_>, PlanError>>()?;
 
     // Establish the observed edge set before classification. A unit whose own
     // fingerprint hash is unreadable cannot be a dependency target; a unit whose
@@ -570,6 +650,9 @@ pub fn plan_existing_cache(
 
     let mut excluded: BTreeMap<usize, ExcludedMember> = BTreeMap::new();
     for (index, unit) in units.iter().enumerate() {
+        if unit.origin != PackageOrigin::LocalPath {
+            continue;
+        }
         if let Some(detail) = &edge_error[index] {
             excluded.insert(
                 index,
@@ -612,11 +695,13 @@ pub fn plan_existing_cache(
     loop {
         let mut changed = false;
         for (index, unit) in units.iter().enumerate() {
-            if excluded.contains_key(&index) {
+            if excluded.contains_key(&index) || unit.origin != PackageOrigin::LocalPath {
                 continue;
             }
             for dependency in &edges[index] {
-                if excluded.contains_key(dependency) {
+                if excluded.contains_key(dependency)
+                    || units[*dependency].origin != PackageOrigin::LocalPath
+                {
                     continue;
                 }
                 if let (Some(unit_anchor), Some(dependency_anchor)) =
@@ -651,7 +736,7 @@ pub fn plan_existing_cache(
     let mut artifact_paths: BTreeSet<PathBuf> = BTreeSet::new();
     let mut admitted = Vec::new();
     for (index, unit) in units.iter().enumerate() {
-        if excluded.contains_key(&index) {
+        if excluded.contains_key(&index) || unit.origin != PackageOrigin::LocalPath {
             continue;
         }
         let mut files = unit.files.clone();
@@ -731,6 +816,7 @@ pub fn plan_existing_cache(
             offset_ns: 0,
             artifact_count: 0,
             bytes: 0,
+            units: unit_facts.clone(),
         });
     }
 
@@ -741,7 +827,7 @@ pub fn plan_existing_cache(
     let mut file_min: Option<i128> = None;
     let mut file_max: Option<i128> = None;
     for (index, unit) in units.iter().enumerate() {
-        if excluded.contains_key(&index) {
+        if excluded.contains_key(&index) || unit.origin != PackageOrigin::LocalPath {
             continue;
         }
         for source in &unit.sources {
@@ -840,6 +926,7 @@ pub fn plan_existing_cache(
         offset_ns: offset,
         artifact_count: admitted_files,
         bytes,
+        units: unit_facts,
     })
 }
 
@@ -861,6 +948,117 @@ pub fn stage_member_seed(plan: &MemberPlan) -> Result<super::staging::Published,
     stage_seed(seed_plan, &NativeUnixBackend::new(), &plan.timestamps)
 }
 
+/// Inventory every modern unit's package provenance without applying the
+/// member admission rules.
+///
+/// This is the basic whole-target arm's scanner: it still uses locked Cargo
+/// metadata and the same modern-layout parser, but it refuses an absent,
+/// ambiguous or unknown package origin instead of guessing whether a unit is
+/// local or external. Registry and git units are returned with their origin so
+/// the caller preserves them verbatim.
+pub(crate) fn scan_unit_facts(
+    donor_worktree: &Path,
+    recipient_worktree: &Path,
+    profile: &str,
+    cargo_metadata: &CargoMetadata,
+) -> Result<Vec<UnitFacts>, PlanError> {
+    validate_profile(profile)?;
+    let donor_worktree = canonical_real_dir("donor worktree", donor_worktree)?;
+    let recipient_worktree = canonical_real_dir("recipient worktree", recipient_worktree)?;
+    if donor_worktree == recipient_worktree {
+        return Err(PlanError::new(
+            "usage",
+            "donor and recipient worktrees must be distinct",
+        ));
+    }
+    if donor_worktree.starts_with(&recipient_worktree)
+        || recipient_worktree.starts_with(&donor_worktree)
+    {
+        return Err(PlanError::new(
+            "usage",
+            "donor and recipient worktrees must not contain one another",
+        ));
+    }
+    let donor_target = canonical_real_dir("donor target", &donor_worktree.join("target"))?;
+    let workspace_root =
+        canonical_real_dir("metadata workspace root", &cargo_metadata.workspace_root)?;
+    if workspace_root != donor_worktree {
+        return Err(PlanError::new(
+            "metadata",
+            format!(
+                "cargo metadata workspace root {} is not the donor worktree",
+                workspace_root.display()
+            ),
+        ));
+    }
+    let metadata_target = canonical_real_dir(
+        "metadata target directory",
+        &cargo_metadata.target_directory,
+    )?;
+    if metadata_target != donor_target {
+        return Err(PlanError::new(
+            "metadata",
+            format!(
+                "cargo metadata target directory {} is not the donor target",
+                metadata_target.display()
+            ),
+        ));
+    }
+    let profile_root = canonical_real_dir("donor profile", &donor_target.join(profile))?;
+    reject_legacy_layout(&profile_root)?;
+
+    let packages = package_table(cargo_metadata)?;
+    let origins = package_origins(cargo_metadata);
+    let context = ScanContext {
+        profile_root: &profile_root,
+        donor_target: &donor_target,
+        workspace_root: &workspace_root,
+        donor_worktree: &donor_worktree,
+        recipient_worktree: &recipient_worktree,
+        packages: &packages,
+        origins: &origins,
+    };
+    let units = scan_units(&context)?;
+    let mut facts = Vec::with_capacity(units.len());
+    for unit in units {
+        let Some(Some(origin)) = origins.get(&unit.package) else {
+            return Err(PlanError::new(
+                "metadata",
+                format!(
+                    "modern unit package {:?} is absent or has ambiguous local/external ownership; \
+                     refusing to guess",
+                    unit.package
+                ),
+            ));
+        };
+        let uplift = unit
+            .uplift
+            .iter()
+            .map(|path| {
+                path.strip_prefix(&donor_target)
+                    .map(Path::to_path_buf)
+                    .map_err(|_| {
+                        PlanError::new(
+                            "path",
+                            format!("uplift {} escapes the donor target", path.display()),
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        facts.push(UnitFacts {
+            package: unit.package.clone(),
+            hash: unit.hash.clone(),
+            origin: *origin,
+            directory: PathBuf::from(profile)
+                .join("build")
+                .join(&unit.package)
+                .join(&unit.hash),
+            uplift,
+        });
+    }
+    Ok(facts)
+}
+
 fn propagate_rejections(
     units: &[UnitDraft],
     edges: &[Vec<usize>],
@@ -869,11 +1067,12 @@ fn propagate_rejections(
     loop {
         let mut changed = false;
         for (index, _unit) in units.iter().enumerate() {
-            if excluded.contains_key(&index) {
+            if excluded.contains_key(&index) || units[index].origin != PackageOrigin::LocalPath {
                 continue;
             }
             let Some(first) = edges[index]
                 .iter()
+                .filter(|dependency| units[**dependency].origin == PackageOrigin::LocalPath)
                 .filter_map(|dependency| excluded.get(dependency))
                 .min_by(|left, right| {
                     left.package
@@ -924,7 +1123,7 @@ fn validate_profile(profile: &str) -> Result<(), PlanError> {
     Ok(())
 }
 
-fn canonical_real_dir(role: &str, path: &Path) -> Result<PathBuf, PlanError> {
+pub(crate) fn canonical_real_dir(role: &str, path: &Path) -> Result<PathBuf, PlanError> {
     if !path.is_absolute() || has_parent_component(path) {
         return Err(PlanError::new(
             "usage",
@@ -1040,7 +1239,7 @@ fn time_from_ns(nanos: i128) -> Option<SystemTime> {
     UNIX_EPOCH.checked_add(Duration::from_nanos(nanos))
 }
 
-fn reject_legacy_layout(profile_root: &Path) -> Result<(), PlanError> {
+pub(crate) fn reject_legacy_layout(profile_root: &Path) -> Result<(), PlanError> {
     for legacy in [".fingerprint", "deps"] {
         match fs::symlink_metadata(profile_root.join(legacy)) {
             Ok(_) => {
@@ -1102,15 +1301,15 @@ fn summary_reasons(
 
 /// The stable package facts used for classification. The lookup key is the
 /// modern layout's package component (Cargo's package name), not a crate name.
-struct PackageFacts {
-    root: PathBuf,
-    origin: PackageOrigin,
-    build_script: bool,
-    proc_macro: bool,
-    native_links: bool,
+pub(crate) struct PackageFacts {
+    pub(crate) root: PathBuf,
+    pub(crate) origin: PackageOrigin,
+    pub(crate) build_script: bool,
+    pub(crate) proc_macro: bool,
+    pub(crate) native_links: bool,
 }
 
-fn package_table(
+pub(crate) fn package_table(
     metadata: &CargoMetadata,
 ) -> Result<BTreeMap<String, Option<PackageFacts>>, PlanError> {
     let mut table: BTreeMap<String, Option<PackageFacts>> = BTreeMap::new();
@@ -1160,6 +1359,30 @@ fn package_table(
     Ok(table)
 }
 
+/// Origin per package name, resolving duplicate names by origin only.
+///
+/// A name shared by several registry versions is still unambiguously external;
+/// a name shared by a local path package and a registry/git package, or by
+/// packages whose source spelling is unknown, is ambiguous and yields `None`.
+pub(crate) fn package_origins(metadata: &CargoMetadata) -> BTreeMap<String, Option<PackageOrigin>> {
+    let mut origins: BTreeMap<String, Option<PackageOrigin>> = BTreeMap::new();
+    for package in &metadata.packages {
+        let origin = PackageOrigin::from_source(package.source.as_deref());
+        let origin = (origin != PackageOrigin::Other).then_some(origin);
+        match origins.get_mut(&package.name) {
+            None => {
+                origins.insert(package.name.clone(), origin);
+            }
+            Some(slot) => {
+                if *slot != origin {
+                    *slot = None;
+                }
+            }
+        }
+    }
+    origins
+}
+
 // ---------------------------------------------------------------------------
 // Unit inventory
 // ---------------------------------------------------------------------------
@@ -1171,6 +1394,16 @@ struct ScanContext<'a> {
     donor_worktree: &'a Path,
     recipient_worktree: &'a Path,
     packages: &'a BTreeMap<String, Option<PackageFacts>>,
+    origins: &'a BTreeMap<String, Option<PackageOrigin>>,
+}
+
+impl ScanContext<'_> {
+    fn is_opaque_external(&self, package: &str) -> bool {
+        matches!(
+            self.origins.get(package),
+            Some(Some(PackageOrigin::Registry | PackageOrigin::Git))
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1204,6 +1437,9 @@ impl UnitDraft {
         &self,
         packages: &BTreeMap<String, Option<PackageFacts>>,
     ) -> Option<(&'static str, String)> {
+        if matches!(self.origin, PackageOrigin::Registry | PackageOrigin::Git) {
+            return None;
+        }
         let Some(Some(facts)) = packages.get(&self.package) else {
             return Some((
                 REASON_UNRESOLVED_DEPENDENCY,
@@ -1345,7 +1581,14 @@ fn scan_units(context: &ScanContext<'_>) -> Result<Vec<UnitDraft>, PlanError> {
                 }
                 continue;
             }
-            units.push(scan_unit(context, &package_name, &hash, &unit_entry)?);
+            let opaque = context.is_opaque_external(&package_name);
+            units.push(scan_unit(
+                context,
+                &package_name,
+                &hash,
+                &unit_entry,
+                opaque,
+            )?);
         }
     }
     units.sort_by(|left, right| {
@@ -1356,12 +1599,95 @@ fn scan_units(context: &ScanContext<'_>) -> Result<Vec<UnitDraft>, PlanError> {
     Ok(units)
 }
 
-fn scan_unit(
+fn scan_opaque_external_unit(
     context: &ScanContext<'_>,
     package: &str,
     hash: &str,
     dir: &Path,
 ) -> Result<UnitDraft, PlanError> {
+    let origin = context
+        .origins
+        .get(package)
+        .and_then(|origin| *origin)
+        .unwrap_or(PackageOrigin::Other);
+    let mut unit = UnitDraft {
+        package: package.to_owned(),
+        hash: hash.to_owned(),
+        origin,
+        requires_uplift: false,
+        files: Vec::new(),
+        uplift: Vec::new(),
+        own_hash: None,
+        dep_hashes: Vec::new(),
+        invoked_mtime: None,
+        sources: Vec::new(),
+        failure: None,
+    };
+    // Opaque externals are terminal dependency state. Only the fingerprint
+    // hashes needed to connect local consumers are read. Their file inventory,
+    // symlinks, build scripts, proc-macros and native inputs are never walked;
+    // the whole-target clone preserves those entries verbatim.
+    let fingerprint_dir = dir.join("fingerprint");
+    let fingerprint_metadata = match fs::symlink_metadata(&fingerprint_dir) {
+        Ok(metadata) => metadata,
+        Err(_) => return Ok(unit),
+    };
+    if fingerprint_metadata.file_type().is_symlink() || !fingerprint_metadata.is_dir() {
+        return Ok(unit);
+    }
+    let entries = match read_dir_sorted(&fingerprint_dir) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(unit),
+    };
+    let mut hash_values: BTreeSet<u64> = BTreeSet::new();
+    let mut json_documents: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries {
+        let Some(name) = entry.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let metadata = match fs::symlink_metadata(&entry) {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            continue;
+        }
+        if name == "invoked.timestamp" {
+            unit.invoked_mtime = mtime_ns(&metadata).ok();
+            continue;
+        }
+        if name.starts_with("dep-") || name.starts_with("output-") {
+            continue;
+        }
+        if let Some(class) = name.strip_suffix(".json") {
+            json_documents.push((class.to_owned(), entry.clone()));
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(&entry)
+            && let Some(value) = parse_unit_hash_text(text.trim())
+        {
+            hash_values.insert(value);
+        }
+    }
+    if hash_values.len() == 1 {
+        unit.own_hash = hash_values.into_iter().next();
+    }
+    // A malformed opaque fingerprint must not make the whole seed fail; local
+    // dependency edges that cannot resolve still fail closed in edge analysis.
+    let _ = parse_dependency_hashes(&json_documents, &mut unit);
+    Ok(unit)
+}
+
+fn scan_unit(
+    context: &ScanContext<'_>,
+    package: &str,
+    hash: &str,
+    dir: &Path,
+    opaque_external: bool,
+) -> Result<UnitDraft, PlanError> {
+    if opaque_external {
+        return scan_opaque_external_unit(context, package, hash, dir);
+    }
     let mut files = Vec::new();
     collect_regular_files(dir, &mut files)?;
     let origin = context
@@ -3036,7 +3362,7 @@ fn uplift_matches_internal(path: &Path, files: &[PathBuf]) -> Result<bool, PlanE
 fn resolve_uplift_conflicts(units: &[UnitDraft], excluded: &mut BTreeMap<usize, ExcludedMember>) {
     let mut claims: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
     for (index, unit) in units.iter().enumerate() {
-        if excluded.contains_key(&index) {
+        if excluded.contains_key(&index) || unit.origin != PackageOrigin::LocalPath {
             continue;
         }
         for uplift in &unit.uplift {
@@ -3448,6 +3774,68 @@ crate/src/lib.rs:
         );
         packages.insert("pkg".to_owned(), Some(facts(false, false, false)));
         assert!(unit.classification_failure(&packages).is_none());
+    }
+
+    #[test]
+    fn external_proc_macro_is_opaque_and_does_not_block_a_local_consumer() {
+        let external = UnitDraft {
+            package: "leptos_macro".to_owned(),
+            hash: "aaaaaaaaaaaaaaaa".to_owned(),
+            origin: PackageOrigin::Registry,
+            requires_uplift: false,
+            files: Vec::new(),
+            uplift: Vec::new(),
+            own_hash: Some(1),
+            dep_hashes: Vec::new(),
+            invoked_mtime: None,
+            sources: Vec::new(),
+            failure: None,
+        };
+        let consumer = UnitDraft {
+            package: "local-app".to_owned(),
+            hash: "bbbbbbbbbbbbbbbb".to_owned(),
+            origin: PackageOrigin::LocalPath,
+            requires_uplift: false,
+            files: Vec::new(),
+            uplift: Vec::new(),
+            own_hash: Some(2),
+            dep_hashes: vec![1],
+            invoked_mtime: None,
+            sources: Vec::new(),
+            failure: None,
+        };
+        let packages = BTreeMap::from([(
+            "leptos_macro".to_owned(),
+            Some(PackageFacts {
+                root: PathBuf::from("/registry/leptos_macro"),
+                origin: PackageOrigin::Registry,
+                build_script: false,
+                proc_macro: true,
+                native_links: false,
+            }),
+        )]);
+        assert!(
+            external.classification_failure(&packages).is_none(),
+            "registry proc-macros are opaque terminal endpoints"
+        );
+        // Simulate a local exclusion on the external unit itself; propagation
+        // must not follow that edge into the local consumer.
+        let units = vec![consumer, external];
+        let edges = vec![vec![1], Vec::new()];
+        let mut excluded = BTreeMap::from([(
+            1,
+            ExcludedMember {
+                package: "leptos_macro".to_owned(),
+                unit_hash: "aaaaaaaaaaaaaaaa".to_owned(),
+                reason: REASON_PROC_MACRO,
+                detail: "opaque external".to_owned(),
+            },
+        )]);
+        propagate_rejections(&units, &edges, &mut excluded);
+        assert!(
+            !excluded.contains_key(&0),
+            "a locally excluded external must not propagate to its local consumer"
+        );
     }
 
     #[test]

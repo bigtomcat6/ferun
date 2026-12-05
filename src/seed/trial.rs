@@ -18,28 +18,30 @@
 //! The donor target must be the real default Cargo target directory of the
 //! observed Cargo binary.
 //!
-//! Without `--reuse-members`, the cold arm copies exactly one inert artifact:
-//! Cargo's uplifted top-level `target/debug/libleptos.d`. The reviewed
-//! [`super::staging::stage_seed`] transaction performs the native APFS clone
-//! and atomic no-replace publication. Only the `.d` file is planned; no
-//! fingerprint directory, incremental session, rlib/rmeta, executable, build
-//! script, or other metadata tree is copied. The `.d` file is inert for Cargo
-//! freshness: this arm transfers no freshness claim and does not make Cargo
-//! reuse an artifact. The native backend creates a new single-link inode; hard
-//! links, symlinks, byte copies, and a preexisting destination are refused.
+//! Without `--reuse-members`, the basic arm clones the donor's entire
+//! `target` with one native APFS directory clone, then drops every local path
+//! package's whole unit, including packages outside workspace membership.
+//! Registry and git units are preserved verbatim: bytes, extended attributes,
+//! ACLs, symlinks and timestamps survive. The `CACHEDIR.TAG` is cloned and its
+//! digest is reported as preserved evidence.
+//!
+//! With `--reuse-members`, the same whole-target clone is pruned to only the
+//! local whole units the reviewed member planner admits under the existing
+//! mtime/byte/path-bound/env/build-script/proc-macro/closure rules. Registry and
+//! git units are never filtered or timestamp-adjusted; they are opaque
+//! dependency terminals whose freshness is measured by the recipient Cargo
+//! invocation. The arm still reports its real admitted/excluded local units,
+//! staged paths, bytes and reason counts and sets `whole_target_clone = true`.
 //!
 //! On success the seed command always writes one JSON object to stdout with
-//! `admitted`, `excluded`, and `reasons` member counts. The cold `.d` arm is
-//! `admitted = 0`, `excluded = 0`, `reasons = {}`; it reports the cloned
-//! dep-info as artifact evidence but never as a reusable member. The
-//! `--reuse-members` arm runs the reviewed member planner on full offline
-//! locked `cargo metadata`, stages only the units it admits, and reports the
-//! real admitted/excluded units, staged paths, bytes and reason counts. It
-//! never claims that Cargo will consider the result fresh: the recipient Cargo
-//! invocation is the freshness measurement. If the planner admits no
-//! publishable file, the command still writes one JSON object with the real
-//! counts and reasons plus `status = "refused"` and a stable `reason`, creates
-//! no target, claims no freshness, and exits nonzero.
+//! `admitted`, `excluded`, and `reasons` counts for local path units (with
+//! `sum(reasons.values()) == excluded`), the explicit `whole_target_clone`
+//! marker, and the preserved `CACHEDIR.TAG` evidence. It never claims that
+//! Cargo will consider the result fresh: the recipient Cargo invocation is the
+//! freshness measurement. If the member planner admits no publishable local
+//! unit, the command still writes one JSON object with the real counts and
+//! reasons plus `status = "refused"` and a stable `reason`, creates no target,
+//! claims no freshness, and exits nonzero.
 //!
 //! # GC
 //!
@@ -67,10 +69,8 @@
 
 use super::member_trial::{self, MemberReport};
 use super::native_unix::NativeUnixBackend;
-use super::staging::{
-    ApprovedArtifact, FileIdentity, RefuseFutureMtimes, SeedPlan, SourceScope, StageError,
-    identity_of, stage_seed,
-};
+use super::staging::{Published, RefuseFutureMtimes, StageError};
+use super::whole_target::{self, PreservedTag, WholeTargetMode, WholeTargetPlanOut};
 use crate::cargo_scope::{self, CargoInvocation, ScopeProof, ScopeRequest};
 use crate::config::{Config, HARD_MIN_FILE_SIZE};
 use crate::gc::{self, GcError, GcOptions, ScopedGcPreconditions};
@@ -79,11 +79,11 @@ use crate::roots;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, OsStr};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
+use std::fs;
+use std::io;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -98,12 +98,6 @@ pub const ENV_GUARD: &str = "FERUN_HOSTED_TRIAL";
 pub const CARGO_CACHE_RUSTC_INFO_ENV: &str = "CARGO_CACHE_RUSTC_INFO";
 /// Stable seed-trial report schema.
 pub const SEED_REPORT_SCHEMA: &str = "ferun.trial.seed/v1";
-/// The only artifact the cold seed arm is allowed to seed, relative to target.
-pub const DEP_INFO_RELATIVE: &str = "debug/libleptos.d";
-/// The uplifted library output the dep-info must name.
-const UPLIFTED_LIBRARY_RELATIVE: &str = "debug/libleptos.rlib";
-/// Maximum accepted dep-info size. Real Leptos dep-info is far below this.
-const MAX_DEP_INFO_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Arguments for the explicit seed trial.
 #[derive(Debug, Clone)]
@@ -177,6 +171,14 @@ pub struct SeedTrialReport {
     pub excluded: usize,
     /// Exclusion reason counts. `sum(reasons.values()) == excluded`.
     pub reasons: BTreeMap<String, usize>,
+    /// True only when the published target is one native whole-target clone.
+    ///
+    /// The experiment harness consumes this marker; it is false on every
+    /// refusal and on the legacy artifact-only path.
+    pub whole_target_clone: bool,
+    /// Preserved donor `CACHEDIR.TAG` evidence for the whole-target clone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preserved_cachedir_tag: Option<PreservedTag>,
     /// Real member-plan details and staged paths. Absent on the cold `.d` arm
     /// and on a refusal that published nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -269,6 +271,11 @@ pub fn require_guard() -> Result<(), TrialError> {
 
 /// Execute the explicit seed trial.
 ///
+/// The hosted trial clones the donor's entire `target` with one native APFS
+/// directory clone, then prunes only proven local path-package units and their
+/// uplift aliases/incremental side state. Registry and git units are preserved
+/// verbatim; their freshness is deferred to the recipient Cargo invocation.
+///
 /// A member arm whose planner has no publishable plan returns an incomplete
 /// report with `status = "refused"` and no publication; callers must honor
 /// [`SeedTrialReport::complete`] and exit nonzero.
@@ -326,133 +333,146 @@ pub fn run_seed(options: &SeedTrialOptions) -> Result<SeedTrialReport, TrialErro
     let proof = observe_scope(&cargo, &donor, &donor_target)?;
     ensure_workspace_is(&proof, &donor)?;
 
-    // Member reuse arm. The proof above already binds the same-repository,
-    // same-commit, same-volume, quiescent donor; this arm only replays that
-    // exact observed invocation for full locked metadata and hands the parsed
-    // document to the reviewed planner. Any mismatch is a fail-closed refusal.
-    if options.reuse_members {
-        let mut report = seed_members(&donor, &destination, &donor_target, &proof)?;
-        report.head_commit = donor_git.head;
-        return Ok(report);
-    }
-
-    let artifact = inspect_uplifted_dep_info(&donor, &donor_target)?;
-    let mut report = seed_dep_info(&donor, &donor_target, &destination, artifact)?;
-    report.head_commit = donor_git.head;
-    Ok(report)
-}
-
-/// Plan and stage existing modern whole units from the proved donor.
-///
-/// Only the exact observed invocation's program, cwd and environment are used;
-/// the full metadata run is not a reconstructed producer environment. The
-/// returned report carries the planner's real admitted/excluded units, staged
-/// bytes and target path, but makes no freshness claim: the recipient Cargo
-/// invocation is what measures reuse.
-fn seed_members(
-    donor: &Path,
-    destination: &Path,
-    donor_target: &Path,
-    proof: &ScopeProof,
-) -> Result<SeedTrialReport, TrialError> {
-    let invocation = proof.invocation();
-    if !invocation.args().is_empty() {
+    if !proof.invocation().args().is_empty() {
         return Err(TrialError::Refused(
-            "the member seed requires a default producer invocation; observed producer \
+            "the whole-target seed requires a default producer invocation; observed producer \
              arguments cannot be replayed for full cargo metadata"
                 .to_owned(),
         ));
     }
-    let metadata_bytes = run_full_metadata(invocation)?;
+    let metadata_bytes = run_full_metadata(proof.invocation())?;
     let metadata = member_trial::parse_cargo_metadata(&metadata_bytes)?;
-    verify_member_metadata(&metadata_bytes, &metadata, proof, donor, donor_target)?;
+    verify_member_metadata(&metadata_bytes, &metadata, &proof, &donor, &donor_target)?;
 
-    let member_plan = member_trial::plan_existing_cache(donor, destination, "debug", &metadata)?;
-    let member_report = member_plan.report();
-    let excluded_count = member_report.excluded_count;
-    let admitted_count = member_report.admitted_count;
-    let reasons: BTreeMap<String, usize> = member_plan
-        .reason_counts()
-        .into_iter()
-        .map(|(reason, count)| (reason.to_owned(), count))
-        .collect();
-    if reasons.values().sum::<usize>() != excluded_count {
-        return Err(TrialError::Refused(
-            "member exclusion reason counts do not sum to the excluded unit count".to_owned(),
-        ));
+    if options.reuse_members {
+        return seed_members(&donor, &destination, &donor_target, &metadata, &proof).map(
+            |mut report| {
+                report.head_commit = donor_git.head.clone();
+                report
+            },
+        );
     }
+    seed_basic(&donor, &destination, &donor_target, &metadata, &proof).map(|mut report| {
+        report.head_commit = donor_git.head.clone();
+        report
+    })
+}
 
-    // No admitted file means the planner has no publishable plan. Emit the real
-    // counts and reasons as a structured refusal instead of falling through to
-    // staging an empty target; nothing is staged and no target path is claimed.
-    if member_plan.plan.is_none() {
-        let reason = if admitted_count == 0 {
-            "no-admitted-members"
+/// Plan the basic arm: whole-target clone, drop every local unit, publish.
+fn seed_basic(
+    donor: &Path,
+    destination: &Path,
+    donor_target: &Path,
+    metadata: &member_trial::CargoMetadata,
+    proof: &ScopeProof,
+) -> Result<SeedTrialReport, TrialError> {
+    let outcome = whole_target::plan_basic(donor, destination, metadata)?;
+    revalidate_scope(proof, donor_target, metadata)?;
+    let published = publish_whole_target(&outcome, &RefuseFutureMtimes)?;
+    Ok(whole_target_report(&outcome, published))
+}
+
+/// Plan the members arm: whole-target clone, drop rejected local units only.
+fn seed_members(
+    donor: &Path,
+    destination: &Path,
+    donor_target: &Path,
+    metadata: &member_trial::CargoMetadata,
+    proof: &ScopeProof,
+) -> Result<SeedTrialReport, TrialError> {
+    let member_plan = member_trial::plan_existing_cache(donor, destination, "debug", metadata)?;
+    if let Some(report) = member_seed_refusal(donor, destination, donor_target, &member_plan) {
+        return Ok(report);
+    }
+    let outcome = whole_target::plan_members(donor, destination, metadata, &member_plan)?;
+    revalidate_scope(proof, donor_target, metadata)?;
+    let timestamps: &dyn super::staging::TimestampSeam =
+        if outcome.plan.timestamp_files().is_empty() {
+            &RefuseFutureMtimes
         } else {
-            "no-publishable-member-plan"
+            &member_plan.timestamps
         };
-        return Ok(refused_member_seed_report(
-            destination,
-            donor,
-            donor_target,
-            member_report,
-            reasons,
-            reason,
-        ));
-    }
+    let published = publish_whole_target(&outcome, timestamps)?;
+    let mut report = whole_target_report(&outcome, published);
+    report.member = Some(MemberSeedEvidence {
+        published_target: report.published_target.clone().expect("published target"),
+        report: member_plan.report(),
+    });
+    Ok(report)
+}
 
-    let expected_destination = destination.join("target");
-    if let Some(plan) = &member_plan.plan {
-        if plan.source().root() != donor_target {
-            return Err(TrialError::Refused(format!(
-                "member plan source {} is not the proved donor target {}",
-                plan.source().root().display(),
-                donor_target.display()
-            )));
-        }
-        if plan.destination() != expected_destination {
-            return Err(TrialError::Refused(format!(
-                "member plan destination {} is not the destination target {}",
-                plan.destination().display(),
-                expected_destination.display()
-            )));
-        }
-    }
-
-    // Re-run the exact scope proof immediately before the write. This binds the
-    // current cwd, workspace root, target/build directories, executable and
-    // config inputs and binds the real debug profile directory identity.
+/// Re-run the exact scope proof immediately before the write.
+fn revalidate_scope(
+    proof: &ScopeProof,
+    donor_target: &Path,
+    metadata: &member_trial::CargoMetadata,
+) -> Result<(), TrialError> {
     let profile_root = donor_target.join("debug");
     let revalidation = proof
         .revalidate_scope_only(&profile_root)
         .map_err(|error| {
             TrialError::Refused(format!("Cargo scope revalidation refused: {error}"))
         })?;
-    verify_revalidated_binding(revalidation.binding(), &metadata, donor_target)?;
+    verify_revalidated_binding(revalidation.binding(), metadata, donor_target)
+}
 
-    let published = member_trial::stage_member_seed(&member_plan)?;
-    if published.target != expected_destination {
-        return Err(TrialError::Refused(format!(
-            "member seed published {} instead of the planned destination {}",
-            published.target.display(),
-            expected_destination.display()
-        )));
+/// Re-check the revalidated proof paths against the full metadata document.
+fn verify_revalidated_binding(
+    binding: &crate::cargo_scope::ScopeBinding,
+    metadata: &member_trial::CargoMetadata,
+    donor_target: &Path,
+) -> Result<(), TrialError> {
+    let workspace = canonical_existing_dir("revalidated workspace root", binding.workspace_root())?;
+    let target =
+        canonical_existing_dir("revalidated target directory", binding.target_directory())?;
+    let build = canonical_existing_dir("revalidated build directory", binding.build_directory())?;
+    let metadata_workspace =
+        canonical_existing_dir("metadata workspace root", &metadata.workspace_root)?;
+    let metadata_target =
+        canonical_existing_dir("metadata target directory", &metadata.target_directory)?;
+    if workspace != metadata_workspace
+        || target != metadata_target
+        || target != donor_target
+        || build != target
+    {
+        return Err(TrialError::Refused(
+            "revalidated Cargo co-location no longer matches the whole-target metadata and donor target"
+                .to_owned(),
+        ));
     }
+    Ok(())
+}
 
-    Ok(SeedTrialReport {
+/// Stage a whole-target plan through the reviewed staging transaction.
+fn publish_whole_target(
+    outcome: &WholeTargetPlanOut,
+    timestamps: &dyn super::staging::TimestampSeam,
+) -> Result<Published, TrialError> {
+    let published =
+        super::staging::stage_whole_target(&outcome.plan, &NativeUnixBackend::new(), timestamps)
+            .map_err(TrialError::Stage)?;
+    Ok(published)
+}
+
+/// Build the stable seed report for a successful whole-target publication.
+fn whole_target_report(outcome: &WholeTargetPlanOut, published: Published) -> SeedTrialReport {
+    SeedTrialReport {
         schema: SEED_REPORT_SCHEMA,
         complete: true,
         status: None,
         reason: None,
-        mode: "members",
-        destination_worktree: destination.to_path_buf(),
-        donor_worktree: donor.to_path_buf(),
-        donor_target_root: donor_target.to_path_buf(),
+        mode: match outcome.mode {
+            WholeTargetMode::Basic => "basic",
+            WholeTargetMode::Members => "members",
+        },
+        destination_worktree: outcome.destination_worktree.clone(),
+        donor_worktree: outcome.donor_worktree.clone(),
+        donor_target_root: outcome.plan.source().root().to_path_buf(),
         published_target: Some(published.target.clone()),
         artifact_relative: None,
         donor_artifact: None,
         destination_artifact: None,
-        bytes: member_report.bytes,
+        bytes: 0,
         donor_volume: 0,
         donor_file_id: 0,
         clone_volume: 0,
@@ -464,14 +484,13 @@ fn seed_members(
         incremental_transferred: false,
         loadable_artifact_transferred: true,
         freshness_transferred: false,
-        admitted: admitted_count,
-        excluded: excluded_count,
-        reasons,
-        member: Some(MemberSeedEvidence {
-            published_target: published.target,
-            report: member_report,
-        }),
-    })
+        admitted: outcome.admitted,
+        excluded: outcome.excluded,
+        reasons: outcome.reasons.clone(),
+        whole_target_clone: true,
+        preserved_cachedir_tag: Some(outcome.tag.clone()),
+        member: None,
+    }
 }
 
 /// Describe a member plan that admitted no publishable file.
@@ -480,15 +499,21 @@ fn seed_members(
 /// map, an explicit refusal status, and no publication or freshness claim.
 /// `run_seed` returns it before revalidation or staging, so no destination
 /// target state is created.
-fn refused_member_seed_report(
-    destination: &Path,
+fn member_seed_refusal(
     donor: &Path,
+    destination: &Path,
     donor_target: &Path,
-    member_report: MemberReport,
-    reasons: BTreeMap<String, usize>,
-    reason: &'static str,
-) -> SeedTrialReport {
-    SeedTrialReport {
+    member_plan: &member_trial::MemberPlan,
+) -> Option<SeedTrialReport> {
+    // Admission counts only local units; inventory also contains opaque externals.
+    let reason = if member_plan.admitted.is_empty() {
+        "no-admitted-members"
+    } else if member_plan.plan.is_none() {
+        "no-publishable-member-plan"
+    } else {
+        return None;
+    };
+    Some(SeedTrialReport {
         schema: SEED_REPORT_SCHEMA,
         complete: false,
         status: Some("refused"),
@@ -513,11 +538,13 @@ fn refused_member_seed_report(
         incremental_transferred: false,
         loadable_artifact_transferred: false,
         freshness_transferred: false,
-        admitted: member_report.admitted_count,
-        excluded: member_report.excluded_count,
-        reasons,
+        admitted: member_plan.admitted_count(),
+        excluded: member_plan.excluded_count(),
+        reasons: member_plan.reason_map(),
+        whole_target_clone: false,
+        preserved_cachedir_tag: None,
         member: None,
-    }
+    })
 }
 
 /// Run the full `cargo metadata` variant on the exact observed invocation.
@@ -629,33 +656,6 @@ fn verify_member_metadata(
     Ok(())
 }
 
-/// Re-check the revalidated proof paths against the full metadata document.
-fn verify_revalidated_binding(
-    binding: &crate::cargo_scope::ScopeBinding,
-    metadata: &member_trial::CargoMetadata,
-    donor_target: &Path,
-) -> Result<(), TrialError> {
-    let workspace = canonical_existing_dir("revalidated workspace root", binding.workspace_root())?;
-    let target =
-        canonical_existing_dir("revalidated target directory", binding.target_directory())?;
-    let build = canonical_existing_dir("revalidated build directory", binding.build_directory())?;
-    let metadata_workspace =
-        canonical_existing_dir("metadata workspace root", &metadata.workspace_root)?;
-    let metadata_target =
-        canonical_existing_dir("metadata target directory", &metadata.target_directory)?;
-    if workspace != metadata_workspace
-        || target != metadata_target
-        || target != donor_target
-        || build != target
-    {
-        return Err(TrialError::Refused(
-            "revalidated Cargo co-location no longer matches the member metadata and donor target"
-                .to_owned(),
-        ));
-    }
-    Ok(())
-}
-
 fn truncate_text(bytes: &[u8], limit: usize) -> String {
     let text = String::from_utf8_lossy(bytes);
     if text.len() <= limit {
@@ -668,7 +668,6 @@ fn truncate_text(bytes: &[u8], limit: usize) -> String {
     format!("{}... <truncated>", &text[..end])
 }
 
-/// Execute the explicit scope-admitted GC trial.
 pub fn run_gc(options: &GcTrialOptions) -> Result<CommandReport, TrialError> {
     require_guard()?;
     let trial = open_trial_root(&options.trial_root)?;
@@ -736,357 +735,6 @@ pub fn run_gc(options: &GcTrialOptions) -> Result<CommandReport, TrialError> {
         &proof,
         preconditions,
     )?)
-}
-
-fn seed_dep_info(
-    donor: &Path,
-    donor_target: &Path,
-    destination: &Path,
-    artifact: DepInfoInspection,
-) -> Result<SeedTrialReport, TrialError> {
-    let destination_target = destination.join("target");
-    let source_scope = SourceScope::attest(donor_target)
-        .map_err(|error| TrialError::Refused(format!("donor target scope refused: {error}")))?;
-    let plan = SeedPlan::new(
-        source_scope,
-        destination_target.clone(),
-        vec![ApprovedArtifact::new(DEP_INFO_RELATIVE, artifact.identity)],
-    )
-    .map_err(|error| TrialError::Refused(format!("seed plan refused: {error}")))?;
-    let published = stage_seed(&plan, &NativeUnixBackend::new(), &RefuseFutureMtimes)?;
-    let destination_artifact = published.target.join(DEP_INFO_RELATIVE);
-    let cloned = identity_of(&destination_artifact).map_err(|error| {
-        TrialError::Refused(format!(
-            "cannot verify published artifact {}: {error}",
-            destination_artifact.display()
-        ))
-    })?;
-    if cloned.hard_links != 1 {
-        return Err(TrialError::Refused(format!(
-            "published artifact {} is not a single-link inode: {} links",
-            destination_artifact.display(),
-            cloned.hard_links
-        )));
-    }
-    if cloned.volume != artifact.identity.volume {
-        return Err(TrialError::Refused(format!(
-            "published artifact {} is on volume {}, expected {}",
-            destination_artifact.display(),
-            cloned.volume,
-            artifact.identity.volume
-        )));
-    }
-    if cloned.file_id == artifact.identity.file_id || cloned.size != artifact.identity.size {
-        return Err(TrialError::Refused(format!(
-            "published artifact {} is not a new clone of the donor artifact",
-            destination_artifact.display()
-        )));
-    }
-    Ok(SeedTrialReport {
-        schema: SEED_REPORT_SCHEMA,
-        complete: true,
-        status: None,
-        reason: None,
-        mode: "cold",
-        destination_worktree: destination.to_path_buf(),
-        donor_worktree: donor.to_path_buf(),
-        donor_target_root: donor_target.to_path_buf(),
-        published_target: Some(published.target),
-        artifact_relative: Some(DEP_INFO_RELATIVE),
-        donor_artifact: Some(donor_target.join(DEP_INFO_RELATIVE)),
-        destination_artifact: Some(destination_artifact),
-        bytes: cloned.size,
-        donor_volume: artifact.identity.volume,
-        donor_file_id: artifact.identity.file_id,
-        clone_volume: cloned.volume,
-        clone_file_id: cloned.file_id,
-        clone_hard_links: cloned.hard_links,
-        head_commit: String::new(),
-        inert_dep_info_only: true,
-        fingerprint_transferred: false,
-        incremental_transferred: false,
-        loadable_artifact_transferred: false,
-        freshness_transferred: false,
-        admitted: 0,
-        excluded: 0,
-        reasons: BTreeMap::new(),
-        member: None,
-    })
-}
-
-/// Validated donor dep-info used by the seed transaction.
-#[derive(Debug)]
-struct DepInfoInspection {
-    identity: FileIdentity,
-}
-
-fn inspect_uplifted_dep_info(
-    donor: &Path,
-    donor_target: &Path,
-) -> Result<DepInfoInspection, TrialError> {
-    let path = donor_target.join(DEP_INFO_RELATIVE);
-    let metadata = fs::symlink_metadata(&path).map_err(|error| {
-        TrialError::Refused(format!(
-            "expected Cargo-uplifted dep-info {} is unavailable: {error}",
-            path.display()
-        ))
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(TrialError::Refused(format!(
-            "expected dep-info {} is not a regular non-symlink file",
-            path.display()
-        )));
-    }
-    if metadata.nlink() != 1 {
-        return Err(TrialError::Refused(format!(
-            "expected dep-info {} is hard-linked ({} links); only an ordinary single-link \
-             Cargo uplift is inert",
-            path.display(),
-            metadata.nlink()
-        )));
-    }
-    if metadata.size() == 0 || metadata.size() > MAX_DEP_INFO_BYTES {
-        return Err(TrialError::Refused(format!(
-            "expected dep-info {} has unsupported size {}",
-            path.display(),
-            metadata.size()
-        )));
-    }
-    let identity = identity_of(&path).map_err(|error| {
-        TrialError::Refused(format!("cannot identify {}: {error}", path.display()))
-    })?;
-    let bytes = read_nofollow_bounded(&path, metadata.size())?;
-    let text = std::str::from_utf8(&bytes).map_err(|error| {
-        TrialError::Refused(format!("dep-info {} is not UTF-8: {error}", path.display()))
-    })?;
-
-    let mut target_text = None;
-    let mut sources: Vec<PathBuf> = Vec::new();
-    for line in text.lines() {
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with(char::is_whitespace) {
-            return Err(TrialError::Refused(format!(
-                "dep-info {} has an indented or split rule",
-                path.display()
-            )));
-        }
-        if let Some(rest) = line.strip_prefix("# env-dep:") {
-            if rest.chars().any(char::is_control) {
-                return Err(TrialError::Refused(format!(
-                    "dep-info {} has a non-representable env dependency",
-                    path.display()
-                )));
-            }
-            continue;
-        }
-        if line.starts_with('#') {
-            return Err(TrialError::Refused(format!(
-                "dep-info {} has an unsupported comment",
-                path.display()
-            )));
-        }
-        if target_text.is_some() {
-            return Err(TrialError::Refused(format!(
-                "dep-info {} contains more than one output rule",
-                path.display()
-            )));
-        }
-        let (target, dependencies) = line.split_once(": ").ok_or_else(|| {
-            TrialError::Refused(format!(
-                "dep-info {} does not contain exactly one unambiguous rule",
-                path.display()
-            ))
-        })?;
-        if target.is_empty() || dependencies.trim().is_empty() {
-            return Err(TrialError::Refused(format!(
-                "dep-info {} has an empty target or dependency list",
-                path.display()
-            )));
-        }
-        target_text = Some(unescape_one_path(target)?);
-        sources = split_dependency_paths(dependencies)?;
-    }
-
-    let target_text = target_text.ok_or_else(|| {
-        TrialError::Refused(format!(
-            "dep-info {} contains no output rule",
-            path.display()
-        ))
-    })?;
-    let expected_library = donor_target.join(UPLIFTED_LIBRARY_RELATIVE);
-    let expected_library = fs::canonicalize(&expected_library).map_err(|error| {
-        TrialError::Refused(format!(
-            "expected uplifted library {} is unavailable: {error}",
-            expected_library.display()
-        ))
-    })?;
-    let target = canonical_regular_file("dep-info output", Path::new(&target_text))?;
-    if target != expected_library {
-        return Err(TrialError::Refused(format!(
-            "dep-info {} names output {}, expected {}",
-            path.display(),
-            target.display(),
-            expected_library.display()
-        )));
-    }
-
-    let donor = fs::canonicalize(donor).map_err(|error| {
-        TrialError::Refused(format!(
-            "cannot canonicalize donor {}: {error}",
-            donor.display()
-        ))
-    })?;
-    for source in &sources {
-        if !source.is_absolute() || has_relative_components(source) {
-            return Err(TrialError::Refused(format!(
-                "dep-info {} references non-absolute or non-normal source {}",
-                path.display(),
-                source.display()
-            )));
-        }
-        let metadata = fs::symlink_metadata(source).map_err(|error| {
-            TrialError::Refused(format!(
-                "dep-info {} references unavailable source {}: {error}",
-                path.display(),
-                source.display()
-            ))
-        })?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(TrialError::Refused(format!(
-                "dep-info {} source {} is not a regular non-symlink file",
-                path.display(),
-                source.display()
-            )));
-        }
-        let canonical = fs::canonicalize(source).map_err(|error| {
-            TrialError::Refused(format!(
-                "cannot canonicalize dep-info source {}: {error}",
-                source.display()
-            ))
-        })?;
-        if !canonical.starts_with(&donor) {
-            return Err(TrialError::Refused(format!(
-                "dep-info {} references source {} outside donor worktree {}",
-                path.display(),
-                canonical.display(),
-                donor.display()
-            )));
-        }
-    }
-    Ok(DepInfoInspection { identity })
-}
-
-fn split_dependency_paths(text: &str) -> Result<Vec<PathBuf>, TrialError> {
-    let mut paths = Vec::new();
-    let mut current = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.peek() {
-                Some(' ') => {
-                    chars.next();
-                    current.push(' ');
-                }
-                Some(_) => current.push('\\'),
-                None => {
-                    return Err(TrialError::Refused(
-                        "dep-info has a trailing escape".to_owned(),
-                    ));
-                }
-            },
-            ' ' => {
-                if !current.is_empty() {
-                    paths.push(PathBuf::from(std::mem::take(&mut current)));
-                }
-            }
-            c if c.is_control() => {
-                return Err(TrialError::Refused(
-                    "dep-info has a non-representable control byte".to_owned(),
-                ));
-            }
-            c => current.push(c),
-        }
-    }
-    if !current.is_empty() {
-        paths.push(PathBuf::from(current));
-    }
-    if paths.is_empty() {
-        return Err(TrialError::Refused(
-            "dep-info has an empty dependency list".to_owned(),
-        ));
-    }
-    Ok(paths)
-}
-
-fn unescape_one_path(text: &str) -> Result<PathBuf, TrialError> {
-    let paths = split_dependency_paths(text)?;
-    if paths.len() != 1 {
-        return Err(TrialError::Refused(
-            "dep-info output target contains an unescaped space".to_owned(),
-        ));
-    }
-    Ok(paths.into_iter().next().expect("one path"))
-}
-
-fn read_nofollow_bounded(path: &Path, expected_size: u64) -> Result<Vec<u8>, TrialError> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|error| TrialError::Refused(format!("cannot open {}: {error}", path.display())))?;
-    let metadata = file.metadata().map_err(|error| {
-        TrialError::Refused(format!("cannot stat opened {}: {error}", path.display()))
-    })?;
-    let named = fs::symlink_metadata(path).map_err(|error| {
-        TrialError::Refused(format!("cannot re-stat {}: {error}", path.display()))
-    })?;
-    if (metadata.dev(), metadata.ino()) != (named.dev(), named.ino())
-        || !metadata.is_file()
-        || metadata.size() != expected_size
-    {
-        return Err(TrialError::Refused(format!(
-            "dep-info {} changed while being inspected",
-            path.display()
-        )));
-    }
-    let mut bytes = Vec::with_capacity(usize::try_from(expected_size).unwrap_or(0));
-    file.by_ref()
-        .take(expected_size + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| TrialError::Refused(format!("cannot read {}: {error}", path.display())))?;
-    if bytes.len() as u64 != expected_size {
-        return Err(TrialError::Refused(format!(
-            "dep-info {} changed size while being read",
-            path.display()
-        )));
-    }
-    Ok(bytes)
-}
-
-fn canonical_regular_file(role: &str, path: &Path) -> Result<PathBuf, TrialError> {
-    if !path.is_absolute() || has_relative_components(path) {
-        return Err(TrialError::Refused(format!(
-            "{role} must be an absolute normalized path: {}",
-            path.display()
-        )));
-    }
-    let metadata = fs::symlink_metadata(path).map_err(|error| {
-        TrialError::Refused(format!("cannot inspect {role} {}: {error}", path.display()))
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(TrialError::Refused(format!(
-            "{role} {} is not a regular non-symlink file",
-            path.display()
-        )));
-    }
-    fs::canonicalize(path).map_err(|error| {
-        TrialError::Refused(format!(
-            "cannot canonicalize {role} {}: {error}",
-            path.display()
-        ))
-    })
 }
 
 fn observe_scope(cargo: &Path, cwd: &Path, target: &Path) -> Result<ScopeProof, TrialError> {
@@ -1544,99 +1192,10 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    fn fixture(donor: &Path) -> (PathBuf, PathBuf) {
-        let donor = fs::canonicalize(donor).unwrap();
-        let target = donor.join("target");
-        fs::create_dir_all(target.join("debug")).unwrap();
-        fs::create_dir_all(donor.join("src")).unwrap();
-        let source = donor.join("src/lib.rs");
-        fs::write(&source, b"pub fn f() {}\n").unwrap();
-        fs::write(target.join(UPLIFTED_LIBRARY_RELATIVE), b"rlib").unwrap();
-        let dep_info = format!(
-            "{}: {}\n# env-dep: CARGO_PKG_NAME=leptos\n",
-            target.join(UPLIFTED_LIBRARY_RELATIVE).display(),
-            source.display()
-        );
-        fs::write(target.join(DEP_INFO_RELATIVE), dep_info.as_bytes()).unwrap();
-        (target, source)
-    }
-
     #[test]
     fn trial_root_refuses_filesystem_root() {
         let error = open_trial_root(Path::new("/")).unwrap_err();
         assert!(error.to_string().contains("system volume"), "{error}");
-    }
-
-    #[test]
-    fn dep_info_source_outside_donor_is_refused() {
-        let dir = TempDir::new().unwrap();
-        let donor = dir.path().join("donor");
-        fs::create_dir_all(&donor).unwrap();
-        let (target, _source) = fixture(&donor);
-        let outside = dir.path().join("outside.rs");
-        fs::write(&outside, b"outside").unwrap();
-        let dep_info = target.join(DEP_INFO_RELATIVE);
-        let text = format!(
-            "{}: {} {}\n",
-            target.join(UPLIFTED_LIBRARY_RELATIVE).display(),
-            donor.join("src/lib.rs").display(),
-            outside.display()
-        );
-        fs::write(&dep_info, text.as_bytes()).unwrap();
-        let error = inspect_uplifted_dep_info(&donor, &target).unwrap_err();
-        assert!(
-            error.to_string().contains("outside donor worktree"),
-            "{error}"
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn seed_fixture_clones_only_the_uplifted_dep_info() {
-        let dir = TempDir::new().unwrap();
-        let donor = dir.path().join("donor");
-        let destination = dir.path().join("destination");
-        fs::create_dir_all(&donor).unwrap();
-        fs::create_dir_all(&destination).unwrap();
-        let (target, _source) = fixture(&donor);
-        let artifact = inspect_uplifted_dep_info(&donor, &target).unwrap();
-        let donor_bytes = fs::read(target.join(DEP_INFO_RELATIVE)).unwrap();
-        let before = fs::symlink_metadata(target.join(DEP_INFO_RELATIVE)).unwrap();
-
-        let report = seed_dep_info(&donor, &target, &destination, artifact).unwrap();
-
-        let published = destination.join("target").join(DEP_INFO_RELATIVE);
-        assert_eq!(fs::read(&published).unwrap(), donor_bytes);
-        let after = fs::symlink_metadata(&published).unwrap();
-        assert_eq!(after.nlink(), 1);
-        assert_ne!((after.dev(), after.ino()), (before.dev(), before.ino()));
-        assert!(
-            destination
-                .join("target/debug/deps")
-                .symlink_metadata()
-                .is_err()
-        );
-        assert!(
-            destination
-                .join("target/debug/incremental")
-                .symlink_metadata()
-                .is_err()
-        );
-        assert_eq!(report.clone_hard_links, 1);
-        assert!(!report.fingerprint_transferred);
-        assert!(!report.incremental_transferred);
-        assert!(!report.loadable_artifact_transferred);
-        assert!(!report.freshness_transferred);
-        let json = serde_json::to_value(&report).unwrap();
-        assert_eq!(json["mode"], "cold");
-        assert_eq!(json["complete"], true);
-        assert!(json.get("status").is_none());
-        assert!(json.get("reason").is_none());
-        assert!(json["published_target"].is_string());
-        assert_eq!(json["admitted"], 0);
-        assert_eq!(json["excluded"], 0);
-        assert!(json["reasons"].is_object());
-        assert_eq!(json["reasons"].as_object().unwrap().len(), 0);
     }
 
     #[test]
@@ -1715,26 +1274,36 @@ mod tests {
         fs::create_dir_all(&donor).unwrap();
         fs::create_dir_all(&destination).unwrap();
         let donor_target = donor.join("target");
-        let reasons = BTreeMap::from([("changed-source".to_owned(), 2)]);
-        let member_report = MemberReport {
-            admitted: Vec::new(),
-            admitted_count: 0,
-            excluded: Vec::new(),
-            excluded_count: 2,
-            reason_counts: BTreeMap::from([("changed-source", 2)]),
-            reasons: Vec::new(),
-            offset_ns: 0,
-            artifact_count: 0,
-            bytes: 0,
+        let mut metadata = member_trial::CargoMetadata {
+            workspace_root: donor.clone(),
+            target_directory: donor_target.clone(),
+            workspace_members: Vec::new(),
+            packages: Vec::new(),
         };
-        let report = refused_member_seed_report(
-            &destination,
-            &donor,
-            &donor_target,
-            member_report,
-            reasons,
-            "no-admitted-members",
-        );
+        for (package, source) in [
+            ("local", None),
+            ("registry", Some("registry+fixture")),
+            ("git", Some("git+fixture")),
+        ] {
+            let unit = donor_target.join(format!("debug/build/{package}/0123456789abcdef"));
+            fs::create_dir_all(&unit).unwrap();
+            if source.is_some() {
+                std::os::unix::fs::symlink("opaque-link", unit.join("unread-by-planner")).unwrap();
+            }
+            metadata.packages.push(member_trial::MetadataPackage {
+                id: package.to_owned(),
+                name: package.to_owned(),
+                manifest_path: donor.join("Cargo.toml"),
+                source: source.map(str::to_owned),
+                targets: Vec::new(),
+                links: None,
+            });
+        }
+        fs::write(donor_target.join(whole_target::CACHEDIR_TAG), b"fixture").unwrap();
+        let member_plan =
+            member_trial::plan_existing_cache(&donor, &destination, "debug", &metadata).unwrap();
+        let report = member_seed_refusal(&donor, &destination, &donor_target, &member_plan)
+            .expect("an inventory with zero admitted locals must be refused");
 
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["schema"], SEED_REPORT_SCHEMA);
@@ -1742,14 +1311,24 @@ mod tests {
         assert_eq!(json["status"], "refused");
         assert_eq!(json["reason"], "no-admitted-members");
         assert_eq!(json["admitted"], 0);
-        assert_eq!(json["excluded"], 2);
-        assert_eq!(json["reasons"]["changed-source"], 2);
+        assert_eq!(json["excluded"], 1);
+        assert_eq!(json["reasons"], serde_json::json!({"unverified": 1}));
         assert!(json.get("published_target").is_none());
         assert!(json.get("member").is_none());
         assert_eq!(json["freshness_transferred"], false);
         assert_eq!(json["fingerprint_transferred"], false);
         assert_eq!(json["incremental_transferred"], false);
         assert_eq!(json["loadable_artifact_transferred"], false);
+        assert_eq!(json["whole_target_clone"], false);
+        assert!(json.get("preserved_cachedir_tag").is_none());
+
+        let basic = whole_target::plan_basic(&donor, &destination, &metadata).unwrap();
+        assert_eq!(basic.admitted, 0);
+        assert_eq!(basic.plan.prune().len(), 1);
+        assert_eq!(
+            basic.plan.prune()[0].relative(),
+            Path::new("debug/build/local/0123456789abcdef")
+        );
         assert!(!destination.join("target").exists());
     }
 }

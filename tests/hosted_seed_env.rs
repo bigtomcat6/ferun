@@ -34,6 +34,13 @@
 //! that reuses nothing fails the `leaf` assertion, and a seed that blindly
 //! reuses everything fails the `env-probe` assertion and the runtime check.
 //!
+//! The seed command must report the explicit `whole_target_clone: true`
+//! marker and preserved `CACHEDIR.TAG` evidence. The test also checks that the
+//! donor tag content, inode and extended attribute are unchanged, that the
+//! recipient tag keeps its extended attribute, that the approved leaf unit
+//! survives while rejected local units are pruned, and that no private staging
+//! directory remains beside the destination.
+//!
 //! The test never runs against an implicit location: without both environment
 //! variables it refuses to start, and it refuses a volume that is not the
 //! dedicated APFS mount point itself (or is `/` or another system volume).
@@ -46,7 +53,7 @@ use std::fs;
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -55,6 +62,7 @@ const CARGO_ENV: &str = "FERUN_TEST_CARGO";
 const GUARD_ENV: &str = "FERUN_HOSTED_TRIAL";
 const EXPECTED_ENV: &str = "FERUN_HOSTED_EXPECTED_ENV_PROBE";
 const KEEP_ENV: &str = "FERUN_HOSTED_TEST_KEEP";
+const TAG_XATTR: &str = "user.ferun.hosted.tag";
 
 const CARGO_VERSION: &str = "1.100.1";
 
@@ -417,6 +425,18 @@ impl HostedFixture {
             destination.join("target").display()
         );
 
+        // Tag evidence must survive the whole-target clone. Set an extended
+        // attribute on the donor tag so a byte-copy or a tag-dropping clone is
+        // detected, and snapshot the donor before the seed.
+        let donor_tag = donor.join("target").join("CACHEDIR.TAG");
+        let donor_tag_bytes =
+            fs::read(&donor_tag).unwrap_or_else(|error| panic!("read donor CACHEDIR.TAG: {error}"));
+        let donor_tag_identity = fs::symlink_metadata(&donor_tag)
+            .unwrap_or_else(|error| panic!("stat donor CACHEDIR.TAG: {error}"));
+        let tag_xattr = b"ferun-hosted-seed";
+        set_xattr(&donor_tag, TAG_XATTR, tag_xattr);
+        let donor_digest = blake3::hash(&donor_tag_bytes).to_string();
+
         let output = self
             .command(&self.ferun)
             .current_dir(self.root())
@@ -444,6 +464,35 @@ impl HostedFixture {
             destination.join("target").is_dir(),
             "seed did not publish a recipient target at {}",
             destination.join("target").display()
+        );
+        assert_whole_target_evidence(
+            &output.stdout,
+            &donor,
+            &destination,
+            &donor_digest,
+            donor_tag_bytes.len() as u64,
+        );
+        // The donor tag and its xattr are unchanged by the seed.
+        assert_eq!(
+            fs::read(&donor_tag).unwrap_or_else(|error| panic!("re-read donor tag: {error}")),
+            donor_tag_bytes,
+            "donor CACHEDIR.TAG content changed"
+        );
+        let donor_after = fs::symlink_metadata(&donor_tag)
+            .unwrap_or_else(|error| panic!("re-stat donor CACHEDIR.TAG: {error}"));
+        assert_eq!(
+            (donor_after.dev(), donor_after.ino(), donor_after.len()),
+            (
+                donor_tag_identity.dev(),
+                donor_tag_identity.ino(),
+                donor_tag_identity.len()
+            ),
+            "donor CACHEDIR.TAG identity changed"
+        );
+        assert_eq!(
+            get_xattr(&donor_tag, TAG_XATTR).expect("donor tag xattr"),
+            tag_xattr,
+            "donor CACHEDIR.TAG xattr changed"
         );
 
         let expected = fs::canonicalize(destination.join("env-probe"))
@@ -617,6 +666,160 @@ fn assert_recipient_evidence(stdout: &[u8], expected: &Path) {
             FERUN_TEST_CARGO, then run with --ignored"]
 fn member_seed_rebuilds_manifest_dir_package_and_reuses_pure_leaf() {
     HostedFixture::prepare().run();
+}
+
+fn set_xattr(path: &Path, name: &str, value: &[u8]) {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .unwrap_or_else(|_| panic!("xattr path contains NUL: {}", path.display()));
+    let c_name = CString::new(name).expect("xattr name");
+    let result = unsafe {
+        libc::setxattr(
+            c_path.as_ptr(),
+            c_name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    assert_eq!(
+        result,
+        0,
+        "setxattr {name} on {} failed: {}",
+        path.display(),
+        io::Error::last_os_error()
+    );
+}
+
+fn get_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .unwrap_or_else(|_| panic!("xattr path contains NUL: {}", path.display()));
+    let c_name = CString::new(name).expect("xattr name");
+    let size = unsafe {
+        libc::getxattr(
+            c_path.as_ptr(),
+            c_name.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+        )
+    };
+    if size < 0 {
+        return None;
+    }
+    let mut value = vec![0_u8; size as usize];
+    let read = unsafe {
+        libc::getxattr(
+            c_path.as_ptr(),
+            c_name.as_ptr(),
+            value.as_mut_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    assert_eq!(
+        read,
+        size,
+        "getxattr {name} on {} changed size",
+        path.display()
+    );
+    Some(value)
+}
+
+/// Whether Cargo's modern unit directory for `package` still exists beneath
+/// `target/debug/build`.
+fn package_has_unit(target: &Path, package: &str) -> bool {
+    fs::read_dir(target.join("debug/build").join(package))
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false)
+}
+
+/// Assert the explicit whole-target marker, tag evidence and local-only counts.
+fn assert_whole_target_evidence(
+    stdout: &[u8],
+    donor: &Path,
+    destination: &Path,
+    donor_digest: &str,
+    tag_bytes: u64,
+) {
+    let text = String::from_utf8_lossy(stdout);
+    let json: Value = serde_json::from_str(text.trim()).unwrap_or_else(|error| {
+        panic!(
+            "seed stdout is not one JSON object ({error}): {}",
+            preview(stdout)
+        )
+    });
+
+    assert_eq!(json["whole_target_clone"], Value::Bool(true));
+    assert_eq!(json["complete"], Value::Bool(true));
+    assert_eq!(json["mode"], "members");
+    let published = json["published_target"]
+        .as_str()
+        .expect("published_target string");
+    assert_eq!(
+        fs::canonicalize(published).expect("canonicalize published_target"),
+        fs::canonicalize(destination.join("target")).expect("canonicalize recipient target")
+    );
+    let tag = &json["preserved_cachedir_tag"];
+    assert_eq!(tag["relative"], "CACHEDIR.TAG");
+    assert_eq!(tag["bytes"], tag_bytes);
+    assert_eq!(tag["blake3"], donor_digest);
+
+    let admitted = json["admitted"].as_u64().expect("admitted count");
+    let excluded = json["excluded"].as_u64().expect("excluded count");
+    let reasons = json["reasons"].as_object().expect("reasons object");
+    let sum: u64 = reasons
+        .values()
+        .map(|value| value.as_u64().unwrap_or(0))
+        .sum();
+    assert_eq!(admitted, 1, "only the pure local leaf is admitted: {json}");
+    assert_eq!(
+        excluded, 2,
+        "app and env-probe are local and excluded: {json}"
+    );
+    assert_eq!(sum, excluded, "reasons must sum to excluded locals: {json}");
+
+    // The clone is the whole donor target: the cache tag is present and the
+    // approved local leaf unit survives while rejected local units are pruned.
+    let recipient_tag = destination.join("target").join("CACHEDIR.TAG");
+    assert_eq!(
+        fs::read(&recipient_tag).expect("recipient CACHEDIR.TAG"),
+        fs::read(donor.join("target").join("CACHEDIR.TAG")).expect("donor CACHEDIR.TAG"),
+        "recipient CACHEDIR.TAG content differs"
+    );
+    assert_eq!(
+        get_xattr(&recipient_tag, TAG_XATTR),
+        Some(b"ferun-hosted-seed".to_vec()),
+        "recipient CACHEDIR.TAG lost its xattr"
+    );
+    assert!(
+        package_has_unit(&destination.join("target"), "leaf"),
+        "approved local leaf unit was not preserved"
+    );
+    assert!(
+        !package_has_unit(&destination.join("target"), "env-probe"),
+        "rejected local env-probe unit was not pruned"
+    );
+    assert!(
+        !package_has_unit(&destination.join("target"), "app"),
+        "local consumer app unit was not pruned"
+    );
+    let leftovers: Vec<_> = fs::read_dir(destination.parent().expect("destination parent"))
+        .expect("read destination parent")
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ferun-seed-v1.")
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "private staging residue remains: {leftovers:?}"
+    );
 }
 
 fn required_canonical_dir(name: &str, hint: &str) -> PathBuf {

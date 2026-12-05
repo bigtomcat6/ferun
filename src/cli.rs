@@ -49,9 +49,9 @@ and an opt-in build):
   gc TARGET          Scope-admitted incremental GC for TARGET (requires --apply)
                       --trial-worktree DIR --trial-cargo FILE --trial-root DIR
   --trial-root DIR   Absolute host-allocated APFS trial root containing all paths
-  --reuse-members    Plan and stage reviewed existing Cargo whole units from the
-                      donor; without it the cold arm writes only the inert
-                      uplifted dep-info and reports admitted=0
+  --reuse-members    Clone the whole donor target but keep only reviewed local
+                      Cargo whole units; without it every local unit is dropped
+                      and only registry/git units are preserved verbatim
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

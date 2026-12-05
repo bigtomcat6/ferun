@@ -90,9 +90,6 @@
 //! mtimes are refused rather than published before a later timestamp strategy
 //! has assigned them.
 //!
-//! The slice is deliberately not declared from `src/seed/mod.rs` or `lib.rs`
-//! yet; see `native_unix` for the sibling harness used on macOS and Linux.
-//!
 //! The destination hierarchy must be trusted against concurrent same-UID (or
 //! privileged) mutations. In particular, mkdirat and fclonefileat do not return
 //! a new fd, and unlinkat/renameat cannot be conditional on inode identity.
@@ -105,13 +102,15 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use super::native_unix::CheckedParent;
+use super::native_unix::{CheckedParent, ChildKind};
 
 /// Reserved name prefix for private seed staging directories.
 ///
@@ -407,8 +406,33 @@ pub trait StagingBackend {
     ///   with `staged_parent`'s exact identity (the immediate parent of `staged`),
     ///   and return the verified new file's identity, not a path-based guess.
     fn clone_no_copy(
-        &self, donor: &Path, expected: &FileIdentity, staged: &Path, staged_parent: DirIdentity,
+        &self,
+        donor: &Path,
+        expected: &FileIdentity,
+        staged: &Path,
+        staged_parent: DirIdentity,
     ) -> io::Result<FileIdentity>;
+
+    /// Clone an entire directory tree into the absent `staged` path.
+    ///
+    /// The implementation must use a native copy-on-write directory clone that
+    /// preserves the whole tree, extended attributes, ACLs, symlinks and
+    /// timestamps. A byte-copy fallback is forbidden. The returned identity is
+    /// the verified new root directory. The default refuses: platforms without
+    /// a reviewed native directory clone must not seed.
+    fn clone_tree_no_copy(
+        &self,
+        donor: &Path,
+        expected: DirIdentity,
+        staged: &Path,
+        staged_parent: DirIdentity,
+    ) -> io::Result<DirIdentity> {
+        let _ = (donor, expected, staged, staged_parent);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "native directory clone is not implemented by this staging backend",
+        ))
+    }
 
     /// Atomically publish the whole private staging tree as `target`.
     ///
@@ -458,6 +482,38 @@ pub trait StagingBackend {
             ));
         }
         self.publish_no_replace(staged, staged_identity, target)
+    }
+
+    /// Publish a staged tree that is not a sibling of the destination.
+    ///
+    /// Both parents must be opened as descriptors and checked against the
+    /// planned identities; the operation is the same native no-replace rename.
+    /// The default refuses because it cannot bind both parents without a
+    /// reviewed descriptor-relative implementation.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_tree_no_replace(
+        &self,
+        staged: &Path,
+        staged_identity: DirIdentity,
+        staged_parent: &Path,
+        staged_parent_identity: DirIdentity,
+        target: &Path,
+        target_parent: &Path,
+        target_parent_identity: DirIdentity,
+    ) -> io::Result<()> {
+        let _ = (
+            staged,
+            staged_identity,
+            staged_parent,
+            staged_parent_identity,
+            target,
+            target_parent,
+            target_parent_identity,
+        );
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "descriptor-bound cross-parent publication is not implemented by this backend",
+        ))
     }
 
     /// Prove the freshly created private staging directory is private before
@@ -683,6 +739,285 @@ impl SeedPlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Published {
     pub target: PathBuf,
+}
+
+/// One relative entry that a whole-target clone removes before publication.
+///
+/// The entry is expressed relative to the target root and must name a regular
+/// file or a real directory in the donor. Symlinks, special files and paths
+/// that would remove the root `CACHEDIR.TAG` are refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PruneEntry {
+    relative: PathBuf,
+    kind: PruneKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PruneKind {
+    File,
+    Directory,
+}
+
+impl PruneEntry {
+    #[must_use]
+    pub fn file(relative: impl Into<PathBuf>) -> Self {
+        Self {
+            relative: relative.into(),
+            kind: PruneKind::File,
+        }
+    }
+
+    #[must_use]
+    pub fn directory(relative: impl Into<PathBuf>) -> Self {
+        Self {
+            relative: relative.into(),
+            kind: PruneKind::Directory,
+        }
+    }
+
+    #[must_use]
+    pub fn relative(&self) -> &Path {
+        &self.relative
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> PruneKind {
+        self.kind
+    }
+}
+
+/// A validated whole-target clone plan.
+///
+/// The plan names the held donor target, the absent destination target, the
+/// exact relative local entries to prune after the native directory clone, and
+/// the retained files whose mtimes the caller's [`TimestampSeam`] may adjust.
+/// Registry and git units are never named here and are therefore preserved
+/// verbatim by the clone.
+#[derive(Clone, Debug)]
+pub struct WholeTargetPlan {
+    source: SourceScope,
+    destination: PathBuf,
+    destination_parent: PathBuf,
+    destination_parent_identity: DirIdentity,
+    prune: Vec<PruneEntry>,
+    timestamp_files: Vec<PathBuf>,
+    cachedir_tag: FileIdentity,
+}
+
+impl WholeTargetPlan {
+    /// Validate a whole-target clone plan without writing anything.
+    ///
+    /// The destination must be an absolute, absent path under an existing,
+    /// non-symlinked parent on the same volume as the donor. Every prune entry
+    /// must be a safe relative path naming the expected regular-file or real
+    /// directory kind in the donor; the target `CACHEDIR.TAG` must exist and
+    /// match the destination volume.
+    pub fn new(
+        source: SourceScope,
+        destination: impl Into<PathBuf>,
+        prune: Vec<PruneEntry>,
+        timestamp_files: Vec<PathBuf>,
+    ) -> Result<Self, PlanError> {
+        let destination = absolute_lexical(&destination.into())?;
+        reject_link_components(&destination)?;
+        if destination.starts_with(source.root())
+            || destination_inside_source_by_identity(source.identity(), &destination)?
+        {
+            return Err(PlanError::DestinationInsideSource {
+                source: source.root().to_path_buf(),
+                destination,
+            });
+        }
+        match fs::symlink_metadata(&destination) {
+            Ok(_) => return Err(PlanError::DestinationExists { path: destination }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(PlanError::Io {
+                    path: destination,
+                    source,
+                });
+            }
+        }
+        let Some(parent) = destination.parent().map(Path::to_path_buf) else {
+            return Err(PlanError::MissingDestinationParent { path: destination });
+        };
+        reject_link_components(&parent)?;
+        match fs::symlink_metadata(&parent) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(PlanError::MissingDestinationParent { path: parent });
+            }
+            Err(source) => {
+                return Err(PlanError::Io {
+                    path: parent,
+                    source,
+                });
+            }
+            Ok(_) => {}
+        }
+        let parent_identity =
+            directory_identity_of(&parent).map_err(|error| identity_plan(&parent, error))?;
+
+        let tag_path = source.root().join("CACHEDIR.TAG");
+        let cachedir_tag = inspect_cachedir_tag(&tag_path)?;
+        if cachedir_tag.volume != parent_identity.volume {
+            return Err(PlanError::CrossVolume {
+                path: tag_path,
+                expected: cachedir_tag.volume,
+                destination: parent_identity.volume,
+            });
+        }
+
+        let mut relatives = BTreeSet::new();
+        let mut folded_paths = BTreeSet::new();
+        for entry in &prune {
+            validate_relative(&entry.relative)?;
+            // The tag and Cargo ownership locks are never removable local
+            // outputs. `validate_relative` already rejects their names, so a
+            // forged plan cannot delete the preserved cache tag.
+            if entry.relative == Path::new("CACHEDIR.TAG") {
+                return Err(PlanError::UnsafeArtifact {
+                    path: entry.relative.clone(),
+                });
+            }
+            let folded = entry.relative.to_string_lossy().to_ascii_lowercase();
+            if !relatives.insert(entry.relative.clone()) || !folded_paths.insert(folded) {
+                return Err(PlanError::DuplicateArtifact {
+                    path: entry.relative.clone(),
+                });
+            }
+            let donor_path = source.root().join(&entry.relative);
+            let metadata = fs::symlink_metadata(&donor_path).map_err(|error| PlanError::Io {
+                path: donor_path.clone(),
+                source: error,
+            })?;
+            if metadata.file_type().is_symlink() || is_reparse(&metadata) {
+                return Err(PlanError::UnsafeArtifact {
+                    path: entry.relative.clone(),
+                });
+            }
+            let actual = if metadata.is_dir() {
+                PruneKind::Directory
+            } else if metadata.is_file() {
+                PruneKind::File
+            } else {
+                return Err(PlanError::UnsafeArtifact {
+                    path: entry.relative.clone(),
+                });
+            };
+            if actual != entry.kind {
+                return Err(PlanError::UnsafeArtifact {
+                    path: entry.relative.clone(),
+                });
+            }
+            if metadata.dev() != parent_identity.volume {
+                return Err(PlanError::CrossVolume {
+                    path: donor_path,
+                    expected: metadata.dev(),
+                    destination: parent_identity.volume,
+                });
+            }
+        }
+        for relative in &relatives {
+            let mut ancestor = relative.parent();
+            while let Some(parent) = ancestor {
+                if relatives.contains(parent) {
+                    return Err(PlanError::OverlappingArtifact {
+                        path: relative.clone(),
+                        overlaps: parent.to_path_buf(),
+                    });
+                }
+                ancestor = parent.parent();
+            }
+        }
+
+        let mut timestamps = BTreeSet::new();
+        for relative in &timestamp_files {
+            validate_relative(relative)?;
+            if relatives.contains(relative)
+                || relatives.iter().any(|prune| relative.starts_with(prune))
+            {
+                return Err(PlanError::UnsafeArtifact {
+                    path: relative.clone(),
+                });
+            }
+            let donor_path = source.root().join(relative);
+            let metadata = fs::symlink_metadata(&donor_path).map_err(|error| PlanError::Io {
+                path: donor_path.clone(),
+                source: error,
+            })?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(PlanError::UnsafeArtifact {
+                    path: relative.clone(),
+                });
+            }
+            if !timestamps.insert(relative.clone()) {
+                return Err(PlanError::DuplicateArtifact {
+                    path: relative.clone(),
+                });
+            }
+        }
+
+        Ok(Self {
+            source,
+            destination,
+            destination_parent: parent,
+            destination_parent_identity: parent_identity,
+            prune,
+            timestamp_files,
+            cachedir_tag,
+        })
+    }
+
+    #[must_use]
+    pub fn source(&self) -> &SourceScope {
+        &self.source
+    }
+
+    #[must_use]
+    pub fn destination(&self) -> &Path {
+        &self.destination
+    }
+
+    #[must_use]
+    pub fn prune(&self) -> &[PruneEntry] {
+        &self.prune
+    }
+
+    #[must_use]
+    pub fn timestamp_files(&self) -> &[PathBuf] {
+        &self.timestamp_files
+    }
+
+    #[must_use]
+    pub fn cachedir_tag(&self) -> FileIdentity {
+        self.cachedir_tag
+    }
+}
+
+fn inspect_cachedir_tag(path: &Path) -> Result<FileIdentity, PlanError> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| PlanError::Io {
+        path: path.to_path_buf(),
+        source: error,
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(PlanError::UnsafeArtifact {
+            path: path.to_path_buf(),
+        });
+    }
+    if metadata.nlink() != 1 {
+        return Err(PlanError::UnsafeArtifact {
+            path: path.to_path_buf(),
+        });
+    }
+    if metadata.len() == 0 || metadata.len() > 64 * 1024 {
+        return Err(PlanError::UnsafeArtifact {
+            path: path.to_path_buf(),
+        });
+    }
+    identity_of(path).map_err(|error| PlanError::Io {
+        path: path.to_path_buf(),
+        source: io::Error::new(io::ErrorKind::InvalidData, error.to_string()),
+    })
 }
 
 /// Result of identity-checked private staging cleanup.
@@ -1047,12 +1382,17 @@ pub fn stage_seed(
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn stage_seed(
-    plan: &SeedPlan, _backend: &dyn StagingBackend, _timestamps: &dyn TimestampSeam,
+    plan: &SeedPlan,
+    _backend: &dyn StagingBackend,
+    _timestamps: &dyn TimestampSeam,
 ) -> Result<Published, StageError> {
     Err(StageError::Io {
         operation: "open staging parent",
         path: plan.destination_parent.clone(),
-        source: io::Error::new(io::ErrorKind::Unsupported, "checked staging directory operations unavailable"),
+        source: io::Error::new(
+            io::ErrorKind::Unsupported,
+            "checked staging directory operations unavailable",
+        ),
     })
 }
 
@@ -1102,9 +1442,16 @@ fn stage_seed_inner(
         }
     }
 
-    let parent = CheckedParent::open_path(&plan.destination_parent, parent_now)
-        .map_err(|source| staging_io("open checked staging parent", &plan.destination_parent, source))?;
-    parent.verify_same_mount(&parent)
+    let parent =
+        CheckedParent::open_path(&plan.destination_parent, parent_now).map_err(|source| {
+            staging_io(
+                "open checked staging parent",
+                &plan.destination_parent,
+                source,
+            )
+        })?;
+    parent
+        .verify_same_mount(&parent)
         .map_err(|source| staging_io("identify staging mount", &plan.destination_parent, source))?;
     guard.tree.parent = Some(parent);
     let (staging_root, staging_identity) = create_private_root(&mut guard.tree)?;
@@ -1141,10 +1488,7 @@ fn stage_seed_inner(
             })?;
 
         verify_staged_clone(&donor_before, &cloned, &staged_path)?;
-        guard
-            .tree
-            .files
-            .insert(artifact.relative.clone(), cloned);
+        guard.tree.files.insert(artifact.relative.clone(), cloned);
         let staged_now = identity_of(&staged_path)
             .map_err(|error| identity_stage("inspect staged clone", &staged_path, error))?;
         if !cloned.same_snapshot(&staged_now) {
@@ -1293,6 +1637,705 @@ fn stage_seed_inner(
             source,
         }),
     }
+}
+
+/// Stage a whole donor target as one native directory clone, prune the
+/// caller-proven local entries, run the timestamp seam, and publish atomically.
+///
+/// The clone is created in an absent child of a fresh private `0700` staging
+/// directory beside the destination. Registry and git units are not named in
+/// the plan and are therefore preserved byte-for-byte, xattr-for-xattr and
+/// mtime-for-mtime. A prune entry is removed only after its cloned object has
+/// been verified against the donor's kind and every retained entry has been
+/// compared with the donor tree. Publication uses the backend's native
+/// no-replace primitive; there is no rename-replace or byte-copy fallback.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn stage_whole_target(
+    plan: &WholeTargetPlan,
+    backend: &dyn StagingBackend,
+    timestamps: &dyn TimestampSeam,
+) -> Result<Published, StageError> {
+    let mut guard = WholeStageGuard {
+        tree: StagedTree::default(),
+        staging_parent: None,
+        staging_identity: None,
+        clone_path: None,
+        clone_identity: None,
+        armed: true,
+    };
+    match stage_whole_target_inner(plan, backend, timestamps, &mut guard) {
+        Ok(published) => {
+            guard.armed = false;
+            Ok(published)
+        }
+        Err(stage) => {
+            if guard.armed {
+                let report = discard_whole_staging(&guard);
+                guard.armed = false;
+                if report.is_clean() {
+                    Err(stage)
+                } else {
+                    Err(StageError::Cleanup {
+                        stage: Box::new(stage),
+                        report,
+                    })
+                }
+            } else {
+                Err(stage)
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn stage_whole_target(
+    plan: &WholeTargetPlan,
+    _backend: &dyn StagingBackend,
+    _timestamps: &dyn TimestampSeam,
+) -> Result<Published, StageError> {
+    Err(StageError::Io {
+        operation: "open staging parent",
+        path: plan.destination_parent.clone(),
+        source: io::Error::new(
+            io::ErrorKind::Unsupported,
+            "checked staging directory operations unavailable",
+        ),
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const WHOLE_TREE_STAGE_NAME: &str = "tree";
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct WholeStageGuard {
+    tree: StagedTree,
+    staging_parent: Option<PathBuf>,
+    staging_identity: Option<DirIdentity>,
+    clone_path: Option<PathBuf>,
+    clone_identity: Option<DirIdentity>,
+    armed: bool,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Drop for WholeStageGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = discard_whole_staging(self);
+        }
+    }
+}
+
+/// Remove the private staging parent and its cloned child after a failure.
+///
+/// Unlike [`discard_staged`], this tree was created entirely by one native
+/// directory clone under a fresh `0700` staging parent, not entry-by-entry, so
+/// there is no recorded per-file inventory. Removal is still limited to the
+/// exact staging parent and clone paths established by this transaction. Both
+/// are re-identified immediately before removal; a symlinked, replaced or
+/// unexpectedly typed path is reported as residue and never followed.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn discard_whole_staging(guard: &WholeStageGuard) -> CleanupReport {
+    let mut report = CleanupReport::default();
+    if let Some(path) = &guard.tree.unrecorded {
+        report.note(
+            path,
+            "could not establish identity after mkdir; not removed",
+        );
+    }
+    let Some(parent) = guard.tree.parent.as_ref() else {
+        if let Some(path) = &guard.staging_parent {
+            report.note(
+                path,
+                "private staging parent has no checked destination parent",
+            );
+        }
+        return report;
+    };
+    let (Some(staging_path), Some(staging_identity)) =
+        (&guard.staging_parent, &guard.staging_identity)
+    else {
+        if let Some(path) = &guard.clone_path {
+            report.note(path, "clone path has no recorded private staging parent");
+        }
+        return report;
+    };
+    let Some(staging_name) = staging_path.file_name() else {
+        report.note(staging_path, "private staging parent has no name");
+        return report;
+    };
+    let staging = match parent.open_child(staging_name, Some(*staging_identity)) {
+        Ok(staging) => staging,
+        Err(error) => {
+            report.note(
+                staging_path,
+                format!("private staging parent cannot be revalidated: {error}"),
+            );
+            return report;
+        }
+    };
+
+    if let Some(clone_path) = &guard.clone_path {
+        let Some(clone_name) = clone_path.file_name() else {
+            report.note(clone_path, "cloned tree has no name");
+            return report;
+        };
+        match staging.child_snapshot(clone_name) {
+            Ok(snapshot) => {
+                if snapshot.kind == ChildKind::Directory
+                    && let Some(expected) = guard.clone_identity
+                    && let Err(error) = staging.open_child(clone_name, Some(expected))
+                {
+                    report.note(
+                        clone_path,
+                        format!("cloned tree identity cannot be revalidated: {error}"),
+                    );
+                    return report;
+                }
+                if snapshot.kind == ChildKind::Other {
+                    report.note(clone_path, "cloned tree is an unexpected entry type");
+                    return report;
+                }
+                if let Err(error) = staging.remove_tree_entry(clone_name) {
+                    report.note(
+                        clone_path,
+                        format!("remove cloned tree failed; residue remains: {error}"),
+                    );
+                    return report;
+                }
+                report.removed.push(clone_path.clone());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                report.note(
+                    clone_path,
+                    format!("cloned tree cannot be inspected: {error}"),
+                );
+                return report;
+            }
+        }
+    }
+
+    match parent.rmdir(staging_name, *staging_identity) {
+        Ok(()) => report.removed.push(staging_path.clone()),
+        Err(error) => report.note(
+            staging_path,
+            format!("remove private staging parent failed: {error}"),
+        ),
+    }
+    report
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn committed_unverified_with_cleanup(
+    guard: &WholeStageGuard,
+    target: &Path,
+    reason: String,
+) -> StageError {
+    let stage = StageError::CommittedUnverified {
+        target: target.to_path_buf(),
+        reason,
+    };
+    let report = discard_whole_staging(guard);
+    if report.is_clean() {
+        stage
+    } else {
+        StageError::Cleanup {
+            stage: Box::new(stage),
+            report,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn stage_whole_target_inner(
+    plan: &WholeTargetPlan,
+    backend: &dyn StagingBackend,
+    timestamps: &dyn TimestampSeam,
+    guard: &mut WholeStageGuard,
+) -> Result<Published, StageError> {
+    ensure_link_free(plan.source.root())?;
+    let source_now = directory_identity_of(plan.source.root())
+        .map_err(|error| identity_stage("inspect source scope", plan.source.root(), error))?;
+    if source_now != plan.source.identity() {
+        return Err(refused(plan.source.root(), Refusal::SourceRootChanged));
+    }
+    ensure_link_free(&plan.destination_parent)?;
+    let parent_now = directory_identity_of(&plan.destination_parent).map_err(|error| {
+        identity_stage(
+            "inspect destination parent",
+            &plan.destination_parent,
+            error,
+        )
+    })?;
+    if parent_now != plan.destination_parent_identity {
+        return Err(refused(
+            &plan.destination_parent,
+            Refusal::DestinationParentChanged,
+        ));
+    }
+    ensure_whole_destination_outside_source(plan)?;
+    ensure_target_absent(&plan.destination)?;
+    verify_donor_cachedir_tag(plan)?;
+
+    let parent =
+        CheckedParent::open_path(&plan.destination_parent, parent_now).map_err(|source| {
+            staging_io(
+                "open checked staging parent",
+                &plan.destination_parent,
+                source,
+            )
+        })?;
+    parent
+        .verify_same_mount(&parent)
+        .map_err(|source| staging_io("identify staging mount", &plan.destination_parent, source))?;
+    guard.tree.parent = Some(parent);
+    let (staging_parent, staging_identity) = create_private_root(&mut guard.tree)?;
+    guard.staging_parent = Some(staging_parent.clone());
+    guard.staging_identity = Some(staging_identity);
+
+    backend
+        .prove_private_staging(&staging_parent, staging_identity)
+        .map_err(|source| StageError::Privacy {
+            path: staging_parent.clone(),
+            source,
+        })?;
+
+    let clone_path = staging_parent.join(WHOLE_TREE_STAGE_NAME);
+    guard.clone_path = Some(clone_path.clone());
+    let clone_identity = backend
+        .clone_tree_no_copy(
+            plan.source.root(),
+            plan.source.identity(),
+            &clone_path,
+            staging_identity,
+        )
+        .map_err(|source| StageError::Clone {
+            path: clone_path.clone(),
+            source,
+        })?;
+    guard.clone_identity = Some(clone_identity);
+
+    verify_donor_cachedir_tag(plan)?;
+    let prune_dirs: BTreeSet<PathBuf> = plan
+        .prune()
+        .iter()
+        .filter(|entry| entry.kind == PruneKind::Directory)
+        .map(|entry| entry.relative.clone())
+        .collect();
+    let prune_files: BTreeSet<PathBuf> = plan
+        .prune()
+        .iter()
+        .filter(|entry| entry.kind == PruneKind::File)
+        .map(|entry| entry.relative.clone())
+        .collect();
+    let donor_root = CheckedParent::open(plan.source.root(), plan.source.identity(), "donor tree")
+        .map_err(|source| staging_io("open donor tree", plan.source.root(), source))?;
+    let clone_root = CheckedParent::open(&clone_path, clone_identity, "cloned tree")
+        .map_err(|source| staging_io("open cloned tree", &clone_path, source))?;
+    // Compare the complete clone with the donor before pruning. Hard-linked
+    // entries are allowed; mount checks happen on every directory descent.
+    compare_whole_tree(
+        &donor_root,
+        &clone_root,
+        Path::new(""),
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+    )?;
+    verify_cloned_cachedir_tag(plan, &clone_path)?;
+
+    // Prune only the exact plan entries through checked parent descriptors.
+    for entry in plan.prune() {
+        remove_relative_tree_entry(&clone_root, entry)?;
+    }
+    compare_whole_tree(
+        &donor_root,
+        &clone_root,
+        Path::new(""),
+        &prune_dirs,
+        &prune_files,
+    )?;
+
+    let tick = assign_whole_tree_timestamps(plan, &clone_path, timestamps)?;
+
+    // Revalidate the donor, tag, destination, private staging and clone
+    // immediately before the atomic no-replace publication.
+    let source_now = directory_identity_of(plan.source.root())
+        .map_err(|error| identity_stage("revalidate source scope", plan.source.root(), error))?;
+    if source_now != plan.source.identity() {
+        return Err(refused(plan.source.root(), Refusal::SourceRootChanged));
+    }
+    verify_donor_cachedir_tag(plan)?;
+    ensure_whole_destination_outside_source(plan)?;
+    ensure_target_absent(&plan.destination)?;
+    ensure_link_free(plan.source.root())?;
+    ensure_link_free(&plan.destination_parent)?;
+    ensure_link_free(&staging_parent)?;
+    let parent_now = directory_identity_of(&plan.destination_parent).map_err(|error| {
+        identity_stage(
+            "revalidate destination parent",
+            &plan.destination_parent,
+            error,
+        )
+    })?;
+    if parent_now != plan.destination_parent_identity {
+        return Err(refused(
+            &plan.destination_parent,
+            Refusal::DestinationParentChanged,
+        ));
+    }
+    let staging_now = directory_identity_of(&staging_parent)
+        .map_err(|error| identity_stage("revalidate staging parent", &staging_parent, error))?;
+    if staging_now != staging_identity {
+        return Err(refused(&staging_parent, Refusal::StagingRootReplaced));
+    }
+    let clone_now = directory_identity_of(&clone_path)
+        .map_err(|error| identity_stage("revalidate cloned tree", &clone_path, error))?;
+    if clone_now != clone_identity {
+        return Err(refused(&clone_path, Refusal::StagingRootReplaced));
+    }
+    let now = Tick::now();
+    if now.unix_nanos() <= tick.unix_nanos() {
+        return Err(refused(
+            &plan.destination,
+            Refusal::TickNotReached {
+                tick_ns: tick.unix_nanos(),
+                now_ns: now.unix_nanos(),
+            },
+        ));
+    }
+
+    match backend.publish_tree_no_replace(
+        &clone_path,
+        clone_identity,
+        &staging_parent,
+        staging_identity,
+        &plan.destination,
+        &plan.destination_parent,
+        parent_now,
+    ) {
+        Ok(()) => {
+            // A commit was reported. Never chase or clean the target.
+            guard.armed = false;
+            let target_name = plan
+                .destination
+                .file_name()
+                .expect("destination target has a name");
+            let target_now = guard
+                .tree
+                .parent
+                .as_ref()
+                .expect("checked destination parent")
+                .open_child(target_name, Some(clone_identity));
+            let target_now = match target_now {
+                Ok(target_now) => target_now,
+                Err(error) => {
+                    return Err(committed_unverified_with_cleanup(
+                        guard,
+                        &plan.destination,
+                        format!("published target cannot be revalidated: {error}"),
+                    ));
+                }
+            };
+            if target_now.identity() != clone_identity {
+                return Err(committed_unverified_with_cleanup(
+                    guard,
+                    &plan.destination,
+                    "published target does not have the cloned tree identity".to_owned(),
+                ));
+            }
+            // The clone child was renamed away; only the empty private parent
+            // may remain. Remove it through the already-checked destination
+            // parent descriptor and report any residue.
+            let staging_name = staging_parent
+                .file_name()
+                .expect("private staging parent has a name");
+            let residue = guard
+                .tree
+                .parent
+                .as_ref()
+                .expect("checked destination parent")
+                .rmdir(staging_name, staging_identity);
+            if let Err(error) = residue {
+                return Err(committed_unverified_with_cleanup(
+                    guard,
+                    &plan.destination,
+                    format!("private staging parent remains after publish: {error}"),
+                ));
+            }
+            Ok(Published {
+                target: plan.destination.clone(),
+            })
+        }
+        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
+            Err(refused(&plan.destination, Refusal::TargetPresent))
+        }
+        Err(source) => Err(StageError::PublishNotCommitted {
+            path: plan.destination.clone(),
+            source,
+        }),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn verify_donor_cachedir_tag(plan: &WholeTargetPlan) -> Result<(), StageError> {
+    let path = plan.source.root().join("CACHEDIR.TAG");
+    ensure_link_free(&path)?;
+    let identity = identity_of(&path)
+        .map_err(|error| identity_stage("inspect donor cache tag", &path, error))?;
+    if !identity.same_snapshot(&plan.cachedir_tag) || identity.hard_links != 1 {
+        return Err(refused(&path, Refusal::DonorChanged));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn verify_cloned_cachedir_tag(plan: &WholeTargetPlan, clone_root: &Path) -> Result<(), StageError> {
+    let path = clone_root.join("CACHEDIR.TAG");
+    let identity = identity_of(&path)
+        .map_err(|error| identity_stage("inspect cloned cache tag", &path, error))?;
+    // A native clone is a new inode, so the donor file id must differ while the
+    // snapshot fields that Cargo would observe must match exactly.
+    if identity.volume != plan.cachedir_tag.volume
+        || identity.size != plan.cachedir_tag.size
+        || identity.mtime_ns != plan.cachedir_tag.mtime_ns
+        || identity.file_id == plan.cachedir_tag.file_id
+        || identity.hard_links != 1
+    {
+        return Err(refused(&path, Refusal::StagedFileChanged));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn is_whole_pruned(
+    relative: &Path,
+    prune_dirs: &BTreeSet<PathBuf>,
+    prune_files: &BTreeSet<PathBuf>,
+) -> bool {
+    if prune_files.contains(relative) {
+        return true;
+    }
+    let mut ancestor = Some(relative);
+    while let Some(path) = ancestor {
+        if prune_dirs.contains(path) {
+            return true;
+        }
+        ancestor = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
+    }
+    false
+}
+
+/// Compare every retained donor entry with the cloned entry.
+///
+/// Files must have identical size, mtime, mode and owner, and both donor and
+/// clone must be single-link regular files. Directories must have identical
+/// mode and owner; their mtime is intentionally not compared because pruning a
+/// child legitimately updates the parent directory. Symlinks are compared by
+/// their link text and are never followed. Anything that is not a regular
+/// file, directory or symlink is refused.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn compare_whole_tree(
+    donor: &CheckedParent,
+    clone: &CheckedParent,
+    relative: &Path,
+    prune_dirs: &BTreeSet<PathBuf>,
+    prune_files: &BTreeSet<PathBuf>,
+) -> Result<(), StageError> {
+    let donor_entries = donor
+        .list_names()
+        .map_err(|source| staging_io("read donor tree", donor.path(), source))?;
+    let clone_entries = clone
+        .list_names()
+        .map_err(|source| staging_io("read cloned tree", clone.path(), source))?;
+
+    let mut expected_clone = Vec::new();
+    for name in &donor_entries {
+        let child_relative = relative.join(name);
+        if is_whole_pruned(&child_relative, prune_dirs, prune_files) {
+            continue;
+        }
+        expected_clone.push(name.clone());
+        let donor_snapshot = donor.child_snapshot(name).map_err(|source| {
+            staging_io("inspect donor entry", &donor.path().join(name), source)
+        })?;
+        let clone_snapshot = clone.child_snapshot(name).map_err(|source| {
+            staging_io("inspect cloned entry", &clone.path().join(name), source)
+        })?;
+        if donor_snapshot.kind != clone_snapshot.kind {
+            return Err(refused(&clone.path().join(name), Refusal::UnexpectedEntry));
+        }
+        match donor_snapshot.kind {
+            ChildKind::Symlink => {
+                let donor_target = donor.child_link_text(name).map_err(|source| {
+                    staging_io("read donor symlink", &donor.path().join(name), source)
+                })?;
+                let clone_target = clone.child_link_text(name).map_err(|source| {
+                    staging_io("read cloned symlink", &clone.path().join(name), source)
+                })?;
+                if donor_target != clone_target || donor_snapshot.file_id == clone_snapshot.file_id
+                {
+                    return Err(refused(
+                        &clone.path().join(name),
+                        Refusal::StagedFileChanged,
+                    ));
+                }
+            }
+            ChildKind::Directory => {
+                let donor_child = donor.open_child(name, None).map_err(|source| {
+                    staging_io("open donor directory", &donor.path().join(name), source)
+                })?;
+                let clone_child = clone.open_child(name, None).map_err(|source| {
+                    staging_io("open cloned directory", &clone.path().join(name), source)
+                })?;
+                if donor_child.identity().file_id == clone_child.identity().file_id {
+                    return Err(refused(clone_child.path(), Refusal::StagedFileChanged));
+                }
+                compare_whole_tree(
+                    &donor_child,
+                    &clone_child,
+                    &child_relative,
+                    prune_dirs,
+                    prune_files,
+                )?;
+            }
+            ChildKind::File => {
+                if donor_snapshot.volume != clone_snapshot.volume
+                    || donor_snapshot.file_id == clone_snapshot.file_id
+                    || donor_snapshot.size != clone_snapshot.size
+                    || donor_snapshot.mtime_ns != clone_snapshot.mtime_ns
+                    || donor_snapshot.mode != clone_snapshot.mode
+                    || donor_snapshot.uid != clone_snapshot.uid
+                    || donor_snapshot.gid != clone_snapshot.gid
+                {
+                    return Err(refused(
+                        &clone.path().join(name),
+                        Refusal::StagedFileChanged,
+                    ));
+                }
+            }
+            ChildKind::Other => {
+                return Err(refused(&clone.path().join(name), Refusal::UnexpectedEntry));
+            }
+        }
+    }
+
+    if clone_entries != expected_clone {
+        return Err(refused(clone.path(), Refusal::UnexpectedEntry));
+    }
+    Ok(())
+}
+
+/// Remove one planned relative entry from the clone through checked parents.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn remove_relative_tree_entry(
+    clone_root: &CheckedParent,
+    entry: &PruneEntry,
+) -> Result<(), StageError> {
+    let mut components: Vec<&std::ffi::OsStr> = Vec::new();
+    for component in entry.relative().components() {
+        let std::path::Component::Normal(part) = component else {
+            return Err(refused(entry.relative(), Refusal::UnexpectedEntry));
+        };
+        components.push(part);
+    }
+    let (name, parents) = components
+        .split_last()
+        .ok_or_else(|| refused(entry.relative(), Refusal::UnexpectedEntry))?;
+    let mut parent = CheckedParent::open(clone_root.path(), clone_root.identity(), "prune root")
+        .map_err(|source| staging_io("open prune root", clone_root.path(), source))?;
+    for component in parents {
+        parent = parent
+            .open_child(component, None)
+            .map_err(|source| staging_io("open prune parent", parent.path(), source))?;
+    }
+    let snapshot = parent
+        .child_snapshot(name)
+        .map_err(|source| staging_io("inspect prune entry", &parent.path().join(name), source))?;
+    let expected = match entry.kind() {
+        PruneKind::File => ChildKind::File,
+        PruneKind::Directory => ChildKind::Directory,
+    };
+    if snapshot.kind != expected {
+        return Err(refused(&parent.path().join(name), Refusal::UnexpectedEntry));
+    }
+    parent
+        .remove_tree_entry(name)
+        .map_err(|source| staging_io("remove pruned entry", &parent.path().join(name), source))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn assign_whole_tree_timestamps(
+    plan: &WholeTargetPlan,
+    clone_root: &Path,
+    timestamps: &dyn TimestampSeam,
+) -> Result<Tick, StageError> {
+    let mut staged = Vec::with_capacity(plan.timestamp_files().len());
+    for relative in plan.timestamp_files() {
+        let path = clone_root.join(relative);
+        ensure_link_free(&path)?;
+        let identity = identity_of(&path)
+            .map_err(|error| identity_stage("inspect timestamp file", &path, error))?;
+        staged.push(StagedArtifact {
+            relative: relative.clone(),
+            staged: path,
+            identity,
+        });
+    }
+    let tick = timestamps.assign(&staged).map_err(StageError::Timestamps)?;
+    for artifact in &staged {
+        let now = identity_of(&artifact.staged).map_err(|error| {
+            identity_stage("revalidate timestamp file", &artifact.staged, error)
+        })?;
+        if !artifact.identity.same_object(&now) {
+            return Err(refused(&artifact.staged, Refusal::StagedFileChanged));
+        }
+        if now.mtime_ns > tick.unix_nanos() {
+            return Err(refused(
+                &artifact.staged,
+                Refusal::FutureMtime {
+                    staged_mtime_ns: now.mtime_ns,
+                    tick_ns: tick.unix_nanos(),
+                },
+            ));
+        }
+    }
+    Ok(tick)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn ensure_whole_destination_outside_source(plan: &WholeTargetPlan) -> Result<(), StageError> {
+    // Canonicalise only for identity comparison. This resolves the documented
+    // macOS `/var` and `/tmp` platform aliases so their real ancestors are
+    // inspected; every other symlink was already refused above.
+    let ancestry = fs::canonicalize(&plan.destination_parent).map_err(|source| StageError::Io {
+        operation: "resolve destination ancestry",
+        path: plan.destination_parent.clone(),
+        source,
+    })?;
+    for path in ancestry.ancestors() {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() || is_reparse(&metadata) => {
+                return Err(refused(path, Refusal::SymlinkOrReparse));
+            }
+            Ok(metadata) if metadata.is_dir() => {
+                let identity = directory_identity_from(&metadata, path);
+                if identity == plan.source.identity() {
+                    return Err(refused(&plan.destination, Refusal::DestinationInsideSource));
+                }
+            }
+            Ok(_) => return Err(refused(path, Refusal::NotDirectory)),
+            Err(source) => {
+                return Err(StageError::Io {
+                    operation: "inspect destination ancestry",
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn refused(path: &Path, reason: Refusal) -> StageError {
@@ -1491,9 +2534,15 @@ fn verify_staged_clone(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn create_artifact_parents(relative: &Path, tree: &mut StagedTree) -> Result<CheckedParent, StageError> {
-    let mut parent = tree.open_root(tree.parent.as_ref().expect("checked staging parent"))
-        .map_err(|source| staging_io("open staging root", &tree.root.as_ref().unwrap().0, source))?;
+fn create_artifact_parents(
+    relative: &Path,
+    tree: &mut StagedTree,
+) -> Result<CheckedParent, StageError> {
+    let mut parent = tree
+        .open_root(tree.parent.as_ref().expect("checked staging parent"))
+        .map_err(|source| {
+            staging_io("open staging root", &tree.root.as_ref().unwrap().0, source)
+        })?;
     let mut relative_current = PathBuf::new();
     for component in relative.parent().unwrap_or(Path::new("")).components() {
         let Component::Normal(part) = component else {
@@ -1502,10 +2551,12 @@ fn create_artifact_parents(relative: &Path, tree: &mut StagedTree) -> Result<Che
         relative_current.push(part);
         let path = parent.path().join(part);
         parent = if let Some(&expected) = tree.dirs.get(&relative_current) {
-            parent.open_child(part, Some(expected))
+            parent
+                .open_child(part, Some(expected))
                 .map_err(|source| staging_io("open recorded staging directory", &path, source))?
         } else {
-            parent.mkdir(part)
+            parent
+                .mkdir(part)
                 .map_err(|source| staging_io("create staging directory", &path, source))?;
             let child = record_new_directory(&parent, &path, &mut tree.unrecorded)?;
             tree.dirs.insert(relative_current.clone(), child.identity());
@@ -1517,15 +2568,25 @@ fn create_artifact_parents(relative: &Path, tree: &mut StagedTree) -> Result<Che
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn staging_io(operation: &'static str, path: &Path, source: io::Error) -> StageError {
-    StageError::Io { operation, path: path.to_path_buf(), source }
+    StageError::Io {
+        operation,
+        path: path.to_path_buf(),
+        source,
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn record_new_directory(parent: &CheckedParent, path: &Path, unrecorded: &mut Option<PathBuf>) -> Result<CheckedParent, StageError> {
-    parent.open_child(path.file_name().unwrap(), None).map_err(|source| {
-        *unrecorded = Some(path.to_path_buf());
-        staging_io("record staging directory", path, source)
-    })
+fn record_new_directory(
+    parent: &CheckedParent,
+    path: &Path,
+    unrecorded: &mut Option<PathBuf>,
+) -> Result<CheckedParent, StageError> {
+    parent
+        .open_child(path.file_name().unwrap(), None)
+        .map_err(|source| {
+            *unrecorded = Some(path.to_path_buf());
+            staging_io("record staging directory", path, source)
+        })
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1741,7 +2802,9 @@ fn walk_inventory(
             }
             walk_inventory(root, &path, tree, files)?;
         } else if kind.is_file() {
-            let expected = tree.files.get(&relative)
+            let expected = tree
+                .files
+                .get(&relative)
                 .ok_or_else(|| refused(&path, Refusal::UnexpectedEntry))?;
             let actual = file_identity_from(&metadata, &path);
             if actual.hard_links != 1 {
@@ -1782,12 +2845,18 @@ impl StagedTree {
         parent.open_child(root.file_name().unwrap(), Some(*identity))
     }
 
-    fn open_entry_parent(&self, anchor: &CheckedParent, relative: &Path) -> io::Result<CheckedParent> {
+    fn open_entry_parent(
+        &self,
+        anchor: &CheckedParent,
+        relative: &Path,
+    ) -> io::Result<CheckedParent> {
         let mut parent = self.open_root(anchor)?;
         let mut current = PathBuf::new();
         for component in relative.parent().unwrap_or(Path::new("")).components() {
             current.push(component);
-            let &expected = self.dirs.get(&current)
+            let &expected = self
+                .dirs
+                .get(&current)
                 .ok_or_else(|| io::Error::other("ancestor directory was not recorded"))?;
             parent = parent.open_child(component.as_os_str(), Some(expected))?;
         }
@@ -1848,7 +2917,10 @@ impl Drop for StagingGuard {
 fn discard_staged(tree: &StagedTree) -> CleanupReport {
     let mut report = CleanupReport::default();
     if let Some(path) = &tree.unrecorded {
-        report.note(path, "could not establish identity after mkdir; not removed");
+        report.note(
+            path,
+            "could not establish identity after mkdir; not removed",
+        );
     }
     let Some((root, expected_root)) = tree.root.as_ref() else {
         return report;
@@ -1862,15 +2934,20 @@ fn discard_staged(tree: &StagedTree) -> CleanupReport {
         }) {
         Ok(parent) => parent,
         Err(error) => {
-            report.note(root, format!("cannot verify staging ancestry for cleanup: {error}"));
+            report.note(
+                root,
+                format!("cannot verify staging ancestry for cleanup: {error}"),
+            );
             return report;
         }
     };
 
     for (relative, expected) in &tree.files {
         let path = root.join(relative);
-        match tree.open_entry_parent(&parent, relative)
-            .and_then(|parent| parent.unlink_file(relative.file_name().unwrap(), *expected)) {
+        match tree
+            .open_entry_parent(&parent, relative)
+            .and_then(|parent| parent.unlink_file(relative.file_name().unwrap(), *expected))
+        {
             Ok(()) => report.removed.push(path),
             Err(error) => report.note(&path, format!("unlink failed: {error}")),
         }
@@ -1880,8 +2957,10 @@ fn discard_staged(tree: &StagedTree) -> CleanupReport {
     directories.sort_by_key(|(relative, _)| std::cmp::Reverse(relative.components().count()));
     for (relative, expected) in directories {
         let path = root.join(relative);
-        match tree.open_entry_parent(&parent, relative)
-            .and_then(|parent| parent.rmdir(relative.file_name().unwrap(), *expected)) {
+        match tree
+            .open_entry_parent(&parent, relative)
+            .and_then(|parent| parent.rmdir(relative.file_name().unwrap(), *expected))
+        {
             Ok(()) => report.removed.push(path),
             Err(error) => report.note(&path, format!("rmdir failed (residue): {error}")),
         }
@@ -2065,6 +3144,9 @@ mod tests {
     use std::fs::{FileTimes, OpenOptions};
     use std::rc::Rc;
     use std::time::Duration;
+
+    #[cfg(target_os = "macos")]
+    use super::super::native_unix::NativeUnixBackend;
 
     struct Fixture {
         root: PathBuf,
@@ -2770,7 +3852,10 @@ mod tests {
         });
         let error = stage_seed(&plan, &FixtureBackend, &seam).unwrap_err();
         assert!(matches!(error, StageError::Cleanup { .. }), "{error}");
-        assert_eq!(fs::read(recorded.borrow().as_path()).unwrap(), b"bytes:deps/a");
+        assert_eq!(
+            fs::read(recorded.borrow().as_path()).unwrap(),
+            b"bytes:deps/a"
+        );
         assert!(!plan.destination().exists());
     }
 
@@ -3018,8 +4103,17 @@ mod tests {
         assert_no_staging_residue(destination.parent().unwrap());
     }
 
-    fn fixture_clone(donor: &Path, expected: &FileIdentity, staged: &Path) -> io::Result<FileIdentity> {
-        FixtureBackend.clone_no_copy(donor, expected, staged, directory_identity_of(staged.parent().unwrap()).map_err(identity_io)?)
+    fn fixture_clone(
+        donor: &Path,
+        expected: &FileIdentity,
+        staged: &Path,
+    ) -> io::Result<FileIdentity> {
+        FixtureBackend.clone_no_copy(
+            donor,
+            expected,
+            staged,
+            directory_identity_of(staged.parent().unwrap()).map_err(identity_io)?,
+        )
     }
 
     #[test]
@@ -3315,5 +4409,218 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn whole_target_post_prune_verification_detects_retained_entry() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let open_tree = |name| {
+            let path = temp.path().join(name);
+            fs::create_dir_all(path.join("local")).unwrap();
+            CheckedParent::open(&path, directory_identity_of(&path).unwrap(), "test tree").unwrap()
+        };
+        let donor = open_tree("donor");
+        let clone = open_tree("clone");
+        let none = BTreeSet::new();
+        let root = Path::new("");
+        compare_whole_tree(&donor, &clone, root, &none, &none).unwrap();
+        // Simulate a prune that left the entry behind, reusing both root tokens.
+        let prune = BTreeSet::from([PathBuf::from("local")]);
+        assert!(matches!(
+            compare_whole_tree(&donor, &clone, root, &prune, &none),
+            Err(StageError::Refused {
+                reason: Refusal::UnexpectedEntry,
+                ..
+            })
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn whole_target_clone_preserves_external_units_tag_symlink_and_prunes_local() {
+        let fixture = Fixture::new();
+        let source = fixture.source();
+        let destination = fixture.destination();
+        let donor_target = source.join("target");
+        fs::create_dir_all(donor_target.join("debug/build/localpkg/0123456789abcdef/out")).unwrap();
+        fs::create_dir_all(donor_target.join("debug/build/regpkg/fedcba9876543210/out")).unwrap();
+        fs::create_dir_all(donor_target.join("debug/incremental/localpkg-abc123/session")).unwrap();
+        fs::write(
+            donor_target.join("debug/incremental/localpkg-abc123/session/dep-graph.bin"),
+            b"incremental",
+        )
+        .unwrap();
+        fs::write(
+            donor_target.join("debug/build/localpkg/0123456789abcdef/out/local.o"),
+            b"local",
+        )
+        .unwrap();
+        fs::write(
+            donor_target.join("debug/build/localpkg/0123456789abcdef/out/hard-a"),
+            b"hardlink",
+        )
+        .unwrap();
+        fs::hard_link(
+            donor_target.join("debug/build/localpkg/0123456789abcdef/out/hard-a"),
+            donor_target.join("debug/build/localpkg/0123456789abcdef/out/hard-b"),
+        )
+        .unwrap();
+        let outside = fixture.root.join("outside-sentinel");
+        fs::write(&outside, b"untouched").unwrap();
+        std::os::unix::fs::symlink(
+            &outside,
+            donor_target.join("debug/build/localpkg/0123456789abcdef/out/escape"),
+        )
+        .unwrap();
+        fs::write(
+            donor_target.join("debug/build/regpkg/fedcba9876543210/out/reg.o"),
+            b"registry",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "reg.o",
+            donor_target.join("debug/build/regpkg/fedcba9876543210/out/reg-link"),
+        )
+        .unwrap();
+        fs::write(
+            donor_target.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172\n",
+        )
+        .unwrap();
+        set_test_xattr(
+            &donor_target.join("CACHEDIR.TAG"),
+            "user.ferun.staging",
+            b"tag",
+        );
+        fs::write(
+            donor_target.join("debug/libregpkg.rlib"),
+            b"registry-uplift",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("debug/build/regpkg", donor_target.join("link")).unwrap();
+        let tag_before = fs::symlink_metadata(donor_target.join("CACHEDIR.TAG")).unwrap();
+        let donor_identity = directory_identity_of(&donor_target).unwrap();
+
+        let source_scope = SourceScope::attest(donor_target.clone()).unwrap();
+        let plan = WholeTargetPlan::new(
+            source_scope,
+            destination.clone(),
+            vec![
+                PruneEntry::directory("debug/build/localpkg/0123456789abcdef"),
+                PruneEntry::directory("debug/incremental/localpkg-abc123"),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        let published = stage_whole_target(&plan, &NativeUnixBackend::new(), &RefuseFutureMtimes)
+            .expect("whole target clone publishes");
+
+        assert_eq!(published.target, destination);
+        assert!(
+            !destination
+                .join("debug/build/localpkg/0123456789abcdef")
+                .exists()
+        );
+        assert_eq!(
+            fs::read(destination.join("debug/build/regpkg/fedcba9876543210/out/reg.o")).unwrap(),
+            b"registry"
+        );
+        assert!(
+            !destination
+                .join("debug/incremental/localpkg-abc123")
+                .exists()
+        );
+        assert_eq!(
+            fs::read(&outside).unwrap(),
+            b"untouched",
+            "pruning a symlink must not follow or remove its target"
+        );
+        assert_eq!(
+            fs::read(destination.join("CACHEDIR.TAG")).unwrap(),
+            b"Signature: 8a477f597d28d172\n"
+        );
+        assert_eq!(
+            test_xattr(&destination.join("CACHEDIR.TAG"), "user.ferun.staging"),
+            Some(b"tag".to_vec())
+        );
+        let tag_after = fs::symlink_metadata(destination.join("CACHEDIR.TAG")).unwrap();
+        assert_eq!(
+            tag_after.modified().unwrap(),
+            tag_before.modified().unwrap()
+        );
+        let link = destination.join("link");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            Path::new("debug/build/regpkg")
+        );
+        // The donor root and its contents are unchanged.
+        assert_eq!(
+            directory_identity_of(&donor_target).unwrap(),
+            donor_identity
+        );
+        assert!(donor_target.join("debug/build/localpkg").is_dir());
+        assert_eq!(
+            fs::read(donor_target.join("CACHEDIR.TAG")).unwrap(),
+            b"Signature: 8a477f597d28d172\n"
+        );
+    }
+
+    fn set_test_xattr(path: &Path, name: &str, value: &[u8]) {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let c_name = CString::new(name).unwrap();
+        let result = unsafe {
+            libc::setxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+                0,
+            )
+        };
+        assert_eq!(
+            result,
+            0,
+            "setxattr {}: {}",
+            path.display(),
+            io::Error::last_os_error()
+        );
+    }
+
+    fn test_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let c_name = CString::new(name).unwrap();
+        let size = unsafe {
+            libc::getxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+            )
+        };
+        if size < 0 {
+            return None;
+        }
+        let mut value = vec![0_u8; size as usize];
+        let read = unsafe {
+            libc::getxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.len(),
+                0,
+                0,
+            )
+        };
+        assert_eq!(read, size);
+        Some(value)
     }
 }
