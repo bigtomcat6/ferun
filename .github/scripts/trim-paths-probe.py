@@ -162,6 +162,13 @@ FEATURE_GATE_TOKENS = (
     "remap-path-scope",
     "only accepted on the nightly compiler",
     "requires nightly",
+    # Cargo 1.100.1 rejects the profile key at config-loading time with this
+    # exact text (see logs/stable-build-trim.log in run 47536735293):
+    #   error: config profile `dev` is not valid
+    #   Caused by: feature `trim-paths` is required
+    # Without the token the expected gate was reported as "other-error" and
+    # aborted the whole probe after the build matrix had already succeeded.
+    "feature `trim-paths` is required",
 )
 
 
@@ -1074,6 +1081,22 @@ class Probe:
         )
 
         evidence = self.collect_workload_evidence(arm, worktree_name, path, target)
+        # Generate a dSYM with stock dsymutil after the cold-build inventory
+        # above, writing it outside every target tree so the measured build
+        # output is unchanged.  Recorded even when Cargo itself emitted no
+        # dSYM; unavailable evidence stays unavailable, never a fake pass.
+        exe = None
+        if self.spec.get("bin"):
+            candidate = target / PROFILE_DIR / self.spec["bin"]
+            if candidate.exists():
+                exe = candidate
+        evidence["dsymutil"] = self._collect_dsymutil(
+            label=f"{self.sample}-{arm}-{worktree_name}",
+            exe=exe,
+            arm=arm,
+            worktree_name=worktree_name,
+            markers=list(self.spec["source_markers"]),
+        )
         record["evidence"] = evidence
         self.data["arms"].setdefault(arm, {})[worktree_name] = self._strip_full(record)
         self.write_reports()
@@ -1402,6 +1425,76 @@ class Probe:
         out.write_bytes(extracted["stdout_bytes"])
         return out, {"available": True, "member": member, "members": len(members), "extracted": self.redact(str(out))}
 
+    def _collect_dsymutil(
+        self,
+        *,
+        label: str,
+        exe: Path | None,
+        arm: str | None = None,
+        worktree_name: str | None = None,
+        markers: list[str] | None = None,
+    ) -> dict:
+        """Run stock `xcrun dsymutil` on an executable and scan its DWARF file.
+
+        The output bundle lives under `$scratch/dsymutil/<label>/` so it never
+        mixes with Cargo's own target tree (and therefore does not affect the
+        measured build output).  A missing executable, missing xcrun, or a
+        failed dsymutil invocation is recorded as unavailable rather than
+        failing the probe; the caller decides how to surface that.
+        """
+        result: dict = {
+            "label": label,
+            "available": False,
+            "reason": None,
+            "exe": self.redact(str(exe)) if exe else None,
+            "dsym_path": None,
+            "dwarf_file": None,
+            "dsymutil": {"exit_code": None, "duration_s": None, "stderr_excerpt": []},
+            "strings": None,
+            "dwarf": None,
+        }
+        if exe is None or not exe.exists():
+            result["reason"] = "executable missing"
+            return result
+        xcrun = shutil.which("xcrun")
+        if not xcrun:
+            result["reason"] = "xcrun missing"
+            return result
+        out_root = self.scratch / "dsymutil" / label
+        out_root.mkdir(parents=True, exist_ok=True)
+        dsym_path = out_root / f"{exe.name}.dSYM"
+        cmd = [xcrun, "dsymutil", str(exe), "-o", str(dsym_path)]
+        log_name = f"dsymutil-{label}.log"
+        run = self.run_logged(cmd, cwd=None, log_name=log_name, timeout=EVIDENCE_TIMEOUT)
+        result["dsymutil"].update(
+            exit_code=run["exit_code"],
+            duration_s=run["duration_s"],
+            log=run["log"],
+        )
+        try:
+            stderr_text = (self.report_dir / run["log"]).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            stderr_text = ""
+        result["dsymutil"]["stderr_excerpt"] = [
+            self.redact(line.strip()[:300]) for line in stderr_text.splitlines()[-12:]
+        ]
+        if run["exit_code"] != 0 or not dsym_path.exists():
+            result["reason"] = "dsymutil failed or did not produce a .dSYM bundle"
+            return result
+        dwarf_file = self.dwarfdump_file(dsym_path)
+        if dwarf_file is None:
+            result["reason"] = "dsymutil produced a bundle but no DWARF file was found inside"
+            result["dsym_path"] = self.redact(str(dsym_path))
+            return result
+        result.update(
+            available=True,
+            dsym_path=self.redact(str(dsym_path)),
+            dwarf_file=self.redact(str(dwarf_file)),
+            strings=self._string_scan(dwarf_file, markers),
+            dwarf=self._dwarfdump(dwarf_file, f"dsymutil-{label}"),
+        )
+        return result
+
     def collect_workload_evidence(self, arm: str, worktree_name: str, path: Path, target: Path) -> dict:
         rlib = self.find_workspace_rlib(target)
         exe = None
@@ -1583,18 +1676,26 @@ path = "src/main.rs"
                 attempts_to_try.append((f"with-source-map-{spec_name}", source_maps, spec))
         for attempt_name, mappings, file_spec in attempts_to_try:
             cmd = [xcrun, "lldb", "--batch", "--no-lldbinit"]
-            if run_args:
-                cmd += ["--one-line", f"settings set target.run-args {' '.join(run_args)}"]
             if mappings:
                 # One settings set with every pair: repeated settings set calls
                 # replace the previous mapping array instead of extending it.
                 pairs = " ".join(f'"{from_path}" "{to_path}"' for from_path, to_path in mappings)
                 cmd += ["--one-line", f"settings set target.source-map {pairs}"]
+            # `settings set target.run-args` rejects bare `--version` on this
+            # LLDB ("unknown or ambiguous option"), so pass arguments via
+            # `process launch -- <args>` instead. Disable ASLR to keep the
+            # breakpoint address stable across attempts; if the host denies it
+            # LLDB still launches, so we do not treat that as a hard failure.
+            launch_cmd = "process launch"
+            if run_args:
+                launch_cmd += " --disable-aslr -- " + " ".join(run_args)
+            else:
+                launch_cmd += " --disable-aslr"
             cmd += [
                 "--one-line",
                 f'breakpoint set --file "{file_spec}" --line {line}',
                 "--one-line",
-                "run",
+                launch_cmd,
                 "--one-line",
                 "frame info",
                 "--one-line",
@@ -1780,6 +1881,14 @@ path = "src/main.rs"
             if dwarf_file:
                 result["dsym_strings"] = self._string_scan(dwarf_file, ["trim-paths-probe-panic-marker"])
                 result["dsym_dwarf"] = self._dwarfdump(dwarf_file, "fixture-dsym")
+            # The tiny linked debug fixture is the only executable for the
+            # library-only sample; it is a probe fixture, not Leptos upstream
+            # output.  Stock dsymutil extracts its DWARF outside the target.
+            result["dsymutil"] = self._collect_dsymutil(
+                label=f"{self.sample}-fixture-{arm}",
+                exe=exe,
+                markers=["trim-paths-probe-panic-marker", "trim_paths_fixture"],
+            )
             source = root / "src" / "lib.rs"
             line_info = self.source_line(source, "let incremented")
             if line_info.get("available"):
@@ -1946,6 +2055,94 @@ path = "src/main.rs"
                     f"{agg.get('left_changed_files', '?')}/{agg.get('right_changed_files', '?')}",
                 ]
             )
+        return rows
+
+    def _dsymutil_rows(self) -> list[list[str]]:
+        rows: list[list[str]] = []
+
+        def dwarf_sample(item: dict) -> tuple[str, str, str, str, str]:
+            dwarf = item.get("dwarf") if isinstance(item, dict) else None
+            runs = dwarf.get("runs", {}) if dwarf else {}
+            info_lines = runs.get("--debug-info", {}).get("line_count", "?")
+            line_lines = runs.get("--debug-line", {}).get("line_count", "?")
+            comp = ""
+            source = ""
+            obj = ""
+            for key in ("--debug-info", "--debug-line"):
+                comp_dirs = runs.get(key, {}).get("comp_dirs") or []
+                source_paths = runs.get(key, {}).get("source_paths") or []
+                object_paths = runs.get(key, {}).get("object_paths") or []
+                if comp_dirs and not comp:
+                    comp = comp_dirs[0][:60]
+                if source_paths and not source:
+                    source = source_paths[0][:60]
+                if object_paths and not obj:
+                    obj = object_paths[0][:60]
+            return str(info_lines), str(line_lines), comp, source, obj
+
+        for arm in ("baseline", "trim"):
+            for worktree in ("a", "b"):
+                record = self.data.get("arms", {}).get(arm, {}).get(worktree)
+                if not record:
+                    continue
+                dsymutil = record.get("evidence", {}).get("dsymutil") or {}
+                if not dsymutil:
+                    continue
+                label = f"{arm}/{worktree}"
+                if not dsymutil.get("available"):
+                    exit_code = dsymutil.get("dsymutil", {}).get("exit_code")
+                    reason = dsymutil.get("reason") or ""
+                    rows.append(
+                        [
+                            label,
+                            str(exit_code) if exit_code is not None else "?",
+                            "-", "-", reason[:60], "-", "-", "no",
+                        ]
+                    )
+                    continue
+                info_lines, line_lines, comp, source, obj = dwarf_sample(dsymutil)
+                rows.append(
+                    [
+                        label,
+                        str(dsymutil.get("dsymutil", {}).get("exit_code", "?")),
+                        info_lines,
+                        line_lines,
+                        comp,
+                        source,
+                        obj,
+                        "yes",
+                    ]
+                )
+        for arm in ("baseline", "trim"):
+            fixture = self.data.get("fixtures", {}).get(arm, {})
+            dsymutil = fixture.get("dsymutil") or {}
+            if not dsymutil:
+                continue
+            label = f"{arm}/fixture"
+            if not dsymutil.get("available"):
+                exit_code = dsymutil.get("dsymutil", {}).get("exit_code")
+                reason = dsymutil.get("reason") or ""
+                rows.append(
+                    [
+                        label,
+                        str(exit_code) if exit_code is not None else "?",
+                        "-", "-", reason[:60], "-", "-", "no",
+                    ]
+                )
+            else:
+                info_lines, line_lines, comp, source, obj = dwarf_sample(dsymutil)
+                rows.append(
+                    [
+                        label,
+                        str(dsymutil.get("dsymutil", {}).get("exit_code", "?")),
+                        info_lines,
+                        line_lines,
+                        comp,
+                        source,
+                        obj,
+                        "yes",
+                    ]
+                )
         return rows
 
     def _artifact_rows(self) -> list[list[str]]:
@@ -2370,6 +2567,20 @@ path = "src/main.rs"
             lines.append("| " + " | ".join(row) + " |")
         if not self._unremap_rows():
             lines.append("| (no unremap scan yet) | | | |")
+        lines.append("")
+        lines.append("## dsymutil (stock) DWARF evidence")
+        lines.append("")
+        lines.append("Each row runs `xcrun dsymutil <exe> -o <scratch/dsymutil/...>` outside the target")
+        lines.append("tree, then scans the resulting DWARF file for compilation directories, source paths,")
+        lines.append("and absolute object paths.  A missing executable, failed dsymutil, or empty DWARF is")
+        lines.append("recorded as unavailable — never claimed as success.")
+        lines.append("")
+        lines.append("| label | dsymutil exit | DWARF lines (info) | DWARF lines (line) | comp_dir sample | source line-table sample | object path sample | available |")
+        lines.append("| --- | ---: | ---: | ---: | --- | --- | --- | --- |")
+        for row in self._dsymutil_rows():
+            lines.append("| " + " | ".join(row) + " |")
+        if not self._dsymutil_rows():
+            lines.append("| (no dsymutil evidence yet) | | | | | | | |")
         lines.append("")
         lines.append("## Mach-O linker/object paths")
         lines.append("")
