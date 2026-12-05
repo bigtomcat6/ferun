@@ -1,9 +1,9 @@
-//! Command-line parsing and dispatch for `ferun {du,gc,dedupe}`.
+//! Command-line parsing and dispatch for `ferun {du,gc,seed,dedupe}`.
 
 use crate::config::Config;
 use crate::dedupe::{DedupeError, DedupeOptions};
 use crate::du;
-use crate::gc::{GcError, GcOptions};
+use crate::gc::{GcError, GcOptions, TrustedGcScope};
 use crate::report::{CommandReport, render_human};
 use crate::roots::{self, ResolvedRoots};
 use std::ffi::OsString;
@@ -12,15 +12,19 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-ferun {du,gc,dedupe} [PATH ...] [--json] [--config FILE]
+ferun {du,gc,seed,dedupe} [PATH ...] [--json] [--config FILE]
+ferun gc TARGET --worktree WORKSPACE --cargo CARGO --apply [--audit FILE] [--json] [--config FILE]
+ferun seed DEST --donor SOURCE --cargo CARGO [--no-local-reuse] [--json]
 
 Commands:
   du       Read-only target inventory and duplicate candidates
   gc       Conservative stale build-state cleanup
+  seed     Seed an absent DEST/target from a donor worktree (macOS APFS only)
   dedupe   Byte-identical native copy-on-write deduplication
 
 Options:
-  --json              Emit the versioned JSON report instead of human text
+  --json              Emit the versioned JSON report instead of human text.
+                      seed always writes one JSON object to stdout.
   --config FILE       Load TOML configuration (roots, excludes, idle_days,
                       stale_days, min_file_size, audit)
   --apply             gc/dedupe only: perform the plan. The exact flag takes
@@ -30,6 +34,15 @@ Options:
   --audit FILE        Optional with --apply: JSONL audit destination outside
                       target roots with an existing parent. Overrides the
                       default audit path.
+  --worktree DIR      gc --apply only: absolute worktree whose direct target
+                      is TARGET. Requires --cargo and binds the exact modern
+                      producer for lock-first scoped GC.
+  --cargo FILE        Absolute Cargo executable. Required with gc --apply
+                      --worktree; required by seed.
+  --donor DIR         seed only: donor worktree in the same Git repository.
+  --no-local-reuse    seed only: drop every local whole unit. Without it,
+                      reviewed local units are kept; registry/git units are
+                      always preserved verbatim.
   -h, --help          Show this help
   -V, --version       Show the package version
 
@@ -37,58 +50,12 @@ Default ages: idle_days=7, stale_days=30. min_file_size defaults to 16 KiB
 and is never accepted below that hard dedupe floor. Age 0 is valid.
 ";
 
-#[cfg(all(
-    feature = "hosted-trial",
-    any(target_os = "macos", target_os = "linux")
-))]
-const TRIAL_USAGE: &str = "\
-Explicit hosted trial (requires FERUN_HOSTED_TRIAL=1, CARGO_CACHE_RUSTC_INFO=0,
-and an opt-in build):
-  seed DEST          Seed an absent DEST/target from a proved donor worktree
-                      --donor DIR --cargo FILE --trial-root DIR [--reuse-members]
-  gc TARGET          Scope-admitted incremental GC for TARGET (requires --apply)
-                      --trial-worktree DIR --trial-cargo FILE --trial-root DIR
-  --trial-root DIR   Absolute host-allocated APFS trial root containing all paths
-  --reuse-members    Clone the whole donor target but keep only reviewed local
-                      Cargo whole units; without it every local unit is dropped
-                      and only registry/git units are preserved verbatim
-";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CommandKind {
     Du,
     Gc,
-    Dedupe,
-    #[cfg(all(
-        feature = "hosted-trial",
-        any(target_os = "macos", target_os = "linux")
-    ))]
     Seed,
-}
-
-/// Parsed trial flags. Kept outside `CommandKind` so the default surface is
-/// unchanged when `hosted-trial` is not compiled.
-#[derive(Debug, Default)]
-#[allow(dead_code)]
-struct TrialOptions {
-    donor: Option<PathBuf>,
-    cargo: Option<PathBuf>,
-    trial_root: Option<PathBuf>,
-    trial_worktree: Option<PathBuf>,
-    trial_cargo: Option<PathBuf>,
-    reuse_members: bool,
-}
-
-#[allow(dead_code)]
-impl TrialOptions {
-    fn any(&self) -> bool {
-        self.donor.is_some()
-            || self.cargo.is_some()
-            || self.trial_root.is_some()
-            || self.trial_worktree.is_some()
-            || self.trial_cargo.is_some()
-            || self.reuse_members
-    }
+    Dedupe,
 }
 
 #[derive(Debug)]
@@ -99,8 +66,14 @@ struct Args {
     config: Option<PathBuf>,
     apply: bool,
     audit: Option<PathBuf>,
-    #[allow(dead_code)]
-    trial: Box<TrialOptions>,
+    /// gc --apply only: explicit worktree for lock-first modern scope admission.
+    worktree: Option<PathBuf>,
+    /// Absolute Cargo executable for seed or gc --apply --worktree.
+    cargo: Option<PathBuf>,
+    /// seed only: donor worktree.
+    donor: Option<PathBuf>,
+    /// seed only: `local_reuse == false`.
+    no_local_reuse: bool,
 }
 
 /// Entry point used by `main`.
@@ -108,11 +81,6 @@ pub fn main_entry() -> ExitCode {
     match parse(std::env::args_os().skip(1)) {
         Ok(ParseOutcome::Help) => {
             print!("{USAGE}");
-            #[cfg(all(
-                feature = "hosted-trial",
-                any(target_os = "macos", target_os = "linux")
-            ))]
-            print!("{TRIAL_USAGE}");
             ExitCode::SUCCESS
         }
         Ok(ParseOutcome::Version) => {
@@ -141,8 +109,10 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<ParseOutcome, Strin
     let mut config = None;
     let mut apply = false;
     let mut audit = None;
-    #[allow(unused_mut)]
-    let mut trial = TrialOptions::default();
+    let mut worktree = None;
+    let mut cargo = None;
+    let mut donor = None;
+    let mut no_local_reuse = false;
     let mut options_done = false;
 
     while let Some(raw) = args.next() {
@@ -197,54 +167,22 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<ParseOutcome, Strin
                     crate::audit::validate_raw_path(&path).map_err(|error| error.to_string())?;
                     audit = Some(path);
                 }
-                #[cfg(all(
-                    feature = "hosted-trial",
-                    any(target_os = "macos", target_os = "linux")
-                ))]
-                "--donor" => {
-                    trial.donor = Some(option_path_value(&mut args, inline, "--donor")?);
+                "--worktree" => {
+                    worktree = Some(option_path_value(&mut args, inline, "--worktree")?);
                 }
-                #[cfg(all(
-                    feature = "hosted-trial",
-                    any(target_os = "macos", target_os = "linux")
-                ))]
                 "--cargo" => {
-                    trial.cargo = Some(option_path_value(&mut args, inline, "--cargo")?);
+                    cargo = Some(option_path_value(&mut args, inline, "--cargo")?);
                 }
-                #[cfg(all(
-                    feature = "hosted-trial",
-                    any(target_os = "macos", target_os = "linux")
-                ))]
-                "--trial-root" => {
-                    trial.trial_root = Some(option_path_value(&mut args, inline, "--trial-root")?);
+                "--donor" => {
+                    donor = Some(option_path_value(&mut args, inline, "--donor")?);
                 }
-                #[cfg(all(
-                    feature = "hosted-trial",
-                    any(target_os = "macos", target_os = "linux")
-                ))]
-                "--trial-worktree" => {
-                    trial.trial_worktree =
-                        Some(option_path_value(&mut args, inline, "--trial-worktree")?);
-                }
-                #[cfg(all(
-                    feature = "hosted-trial",
-                    any(target_os = "macos", target_os = "linux")
-                ))]
-                "--trial-cargo" => {
-                    trial.trial_cargo =
-                        Some(option_path_value(&mut args, inline, "--trial-cargo")?);
-                }
-                #[cfg(all(
-                    feature = "hosted-trial",
-                    any(target_os = "macos", target_os = "linux")
-                ))]
-                "--reuse-members" => {
+                "--no-local-reuse" => {
                     if inline.is_some() {
                         return Err(
-                            "--reuse-members takes no value; write the exact flag".to_owned()
+                            "--no-local-reuse takes no value; write the exact flag".to_owned()
                         );
                     }
-                    trial.reuse_members = true;
+                    no_local_reuse = true;
                 }
                 _ => return Err(format!("unknown option {name}")),
             }
@@ -263,12 +201,8 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<ParseOutcome, Strin
             command = Some(match value.as_str() {
                 "du" => CommandKind::Du,
                 "gc" => CommandKind::Gc,
-                "dedupe" => CommandKind::Dedupe,
-                #[cfg(all(
-                    feature = "hosted-trial",
-                    any(target_os = "macos", target_os = "linux")
-                ))]
                 "seed" => CommandKind::Seed,
+                "dedupe" => CommandKind::Dedupe,
                 _ => return Err(format!("unknown command {value:?}")),
             });
         } else {
@@ -277,6 +211,85 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<ParseOutcome, Strin
     }
 
     let command = command.ok_or_else(|| "missing command".to_owned())?;
+
+    match command {
+        CommandKind::Seed => {
+            if apply {
+                return Err("seed writes its target directly and does not take --apply".to_owned());
+            }
+            if audit.is_some() {
+                return Err("seed does not accept --audit".to_owned());
+            }
+            if config.is_some() {
+                return Err("seed does not accept --config".to_owned());
+            }
+            if worktree.is_some() {
+                return Err("seed uses --donor and --cargo, not --worktree".to_owned());
+            }
+            if paths.len() != 1 {
+                return Err("seed requires exactly one destination worktree".to_owned());
+            }
+            if donor.is_none() || cargo.is_none() {
+                return Err("seed requires --donor and --cargo".to_owned());
+            }
+            if let Some(cargo) = &cargo {
+                require_absolute_path("--cargo", cargo)?;
+            }
+        }
+        CommandKind::Gc => {
+            if donor.is_some() {
+                return Err("--donor is only valid with seed".to_owned());
+            }
+            if no_local_reuse {
+                return Err("--no-local-reuse is only valid with seed".to_owned());
+            }
+            match (worktree.as_ref(), cargo.as_ref()) {
+                (None, None) => {}
+                (Some(_), Some(_)) => {
+                    if !apply {
+                        return Err(
+                            "gc --worktree/--cargo bind an apply-only producer; add the exact \
+                             --apply flag"
+                                .to_owned(),
+                        );
+                    }
+                    if paths.len() != 1 {
+                        return Err(
+                            "gc --worktree/--cargo require exactly one explicit target root"
+                                .to_owned(),
+                        );
+                    }
+                }
+                (Some(_), None) => {
+                    return Err("gc --worktree requires --cargo".to_owned());
+                }
+                (None, Some(_)) => {
+                    return Err("gc --cargo requires --worktree".to_owned());
+                }
+            }
+            if let Some(worktree) = &worktree {
+                require_absolute_path("--worktree", worktree)?;
+            }
+            if let Some(cargo) = &cargo {
+                require_absolute_path("--cargo", cargo)?;
+            }
+        }
+        CommandKind::Du | CommandKind::Dedupe => {
+            if worktree.is_some() {
+                return Err("--worktree is only valid with gc --apply".to_owned());
+            }
+            if cargo.is_some() {
+                return Err("--cargo is only valid with seed or gc --apply".to_owned());
+            }
+            if donor.is_some() {
+                return Err("--donor is only valid with seed".to_owned());
+            }
+            if no_local_reuse {
+                return Err("--no-local-reuse is only valid with seed".to_owned());
+            }
+        }
+    }
+
     if matches!(command, CommandKind::Du) && apply {
         return Err("du is read-only; --apply is not allowed".to_owned());
     }
@@ -290,72 +303,10 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<ParseOutcome, Strin
                 .to_owned(),
         );
     }
-    if !matches!(command, CommandKind::Du) && audit.is_some() && !apply {
+    if matches!(command, CommandKind::Gc | CommandKind::Dedupe) && audit.is_some() && !apply {
         return Err("--audit requires --apply".to_owned());
     }
-    #[cfg(all(
-        feature = "hosted-trial",
-        any(target_os = "macos", target_os = "linux")
-    ))]
-    {
-        if matches!(command, CommandKind::Seed) {
-            if apply {
-                return Err(
-                    "seed is not gated by --apply; write the seed command directly".to_owned(),
-                );
-            }
-            if audit.is_some() {
-                return Err("seed does not accept --audit".to_owned());
-            }
-            if config.is_some() {
-                return Err("seed does not accept --config".to_owned());
-            }
-            if paths.len() != 1 {
-                return Err("seed requires exactly one destination worktree".to_owned());
-            }
-            if trial.donor.is_none() || trial.cargo.is_none() || trial.trial_root.is_none() {
-                return Err("seed requires --donor, --cargo, and --trial-root".to_owned());
-            }
-            if trial.trial_worktree.is_some() || trial.trial_cargo.is_some() {
-                return Err(
-                    "seed uses --donor and --cargo, not --trial-worktree/--trial-cargo".to_owned(),
-                );
-            }
-        } else if trial.any() {
-            if !matches!(command, CommandKind::Gc) {
-                return Err("--trial-* flags are only valid with gc".to_owned());
-            }
-            if !apply {
-                return Err("hosted trial gc requires the exact --apply flag".to_owned());
-            }
-            if config.is_some() {
-                return Err("hosted trial gc does not accept --config".to_owned());
-            }
-            if paths.len() != 1 {
-                return Err("hosted trial gc requires exactly one target root".to_owned());
-            }
-            if audit.is_none() {
-                return Err("hosted trial gc requires an explicit --audit file".to_owned());
-            }
-            if trial.donor.is_some() || trial.cargo.is_some() {
-                return Err(
-                    "gc uses --trial-worktree and --trial-cargo, not --donor/--cargo".to_owned(),
-                );
-            }
-            if trial.reuse_members {
-                return Err("--reuse-members is only valid with seed".to_owned());
-            }
-            if trial.trial_worktree.is_none()
-                || trial.trial_cargo.is_none()
-                || trial.trial_root.is_none()
-            {
-                return Err(
-                    "hosted trial gc requires --trial-worktree, --trial-cargo, and --trial-root"
-                        .to_owned(),
-                );
-            }
-        }
-    }
+
     Ok(ParseOutcome::Run(Args {
         command,
         paths,
@@ -363,14 +314,13 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<ParseOutcome, Strin
         config,
         apply,
         audit,
-        trial: Box::new(trial),
+        worktree,
+        cargo,
+        donor,
+        no_local_reuse,
     }))
 }
 
-#[cfg(all(
-    feature = "hosted-trial",
-    any(target_os = "macos", target_os = "linux")
-))]
 fn option_path_value(
     args: &mut impl Iterator<Item = OsString>,
     inline: Option<String>,
@@ -388,10 +338,20 @@ fn option_path_value(
     Ok(PathBuf::from(value))
 }
 
+fn require_absolute_path(name: &str, path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err(format!(
+            "{name} must be an absolute path, got {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn run(args: Args) -> ExitCode {
     // Windows must refuse before Config::load, audit creation, locks, or any
     // other filesystem mutation. The native clone/GC backends stay compiled and
-    // testable, but the CLI trial does not expose apply without audited-handle
+    // testable, but the CLI does not expose apply without audited-handle
     // privacy.
     #[cfg(windows)]
     if args.apply {
@@ -404,19 +364,9 @@ fn run(args: Args) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    #[cfg(all(
-        feature = "hosted-trial",
-        any(target_os = "macos", target_os = "linux")
-    ))]
+    // Seed writes a target directly and never loads the scan/mutation config.
     if matches!(args.command, CommandKind::Seed) {
-        return run_seed_trial(&args);
-    }
-    #[cfg(all(
-        feature = "hosted-trial",
-        any(target_os = "macos", target_os = "linux")
-    ))]
-    if args.trial.any() {
-        return run_gc_trial(&args);
+        return run_seed(&args);
     }
 
     let config = match Config::load(args.config.as_deref(), &args.paths) {
@@ -466,20 +416,39 @@ fn run(args: Args) -> ExitCode {
                 return ExitCode::from(1);
             }
         },
-        CommandKind::Gc => match crate::gc::run(
-            &resolved,
-            &config,
-            &GcOptions {
+        CommandKind::Gc => {
+            let options = GcOptions {
                 apply: args.apply,
                 audit,
-            },
-        ) {
-            Ok(report) => report,
-            Err(error) => {
-                report_error("gc", &error);
-                return ExitCode::from(1);
+            };
+            let trusted = match (&args.worktree, &args.cargo) {
+                (Some(worktree), Some(cargo)) => {
+                    let Some(target_root) = args.paths.first().cloned() else {
+                        eprintln!(
+                            "ferun gc: --worktree/--cargo require exactly one explicit target root"
+                        );
+                        return ExitCode::from(2);
+                    };
+                    Some(TrustedGcScope {
+                        cargo: cargo.clone(),
+                        worktree: worktree.clone(),
+                        target_root,
+                    })
+                }
+                _ => None,
+            };
+            let result = match &trusted {
+                Some(scope) => crate::gc::run_trusted(&resolved, &config, &options, scope),
+                None => crate::gc::run(&resolved, &config, &options),
+            };
+            match result {
+                Ok(report) => report,
+                Err(error) => {
+                    report_error("gc", &error);
+                    return ExitCode::from(1);
+                }
             }
-        },
+        }
         CommandKind::Dedupe => match crate::dedupe::run(
             &resolved,
             &config,
@@ -494,60 +463,29 @@ fn run(args: Args) -> ExitCode {
                 return ExitCode::from(1);
             }
         },
-        #[cfg(all(
-            feature = "hosted-trial",
-            any(target_os = "macos", target_os = "linux")
-        ))]
         CommandKind::Seed => unreachable!("seed is dispatched before config loading"),
     };
 
     emit_report(&report, args.json)
 }
 
-fn emit_report(report: &CommandReport, json: bool) -> ExitCode {
-    if json {
-        match serde_json::to_string_pretty(report) {
-            Ok(text) => println!("{text}"),
-            Err(error) => {
-                eprintln!("ferun: cannot serialize report: {error}");
-                return ExitCode::from(1);
-            }
-        }
-    } else {
-        print!("{}", render_human(report));
-    }
-    if report.complete {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
-    }
-}
-
-#[cfg(all(
-    feature = "hosted-trial",
-    any(target_os = "macos", target_os = "linux")
-))]
-fn run_seed_trial(args: &Args) -> ExitCode {
-    let (Some(donor), Some(cargo), Some(trial_root)) = (
-        args.trial.donor.clone(),
-        args.trial.cargo.clone(),
-        args.trial.trial_root.clone(),
-    ) else {
-        eprintln!("ferun seed: internal trial arguments are incomplete");
+#[cfg(target_os = "macos")]
+fn run_seed(args: &Args) -> ExitCode {
+    let (Some(donor), Some(cargo)) = (args.donor.clone(), args.cargo.clone()) else {
+        eprintln!("ferun seed: internal arguments are incomplete");
         return ExitCode::from(2);
     };
     let Some(destination) = args.paths.first() else {
         eprintln!("ferun seed: missing destination worktree");
         return ExitCode::from(2);
     };
-    let options = crate::seed::trial::SeedTrialOptions {
+    let options = crate::seed::entry::SeedOptions {
         destination_worktree: destination.clone(),
         donor_worktree: donor,
         cargo,
-        trial_root,
-        reuse_members: args.trial.reuse_members,
+        local_reuse: !args.no_local_reuse,
     };
-    match crate::seed::trial::run_seed(&options) {
+    match crate::seed::entry::run_seed_command(&options) {
         Ok(report) => {
             let complete = report.complete;
             if !complete {
@@ -557,10 +495,9 @@ fn run_seed_trial(args: &Args) -> ExitCode {
                      created"
                 );
             }
-            // B's scenario-one runner reads seed stdout as one JSON object and
-            // does not pass --json. Always emit the outcome object, including a
-            // structured zero-admission refusal; --json is accepted only to
-            // keep the flag surface consistent.
+            // A seed always reports one JSON object, including a structured
+            // zero-admission refusal. `--json` is accepted only so the flag
+            // surface stays consistent.
             match serde_json::to_string_pretty(&report) {
                 Ok(text) => println!("{text}"),
                 Err(error) => {
@@ -581,37 +518,38 @@ fn run_seed_trial(args: &Args) -> ExitCode {
     }
 }
 
-#[cfg(all(
-    feature = "hosted-trial",
-    any(target_os = "macos", target_os = "linux")
-))]
-fn run_gc_trial(args: &Args) -> ExitCode {
-    let (Some(worktree), Some(cargo), Some(trial_root), Some(audit)) = (
-        args.trial.trial_worktree.clone(),
-        args.trial.trial_cargo.clone(),
-        args.trial.trial_root.clone(),
-        args.audit.clone(),
-    ) else {
-        eprintln!("ferun gc: internal trial arguments are incomplete");
-        return ExitCode::from(2);
-    };
-    let Some(target) = args.paths.first() else {
-        eprintln!("ferun gc: missing target root");
-        return ExitCode::from(2);
-    };
-    let options = crate::seed::trial::GcTrialOptions {
-        target: target.clone(),
-        worktree,
-        cargo,
-        trial_root,
-        audit,
-    };
-    match crate::seed::trial::run_gc(&options) {
-        Ok(report) => emit_report(&report, args.json),
-        Err(error) => {
-            eprintln!("ferun gc: {error}");
-            ExitCode::from(error.exit_code())
+#[cfg(not(target_os = "macos"))]
+fn run_seed(args: &Args) -> ExitCode {
+    // The parser already validated the seed bindings. Touch the seed-only
+    // fields here so a non-macOS build keeps the complete CLI surface without
+    // dead-code warnings, while this refusal still inspects and writes nothing.
+    let _ = (&args.donor, args.no_local_reuse);
+    // Seed requires one native whole-directory APFS clone. Other platforms
+    // have no reviewed directory-clone backend, so refuse before inspecting a
+    // destination, running Cargo, creating staging, or writing any path.
+    eprintln!(
+        "ferun seed: unsupported platform: the whole-target seed requires macOS APFS native \
+         directory clone support; this build made no filesystem change"
+    );
+    ExitCode::from(2)
+}
+
+fn emit_report(report: &CommandReport, json: bool) -> ExitCode {
+    if json {
+        match serde_json::to_string_pretty(report) {
+            Ok(text) => println!("{text}"),
+            Err(error) => {
+                eprintln!("ferun: cannot serialize report: {error}");
+                return ExitCode::from(1);
+            }
         }
+    } else {
+        print!("{}", render_human(report));
+    }
+    if report.complete {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
     }
 }
 
@@ -772,12 +710,8 @@ fn command_name(command: CommandKind) -> &'static str {
     match command {
         CommandKind::Du => "du",
         CommandKind::Gc => "gc",
-        CommandKind::Dedupe => "dedupe",
-        #[cfg(all(
-            feature = "hosted-trial",
-            any(target_os = "macos", target_os = "linux")
-        ))]
         CommandKind::Seed => "seed",
+        CommandKind::Dedupe => "dedupe",
     }
 }
 
@@ -798,6 +732,27 @@ mod tests {
 
     fn parse_args(values: &[&str]) -> Result<ParseOutcome, String> {
         parse(values.iter().map(OsString::from))
+    }
+
+    fn run_args(
+        command: CommandKind,
+        paths: Vec<PathBuf>,
+        config: Option<PathBuf>,
+        apply: bool,
+        audit: Option<PathBuf>,
+    ) -> Args {
+        Args {
+            command,
+            paths,
+            json: true,
+            config,
+            apply,
+            audit,
+            worktree: None,
+            cargo: None,
+            donor: None,
+            no_local_reuse: false,
+        }
     }
 
     #[test]
@@ -874,12 +829,31 @@ mod tests {
         assert!(parse_args(&["gc", "--audit="]).is_err());
     }
 
-    #[cfg(all(
-        feature = "hosted-trial",
-        any(target_os = "macos", target_os = "linux")
-    ))]
     #[test]
-    fn parses_hosted_trial_seed_and_gc_surface() {
+    fn help_describes_the_ordinary_seed_and_trusted_gc_surface() {
+        assert!(USAGE.contains("seed DEST"), "{USAGE}");
+        assert!(USAGE.contains("--donor"), "{USAGE}");
+        assert!(USAGE.contains("--no-local-reuse"), "{USAGE}");
+        assert!(USAGE.contains("--worktree"), "{USAGE}");
+        assert!(USAGE.contains("--cargo"), "{USAGE}");
+        assert!(USAGE.contains("macOS APFS only"), "{USAGE}");
+        for removed in [
+            "--trial-root",
+            "--trial-worktree",
+            "--trial-cargo",
+            "--reuse-members",
+            "FERUN_HOSTED_TRIAL",
+            "hosted trial",
+        ] {
+            assert!(
+                !USAGE.contains(removed),
+                "help still mentions {removed}:\n{USAGE}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_ordinary_seed_surface() {
         let ParseOutcome::Run(args) = parse_args(&[
             "seed",
             "/destination",
@@ -887,97 +861,186 @@ mod tests {
             "/donor",
             "--cargo",
             "/cargo",
-            "--trial-root",
-            "/trial",
-            "--reuse-members",
-            "--json",
         ])
         .unwrap() else {
             panic!("expected run");
         };
         assert_eq!(args.command, CommandKind::Seed);
-        assert!(args.trial.reuse_members);
-        assert_eq!(args.trial.donor, Some(PathBuf::from("/donor")));
-        assert_eq!(args.trial.cargo, Some(PathBuf::from("/cargo")));
-        assert_eq!(args.trial.trial_root, Some(PathBuf::from("/trial")));
+        assert_eq!(args.paths, vec![PathBuf::from("/destination")]);
+        assert_eq!(args.donor, Some(PathBuf::from("/donor")));
+        assert_eq!(args.cargo, Some(PathBuf::from("/cargo")));
+        assert!(!args.no_local_reuse);
 
         let ParseOutcome::Run(args) = parse_args(&[
+            "seed",
+            "/destination",
+            "--donor=/donor",
+            "--cargo=/cargo",
+            "--no-local-reuse",
+            "--json",
+        ])
+        .unwrap() else {
+            panic!("expected run");
+        };
+        assert!(args.no_local_reuse);
+        assert!(args.json);
+    }
+
+    #[test]
+    fn parses_gc_trusted_producer_surface() {
+        let ParseOutcome::Run(args) = parse_args(&[
             "gc",
-            "/trial/worktree/target",
+            "/worktree/target",
+            "--worktree",
+            "/worktree",
+            "--cargo",
+            "/cargo",
             "--apply",
             "--audit",
-            "/trial/audit.jsonl",
-            "--trial-worktree",
-            "/trial/worktree",
-            "--trial-cargo",
-            "/cargo",
-            "--trial-root",
-            "/trial",
+            "a.jsonl",
+            "--json",
+            "--config",
+            "c.toml",
         ])
         .unwrap() else {
             panic!("expected run");
         };
         assert_eq!(args.command, CommandKind::Gc);
+        assert_eq!(args.paths, vec![PathBuf::from("/worktree/target")]);
+        assert_eq!(args.worktree, Some(PathBuf::from("/worktree")));
+        assert_eq!(args.cargo, Some(PathBuf::from("/cargo")));
         assert!(args.apply);
-        assert_eq!(args.audit, Some(PathBuf::from("/trial/audit.jsonl")));
-        assert_eq!(
-            args.trial.trial_worktree,
-            Some(PathBuf::from("/trial/worktree"))
-        );
-        assert_eq!(args.trial.trial_cargo, Some(PathBuf::from("/cargo")));
-        assert_eq!(args.trial.trial_root, Some(PathBuf::from("/trial")));
+        assert_eq!(args.audit, Some(PathBuf::from("a.jsonl")));
+        assert_eq!(args.config, Some(PathBuf::from("c.toml")));
     }
 
-    #[cfg(all(
-        feature = "hosted-trial",
-        any(target_os = "macos", target_os = "linux")
-    ))]
     #[test]
-    fn hosted_trial_flags_refuse_wrong_commands_and_values() {
-        assert!(parse_args(&["du", "--trial-root", "/trial"]).is_err());
+    fn rejects_mixed_or_partial_bindings() {
+        let seed_missing_donor = parse_args(&["seed", "/dst", "--cargo", "/cargo"]).unwrap_err();
         assert!(
-            parse_args(&["seed", "/dest", "--reuse-members=1"]).is_err(),
-            "--reuse-members is a boolean exact flag"
+            seed_missing_donor.contains("--donor"),
+            "{seed_missing_donor}"
         );
-        assert!(parse_args(&["seed", "/dest"]).is_err());
+        let seed_missing_cargo = parse_args(&["seed", "/dst", "--donor", "/donor"]).unwrap_err();
         assert!(
-            parse_args(&["seed", "/dest", "--reuse-members"]).is_err(),
-            "seed still requires its donor, cargo, and trial root"
+            seed_missing_cargo.contains("--cargo"),
+            "{seed_missing_cargo}"
+        );
+        assert!(
+            parse_args(&[
+                "seed", "/dst", "/other", "--donor", "/donor", "--cargo", "/cargo"
+            ])
+            .is_err()
+        );
+        assert!(parse_args(&["seed", "--donor", "/donor", "--cargo", "/cargo"]).is_err());
+        assert!(
+            parse_args(&[
+                "seed", "/dst", "--donor", "/donor", "--cargo", "/cargo", "--apply"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args(&[
+                "seed", "/dst", "--donor", "/donor", "--cargo", "/cargo", "--audit", "a.jsonl"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args(&[
+                "seed", "/dst", "--donor", "/donor", "--cargo", "/cargo", "--config", "c.toml"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args(&[
+                "seed",
+                "/dst",
+                "--donor",
+                "/donor",
+                "--cargo",
+                "/cargo",
+                "--worktree",
+                "/wt"
+            ])
+            .is_err(),
+            "seed must not accept a gc worktree binding"
+        );
+        assert!(
+            parse_args(&[
+                "seed",
+                "/dst",
+                "--donor",
+                "/donor",
+                "--cargo",
+                "cargo",
+                "--no-local-reuse"
+            ])
+            .is_err(),
+            "--cargo must be absolute"
+        );
+        assert!(parse_args(&["seed", "/dst", "--no-local-reuse=1"]).is_err());
+        assert!(
+            parse_args(&[
+                "seed",
+                "/dst",
+                "--donor",
+                "/donor",
+                "--cargo",
+                "/cargo",
+                "--reuse-members"
+            ])
+            .is_err()
+        );
+
+        assert!(parse_args(&["gc", "target", "--donor", "/donor"]).is_err());
+        assert!(parse_args(&["gc", "target", "--no-local-reuse"]).is_err());
+        assert!(parse_args(&["gc", "target", "--worktree", "/wt"]).is_err());
+        assert!(parse_args(&["gc", "target", "--cargo", "/cargo"]).is_err());
+        assert!(
+            parse_args(&["gc", "target", "--worktree", "/wt", "--cargo", "/cargo"]).is_err(),
+            "the trusted producer binding is apply-only"
         );
         assert!(
             parse_args(&[
                 "gc",
-                "/trial/worktree/target",
-                "--apply",
-                "--audit",
-                "/trial/audit.jsonl",
-                "--trial-worktree",
-                "/trial/worktree",
-                "--trial-cargo",
+                "target",
+                "other",
+                "--worktree",
+                "/wt",
+                "--cargo",
                 "/cargo",
-                "--trial-root",
-                "/trial",
-                "--reuse-members",
+                "--apply"
             ])
             .is_err(),
-            "--reuse-members is seed-only"
+            "the trusted producer binding requires exactly one target"
         );
         assert!(
             parse_args(&[
                 "gc",
-                "/trial/worktree/target",
-                "--audit",
-                "/trial/audit.jsonl",
-                "--trial-worktree",
-                "/trial/worktree",
-                "--trial-cargo",
+                "target",
+                "--worktree",
+                "wt",
+                "--cargo",
                 "/cargo",
-                "--trial-root",
-                "/trial",
+                "--apply"
             ])
             .is_err(),
-            "trial gc needs the exact --apply flag"
+            "--worktree must be absolute"
         );
+
+        assert!(parse_args(&["dedupe", "target", "--worktree", "/wt"]).is_err());
+        assert!(parse_args(&["dedupe", "target", "--cargo", "/cargo"]).is_err());
+        assert!(parse_args(&["du", "target", "--donor", "/donor"]).is_err());
+
+        for removed in [
+            "--trial-root",
+            "--trial-worktree",
+            "--trial-cargo",
+            "--reuse-members",
+        ] {
+            let error = parse_args(&["seed", "/dst", removed, "/x"]).unwrap_err();
+            assert!(error.contains("unknown option"), "{removed}: {error}");
+        }
     }
 
     #[test]
@@ -993,15 +1056,13 @@ mod tests {
 
         let config_path = dir.path().join("ferun.toml");
         fs::write(&config_path, "idle_days = 0\n").unwrap();
-        let args = Args {
-            command: CommandKind::Gc,
-            paths: Vec::new(),
-            json: true,
-            config: Some(config_path.clone()),
-            apply: true,
-            audit: Some(dir.path().join("audit.jsonl")),
-            trial: Box::new(TrialOptions::default()),
-        };
+        let args = run_args(
+            CommandKind::Gc,
+            Vec::new(),
+            Some(config_path.clone()),
+            true,
+            Some(dir.path().join("audit.jsonl")),
+        );
         let config = Config::load(Some(&config_path), &[]).unwrap();
         let error = resolve_apply_scope(&args, &config).unwrap_err();
         assert!(error.contains("does not declare"), "{error}");
@@ -1020,15 +1081,13 @@ mod tests {
         let project = dir.path().join("project");
         fs::create_dir_all(&project).unwrap();
         let audit = dir.path().join("audit.jsonl");
-        let args = Args {
-            command: CommandKind::Gc,
-            paths: vec![project],
-            json: true,
-            config: None,
-            apply: true,
-            audit: Some(audit.clone()),
-            trial: Box::new(TrialOptions::default()),
-        };
+        let args = run_args(
+            CommandKind::Gc,
+            vec![project],
+            None,
+            true,
+            Some(audit.clone()),
+        );
         let code = run(args);
         assert_eq!(code, ExitCode::from(2));
         assert!(

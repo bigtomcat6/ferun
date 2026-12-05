@@ -45,6 +45,8 @@ pub struct WholeTargetPlanOut {
     pub mode: WholeTargetMode,
     pub admitted: usize,
     pub excluded: usize,
+    /// Known registry/git whole units preserved verbatim by the clone.
+    pub external_units: usize,
     pub reasons: BTreeMap<String, usize>,
     pub tag: PreservedTag,
 }
@@ -63,6 +65,7 @@ pub fn plan_basic(
     donor_worktree: &Path,
     recipient_worktree: &Path,
     metadata: &member_trial::CargoMetadata,
+    destination_parent_identity: staging::DirIdentity,
 ) -> Result<WholeTargetPlanOut, member_trial::PlanError> {
     let (donor_worktree, recipient_worktree) = validate_roots(donor_worktree, recipient_worktree)?;
     let donor_target = validate_metadata(
@@ -79,6 +82,7 @@ pub fn plan_basic(
         &recipient_worktree,
         &donor_target,
         destination_target,
+        destination_parent_identity,
         &origins,
         metadata,
         WholeTargetMode::Basic,
@@ -96,6 +100,7 @@ pub fn plan_members(
     recipient_worktree: &Path,
     metadata: &member_trial::CargoMetadata,
     member_plan: &MemberPlan,
+    destination_parent_identity: staging::DirIdentity,
 ) -> Result<WholeTargetPlanOut, member_trial::PlanError> {
     let (donor_worktree, recipient_worktree) = validate_roots(donor_worktree, recipient_worktree)?;
     let donor_target = validate_metadata(
@@ -169,6 +174,7 @@ pub fn plan_members(
         &recipient_worktree,
         &donor_target,
         destination_target,
+        destination_parent_identity,
         &origins,
         metadata,
         WholeTargetMode::Members,
@@ -185,6 +191,7 @@ fn build_plan(
     destination_worktree: &Path,
     donor_target: &Path,
     destination_target: PathBuf,
+    destination_parent_identity: staging::DirIdentity,
     origins: &BTreeMap<String, Option<member_trial::PackageOrigin>>,
     metadata: &member_trial::CargoMetadata,
     mode: WholeTargetMode,
@@ -398,8 +405,14 @@ fn build_plan(
     let tag = preserved_tag(donor_target)?;
     let source_scope = staging::SourceScope::attest(donor_target.to_path_buf())
         .map_err(|error| member_trial::PlanError::new("plan", error.to_string()))?;
-    let plan = WholeTargetPlan::new(source_scope, destination_target, prune, timestamp_files)
-        .map_err(|error| member_trial::PlanError::new("plan", error.to_string()))?;
+    let plan = WholeTargetPlan::new_with_parent_identity(
+        source_scope,
+        destination_target,
+        prune,
+        timestamp_files,
+        Some(destination_parent_identity),
+    )
+    .map_err(|error| member_trial::PlanError::new("plan", error.to_string()))?;
 
     Ok(WholeTargetPlanOut {
         plan,
@@ -411,6 +424,10 @@ fn build_plan(
             WholeTargetMode::Members => local_admitted,
         },
         excluded: local_excluded,
+        external_units: units
+            .iter()
+            .filter(|unit| unit.origin != member_trial::PackageOrigin::LocalPath)
+            .count(),
         reasons,
         tag,
     })
@@ -786,6 +803,7 @@ mod tests {
             &destination,
             &target,
             destination.join("target"),
+            staging::directory_identity_of(&destination).unwrap(),
             &BTreeMap::from([
                 (
                     "localpkg".to_owned(),

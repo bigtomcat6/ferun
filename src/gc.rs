@@ -1,22 +1,27 @@
 //! Conservative `ferun gc` planning and application.
 //!
-//! # Scope-admitted internal entrypoint
+//! # Scope-admitted entrypoints
 //!
 //! [`run`] keeps the settled v0.1 behavior: complete three-lock evidence is
 //! report-only because active build/target co-location is unproven. The
-//! crate-internal [`run_scoped`] entrypoint additionally admits the existing,
+//! crate-internal [`run_scoped`] seeded seam admits the existing,
 //! already-supported incremental-directory GC for a profile whose complete
-//! three-lock protocol is bound by a positive [`ScopeProof`] from an observed
-//! default Cargo invocation. The proof must be for the same discovered target
-//! root, the same target/build directory identity, and one workspace producer;
-//! the exact lock identities are carried from planning, acquired non-blocking,
-//! and revalidated for that profile immediately before every write. Scope
-//! binding and scope revalidation are also repeated immediately before every
-//! write. Missing, mismatched, reused/split, changed, or busy evidence refuses;
-//! scope admission never widens modern unit, whole-target, stale-unit, loose
-//! object, or quarantine cleanup eligibility, never creates locks, never
-//! re-runs Cargo from a scanned path, and never bypasses the Windows
-//! fail-closed scope identity path.
+//! three-lock protocol is bound by a positive [`ScopeProof`] observed before
+//! apply. The ordinary CLI apply path is [`run_trusted`]: it takes explicit
+//! absolute `--cargo` and `--worktree` inputs plus the exact tagged target,
+//! acquires the complete three-lock set first in Cargo order, then observes
+//! `cargo metadata` under those held locks and carries the resulting proof and
+//! handles unchanged through one planner and mutation.
+//!
+//! In both scoped paths the proof must be for the same discovered target root,
+//! the same target/build directory identity, and one workspace producer; the
+//! exact lock identities are acquired non-blocking and never reacquired.
+//! Scope binding and scope revalidation are also repeated immediately before
+//! every write. Missing, mismatched, reused/split, changed, or busy evidence
+//! refuses; scope admission never widens modern unit, whole-target,
+//! stale-unit, loose object, or quarantine cleanup eligibility, never creates
+//! locks, never re-runs Cargo from a scanned path, and never bypasses the
+//! Windows fail-closed scope identity path.
 //!
 //! Safety model:
 //! * only positively recognized, non-mixed Cargo profiles are eligible, and
@@ -57,7 +62,9 @@
 use crate::audit::{
     AuditAction, AuditError, AuditLog, AuditRecord, AuditStatus, UnitLayout, UnitRef,
 };
-use crate::cargo_scope::{DirectoryIdentity, ScopeBinding, ScopeProof};
+use crate::cargo_scope::{
+    CargoInvocation, DirectoryIdentity, ScopeBinding, ScopeProof, ScopeRequest,
+};
 use crate::config::Config;
 use crate::hash::{FileKey, FileStamp};
 use crate::inventory::{self, Entry, LayoutKind, Profile, Target};
@@ -96,6 +103,58 @@ pub struct GcOptions {
     pub audit: Option<PathBuf>,
 }
 
+/// Explicit trusted inputs for ordinary `gc --apply` scoped admission.
+///
+/// The CLI supplies the user's explicit absolute `--cargo` and `--worktree`
+/// values together with the exact explicit Cargo-tagged target root. Ferun
+/// never searches `PATH`, never discovers a Cargo binary, and never runs Cargo
+/// from a scanned path. The worktree's direct `target` directory must be the
+/// requested target root; the metadata proof must report the same workspace,
+/// target directory, and build directory by native identity while the exact
+/// complete three-lock set is already held.
+#[derive(Debug, Clone)]
+pub struct TrustedGcScope {
+    /// Absolute path to the real Cargo executable named by `--cargo`.
+    pub cargo: PathBuf,
+    /// Absolute worktree root named by `--worktree`.
+    pub worktree: PathBuf,
+    /// Exact explicit Cargo-tagged target root (the `gc` positional).
+    pub target_root: PathBuf,
+}
+
+/// The original explicit target after its paths and native identity agree.
+#[derive(Debug)]
+struct CheckedTarget {
+    canonical_root: PathBuf,
+    // Keep the checked absolute inventory spelling (including platform aliases)
+    // so both inventories name profiles the same way.
+    scan_root: PathBuf,
+    identity: DirectoryIdentity,
+}
+
+impl CheckedTarget {
+    fn scope_request<'a>(&'a self, invocation: &'a CargoInvocation) -> ScopeRequest<'a> {
+        ScopeRequest {
+            target_root: &self.canonical_root,
+            invocation,
+        }
+    }
+
+    fn check_worktree_target(&self, worktree: &Path) -> Result<PathBuf, String> {
+        let worktree = canonical_existing("worktree", worktree)?;
+        let expected = worktree.join("target");
+        if canonical_existing("worktree target", &expected)? != self.canonical_root {
+            return Err(format!(
+                "worktree {} does not own the explicit target {}; expected {}",
+                worktree.display(),
+                self.canonical_root.display(),
+                expected.display()
+            ));
+        }
+        Ok(worktree)
+    }
+}
+
 /// Caller attestations that a scope proof cannot verify.
 ///
 /// Scope admission is deliberately internal/fixture-only in this slice. It
@@ -116,8 +175,8 @@ pub(crate) struct ScopedGcPreconditions {
     pub no_external_readers_or_cleaners: bool,
 }
 
-/// Whether this run may use the ordinary v0.1 mutation protocol or the
-/// internal scope-admitted one.
+/// Whether this run may use the ordinary v0.1 mutation protocol, an internally
+/// generated scope proof, or the lock-first explicit CLI proof.
 ///
 /// The distinction is deliberately explicit: a scoped run must never fall
 /// back to the legacy-only protocol for a target the proof does not bind, and
@@ -126,7 +185,11 @@ pub(crate) struct ScopedGcPreconditions {
 #[derive(Debug, Clone, Copy)]
 enum ScopeMode<'a> {
     Ordinary,
+    /// Crate-internal seeded observation: proof first, then carried locks.
     Scoped(&'a ScopeProof),
+    /// Ordinary CLI: exact complete locks first, then the observed metadata
+    /// proof, carried unchanged through planning and mutation.
+    Held(&'a HeldScope),
 }
 
 impl<'a> ScopeMode<'a> {
@@ -134,12 +197,36 @@ impl<'a> ScopeMode<'a> {
         match self {
             Self::Ordinary => None,
             Self::Scoped(proof) => Some(proof),
+            Self::Held(held) => Some(&held.proof),
         }
     }
 
     fn is_scoped(self) -> bool {
-        matches!(self, Self::Scoped(_))
+        !matches!(self, Self::Ordinary)
     }
+
+    fn held(self) -> Option<&'a HeldScope> {
+        match self {
+            Self::Held(held) => Some(held),
+            _ => None,
+        }
+    }
+}
+
+/// Exact lock-first evidence carried through planning and mutation.
+///
+/// The complete three-lock handles are acquired before Cargo metadata runs and
+/// are never reacquired. The proof is the one observed under those held locks;
+/// the profile identity is checked before acquisition, after acquisition, and
+/// again immediately before each write.
+#[derive(Debug)]
+struct HeldScope {
+    proof: ScopeProof,
+    target: CheckedTarget,
+    locks: Vec<ProfileLock>,
+    evidence: LockEvidence,
+    profile: PathBuf,
+    profile_identity: DirectoryIdentity,
 }
 
 /// Fatal GC setup failure. Candidate-level failures live in the report.
@@ -235,20 +322,513 @@ pub(crate) fn run_scoped(
     run_impl(resolved, config, options, ScopeMode::Scoped(scope))
 }
 
-fn run_impl(
+/// Ordinary CLI `gc --apply` with lock-first scoped admission.
+///
+/// Unlike the crate-internal [`run_scoped`] seeded seam, this entrypoint does
+/// not accept a caller-supplied proof. It validates the explicit trusted
+/// inputs, acquires the exact complete three-lock set non-blocking in Cargo's
+/// fixed order, and only then runs the real `cargo metadata --no-deps
+/// --offline --locked` observation from the explicit worktree. The returned
+/// proof must bind the same workspace and target/build directory by native
+/// identity, and every subsequently planned write is gated on the still-held
+/// lock handles, the same profile directory identity, and a metadata-free
+/// static revalidation of the environment/configuration binding.
+///
+/// Missing, partial, ambiguous, replaced, or busy lock evidence; a proof that
+/// names a different target/build/workspace; a split/reused profile; or any
+/// identity change reports a refusal without deleting anything. Exactly one
+/// top-level modern profile carrying the complete three-lock protocol is
+/// required; multiple candidates are ambiguous and refuse rather than silently
+/// selecting one. This function never falls back to the legacy one-lock
+/// protocol, never auto-runs Cargo discovered by scanning, and never enables
+/// modern-unit, loose-object, whole-target, or quarantine cleanup. It is
+/// apply-only: a preview keeps the ordinary read-only behavior.
+pub fn run_trusted(
     resolved: &ResolvedRoots,
     config: &Config,
     options: &GcOptions,
-    scope: ScopeMode<'_>,
+    input: &TrustedGcScope,
 ) -> Result<CommandReport, GcError> {
-    let inventory =
+    if !options.apply {
+        return run(resolved, config, options);
+    }
+    let invocation = CargoInvocation::observe(input.cargo.clone(), input.worktree.clone())
+        .map_err(|error| {
+            GcError::ScopePreconditions(format!(
+                "explicit trusted Cargo invocation refused in {}: {error}",
+                input.worktree.display()
+            ))
+        })?;
+    run_trusted_with_invocation(resolved, config, options, input, &invocation)
+}
+
+/// Shared lock-first implementation. The injected invocation is the exact
+/// observed environment the tests and the public constructor both replay.
+fn run_trusted_with_invocation(
+    resolved: &ResolvedRoots,
+    config: &Config,
+    options: &GcOptions,
+    input: &TrustedGcScope,
+    invocation: &CargoInvocation,
+) -> Result<CommandReport, GcError> {
+    // Pre-lock discovery is only a locator: it may name candidate lock files,
+    // but its layout/age/eligibility snapshot is never passed to the planner.
+    let pre_lock =
         inventory::discover(&resolved.targets, &config.excludes).map_err(GcError::Inventory)?;
-    let now = SystemTime::now();
-    let mode = if options.apply {
-        Mode::Apply
-    } else {
-        Mode::DryRun
+    let held = match prepare_held_scope(input, resolved, &pre_lock, invocation) {
+        Ok(held) => held,
+        Err(reason) => {
+            return Ok(trusted_refusal(
+                report_without_inventory(resolved, config, options),
+                &input.target_root,
+                reason,
+            ));
+        }
     };
+
+    // The authoritative inventory is gathered only now, while the exact
+    // complete lock set is held. It authorizes layout, profile identity, age,
+    // and every planner candidate. A pre-lock snapshot can never do so.
+    let inventory = inventory::discover(
+        std::slice::from_ref(&held.target.scan_root),
+        &config.excludes,
+    )
+    .map_err(GcError::Inventory)?;
+    if let Err(reason) = reassert_held_inventory(&held, &input.worktree, &inventory) {
+        return Ok(trusted_refusal(
+            base_report(resolved, config, options, &inventory),
+            &input.target_root,
+            reason,
+        ));
+    }
+    run_impl_with_inventory(resolved, config, options, ScopeMode::Held(&held), inventory)
+}
+
+/// Build the truthful refusal for a lock-first preflight failure. No audit is
+/// opened and no mutation candidate exists yet, so the report says exactly
+/// that and never claims a partial apply.
+fn trusted_refusal(mut report: CommandReport, target_root: &Path, reason: String) -> CommandReport {
+    report.status = RunStatus::Refused;
+    report.complete = false;
+    report.unresolved.push(UnresolvedReport {
+        path: target_root.to_path_buf(),
+        reason: format!(
+            "lock-first scoped gc was skipped before planning; no files were deleted: {reason}"
+        ),
+        bytes: None,
+    });
+    report
+        .errors
+        .push(format!("lock-first scoped gc refused: {reason}"));
+    report
+}
+
+/// Validate the exact target/worktree association and acquire all three locks
+/// before the real Cargo metadata proof runs.
+fn prepare_held_scope(
+    input: &TrustedGcScope,
+    resolved: &ResolvedRoots,
+    inventory: &inventory::Inventory,
+    invocation: &CargoInvocation,
+) -> Result<HeldScope, String> {
+    if !invocation.args().is_empty() {
+        return Err(
+            "Cargo invocation carries producer arguments; only a default producer is admitted"
+                .to_owned(),
+        );
+    }
+    let checked_target = require_exact_target(input, resolved, inventory)?;
+    verify_invocation_association(input, invocation)?;
+
+    let target = inventory
+        .targets
+        .first()
+        .ok_or_else(|| "no Cargo target root was discovered".to_owned())?;
+
+    // The exact profile must be selected before Cargo runs. Only a top-level
+    // profile carrying all three existing locks is a lock candidate. Layout,
+    // eligibility, and age are deliberately not authorized here; those are
+    // re-read from a fresh inventory after these locks are held. Multiple
+    // lock candidates are ambiguous rather than silently picking one.
+    let mut candidates = Vec::new();
+    for profile in &target.profiles {
+        if profile.target_triple.is_some() {
+            continue;
+        }
+        match crate::lock::inspect(&profile.path) {
+            Ok(evidence) if evidence.kind() == crate::lock::ProfileLockKind::Complete => {
+                candidates.push((profile, evidence));
+            }
+            // Missing/partial/legacy/ambiguous evidence is not a lock-first
+            // candidate. If no positive candidate remains, the refusal below
+            // names the required protocol.
+            Ok(_) | Err(_) => {}
+        }
+    }
+    let (profile, evidence) = match candidates.len() {
+        0 => {
+            return Err(
+                "no profile in the explicit target carries the complete three-lock protocol"
+                    .to_owned(),
+            );
+        }
+        1 => candidates.pop().expect("one candidate"),
+        _ => {
+            return Err(
+                "multiple profiles carry the complete three-lock protocol; the exact profile identity is ambiguous"
+                    .to_owned(),
+            );
+        }
+    };
+    if filesystem_safety(&profile.path) != FilesystemSafety::Local {
+        return Err(format!(
+            "profile {} is not on a recognized local filesystem",
+            profile.path.display()
+        ));
+    }
+    if let Some(marker) = profile_split_marker(&profile.path)? {
+        return Err(format!(
+            "reused or split build directory marker at {}; a complete lock set does not prove one producer root",
+            marker.display()
+        ));
+    }
+    let profile_before = DirectoryIdentity::of_dir(&profile.path).map_err(|error| {
+        format!(
+            "cannot establish profile directory identity for {}: {error}",
+            profile.path.display()
+        )
+    })?;
+
+    // Lock first. This is the only acquisition in the whole run; planning and
+    // apply reuse these handles.
+    let locks = vec![
+        crate::lock::lock_complete_profile_with_evidence(&profile.path, &evidence).map_err(
+            |error| {
+                format!(
+                    "cannot acquire the complete three-lock set for {}: {error}",
+                    profile.path.display()
+                )
+            },
+        )?,
+    ];
+    if DirectoryIdentity::of_dir(&profile.path).map_err(|error| {
+        format!(
+            "cannot re-establish profile directory identity for {}: {error}",
+            profile.path.display()
+        )
+    })? != profile_before
+    {
+        return Err("profile directory identity changed while acquiring the locks".to_owned());
+    }
+
+    // The proof is generated here, while all three exact locks are held. It is
+    // never supplied by the caller and never reacquired later. Use the checked
+    // absolute target, not the raw positional spelling or a freshly resolved alias.
+    let proof =
+        crate::cargo_scope::prove(&checked_target.scope_request(invocation)).map_err(|error| {
+            format!(
+                "Cargo metadata scope proof refused ({}): {error}",
+                error.reason_code()
+            )
+        })?;
+    verify_proof_binding(&proof, &checked_target, &input.worktree)?;
+
+    if DirectoryIdentity::of_dir(&profile.path).map_err(|error| {
+        format!(
+            "cannot re-establish profile directory identity for {}: {error}",
+            profile.path.display()
+        )
+    })? != profile_before
+    {
+        return Err("profile directory identity changed while proving scope".to_owned());
+    }
+    if let Some(marker) = profile_split_marker(&profile.path)? {
+        return Err(format!(
+            "reused or split build directory marker appeared at {} while proving scope",
+            marker.display()
+        ));
+    }
+    crate::lock::revalidate_held_set_before_write(&locks).map_err(|error| {
+        format!("held lock evidence changed while proving Cargo scope: {error}")
+    })?;
+
+    Ok(HeldScope {
+        proof,
+        target: checked_target,
+        locks,
+        evidence,
+        profile: profile.path.clone(),
+        profile_identity: profile_before,
+    })
+}
+
+/// Require the caller-supplied target, the resolved apply roots, and the
+/// discovered target to be one exact Cargo-tagged directory.
+fn require_exact_target(
+    input: &TrustedGcScope,
+    resolved: &ResolvedRoots,
+    inventory: &inventory::Inventory,
+) -> Result<CheckedTarget, String> {
+    let [resolved_root] = resolved.targets.as_slice() else {
+        return Err(format!(
+            "exactly one explicit target root is required, found {}",
+            resolved.targets.len()
+        ));
+    };
+    let [target] = inventory.targets.as_slice() else {
+        return Err(format!(
+            "inventory resolved {} target roots; exactly one is admitted",
+            inventory.targets.len()
+        ));
+    };
+    if !resolved_root.is_absolute() {
+        return Err(format!(
+            "resolved target {} is not absolute",
+            resolved_root.display()
+        ));
+    }
+    let input_target = canonical_existing("explicit target root", &input.target_root)?;
+    let resolved_target = canonical_existing("resolved target root", resolved_root)?;
+    if input_target != resolved_target {
+        return Err(format!(
+            "resolved target {} differs from the explicit target {}",
+            resolved_root.display(),
+            input.target_root.display()
+        ));
+    }
+    if canonical_existing("discovered target root", &target.root)? != resolved_target {
+        return Err(format!(
+            "discovered target {} differs from the explicit target {}",
+            target.root.display(),
+            input.target_root.display()
+        ));
+    }
+    if !target.cache_tag.is_cargo() {
+        return Err(format!(
+            "explicit target {} does not carry Cargo's CACHEDIR.TAG signature",
+            target.root.display()
+        ));
+    }
+    let identity = DirectoryIdentity::of_dir(resolved_root).map_err(|error| {
+        format!(
+            "cannot establish target root identity for {}: {error}",
+            resolved_root.display()
+        )
+    })?;
+    let checked = CheckedTarget {
+        canonical_root: resolved_target,
+        scan_root: target.root.clone(),
+        identity,
+    };
+    checked.check_worktree_target(&input.worktree)?;
+    Ok(checked)
+}
+
+/// Require the replayed invocation to name the explicit Cargo/worktree pair.
+fn verify_invocation_association(
+    input: &TrustedGcScope,
+    invocation: &CargoInvocation,
+) -> Result<(), String> {
+    let input_cargo = canonical_existing("Cargo executable", &input.cargo)?;
+    let invocation_cargo = canonical_existing("observed Cargo executable", invocation.program())?;
+    if input_cargo != invocation_cargo {
+        return Err(format!(
+            "observed invocation uses Cargo {} but the explicit input names {}",
+            invocation.program().display(),
+            input.cargo.display()
+        ));
+    }
+    let input_worktree = canonical_existing("worktree", &input.worktree)?;
+    let invocation_cwd = canonical_existing("observed worktree", invocation.cwd())?;
+    if input_worktree != invocation_cwd {
+        return Err(format!(
+            "observed invocation runs in {} but the explicit worktree is {}",
+            invocation.cwd().display(),
+            input.worktree.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Verify that the proof under the held locks binds the same exact workspace
+/// and target/build directory the caller named.
+fn verify_proof_binding(
+    proof: &ScopeProof,
+    target: &CheckedTarget,
+    worktree: &Path,
+) -> Result<(), String> {
+    let worktree = target.check_worktree_target(worktree)?;
+    if canonical_existing("reported workspace root", proof.workspace_root())? != worktree {
+        return Err(format!(
+            "Cargo workspace root {} is not the explicit worktree {}",
+            proof.workspace_root().display(),
+            worktree.display()
+        ));
+    }
+    if proof.target_root() != target.canonical_root {
+        return Err(format!(
+            "scope proof target {} is not the explicit target {}",
+            proof.target_root().display(),
+            target.canonical_root.display()
+        ));
+    }
+    if proof.target_root_identity() != target.identity {
+        return Err(format!(
+            "scope proof target identity differs from {}",
+            target.canonical_root.display()
+        ));
+    }
+    for reported in [proof.target_directory(), proof.build_directory()] {
+        if canonical_existing("reported Cargo directory", reported)? != target.canonical_root {
+            return Err(format!(
+                "Cargo reported directory {} is not the explicit target {}; a reused or split build directory is not admitted",
+                reported.display(),
+                target.canonical_root.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Reassert the exact target/profile identity and modern layout from the fresh
+/// inventory gathered while the complete three-lock set is held.
+///
+/// Pre-lock discovery only located candidate lock names. This is the first
+/// point at which layout, target identity, and profile identity authorize the
+/// planner. Mixed, unknown, legacy, missing, or replaced evidence refuses
+/// before any planning or audit write.
+fn reassert_held_inventory(
+    held: &HeldScope,
+    worktree: &Path,
+    inventory: &inventory::Inventory,
+) -> Result<(), String> {
+    let [target] = inventory.targets.as_slice() else {
+        return Err(format!(
+            "fresh inventory resolved {} target roots; exactly one is admitted",
+            inventory.targets.len()
+        ));
+    };
+    if target.root != held.target.scan_root
+        || canonical_existing("fresh target root", &target.root)? != held.target.canonical_root
+    {
+        return Err(format!(
+            "fresh target {} differs from the checked explicit target {}",
+            target.root.display(),
+            held.target.canonical_root.display()
+        ));
+    }
+    held.target.check_worktree_target(worktree)?;
+    validate_fresh_held_inventory(target, &held.profile, held.profile_identity)?;
+
+    let target_identity = DirectoryIdentity::of_dir(&target.root).map_err(|error| {
+        format!(
+            "cannot establish the explicit target identity for {}: {error}",
+            target.root.display()
+        )
+    })?;
+    if held.target.identity != target_identity
+        || held.proof.target_root_identity() != target_identity
+        || held.proof.target_directory_identity() != target_identity
+        || held.proof.build_directory_identity() != target_identity
+    {
+        return Err(format!(
+            "fresh target identity or Cargo target/build co-location differs from the proof for {}",
+            target.root.display()
+        ));
+    }
+    crate::lock::revalidate_held_set_before_write(&held.locks).map_err(|error| {
+        format!("held lock identities changed after the fresh inventory: {error}")
+    })?;
+    held.proof.revalidate_static_binding().map_err(|error| {
+        format!(
+            "held Cargo scope binding revalidation refused after the fresh inventory: {error} ({})",
+            error.reason_code()
+        )
+    })?;
+    Ok(())
+}
+
+/// Validate only the held target/profile eligibility from a fresh inventory.
+fn validate_fresh_held_inventory(
+    target: &Target,
+    profile_path: &Path,
+    expected_identity: DirectoryIdentity,
+) -> Result<(), String> {
+    if !target.known_layout {
+        return Err(format!(
+            "fresh target {} is not a positive Cargo target layout",
+            target.root.display()
+        ));
+    }
+    if !target.cache_tag.is_cargo() {
+        return Err(format!(
+            "fresh target {} no longer carries Cargo's CACHEDIR.TAG signature",
+            target.root.display()
+        ));
+    }
+    if target.layout != LayoutKind::Modern {
+        return Err(format!(
+            "fresh target {} layout {} is not modern; mixed, unknown, or legacy layouts are refused before planning",
+            target.root.display(),
+            layout_name(target.layout)
+        ));
+    }
+    let mut profiles = target
+        .profiles
+        .iter()
+        .filter(|profile| profile.path == profile_path);
+    let Some(profile) = profiles.next() else {
+        return Err(format!(
+            "fresh inventory no longer names the held profile {}",
+            profile_path.display()
+        ));
+    };
+    if profiles.next().is_some() {
+        return Err(format!(
+            "fresh inventory names the held profile {} more than once",
+            profile_path.display()
+        ));
+    }
+    if profile.target_triple.is_some() {
+        return Err(format!(
+            "held profile {} is now a probable target-triple container",
+            profile_path.display()
+        ));
+    }
+    if profile.layout != LayoutKind::Modern {
+        return Err(format!(
+            "held profile {} fresh layout {} is not modern",
+            profile_path.display(),
+            layout_name(profile.layout)
+        ));
+    }
+    let identity = DirectoryIdentity::of_dir(&profile.path).map_err(|error| {
+        format!(
+            "cannot re-establish held profile identity for {}: {error}",
+            profile.path.display()
+        )
+    })?;
+    if identity != expected_identity {
+        return Err(format!(
+            "held profile {} directory identity changed before planning",
+            profile_path.display()
+        ));
+    }
+    Ok(())
+}
+fn canonical_existing(role: &str, path: &Path) -> Result<PathBuf, String> {
+    fs::canonicalize(path)
+        .map_err(|error| format!("cannot canonicalize {role} {}: {error}", path.display()))
+}
+
+/// Build the versioned GC report shell shared by the ordinary, supplied-proof,
+/// and lock-first paths. It never mutates the filesystem.
+fn base_report(
+    resolved: &ResolvedRoots,
+    config: &Config,
+    options: &GcOptions,
+    inventory: &inventory::Inventory,
+) -> CommandReport {
     let roots = if inventory.targets.is_empty() {
         resolved.targets.clone()
     } else {
@@ -257,6 +837,29 @@ fn run_impl(
             .iter()
             .map(|target| target.root.clone())
             .collect()
+    };
+    report_shell(resolved, config, options, roots)
+}
+
+/// Report shell used before an inventory snapshot exists or is authorized.
+fn report_without_inventory(
+    resolved: &ResolvedRoots,
+    config: &Config,
+    options: &GcOptions,
+) -> CommandReport {
+    report_shell(resolved, config, options, resolved.targets.clone())
+}
+
+fn report_shell(
+    resolved: &ResolvedRoots,
+    config: &Config,
+    options: &GcOptions,
+    roots: Vec<PathBuf>,
+) -> CommandReport {
+    let mode = if options.apply {
+        Mode::Apply
+    } else {
+        Mode::DryRun
     };
     let mut report = CommandReport::new(
         Command::Gc,
@@ -277,6 +880,30 @@ fn run_impl(
             bytes: None,
         });
     }
+    report
+}
+
+fn run_impl(
+    resolved: &ResolvedRoots,
+    config: &Config,
+    options: &GcOptions,
+    scope: ScopeMode<'_>,
+) -> Result<CommandReport, GcError> {
+    let inventory =
+        inventory::discover(&resolved.targets, &config.excludes).map_err(GcError::Inventory)?;
+    run_impl_with_inventory(resolved, config, options, scope, inventory)
+}
+
+/// Shared planning/apply implementation over one read-only inventory snapshot.
+fn run_impl_with_inventory(
+    resolved: &ResolvedRoots,
+    config: &Config,
+    options: &GcOptions,
+    scope: ScopeMode<'_>,
+    inventory: inventory::Inventory,
+) -> Result<CommandReport, GcError> {
+    let now = SystemTime::now();
+    let mut report = base_report(resolved, config, options, &inventory);
 
     let mut plan = Vec::new();
     // Exact planning evidence per profile, carried to apply. A profile is
@@ -474,8 +1101,9 @@ fn run_impl(
     // A profile with no planned items can still be mid-build. Probe its lock
     // so an apply never silently claims success over an active Cargo build.
     // Only the exact planning evidence is acquired; a changed profile refuses
-    // rather than falling back to live evidence.
-    if plan.iter().all(|item| item.report.status != "planned") {
+    // rather than falling back to live evidence. A lock-first run already holds
+    // the exact set from before the metadata proof, so it never reacquires.
+    if scope.held().is_none() && plan.iter().all(|item| item.report.status != "planned") {
         let planned: Vec<(PathBuf, LockEvidence)> = safe_profiles
             .iter()
             .map(|(profile, planned)| (profile.clone(), planned.locks.clone()))
@@ -750,100 +1378,139 @@ fn profile_state(
     // contradictory evidence already failed inspection and stays report-only
     // without creating a lock.
     if matches!(profile.layout, LayoutKind::Legacy | LayoutKind::Modern) {
-        match crate::lock::inspect(&profile.path) {
-            Ok(planned) if scope.is_scoped() => {
-                // Scoped admission is narrower than ordinary v0.1 mutation.
-                // It admits only the exact bound modern-layout profile whose
-                // complete three-lock protocol the proof attests. A legacy
-                // layout, a legacy-only lock set, or any target root the proof
-                // does not bind stays report-only. In particular, a scoped run
-                // never falls back to the ordinary one-lock legacy protocol.
-                if profile.layout != LayoutKind::Modern {
-                    scope_withheld = true;
-                    lock_problem.get_or_insert_with(|| {
-                        "scoped gc admits only the bound modern-layout complete-lock profile; \
+        if let Some(held) = scope.held() {
+            // Lock-first admission: the exact complete lock set is already
+            // held, and the metadata proof was observed under it. Do not
+            // inspect lock mtimes or run Cargo again. Only the exact bound
+            // modern profile is admitted; every other profile stays
+            // report-only and never falls back to the legacy protocol.
+            if profile.path != held.profile {
+                scope_withheld = true;
+                lock_problem.get_or_insert_with(|| {
+                    "lock-first scoped gc binds only the exact explicit profile; another profile \
+                     is report-only"
+                        .to_owned()
+                });
+            } else if profile.layout != LayoutKind::Modern {
+                scope_withheld = true;
+                lock_problem.get_or_insert_with(|| {
+                    "lock-first scoped gc admits only the bound modern-layout complete-lock \
+                     profile; legacy-layout mutation is withheld"
+                        .to_owned()
+                });
+            } else {
+                match held_profile_evidence(held, profile) {
+                    Ok(admitted_scope) => {
+                        evidence_scope = Some(admitted_scope);
+                        evidence = Some(held.evidence.clone());
+                    }
+                    Err(reason) => {
+                        co_location_unproven = true;
+                        lock_problem.get_or_insert_with(|| {
+                            format!(
+                                "Cargo build/target co-location unproven under the held locks; \
+                                 complete three-lock protocol is report-only: {reason}"
+                            )
+                        });
+                    }
+                }
+            }
+        } else {
+            match crate::lock::inspect(&profile.path) {
+                Ok(planned) if scope.is_scoped() => {
+                    // Scoped admission is narrower than ordinary v0.1 mutation.
+                    // It admits only the exact bound modern-layout profile whose
+                    // complete three-lock protocol the proof attests. A legacy
+                    // layout, a legacy-only lock set, or any target root the proof
+                    // does not bind stays report-only. In particular, a scoped run
+                    // never falls back to the ordinary one-lock legacy protocol.
+                    if profile.layout != LayoutKind::Modern {
+                        scope_withheld = true;
+                        lock_problem.get_or_insert_with(|| {
+                            "scoped gc admits only the bound modern-layout complete-lock profile; \
                          legacy-layout mutation is withheld"
-                            .to_owned()
-                    });
-                } else if planned.mutation_safe() {
-                    scope_withheld = true;
-                    lock_problem.get_or_insert_with(|| {
+                                .to_owned()
+                        });
+                    } else if planned.mutation_safe() {
+                        scope_withheld = true;
+                        lock_problem.get_or_insert_with(|| {
                         "scoped gc requires the complete three-lock protocol for a modern layout; \
                          the ordinary legacy-only lock fallback is disabled"
                             .to_owned()
                     });
-                } else if let Some(proof) = admitted {
-                    match scoped_profile_evidence(proof, profile) {
-                        Ok(admitted_scope) => {
-                            // The scope revalidation ran the observed Cargo
-                            // invocation after the first lock inspection. Carry
-                            // only identities observed after that execution, and
-                            // refuse if the exact lock set changed meanwhile.
-                            match crate::lock::inspect(&profile.path) {
-                                Ok(confirm) if confirm == planned => {
-                                    evidence_scope = Some(admitted_scope);
-                                    evidence = Some(planned);
-                                }
-                                Ok(_) => {
-                                    co_location_unproven = true;
-                                    lock_problem.get_or_insert_with(|| {
-                                        "Cargo lock evidence changed while the scope proof was \
+                    } else if let Some(proof) = admitted {
+                        match scoped_profile_evidence(proof, profile) {
+                            Ok(admitted_scope) => {
+                                // The scope revalidation ran the observed Cargo
+                                // invocation after the first lock inspection. Carry
+                                // only identities observed after that execution, and
+                                // refuse if the exact lock set changed meanwhile.
+                                match crate::lock::inspect(&profile.path) {
+                                    Ok(confirm) if confirm == planned => {
+                                        evidence_scope = Some(admitted_scope);
+                                        evidence = Some(planned);
+                                    }
+                                    Ok(_) => {
+                                        co_location_unproven = true;
+                                        lock_problem.get_or_insert_with(|| {
+                                            "Cargo lock evidence changed while the scope proof was \
                                          revalidated; complete three-lock protocol is report-only"
-                                            .to_owned()
-                                    });
-                                }
-                                Err(error) => {
-                                    co_location_unproven = true;
-                                    lock_problem.get_or_insert_with(|| {
+                                                .to_owned()
+                                        });
+                                    }
+                                    Err(error) => {
+                                        co_location_unproven = true;
+                                        lock_problem.get_or_insert_with(|| {
                                         format!(
                                             "Cargo lock evidence changed while the scope proof was \
                                              revalidated: {error}"
                                         )
                                     });
+                                    }
                                 }
                             }
-                        }
-                        Err(reason) => {
-                            co_location_unproven = true;
-                            lock_problem.get_or_insert_with(|| {
+                            Err(reason) => {
+                                co_location_unproven = true;
+                                lock_problem.get_or_insert_with(|| {
                                 format!(
                                     "Cargo build/target co-location unproven; complete three-lock \
                                      protocol is report-only: {reason}"
                                 )
                             });
+                            }
                         }
-                    }
-                } else {
-                    scope_withheld = true;
-                    lock_problem.get_or_insert_with(|| {
-                        "Cargo scope proof does not bind this target root; the ordinary legacy \
+                    } else {
+                        scope_withheld = true;
+                        lock_problem.get_or_insert_with(|| {
+                            "Cargo scope proof does not bind this target root; the ordinary legacy \
                          fallback is disabled in a scoped run"
-                            .to_owned()
-                    });
+                                .to_owned()
+                        });
+                    }
                 }
-            }
-            Ok(planned) if !planned.mutation_safe() => {
-                // Ordinary v0.1: complete three-lock evidence is recognized
-                // but report-only for both modern and legacy artifact layouts.
-                co_location_unproven = true;
-                lock_problem.get_or_insert_with(|| {
+                Ok(planned) if !planned.mutation_safe() => {
+                    // Ordinary v0.1: complete three-lock evidence is recognized
+                    // but report-only for both modern and legacy artifact layouts.
+                    co_location_unproven = true;
+                    lock_problem.get_or_insert_with(|| {
                     "Cargo build/target co-location unproven; complete three-lock protocol is report-only in v0.1"
                         .to_owned()
                 });
-            }
-            Ok(_) if profile.layout == LayoutKind::Modern => {
-                lock_problem.get_or_insert_with(|| {
-                    format!(
-                        "profile layout {} disagrees with existing Cargo lock evidence",
-                        layout_name(profile.layout)
-                    )
-                });
-            }
-            Ok(planned) => {
-                evidence = Some(planned);
-            }
-            Err(error) => {
-                lock_problem.get_or_insert_with(|| error.to_string());
+                }
+                Ok(_) if profile.layout == LayoutKind::Modern => {
+                    lock_problem.get_or_insert_with(|| {
+                        format!(
+                            "profile layout {} disagrees with existing Cargo lock evidence",
+                            layout_name(profile.layout)
+                        )
+                    });
+                }
+                Ok(planned) => {
+                    evidence = Some(planned);
+                }
+                Err(error) => {
+                    lock_problem.get_or_insert_with(|| error.to_string());
+                }
             }
         }
     }
@@ -917,6 +1584,52 @@ fn scoped_profile_evidence(
     }
     Ok(ScopeProfileEvidence {
         binding: revalidation.binding().clone(),
+        profile_identity,
+    })
+}
+
+/// Recheck the lock-first held evidence for one profile without running Cargo.
+///
+/// The initial metadata proof was observed while these exact locks were held.
+/// This function only rechecks the carried static binding, split marker,
+/// profile directory identity, and held lock handles; a second Cargo process
+/// would self-lock against the held profile and is never started.
+fn held_profile_evidence(
+    held: &HeldScope,
+    profile: &Profile,
+) -> Result<ScopeProfileEvidence, String> {
+    if profile.path != held.profile {
+        return Err(format!(
+            "held scope binds {} not {}",
+            held.profile.display(),
+            profile.path.display()
+        ));
+    }
+    if let Some(marker) = profile_split_marker(&profile.path)? {
+        return Err(format!(
+            "reused or split build directory marker at {}; a complete outer lock set does not prove one producer root",
+            marker.display()
+        ));
+    }
+    held.proof.revalidate_static_binding().map_err(|error| {
+        format!(
+            "held Cargo scope binding revalidation refused: {error} ({})",
+            error.reason_code()
+        )
+    })?;
+    let profile_identity = DirectoryIdentity::of_dir(&profile.path).map_err(|error| {
+        format!(
+            "profile directory identity unavailable for {}: {error}",
+            profile.path.display()
+        )
+    })?;
+    if profile_identity != held.profile_identity {
+        return Err("profile directory identity changed since the lock-first preflight".to_owned());
+    }
+    crate::lock::revalidate_held_set_before_write(&held.locks)
+        .map_err(|error| format!("held Cargo lock evidence changed: {error}"))?;
+    Ok(ScopeProfileEvidence {
+        binding: held.proof.binding(),
         profile_identity,
     })
 }
@@ -2576,24 +3289,55 @@ fn apply_plan(
         .map(|(profile, planned)| (profile.clone(), planned.locks.clone()))
         .collect();
 
-    let locks: Vec<ProfileLock> = match lock_profiles_with(&planned) {
-        Ok(locks) => locks,
-        Err(error) => {
-            refuse_locked(report, &mut plan, &error);
-            return Ok(report.clone());
+    if let Some(held) = scope.held() {
+        // The lock-first run acquired these exact handles before Cargo ran.
+        // Nothing may be reacquired, widened, or substituted at apply time.
+        for (profile, planned) in &affected {
+            if profile != &held.profile || planned.scope.is_none() || planned.locks != held.evidence
+            {
+                report.status = RunStatus::Refused;
+                report.complete = false;
+                report.errors.push(format!(
+                    "lock-first plan profile {} does not carry the exact held complete-lock \
+                     evidence; refusing",
+                    profile.display()
+                ));
+                mark_planned_skipped(
+                    report,
+                    &mut plan,
+                    "lock-first plan evidence did not match the held locks",
+                );
+                return Ok(report.clone());
+            }
         }
+    }
+
+    let held_lock_set: &[ProfileLock];
+    let acquired_locks: Vec<ProfileLock>;
+    let locks: &[ProfileLock] = if let Some(held) = scope.held() {
+        held_lock_set = held.locks.as_slice();
+        held_lock_set
+    } else {
+        acquired_locks = match lock_profiles_with(&planned) {
+            Ok(locks) => locks,
+            Err(error) => {
+                refuse_locked(report, &mut plan, &error);
+                return Ok(report.clone());
+            }
+        };
+        acquired_locks.as_slice()
     };
 
-    // Recheck the carried scope binding and re-run the observed default Cargo
-    // scope for every affected scoped profile, then re-observe the held locks
-    // before the audit log (the first apply-time write outside the targets).
+    // Recheck the carried scope binding. The supplied-proof path re-runs the
+    // observed Cargo invocation; the lock-first path only rechecks its static
+    // environment/config/identity binding because it already observed metadata
+    // under the held locks. Then re-observe the held locks before the audit log
+    // (the first apply-time write outside the targets).
     if let Err(reason) = revalidate_scoped_plan(&affected, scope) {
-        drop(locks);
         refuse_scope(report, &mut plan, &reason);
         return Ok(report.clone());
     }
-    if let Err(error) = revalidate_held_set_before_write(&locks) {
-        drop(locks);
+    if let Err(error) = revalidate_held_set_before_write(locks) {
         report.status = RunStatus::Refused;
         report.complete = false;
         report
@@ -2629,7 +3373,6 @@ fn apply_plan(
     let mut audit = match audit_result {
         Ok(audit) => audit,
         Err(error) => {
-            drop(locks);
             report.status = RunStatus::Refused;
             report.complete = false;
             report.errors.push(error.to_string());
@@ -2681,7 +3424,7 @@ fn apply_plan(
         // Revalidate the whole held lock set from carried evidence
         // immediately before the write. A lock that appeared, disappeared, or
         // was replaced refuses this item; no fallback or lock creation.
-        if let Err(error) = revalidate_held_set_before_write(&locks) {
+        if let Err(error) = revalidate_held_set_before_write(locks) {
             item.report.status = "skipped".to_owned();
             item.report.reason = Some(format!("lock evidence changed before mutation: {error}"));
             report.totals.skipped.add(item.report.bytes);
@@ -2690,17 +3433,29 @@ fn apply_plan(
         }
 
         let result = match item.action {
-            ActionKind::LooseObject => remove_loose(item),
+            ActionKind::LooseObject => {
+                revalidate_mutation_boundary(item, planned_evidence, scope, locks, config)
+                    .map_err(|reason| {
+                        quarantine_refusal(format!("mutation boundary refused: {reason}"))
+                    })
+                    .and_then(|()| remove_loose(item))
+            }
             ActionKind::ModernUnit | ActionKind::Incremental => match item.snapshot.as_ref() {
-                Some((proof, dest)) => quarantine_delete(
-                    &item.profile,
-                    &item.report.path,
-                    proof,
-                    dest,
-                    item.action,
-                    &config.excludes,
-                    &mut created_bases,
-                ),
+                Some((proof, dest)) => {
+                    let boundary = || {
+                        revalidate_mutation_boundary(item, planned_evidence, scope, locks, config)
+                    };
+                    quarantine_delete(
+                        &item.profile,
+                        &item.report.path,
+                        proof,
+                        dest,
+                        item.action,
+                        &config.excludes,
+                        &mut created_bases,
+                        Some(&boundary),
+                    )
+                }
                 None => Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "verified directory proof missing",
@@ -2809,13 +3564,16 @@ fn revalidate_scoped_plan(
         let Some(expected) = &planned.scope else {
             continue;
         };
-        let ScopeMode::Scoped(proof) = scope else {
-            return Err(format!(
-                "planned profile {} carries scope evidence but no scope proof was supplied",
-                profile.display()
-            ));
-        };
-        revalidate_scope_profile(profile, expected, proof)?;
+        match scope {
+            ScopeMode::Scoped(proof) => revalidate_scope_profile(profile, expected, proof)?,
+            ScopeMode::Held(held) => revalidate_held_scope_profile(profile, expected, held)?,
+            ScopeMode::Ordinary => {
+                return Err(format!(
+                    "planned profile {} carries scope evidence but no scope proof was supplied",
+                    profile.display()
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -2833,10 +3591,54 @@ fn revalidate_item_scope(
     let Some(expected) = &evidence.scope else {
         return Ok(());
     };
-    let ScopeMode::Scoped(proof) = scope else {
-        return Err("scoped planning evidence has no scope proof".to_owned());
-    };
-    revalidate_scope_profile(&item.profile, expected, proof)
+    match scope {
+        ScopeMode::Scoped(proof) => revalidate_scope_profile(&item.profile, expected, proof),
+        ScopeMode::Held(held) => revalidate_held_scope_profile(&item.profile, expected, held),
+        ScopeMode::Ordinary => Err("scoped planning evidence has no scope proof".to_owned()),
+    }
+}
+
+/// Static revalidation for a plan whose proof was observed under already-held
+/// complete locks. This never starts Cargo.
+fn revalidate_held_scope_profile(
+    profile: &Path,
+    expected: &ScopeProfileEvidence,
+    held: &HeldScope,
+) -> Result<(), String> {
+    if profile != held.profile {
+        return Err(format!(
+            "held scope binds {} not {}",
+            held.profile.display(),
+            profile.display()
+        ));
+    }
+    if expected.binding != held.proof.binding() {
+        return Err("lock-first scope binding changed since planning".to_owned());
+    }
+    if expected.profile_identity != held.profile_identity {
+        return Err("lock-first profile identity changed since planning".to_owned());
+    }
+    if let Some(marker) = profile_split_marker(profile)? {
+        return Err(format!(
+            "reused or split build directory marker appeared at {}",
+            marker.display()
+        ));
+    }
+    let profile_identity = DirectoryIdentity::of_dir(profile).map_err(|error| {
+        format!(
+            "profile directory identity unavailable for {}: {error}",
+            profile.display()
+        )
+    })?;
+    if profile_identity != held.profile_identity {
+        return Err("profile directory identity changed since the lock-first preflight".to_owned());
+    }
+    held.proof.revalidate_static_binding().map_err(|error| {
+        format!(
+            "held Cargo scope binding revalidation refused: {error} ({})",
+            error.reason_code()
+        )
+    })
 }
 
 fn revalidate_scope_profile(
@@ -2864,6 +3666,41 @@ fn revalidate_scope_profile(
     }
     if live.profile_root() != profile {
         return Err("profile path changed since planning".to_owned());
+    }
+    Ok(())
+}
+
+/// Metadata-free revalidation of a supplied-proof plan at the final mutation
+/// boundary. This never starts Cargo and only checks the existing static
+/// binding plus the exact profile directory identity.
+fn revalidate_scope_profile_static(
+    profile: &Path,
+    expected: &ScopeProfileEvidence,
+    proof: &ScopeProof,
+) -> Result<(), String> {
+    if let Some(marker) = profile_split_marker(profile)? {
+        return Err(format!(
+            "reused or split build directory marker appeared at {}",
+            marker.display()
+        ));
+    }
+    if proof.binding() != expected.binding {
+        return Err("Cargo scope binding changed since planning".to_owned());
+    }
+    proof.revalidate_static_binding().map_err(|error| {
+        format!(
+            "Cargo scope static revalidation refused: {error} ({})",
+            error.reason_code()
+        )
+    })?;
+    let profile_identity = DirectoryIdentity::of_dir(profile).map_err(|error| {
+        format!(
+            "profile directory identity unavailable for {}: {error}",
+            profile.display()
+        )
+    })?;
+    if profile_identity != expected.profile_identity {
+        return Err("profile directory identity changed since planning".to_owned());
     }
     Ok(())
 }
@@ -2896,6 +3733,39 @@ fn revalidate_item(item: &PlanItem, config: &Config) -> Result<(), String> {
             Err("action is report-only in v0.1; refusing any directory mutation".to_owned())
         }
     }
+}
+
+/// Final mutation-boundary check for the existing planner.
+///
+/// This repeats the candidate identity, scope binding, and actual held lock-ID
+/// revalidation immediately before the destructive syscall. It never
+/// reacquires a lock and never runs Cargo. The final check and syscall are
+/// still separate; the existing documented same-UID namespace race remains.
+fn revalidate_mutation_boundary(
+    item: &PlanItem,
+    planned: &BTreeMap<PathBuf, PlannedProfile>,
+    scope: ScopeMode<'_>,
+    locks: &[ProfileLock],
+    config: &Config,
+) -> Result<(), String> {
+    revalidate_item(item, config)?;
+    if let Some(expected) = planned
+        .get(&item.profile)
+        .and_then(|planned| planned.scope.as_ref())
+    {
+        match scope {
+            ScopeMode::Held(held) => {
+                revalidate_held_scope_profile(&item.profile, expected, held)?;
+            }
+            ScopeMode::Scoped(proof) => {
+                revalidate_scope_profile_static(&item.profile, expected, proof)?;
+            }
+            ScopeMode::Ordinary => {
+                return Err("scoped plan evidence has no scope proof".to_owned());
+            }
+        }
+    }
+    revalidate_held_set_before_write(locks).map_err(|error| error.to_string())
 }
 
 fn remove_loose(item: &PlanItem) -> io::Result<()> {
@@ -3523,6 +4393,7 @@ fn quarantine_delete(
     action: ActionKind,
     excludes: &[PathBuf],
     created: &mut CreatedBases,
+    guard: Option<&dyn Fn() -> Result<(), String>>,
 ) -> io::Result<()> {
     let moved = create_quarantine_entry(
         profile,
@@ -3532,6 +4403,7 @@ fn quarantine_delete(
         &proof.tree,
         excludes,
         created,
+        guard,
     )?;
     finish_quarantine(&moved, destination, &proof.tree)
 }
@@ -3580,6 +4452,7 @@ fn quarantine_delete(
     _action: ActionKind,
     _excludes: &[PathBuf],
     _created: &mut CreatedBases,
+    _guard: Option<&dyn Fn() -> Result<(), String>>,
 ) -> io::Result<()> {
     Err(quarantine_refusal(
         "handle-bound quarantine mutation is unavailable on this platform",
@@ -3596,6 +4469,7 @@ struct QuarantinedEntry {
 
 /// Create the manifest and move the candidate through checked parent handles.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
 fn create_quarantine_entry(
     profile: &Path,
     path: &Path,
@@ -3604,6 +4478,7 @@ fn create_quarantine_entry(
     tree: &TreeSnapshot,
     excludes: &[PathBuf],
     created: &mut CreatedBases,
+    guard: Option<&dyn Fn() -> Result<(), String>>,
 ) -> io::Result<QuarantinedEntry> {
     use std::os::fd::AsRawFd;
 
@@ -3678,6 +4553,14 @@ fn create_quarantine_entry(
     let payload = quarantine_name(OsStr::new(QUARANTINE_PAYLOAD))?;
     open_checked_dir_at(base_fd, &entry_name, anchor.dir, mount)?;
     open_checked_dir_at(source_fd, &source_name, tree.root, mount)?;
+    // Final destructive boundary: all scans and owned quarantine setup are
+    // complete. Revalidate the actual held lock IDs and static scope here,
+    // immediately before the no-replace payload rename. The check and the
+    // rename remain separate syscalls; a same-UID namespace writer can still
+    // race the final basename, which this protocol does not claim to defeat.
+    if let Some(guard) = guard {
+        guard().map_err(quarantine_refusal)?;
+    }
     rename_into_quarantine(source_fd, &source_name, entry_fd, &payload)?;
     Ok(QuarantinedEntry {
         base,
@@ -5150,6 +6033,7 @@ mod tests {
             &tree,
             &[],
             &mut CreatedBases::new(),
+            None,
         )
         .unwrap();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -5464,6 +6348,7 @@ mod tests {
             &proof.tree,
             &[],
             &mut CreatedBases::new(),
+            None,
         )
         .unwrap();
         let payload = dest.entry.join(QUARANTINE_PAYLOAD);
@@ -5480,6 +6365,53 @@ mod tests {
         assert!(!payload.exists());
         assert!(dest.entry.join(QUARANTINE_MANIFEST).is_file());
         assert_eq!(fs::read(&unknown_entry).unwrap(), b"keep");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn quarantine_boundary_guard_refuses_before_payload_rename_and_preserves_candidate() {
+        let (_dir, target, config) = legacy_fixture(0);
+        let profile = target.join("debug");
+        let candidate = profile.join("incremental/foo-0123456789abcdef");
+        let expected: BTreeSet<PathBuf> = [
+            PathBuf::from("s-abc/dep-graph.bin"),
+            PathBuf::from("s-abc/work-products.bin"),
+        ]
+        .into_iter()
+        .collect();
+        let proof = prove_candidate(&candidate, expected, &config).unwrap();
+        let dest = QuarantineDestination::plan(&profile, &candidate, &proof.tree, 46, &[]).unwrap();
+        let mut created = CreatedBases::new();
+        let guard = || Err("forced final boundary failure".to_owned());
+        let error = quarantine_delete(
+            &profile,
+            &candidate,
+            &proof,
+            &dest,
+            ActionKind::Incremental,
+            &[],
+            &mut created,
+            Some(&guard),
+        )
+        .expect_err("the final boundary guard must refuse the rename");
+
+        assert!(
+            error.to_string().contains("forced final boundary failure"),
+            "{error}"
+        );
+        assert!(
+            candidate.join("s-abc/dep-graph.bin").is_file()
+                && candidate.join("s-abc/work-products.bin").is_file(),
+            "the candidate must be preserved when the final rename is refused"
+        );
+        assert!(
+            !dest.entry.join(QUARANTINE_PAYLOAD).exists(),
+            "the no-replace payload rename must not run after a guard failure"
+        );
+        assert!(
+            dest.entry.join(QUARANTINE_MANIFEST).is_file(),
+            "only Ferun-owned staging may be left after the refused rename"
+        );
     }
 
     #[test]
@@ -6075,6 +7007,7 @@ mod tests {
             &proof.tree,
             &[],
             &mut CreatedBases::new(),
+            None,
         )
         .unwrap();
         let payload = destination.entry.join(QUARANTINE_PAYLOAD);
@@ -6305,5 +7238,399 @@ mod tests {
         assert!(text.contains("evict-incremental"));
         assert!(!text.contains(&one_candidate.to_string_lossy().to_string()));
         assert!(!text.contains(&three_candidate.to_string_lossy().to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_trusted_target_passes_canonical_root_to_cargo_proof() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let worktree = dir.path().canonicalize().unwrap();
+        let target = worktree.join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("CACHEDIR.TAG"), TAG).unwrap();
+        let positional = Path::new(dir.path().file_name().unwrap()).join("target");
+        assert!(positional.is_relative());
+        let resolved = crate::roots::resolve_for_apply(std::slice::from_ref(&positional)).unwrap();
+        let inventory = inventory::discover(&resolved.targets, &[]).unwrap();
+        let input = TrustedGcScope {
+            cargo: PathBuf::from("/unused-cargo"),
+            worktree,
+            target_root: positional,
+        };
+        let invocation = CargoInvocation::from_exact(
+            &input.cargo,
+            &input.worktree,
+            Vec::new(),
+            crate::cargo_scope::EnvironmentSnapshot::from_pairs([] as [(&str, &str); 0]).unwrap(),
+        )
+        .unwrap();
+        let checked = require_exact_target(&input, &resolved, &inventory).unwrap();
+
+        // Stop at the proof's first identity lookup: the real absolute-path and
+        // directory checks run, but we never start Cargo or enter GC apply.
+        let error = crate::cargo_scope::prove_with_sources(
+            &checked.scope_request(&invocation),
+            |path| {
+                assert_eq!(path, target);
+                assert_eq!(DirectoryIdentity::of_dir(path).unwrap(), checked.identity);
+                Err(io::Error::other("stop after target path validation"))
+            },
+            |_| unreachable!("the proof must stop before observing Cargo"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, crate::cargo_scope::ScopeError::Io(ref error)
+                if error.to_string() == "stop after target path validation"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_inventory_rejects_mixed_unknown_or_replaced_profile_before_planning() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("target");
+        let profile = target.join("debug");
+        fs::create_dir_all(profile.join("build/pkg/0123456789abcdef/out")).unwrap();
+        fs::create_dir_all(profile.join("incremental/foo-0123456789abcdef/s-abc")).unwrap();
+        fs::write(target.join("CACHEDIR.TAG"), TAG).unwrap();
+        for name in crate::lock::LOCK_NAMES {
+            fs::write(profile.join(name), b"").unwrap();
+        }
+        fs::write(
+            profile.join("build/pkg/0123456789abcdef/out/libpkg.rlib"),
+            b"rlib",
+        )
+        .unwrap();
+        fs::write(
+            profile.join("incremental/foo-0123456789abcdef/s-abc/dep-graph.bin"),
+            b"graph",
+        )
+        .unwrap();
+
+        let inventory = inventory::discover(std::slice::from_ref(&target), &[]).unwrap();
+        let found = &inventory.targets[0];
+        assert_eq!(found.layout, LayoutKind::Modern);
+        let identity = DirectoryIdentity::of_dir(&profile).unwrap();
+        validate_fresh_held_inventory(found, &profile, identity).unwrap();
+
+        let mut mixed = found.clone();
+        mixed.layout = LayoutKind::Mixed;
+        let error = validate_fresh_held_inventory(&mixed, &profile, identity).unwrap_err();
+        assert!(error.contains("not modern"), "{error}");
+
+        let mut unknown = found.clone();
+        unknown.known_layout = false;
+        let error = validate_fresh_held_inventory(&unknown, &profile, identity).unwrap_err();
+        assert!(error.contains("positive Cargo target layout"), "{error}");
+
+        let other = target.join("release");
+        let error = validate_fresh_held_inventory(found, &other, identity).unwrap_err();
+        assert!(error.contains("no longer names"), "{error}");
+
+        fs::create_dir_all(&other).unwrap();
+        let other_identity = DirectoryIdentity::of_dir(&other).unwrap();
+        let error = validate_fresh_held_inventory(found, &profile, other_identity).unwrap_err();
+        assert!(error.contains("identity changed"), "{error}");
+    }
+
+    /// The lock-first CLI regression is deliberately explicit: it builds a real
+    /// disposable project with Cargo 1.100.x and applies GC. It only runs on a
+    /// GitHub-hosted runner when invoked with `--ignored`.
+    #[cfg(unix)]
+    fn hosted_regression_enabled() -> bool {
+        std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true")
+    }
+
+    #[cfg(unix)]
+    fn hosted_modern_cargo() -> Option<PathBuf> {
+        if let Some(path) = std::env::var_os("FERUN_FIXTURE_MODERN_CARGO") {
+            let path = PathBuf::from(path);
+            if path.is_absolute() && path.is_file() {
+                return Some(path);
+            }
+        }
+        cargo_with_modern_complete_locks()
+    }
+
+    #[cfg(unix)]
+    fn assert_modern_cargo(cargo: &Path) {
+        let output = std::process::Command::new(cargo)
+            .arg("--version")
+            .output()
+            .unwrap_or_else(|error| panic!("run {} --version: {error}", cargo.display()));
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.starts_with("cargo 1.100."),
+            "the explicit lock-first regression requires Cargo 1.100.x, got {text}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn run_cargo_exact(
+        cargo: &Path,
+        cwd: &Path,
+        args: &[&str],
+        environment: &crate::cargo_scope::EnvironmentSnapshot,
+    ) -> std::process::Output {
+        let mut command = std::process::Command::new(cargo);
+        command.current_dir(cwd).args(args).env_clear();
+        for (key, value) in environment.iter() {
+            command.env(key, value);
+        }
+        let output = command
+            .output()
+            .unwrap_or_else(|error| panic!("run {} {}: {error}", cargo.display(), args.join(" ")));
+        assert!(
+            output.status.success(),
+            "cargo {} failed: {}\nstdout:\n{}\nstderr:\n{}",
+            args.join(" "),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    #[cfg(unix)]
+    fn trusted_workspace(dir: &Path) -> PathBuf {
+        let workspace = dir.join("workspace");
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(
+            workspace.join("Cargo.toml"),
+            "[package]\nname = \"trusted-scope\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            workspace.join("src/lib.rs"),
+            "#[cfg(test)]\nmod tests { #[test] fn works() { assert_eq!(2 + 2, 4); } }\n",
+        )
+        .unwrap();
+        workspace
+    }
+
+    #[cfg(unix)]
+    fn lock_identity(path: &Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path).unwrap();
+        assert!(meta.is_file() && !meta.file_type().is_symlink());
+        (meta.dev(), meta.ino())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "explicit GitHub-hosted regression; requires GITHUB_ACTIONS=true and real Cargo \
+                1.100.x"]
+    fn hosted_trusted_scope_apply_evicts_real_incremental_cache_and_keeps_locks() {
+        if !hosted_regression_enabled() {
+            eprintln!(
+                "skipping: set GITHUB_ACTIONS=true to run the explicit hosted lock-first regression"
+            );
+            return;
+        }
+        let Some(cargo) = hosted_modern_cargo() else {
+            panic!("hosted lock-first regression requires a real Cargo 1.100.x binary");
+        };
+        assert_modern_cargo(&cargo);
+        let environment = scope_invocation_environment();
+        let dir = TempDir::new().unwrap();
+        let workspace = trusted_workspace(dir.path());
+        run_cargo_exact(&cargo, &workspace, &["build", "--offline"], &environment);
+
+        let target = workspace.join("target");
+        let profile = target.join("debug");
+        for name in crate::lock::LOCK_NAMES {
+            assert!(
+                profile.join(name).is_file(),
+                "Cargo 1.100.x must write the complete lock protocol: {name} missing"
+            );
+        }
+        let candidate = complete_incremental_dir(&profile);
+        let lock_ids: Vec<(&str, (u64, u64))> = crate::lock::LOCK_NAMES
+            .iter()
+            .map(|name| (*name, lock_identity(&profile.join(name))))
+            .collect();
+
+        let config = Config {
+            roots: vec![workspace.clone()],
+            idle_days: 0,
+            stale_days: 3_650,
+            ..Config::default()
+        };
+        let resolved = ResolvedRoots {
+            targets: vec![target.clone()],
+            unresolved: Vec::new(),
+        };
+        let audit = dir.path().join("trusted-audit.jsonl");
+        let input = TrustedGcScope {
+            cargo: cargo.clone(),
+            worktree: workspace.clone(),
+            target_root: target.clone(),
+        };
+        let report = run_trusted(
+            &resolved,
+            &config,
+            &GcOptions {
+                apply: true,
+                audit: Some(audit.clone()),
+            },
+            &input,
+        )
+        .unwrap();
+        assert_eq!(report.status, RunStatus::Applied, "{report:#?}");
+        assert!(report.complete, "{report:#?}");
+        assert!(
+            !candidate.exists(),
+            "the complete incremental cache must be evicted"
+        );
+        for name in crate::lock::LOCK_NAMES {
+            assert!(
+                profile.join(name).is_file(),
+                "Ferun must not remove or recreate Cargo lock {name}"
+            );
+        }
+
+        let records: Vec<serde_json::Value> = fs::read_to_string(&audit)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let record = records
+            .iter()
+            .find(|record| record["action"] == "evict-incremental")
+            .unwrap_or_else(|| panic!("missing evict-incremental audit record: {records:#?}"));
+        assert_eq!(record["status"], "ok", "{record:#?}");
+        assert_eq!(
+            record["path"].as_str(),
+            Some(candidate.to_string_lossy().as_ref()),
+            "{record:#?}"
+        );
+        assert!(
+            record["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("observed default Cargo scope")),
+            "the audit must name the observed lock-first scope: {record:#?}"
+        );
+        for (name, expected) in lock_ids {
+            assert_eq!(
+                lock_identity(&profile.join(name)),
+                expected,
+                "lock file identity changed: {name}"
+            );
+        }
+
+        // The target is still compilable and testable after the cache eviction.
+        run_cargo_exact(&cargo, &workspace, &["test", "--offline"], &environment);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "explicit GitHub-hosted regression; requires GITHUB_ACTIONS=true and real Cargo \
+                1.100.x"]
+    fn hosted_trusted_scope_skips_busy_lock_without_deleting() {
+        use std::os::fd::AsRawFd;
+
+        if !hosted_regression_enabled() {
+            eprintln!(
+                "skipping: set GITHUB_ACTIONS=true to run the explicit hosted lock-first regression"
+            );
+            return;
+        }
+        let Some(cargo) = hosted_modern_cargo() else {
+            panic!("hosted lock-first regression requires a real Cargo 1.100.x binary");
+        };
+        assert_modern_cargo(&cargo);
+        let environment = scope_invocation_environment();
+        let dir = TempDir::new().unwrap();
+        let workspace = trusted_workspace(dir.path());
+        run_cargo_exact(&cargo, &workspace, &["build", "--offline"], &environment);
+        let target = workspace.join("target");
+        let profile = target.join("debug");
+        let candidate = complete_incremental_dir(&profile);
+        let lock_path = profile.join(".cargo-lock");
+        let before = lock_identity(&lock_path);
+        let held_file = fs::OpenOptions::new().read(true).open(&lock_path).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(held_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0,
+            "test must acquire the target lock to simulate an active Cargo build"
+        );
+
+        let config = Config {
+            roots: vec![workspace.clone()],
+            idle_days: 0,
+            stale_days: 3_650,
+            ..Config::default()
+        };
+        let resolved = ResolvedRoots {
+            targets: vec![target.clone()],
+            unresolved: Vec::new(),
+        };
+        let audit = dir.path().join("busy-audit.jsonl");
+        let input = TrustedGcScope {
+            cargo: cargo.clone(),
+            worktree: workspace.clone(),
+            target_root: target.clone(),
+        };
+        let report = run_trusted(
+            &resolved,
+            &config,
+            &GcOptions {
+                apply: true,
+                audit: Some(audit.clone()),
+            },
+            &input,
+        )
+        .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(held_file.as_raw_fd(), libc::LOCK_UN) },
+            0
+        );
+        drop(held_file);
+
+        assert_eq!(report.status, RunStatus::Refused, "{report:#?}");
+        assert!(!report.complete);
+        assert!(candidate.is_dir(), "a busy lock must not delete the cache");
+        assert!(!audit.exists(), "a busy lock must not write an audit");
+        assert_eq!(lock_identity(&lock_path), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trusted_scope_refuses_legacy_one_lock_without_cargo_or_deletion() {
+        let (dir, target, config) = legacy_fixture(0);
+        let profile = target.join("debug");
+        let candidate = profile.join("incremental/foo-0123456789abcdef");
+        let invocation = crate::cargo_scope::CargoInvocation::from_exact(
+            Path::new("/bin/sh"),
+            dir.path(),
+            Vec::new(),
+            scope_invocation_environment(),
+        )
+        .unwrap();
+        let resolved = ResolvedRoots {
+            targets: vec![target.clone()],
+            unresolved: Vec::new(),
+        };
+        let audit = dir.path().join("legacy-refusal.jsonl");
+        let input = TrustedGcScope {
+            cargo: PathBuf::from("/bin/sh"),
+            worktree: dir.path().to_path_buf(),
+            target_root: target,
+        };
+        let report = run_trusted_with_invocation(
+            &resolved,
+            &config,
+            &GcOptions {
+                apply: true,
+                audit: Some(audit.clone()),
+            },
+            &input,
+            &invocation,
+        )
+        .unwrap();
+        assert_eq!(report.status, RunStatus::Refused, "{report:#?}");
+        assert!(candidate.is_dir(), "legacy evidence must not be mutated");
+        assert!(!audit.exists(), "refusal must not write an audit");
     }
 }

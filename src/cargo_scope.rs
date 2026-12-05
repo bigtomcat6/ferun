@@ -19,7 +19,8 @@
 //! * The module observes the current process environment and replays it
 //!   exactly for `--version` and `metadata`, including `CARGO_HOME` and
 //!   `HOME`. It does not strip ambient Cargo settings and then reconstruct a
-//!   different invocation.
+//!   different invocation. Seed alone pins its separately verified tools in
+//!   the replay, without changing the ambient observation.
 //! * Non-empty `CARGO_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`, or
 //!   `CARGO_BUILD_TARGET_DIR` directory overrides are refused before Cargo is
 //!   executed. Explicit `--manifest-path`, `--config`, `--target-dir`, and
@@ -415,6 +416,7 @@ pub struct CargoInvocation {
     cwd: PathBuf,
     args: Vec<OsString>,
     environment: EnvironmentSnapshot,
+    seed_probe_environment: Option<EnvironmentSnapshot>,
     observed_from_ambient: bool,
 }
 
@@ -463,6 +465,7 @@ impl CargoInvocation {
             cwd,
             args,
             environment,
+            seed_probe_environment: None,
             observed_from_ambient,
         })
     }
@@ -486,10 +489,34 @@ impl CargoInvocation {
         &self.args
     }
 
-    /// Exact environment replayed for Cargo.
+    /// Original observed environment, before any seed-only pins.
     #[must_use]
     pub fn environment(&self) -> &EnvironmentSnapshot {
         &self.environment
+    }
+
+    /// Seed has validated these executable paths and refused conflicting
+    /// selectors. Keep the original observation for ambient revalidation.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn with_seed_probe_tools(mut self, rustc: &Path, rustdoc: Option<&Path>) -> Self {
+        let mut replay = self.environment.clone();
+        replay.vars.insert("RUSTC".into(), rustc.as_os_str().into());
+        if let Some(rustdoc) = rustdoc {
+            replay
+                .vars
+                .insert("RUSTDOC".into(), rustdoc.as_os_str().into());
+        }
+        replay
+            .vars
+            .insert("CARGO_CACHE_RUSTC_INFO".into(), "0".into());
+        self.seed_probe_environment = Some(replay);
+        self
+    }
+
+    pub(crate) fn probe_environment(&self) -> &EnvironmentSnapshot {
+        self.seed_probe_environment
+            .as_ref()
+            .unwrap_or(&self.environment)
     }
 
     /// Whether this invocation was observed from the current ambient process.
@@ -921,6 +948,133 @@ impl ScopeProof {
             observed_at: SystemTime::now(),
         })
     }
+
+    /// Revalidate only the non-Cargo inputs bound by this proof.
+    ///
+    /// This is the lock-first integration seam: a caller that obtained the
+    /// proof while already holding the exact Cargo profile locks can recheck
+    /// the environment snapshot, executable stamp, working/target/workspace
+    /// directory identities, and Cargo/workspace configuration without running
+    /// a second `cargo metadata`. A second invocation could self-lock against
+    /// the held profile and is deliberately not part of this path. The initial
+    /// metadata proof must still have been obtained under those held locks;
+    /// this method never replaces it and is not mutation approval by itself.
+    pub(crate) fn revalidate_static_binding(&self) -> Result<(), ScopeError> {
+        #[cfg(windows)]
+        {
+            Err(ScopeError::UnsupportedPlatform {
+                reason: "Windows default static scope revalidation fails closed; inject the existing handle-based identity seam"
+                    .into(),
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            self.revalidate_static_with_sources(default_directory_identity, default_file_stamp)
+        }
+    }
+
+    /// Crate-private static revalidation with supplied native identity sources.
+    ///
+    /// No Cargo process is executed. The caller is responsible for holding the
+    /// exact profile locks that the original proof was observed under.
+    pub(crate) fn revalidate_static_with_sources<D, F>(
+        &self,
+        directory_identity: D,
+        file_stamp: F,
+    ) -> Result<(), ScopeError>
+    where
+        D: Fn(&Path) -> io::Result<DirectoryIdentity>,
+        F: Fn(&Path) -> io::Result<FileStamp>,
+    {
+        // Relevant ambient settings must still equal the observed snapshot.
+        verify_observed_environment(&self.invocation)?;
+
+        let cwd = validate_existing_directory(&self.invocation.cwd)?;
+        if map_io(directory_identity(&cwd))? != self.cwd_identity {
+            return Err(ScopeError::RevalidationFailed {
+                reason: "working directory identity changed".into(),
+            });
+        }
+        let target_root = validate_existing_directory(&self.target_root)?;
+        if map_io(directory_identity(&target_root))? != self.target_root_identity {
+            return Err(ScopeError::RevalidationFailed {
+                reason: "target root identity changed".into(),
+            });
+        }
+        let workspace_root = validate_existing_directory(&self.workspace_root)?;
+        if map_io(directory_identity(&workspace_root))? != self.workspace_root_identity {
+            return Err(ScopeError::RevalidationFailed {
+                reason: "workspace root identity changed".into(),
+            });
+        }
+
+        validate_executable(&self.invocation.program)?;
+        if map_io(file_stamp(&self.invocation.program))? != self.program_stamp {
+            return Err(ScopeError::ExecutableChanged {
+                reason: "Cargo executable identity/stamp changed".into(),
+            });
+        }
+
+        for (reported, expected) in [
+            (&self.target_directory, self.target_directory_identity),
+            (&self.build_directory, self.build_directory_identity),
+        ] {
+            let reported = validate_existing_directory(reported.as_path())?;
+            if map_io(directory_identity(&reported))? != expected {
+                return Err(ScopeError::RevalidationFailed {
+                    reason: format!(
+                        "reported Cargo directory {} identity changed",
+                        reported.display()
+                    ),
+                });
+            }
+        }
+
+        let config_before = config_inputs(
+            &self.invocation.cwd,
+            &self.invocation.environment,
+            Some(&self.workspace_root),
+            &file_stamp,
+        )?;
+        if config_before != self.config_inputs {
+            return Err(ScopeError::ConfigChanged {
+                reason: "Cargo/workspace configuration changed before static revalidation".into(),
+            });
+        }
+        let config_after = config_inputs(
+            &self.invocation.cwd,
+            &self.invocation.environment,
+            Some(&self.workspace_root),
+            &file_stamp,
+        )?;
+        if config_after != self.config_inputs {
+            return Err(ScopeError::ConfigChanged {
+                reason: "Cargo/workspace configuration changed during static revalidation".into(),
+            });
+        }
+
+        // Re-observe the directories after the metadata-free checks so a
+        // replacement during config stamping cannot pass this binding.
+        let cwd_after = validate_existing_directory(&self.invocation.cwd)?;
+        if map_io(directory_identity(&cwd_after))? != self.cwd_identity {
+            return Err(ScopeError::RevalidationFailed {
+                reason: "working directory identity changed during static revalidation".into(),
+            });
+        }
+        let target_after = validate_existing_directory(&self.target_root)?;
+        if map_io(directory_identity(&target_after))? != self.target_root_identity {
+            return Err(ScopeError::RevalidationFailed {
+                reason: "target root identity changed during static revalidation".into(),
+            });
+        }
+        let workspace_after = validate_existing_directory(&self.workspace_root)?;
+        if map_io(directory_identity(&workspace_after))? != self.workspace_root_identity {
+            return Err(ScopeError::RevalidationFailed {
+                reason: "workspace root identity changed during static revalidation".into(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Immutable binding inputs exposed for future core/lock integration.
@@ -1102,6 +1256,12 @@ pub enum ScopeError {
     ConfigUnavailable {
         reason: String,
     },
+    /// Cargo configuration uses an `include` directive. A hidden included
+    /// file could redefine `build.build-dir` after the proof, so this release
+    /// refuses rather than claiming to bind an unobserved include graph.
+    UnsupportedConfigInclude {
+        path: PathBuf,
+    },
     ConfigChanged {
         reason: String,
     },
@@ -1153,6 +1313,7 @@ impl ScopeError {
             Self::SymlinkedConfig { .. } => "symlinked-config",
             Self::NotConfigFile { .. } => "not-a-config-file",
             Self::ConfigUnavailable { .. } => "config-unavailable",
+            Self::UnsupportedConfigInclude { .. } => "unsupported-config-include",
             Self::ConfigChanged { .. } => "config-changed",
             Self::EnvironmentChanged { .. } => "environment-changed",
             Self::ExecutableChanged { .. } => "executable-changed",
@@ -1228,6 +1389,11 @@ impl fmt::Display for ScopeError {
             Self::ConfigUnavailable { reason } => {
                 write!(f, "Cargo configuration cannot be bound: {reason}")
             }
+            Self::UnsupportedConfigInclude { path } => write!(
+                f,
+                "Cargo configuration include is not supported by the scope proof: {}",
+                path.display()
+            ),
             Self::ConfigChanged { reason } => write!(f, "Cargo/workspace config changed: {reason}"),
             Self::EnvironmentChanged { reason } => {
                 write!(f, "relevant environment changed: {reason}")
@@ -1435,16 +1601,8 @@ fn config_inputs<F>(
 where
     F: Fn(&Path) -> io::Result<FileStamp>,
 {
-    let cargo_home = cargo_home(environment)?;
-    let mut paths = Vec::new();
-    for name in ["config.toml", "config"] {
-        paths.push(cargo_home.join(name));
-    }
-    for ancestor in cwd.ancestors() {
-        for name in [".cargo/config.toml", ".cargo/config"] {
-            paths.push(ancestor.join(name));
-        }
-    }
+    let config_paths = cargo_config_candidates(cwd, environment)?;
+    let mut paths = config_paths.clone();
     if let Some(workspace_root) = workspace_root {
         for name in [
             "Cargo.toml",
@@ -1458,13 +1616,84 @@ where
     paths.sort();
     paths.dedup();
 
+    // An `include` can inject a new `build.build-dir` through a file that is
+    // not in the stamped set. Reject it in every discovered Cargo config path
+    // before metadata runs and again during static revalidation. This parses
+    // the actual TOML config syntax rather than searching text. The check runs
+    // after stamping so the parsed bytes are no older than the bound stamps;
+    // a same-UID writer can still race parse/stamp/metadata, which the proof
+    // does not claim to make atomic.
     let mut inputs = Vec::with_capacity(paths.len());
     for path in paths {
         let path = normalize_scope_path("config path", &path)?;
         let stamp = config_stamp(&path, file_stamp)?;
         inputs.push(ConfigInput { path, stamp });
     }
+    reject_config_includes(&config_paths)?;
     Ok(inputs)
+}
+
+/// Cargo config candidates Cargo itself would consider: cargo-home files and
+/// `.cargo/config[.toml]` at every ancestor of the observed working directory.
+fn cargo_config_candidates(
+    cwd: &Path,
+    environment: &EnvironmentSnapshot,
+) -> Result<Vec<PathBuf>, ScopeError> {
+    let cargo_home = cargo_home(environment)?;
+    let mut paths = Vec::new();
+    for name in ["config.toml", "config"] {
+        paths.push(cargo_home.join(name));
+    }
+    for ancestor in cwd.ancestors() {
+        for name in [".cargo/config.toml", ".cargo/config"] {
+            paths.push(ancestor.join(name));
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+/// Conservatively refuse Cargo's `include` directive in any discovered config
+/// file. Cargo configs are TOML; parse the top-level table and reject an exact
+/// `include` key. Text that merely contains the word `include` is accepted.
+fn reject_config_includes(paths: &[PathBuf]) -> Result<(), ScopeError> {
+    for path in paths {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(ScopeError::Io(error)),
+        };
+        // `config_stamp` performs the canonical symlink/non-file rejection.
+        if meta.file_type().is_symlink() || is_reparse(&meta) || !meta.is_file() {
+            continue;
+        }
+        reject_untrusted_symlink_ancestors(path)?;
+        let text = fs::read_to_string(path).map_err(|error| ScopeError::ConfigUnavailable {
+            reason: format!(
+                "cannot read Cargo config {} as UTF-8 TOML: {error}",
+                path.display()
+            ),
+        })?;
+        let value: toml::Value =
+            toml::from_str(&text).map_err(|error| ScopeError::ConfigUnavailable {
+                reason: format!(
+                    "cannot parse Cargo config {} as TOML: {error}",
+                    path.display()
+                ),
+            })?;
+        let Some(table) = value.as_table() else {
+            return Err(ScopeError::ConfigUnavailable {
+                reason: format!("Cargo config {} is not a TOML table", path.display()),
+            });
+        };
+        if table.contains_key("include") {
+            return Err(ScopeError::UnsupportedConfigInclude {
+                path: path.to_path_buf(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn config_stamp<F>(path: &Path, file_stamp: &F) -> Result<Option<FileStamp>, ScopeError>
@@ -1746,7 +1975,18 @@ fn verify_observed_environment(invocation: &CargoInvocation) -> Result<(), Scope
     validate_environment(&current).map_err(|error| ScopeError::EnvironmentChanged {
         reason: error.to_string(),
     })?;
-    if current.relevant_subset() != invocation.environment.relevant_subset() {
+    if current.relevant_subset() != invocation.environment.relevant_subset()
+        || (invocation.seed_probe_environment.is_some()
+            && [
+                "RUSTC",
+                "RUSTDOC",
+                "RUSTC_WRAPPER",
+                "RUSTC_WORKSPACE_WRAPPER",
+                "PATH",
+            ]
+            .iter()
+            .any(|key| current.get(key) != invocation.environment.get(key)))
+    {
         return Err(ScopeError::EnvironmentChanged {
             reason: "relevant ambient Cargo/rustup/home environment changed".into(),
         });
@@ -1836,7 +2076,7 @@ fn run_command(invocation: &CargoInvocation, args: &[&str]) -> Result<Output, Sc
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command.env_clear();
-    for (key, value) in invocation.environment.iter() {
+    for (key, value) in invocation.probe_environment().iter() {
         command.env(key, value);
     }
     command
@@ -1941,6 +2181,127 @@ mod tests {
 
     fn invocation_for(cargo: &Path, ws: &Path) -> CargoInvocation {
         CargoInvocation::from_exact(cargo, ws, Vec::new(), clean_env()).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn static_revalidation_checks_config_and_identity_without_running_cargo() {
+        let dir = TempDir::new().unwrap();
+        let ws = write_workspace(dir.path());
+        let target = make_target(&ws);
+        let program = std::env::current_exe().unwrap();
+        let environment = clean_env();
+        let invocation =
+            CargoInvocation::from_exact(&program, &ws, Vec::new(), environment).unwrap();
+        let workspace_identity = DirectoryIdentity::of_dir(&ws).unwrap();
+        let target_identity = DirectoryIdentity::of_dir(&target).unwrap();
+        let config_inputs = config_inputs(
+            &ws,
+            invocation.environment(),
+            Some(&ws),
+            &default_file_stamp,
+        )
+        .unwrap();
+        let proof = ScopeProof {
+            target_root: target.clone(),
+            target_root_identity: target_identity,
+            target_directory: target.clone(),
+            target_directory_identity: target_identity,
+            build_directory: target.clone(),
+            build_directory_identity: target_identity,
+            workspace_root: ws.clone(),
+            workspace_root_identity: workspace_identity,
+            cwd_identity: workspace_identity,
+            invocation,
+            program_stamp: FileStamp::of_file(&program).unwrap(),
+            program_version: "cargo 1.100.1 (test)".to_owned(),
+            config_inputs,
+            metadata_version: 1,
+            observed_at: SystemTime::now(),
+        };
+        proof.revalidate_static_binding().unwrap();
+
+        fs::create_dir_all(ws.join(".cargo")).unwrap();
+        fs::write(ws.join(".cargo/config.toml"), "[build]\n").unwrap();
+        let error = proof.revalidate_static_binding().unwrap_err();
+        assert!(
+            matches!(error, ScopeError::ConfigChanged { .. }),
+            "{error:?}"
+        );
+    }
+
+    fn isolated_config_env(cargo_home: &Path, home: &Path) -> EnvironmentSnapshot {
+        clean_env()
+            .with("CARGO_HOME", cargo_home)
+            .with("HOME", home)
+    }
+
+    #[test]
+    fn config_include_is_refused_in_workspace_and_cargo_home_configs() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        let cargo_home = dir.path().join("cargo-home");
+        let home = dir.path().join("home");
+        fs::create_dir_all(ws.join(".cargo")).unwrap();
+        fs::create_dir_all(&cargo_home).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let environment = isolated_config_env(&cargo_home, &home);
+
+        fs::write(
+            ws.join(".cargo/config.toml"),
+            "include = [\"hidden.toml\"]\n",
+        )
+        .unwrap();
+        let error = config_inputs(&ws, &environment, None, &default_file_stamp).unwrap_err();
+        assert!(
+            matches!(error, ScopeError::UnsupportedConfigInclude { .. }),
+            "{error:?}"
+        );
+
+        fs::remove_file(ws.join(".cargo/config.toml")).unwrap();
+        fs::write(ws.join(".cargo/config"), "include = [\"hidden.toml\"]\n").unwrap();
+        let error = config_inputs(&ws, &environment, None, &default_file_stamp).unwrap_err();
+        assert!(
+            matches!(error, ScopeError::UnsupportedConfigInclude { .. }),
+            "{error:?}"
+        );
+
+        fs::remove_file(ws.join(".cargo/config")).unwrap();
+        fs::write(
+            cargo_home.join("config.toml"),
+            "include = [\"hidden.toml\"]\n",
+        )
+        .unwrap();
+        let error = config_inputs(&ws, &environment, None, &default_file_stamp).unwrap_err();
+        assert!(
+            matches!(error, ScopeError::UnsupportedConfigInclude { .. }),
+            "{error:?}"
+        );
+        fs::remove_file(cargo_home.join("config.toml")).unwrap();
+        fs::write(cargo_home.join("config"), "include = [\"./hidden\"]\n").unwrap();
+        let error = config_inputs(&ws, &environment, None, &default_file_stamp).unwrap_err();
+        assert!(
+            matches!(error, ScopeError::UnsupportedConfigInclude { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn config_include_word_in_a_value_is_not_a_directive() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        let cargo_home = dir.path().join("cargo-home");
+        let home = dir.path().join("home");
+        fs::create_dir_all(ws.join(".cargo")).unwrap();
+        fs::create_dir_all(&cargo_home).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(
+            ws.join(".cargo/config.toml"),
+            "[build]\nrustflags = [\"--cfg\", \"include\"]\n",
+        )
+        .unwrap();
+        let environment = isolated_config_env(&cargo_home, &home);
+        config_inputs(&ws, &environment, None, &default_file_stamp).unwrap();
     }
 
     #[test]

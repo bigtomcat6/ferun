@@ -3,7 +3,7 @@
 //! This module is the member-worker half of the explicit hosted seed trial. It
 //! plans which already-built units from one donor `target` may be copied into a
 //! sibling recipient whose `target` is still absent, then hands the resulting
-//! [`SeedPlan`] and one uniform timestamp offset to the reviewed
+//! [`SeedPlan`] and one common timestamp to the reviewed
 //! [`super::staging::stage_seed`] transaction. It never runs a production seed,
 //! never edits the donor, and never writes the recipient directly.
 //!
@@ -32,7 +32,7 @@
 //!
 //! # Why an existing target is enough here, and what it does not prove
 //!
-//! The normal proof contract in the standalone `super::proof` slice requires build-time
+//! The normal proof contract in the standalone proof slice requires build-time
 //! provenance. This bounded trial intentionally relaxes that one requirement:
 //! the caller is inside a trusted, isolated, same-commit sibling-worktree
 //! trial, and the only question is whether Cargo will consider the donor's
@@ -141,15 +141,23 @@
 //!
 //! # Timestamp seam
 //!
-//! One common offset is applied to every file of every admitted unit and its
-//! uplifted output. The offset is the smallest non-negative value that makes
-//! the earliest admitted file strictly later than the newest recipient source
-//! referenced by an admitted unit. Because every admitted file receives the same
-//! offset, the donor's internal mtime order (dependencies before consumers,
-//! sources before dep markers and outputs) is preserved. The resulting maximum
-//! mtime must be strictly earlier than the planning clock; the seam refuses to
-//! publish a future mtime. Cargo's own staging gate then refuses to publish
-//! unless the real clock has advanced past the returned tick.
+//! One common timestamp `T` is assigned to every file of every admitted unit
+//! and its uplifted output, including `fingerprint/dep-*` and
+//! `fingerprint/invoked.timestamp`. `T` is the maximum of the newest verified
+//! recipient source referenced by an admitted unit and, for every retained
+//! dependency edge from an admitted local unit to a registry/git prerequisite,
+//! the exact output Cargo's fingerprint compares: only the `.rmeta` when the
+//! consumer is an rlib-only unit, otherwise the newest normal/linkable output.
+//! Warning logs, object files, `dep-*`, `invoked.timestamp`, incremental state
+//! and other fingerprint bookkeeping are not part of Cargo's dependency mtime
+//! comparison and never raise `T`; an external unit whose compared outputs are
+//! ambiguous fails the plan closed. Cargo compares mtimes inclusively, so
+//! `source <= T` is fresh; external units keep their donor timestamps, so `T`
+//! must also not precede the external outputs a consumer compares against.
+//! `T` must be a real filesystem timestamp and strictly earlier than the
+//! planning clock; the seam refuses to publish a future mtime and reads every
+//! assigned file back to require exactly `T`. Cargo's own staging gate then
+//! refuses to publish unless the real clock has advanced past the returned tick.
 //!
 //! A distinct trap is not solved by this module: if the *recipient* source
 //! content changed but its mtime stayed older than the donor output, mtime alone
@@ -180,7 +188,7 @@
 //! The end-to-end tests exercise real Cargo 1.100.1 fixtures on APFS; the pure
 //! parser/classifier tests run on every platform where this module compiles.
 
-use super::native_unix::NativeUnixBackend;
+use super::native_unix::{CheckedParent, NativeUnixBackend};
 use super::staging::{
     ApprovedArtifact, IdentityError, SeedPlan, StageError, StagedArtifact, Tick, TimestampSeam,
     identity_of, stage_seed,
@@ -644,11 +652,50 @@ pub fn list_package_inventory(
     scratch_target: &Path,
     scratch_cargo_home: &Path,
 ) -> Result<PackageInventory, PlanError> {
+    list_package_inventory_with_staging(
+        cargo,
+        donor_worktree,
+        recipient_worktree,
+        metadata,
+        environment,
+        scratch_target,
+        scratch_cargo_home,
+        None,
+    )
+}
+
+/// The final inventory omits only descendants of the transaction's held root.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn list_package_inventory_with_staging(
+    cargo: &Path,
+    donor_worktree: &Path,
+    recipient_worktree: &Path,
+    metadata: &CargoMetadata,
+    environment: &[(OsString, OsString)],
+    scratch_target: &Path,
+    scratch_cargo_home: &Path,
+    staging_root: Option<&CheckedParent>,
+) -> Result<PackageInventory, PlanError> {
     let scratch_target = scratch_dir(scratch_target, "package inventory scratch target")?;
     let scratch_cargo_home =
         scratch_dir(scratch_cargo_home, "package inventory scratch CARGO_HOME")?;
     let donor_worktree = canonical_real_dir("donor worktree", donor_worktree)?;
     let recipient_worktree = canonical_real_dir("recipient worktree", recipient_worktree)?;
+    let verify_staging_root = || -> Result<(), PlanError> {
+        if let Some(root) = staging_root {
+            if root.path().parent() != Some(recipient_worktree.as_path()) {
+                return Err(PlanError::new(
+                    "metadata",
+                    "private staging root is not a direct child of the recipient".to_owned(),
+                ));
+            }
+            CheckedParent::open_path(root.path(), root.identity()).map_err(|error| {
+                PlanError::new("metadata", format!("private staging root changed: {error}"))
+            })?;
+        }
+        Ok(())
+    };
+    verify_staging_root()?;
     if scratch_target == scratch_cargo_home {
         return Err(PlanError::new(
             "usage",
@@ -735,6 +782,10 @@ pub fn list_package_inventory(
         } else {
             recipient_root.as_path()
         };
+        let owned_staging_relative = staging_root
+            .filter(|_| recipient_root.starts_with(&recipient_worktree))
+            .and_then(|root| root.path().strip_prefix(&recipient_root).ok())
+            .filter(|relative| !relative.as_os_str().is_empty());
         let donor_list = run_package_list(
             cargo,
             &donor_worktree,
@@ -754,12 +805,13 @@ pub fn list_package_inventory(
         match (donor_list, recipient_list) {
             (Ok(donor_bytes), Ok(recipient_bytes)) => {
                 match (
-                    parse_package_list(&donor_root, donor_boundary, &donor_bytes, package),
+                    parse_package_list(&donor_root, donor_boundary, &donor_bytes, package, None),
                     parse_package_list(
                         &recipient_root,
                         recipient_boundary,
                         &recipient_bytes,
                         package,
+                        owned_staging_relative,
                     ),
                 ) {
                     (Ok(donor), Ok(recipient)) => {
@@ -783,6 +835,7 @@ pub fn list_package_inventory(
             }
         }
     }
+    verify_staging_root()?;
     Ok(inventory)
 }
 
@@ -876,6 +929,7 @@ fn parse_package_list(
     boundary: &Path,
     bytes: &[u8],
     package: &MetadataPackage,
+    owned_staging_relative: Option<&Path>,
 ) -> Result<PackageFileSet, String> {
     let text = std::str::from_utf8(bytes)
         .map_err(|error| format!("cargo package --list output is not UTF-8: {error}"))?;
@@ -918,6 +972,13 @@ fn parse_package_list(
             return Err(format!(
                 "package list path {line:?} is not a normal relative path"
             ));
+        }
+        if owned_staging_relative.is_some_and(|owned| {
+            relative
+                .strip_prefix(owned)
+                .is_ok_and(|remainder| !remainder.as_os_str().is_empty())
+        }) {
+            continue;
         }
         let direct = root.join(relative);
         match fs::symlink_metadata(&direct) {
@@ -1106,28 +1167,48 @@ pub struct ExcludedMember {
     pub detail: String,
 }
 
-/// A fixed timestamp offset applied to every staged file.
+/// One fixed timestamp assigned to every staged local unit file.
 ///
 /// This is the `TimestampSeam` handed to `stage_seed`. It is intentionally
-/// independent of `SystemTime::now()` at assignment time: the offset and its
-/// maximum were planned against donor/recipient evidence and the planning clock.
+/// independent of `SystemTime::now()` at assignment time: the timestamp and its
+/// upper bound were planned against donor/recipient evidence and the planning
+/// clock. Every file receives exactly this value; no relative donor mtime is
+/// preserved.
 #[derive(Clone, Copy, Debug)]
-pub struct UniformOffset {
-    offset_ns: i128,
-    planned_max_mtime_ns: i128,
+pub struct UniformTimestamp {
+    timestamp_ns: i128,
 }
 
-impl UniformOffset {
+impl UniformTimestamp {
+    #[must_use]
+    pub fn new(timestamp_ns: i128) -> Self {
+        Self { timestamp_ns }
+    }
+
+    /// The common timestamp written to every reusable local unit file.
+    #[must_use]
+    pub fn timestamp_ns(self) -> i128 {
+        self.timestamp_ns
+    }
+
+    /// Legacy report spelling. The planner no longer applies a relative
+    /// offset, so this is always zero.
     #[must_use]
     pub fn offset_ns(self) -> i128 {
-        self.offset_ns
+        0
     }
 
+    /// The latest mtime the seam may assign. With one common timestamp this is
+    /// the timestamp itself.
     #[must_use]
     pub fn planned_max_mtime_ns(self) -> i128 {
-        self.planned_max_mtime_ns
+        self.timestamp_ns
     }
 }
+
+/// Historical type name retained for callers that used the relative-offset
+/// planner. It now names the one common timestamp strategy.
+pub type UniformOffset = UniformTimestamp;
 
 /// The complete member planning result.
 ///
@@ -1136,11 +1217,16 @@ impl UniformOffset {
 #[derive(Debug)]
 pub struct MemberPlan {
     pub plan: Option<SeedPlan>,
-    pub timestamps: UniformOffset,
+    pub timestamps: UniformTimestamp,
     pub admitted: Vec<AdmittedMember>,
     pub excluded: Vec<ExcludedMember>,
     pub reasons: Vec<String>,
+    /// Legacy relative-offset field. It is always zero now; `timestamp_ns` is
+    /// the single common timestamp assigned to every reusable local unit file.
     pub offset_ns: i128,
+    /// The single common timestamp assigned to every reusable local unit file,
+    /// or zero when no member was admitted.
+    pub timestamp_ns: i128,
     /// Number of files in `plan`, or zero.
     pub artifact_count: usize,
     /// Logical bytes in `plan`, or zero.
@@ -1161,7 +1247,11 @@ pub struct MemberReport {
     /// Stable exclusion labels and counts. `sum == excluded_count`.
     pub reason_counts: BTreeMap<&'static str, usize>,
     pub reasons: Vec<String>,
+    /// Legacy relative-offset field. It is always zero now; `timestamp_ns` is
+    /// the single common timestamp assigned to every reusable local unit file.
     pub offset_ns: i128,
+    /// The single common timestamp assigned to every reusable local unit file.
+    pub timestamp_ns: i128,
     pub artifact_count: usize,
     pub bytes: u64,
 }
@@ -1211,6 +1301,7 @@ impl MemberPlan {
             reason_counts,
             reasons: self.reasons.clone(),
             offset_ns: self.offset_ns,
+            timestamp_ns: self.timestamp_ns,
             artifact_count: self.artifact_count,
             bytes: self.bytes,
         }
@@ -1630,26 +1721,26 @@ pub fn plan_existing_cache(
         let excluded_total = excluded_report.len();
         return Ok(MemberPlan {
             plan: None,
-            timestamps: UniformOffset {
-                offset_ns: 0,
-                planned_max_mtime_ns: 0,
-            },
+            timestamps: UniformTimestamp::new(0),
             admitted,
             reasons: summary_reasons(0, excluded_total, 0, 0, &excluded_report),
             excluded: excluded_report,
             offset_ns: 0,
+            timestamp_ns: 0,
             artifact_count: 0,
             bytes: 0,
             units: unit_facts.clone(),
         });
     }
 
-    // Offset planning. Sources are mapped to the recipient before their mtimes
-    // participate: registry/git sources and shared path sources have the same
-    // absolute path; sources under the donor worktree map to the sibling path.
+    // One common timestamp. Sources are mapped to the recipient before their
+    // mtimes participate: registry/git sources and shared path sources have the
+    // same absolute path; sources under the donor worktree map to the sibling
+    // path. Cargo compares mtimes inclusively, so the newest verified recipient
+    // source is already a sufficient lower bound. Prerequisite registry/git
+    // units keep their donor timestamps, so their latest file is a lower bound
+    // too; a consumer may not be published older than an external it links.
     let mut source_max: Option<i128> = None;
-    let mut file_min: Option<i128> = None;
-    let mut file_max: Option<i128> = None;
     for (index, unit) in units.iter().enumerate() {
         if excluded.contains_key(&index) || unit.origin != PackageOrigin::LocalPath {
             continue;
@@ -1678,23 +1769,6 @@ pub fn plan_existing_cache(
             let mtime = mtime_ns(&metadata)?;
             source_max = Some(source_max.map_or(mtime, |value| value.max(mtime)));
         }
-        for path in unit.files.iter().chain(unit.uplift.iter()) {
-            let metadata = fs::symlink_metadata(path).map_err(|error| {
-                PlanError::new(
-                    "io",
-                    format!("cannot stat admitted file {}: {error}", path.display()),
-                )
-            })?;
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err(PlanError::new(
-                    "path",
-                    format!("admitted file {} is not a regular file", path.display()),
-                ));
-            }
-            let mtime = mtime_ns(&metadata)?;
-            file_min = Some(file_min.map_or(mtime, |value| value.min(mtime)));
-            file_max = Some(file_max.map_or(mtime, |value| value.max(mtime)));
-        }
     }
     let source_max = source_max.ok_or_else(|| {
         PlanError::new(
@@ -1702,10 +1776,9 @@ pub fn plan_existing_cache(
             "admitted units have no observed source files",
         )
     })?;
-    let file_min =
-        file_min.ok_or_else(|| PlanError::new("unverified", "admitted units have no files"))?;
-    let file_max = file_max.expect("file_min implies file_max");
-    let (offset, planned_max) = plan_offset(source_max, file_min, file_max, now_ns())?;
+    let external_anchor =
+        prerequisite_external_anchor(&donor_target, &units, &unit_facts, &edges, &excluded)?;
+    let timestamp = plan_common_timestamp(source_max, external_anchor, now_ns())?;
 
     let source_scope =
         super::staging::SourceScope::attest(donor_target.clone()).map_err(|error| {
@@ -1734,20 +1807,18 @@ pub fn plan_existing_cache(
     let reasons = summary_reasons(
         admitted_count,
         excluded_total,
-        offset,
+        timestamp,
         admitted_files,
         &excluded_report,
     );
     Ok(MemberPlan {
         plan: Some(plan),
-        timestamps: UniformOffset {
-            offset_ns: offset,
-            planned_max_mtime_ns: planned_max,
-        },
+        timestamps: UniformTimestamp::new(timestamp),
         admitted,
         excluded: excluded_report,
         reasons,
-        offset_ns: offset,
+        offset_ns: 0,
+        timestamp_ns: timestamp,
         artifact_count: admitted_files,
         bytes,
         units: unit_facts,
@@ -2040,51 +2111,410 @@ fn now_ns() -> i128 {
     system_time_ns(SystemTime::now())
 }
 
-/// Compute the one common offset and the resulting maximum mtime.
+/// Compute the single timestamp assigned to every reusable local unit file.
 ///
-/// The earliest admitted file must end up strictly later than the newest
-/// recipient source. The same offset is then applied to every admitted file.
-/// A shifted mtime at or after the planning clock is refused: this trial never
-/// publishes a future timestamp.
-fn plan_offset(
+/// Cargo treats a prerequisite as fresh when its mtime is less than or equal to
+/// the output's, so the newest verified recipient source is already a valid
+/// lower bound. Registry/git prerequisites are published verbatim with their
+/// donor timestamps, so the exact output Cargo compares on each retained edge
+/// is a lower bound as well. The result must be a real timestamp and strictly
+/// earlier than the planning clock: this trial never publishes a future mtime.
+fn plan_common_timestamp(
     source_max: i128,
-    file_min: i128,
-    file_max: i128,
+    external_anchor: Option<i128>,
     now: i128,
-) -> Result<(i128, i128), PlanError> {
-    if file_min > file_max {
+) -> Result<i128, PlanError> {
+    let timestamp = external_anchor.map_or(source_max, |anchor| source_max.max(anchor));
+    if timestamp < 0 {
         return Err(PlanError::new(
             "timestamp",
-            "admitted file mtime range is inverted",
+            "common timestamp is before the Unix epoch",
         ));
     }
-    let offset = if source_max >= file_min {
-        source_max
-            .checked_sub(file_min)
-            .and_then(|value| value.checked_add(1))
-            .ok_or_else(|| PlanError::new("timestamp", "mtime offset overflowed"))?
-    } else {
-        0
-    };
-    let planned_max = file_max
-        .checked_add(offset)
-        .ok_or_else(|| PlanError::new("timestamp", "shifted mtime overflowed"))?;
-    if planned_max < 0 {
+    if time_from_ns(timestamp).is_none() {
         return Err(PlanError::new(
             "timestamp",
-            "shifted mtime is before the Unix epoch",
+            "common timestamp is not representable",
         ));
     }
-    if planned_max >= now {
+    if timestamp >= now {
         return Err(PlanError::new(
             "timestamp",
             format!(
-                "the single required offset ({offset} ns) would publish mtime {planned_max}, \
-                 which is not strictly before the planning clock {now}; refusing future mtimes"
+                "common timestamp {timestamp} is not strictly before the planning clock {now}; \
+                 refusing future mtimes"
             ),
         ));
     }
-    Ok((offset, planned_max))
+    Ok(timestamp)
+}
+
+/// One external unit's exact Cargo-compared output set.
+struct ExternalOutputs {
+    /// Primary output plus the rmeta companion when this is an rlib unit.
+    files: BTreeSet<PathBuf>,
+    /// The rmeta output Cargo selects for an rlib-only dependency edge.
+    rmeta: Option<PathBuf>,
+    /// Whether producing this unit requires upstream object files. Cargo can
+    /// compare rmeta alone only when both ends are rlib-only builds.
+    requires_upstream_objects: bool,
+}
+
+/// Latest compared output among the external units a reusable local unit
+/// depends on.
+///
+/// External registry/git units are never rewritten, so their own output mtimes
+/// are the freshness anchor a local consumer must not precede. Cargo 1.100.1's
+/// `Fingerprint::check_filesystem` compares the consumer's newest output with
+/// each direct dependency's newest output, or only with the dependency's
+/// `.rmeta` when both units build rlibs. Only that exact file set participates:
+/// warning logs, object files, dep-info, `invoked.timestamp`, incremental state
+/// and other fingerprint bookkeeping are not read by that comparison. Ambiguous
+/// or missing compared outputs fail closed instead of raising `T` arbitrarily.
+fn prerequisite_external_anchor(
+    donor_target: &Path,
+    units: &[UnitDraft],
+    facts: &[UnitFacts],
+    edges: &[Vec<usize>],
+    excluded: &BTreeMap<usize, ExcludedMember>,
+) -> Result<Option<i128>, PlanError> {
+    debug_assert_eq!(units.len(), facts.len());
+    let mut outputs: BTreeMap<usize, ExternalOutputs> = BTreeMap::new();
+    let mut anchor = None;
+    for (index, unit) in units.iter().enumerate() {
+        if unit.origin != PackageOrigin::LocalPath || excluded.contains_key(&index) {
+            continue;
+        }
+        for dependency in &edges[index] {
+            if units[*dependency].origin == PackageOrigin::LocalPath {
+                continue;
+            }
+            if !outputs.contains_key(dependency) {
+                let resolved = external_unit_outputs(donor_target, &facts[*dependency])?;
+                outputs.insert(*dependency, resolved);
+            }
+            let compared = &outputs[dependency];
+            let latest = if !unit.requires_uplift && !compared.requires_upstream_objects {
+                let rmeta = compared.rmeta.as_ref().ok_or_else(|| {
+                    PlanError::new(
+                        "timestamp",
+                        format!(
+                            "rlib prerequisite {}/{} has no compared rmeta output",
+                            facts[*dependency].package, facts[*dependency].hash
+                        ),
+                    )
+                })?;
+                let metadata = fs::symlink_metadata(rmeta).map_err(|error| {
+                    PlanError::new(
+                        "timestamp",
+                        format!(
+                            "cannot inspect compared output {}: {error}",
+                            rmeta.display()
+                        ),
+                    )
+                })?;
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    return Err(PlanError::new(
+                        "timestamp",
+                        format!("compared output {} is not a regular file", rmeta.display()),
+                    ));
+                }
+                mtime_ns(&metadata)?
+            } else {
+                let mut latest = None;
+                for file in &compared.files {
+                    let metadata = fs::symlink_metadata(file).map_err(|error| {
+                        PlanError::new(
+                            "timestamp",
+                            format!("cannot inspect compared output {}: {error}", file.display()),
+                        )
+                    })?;
+                    if metadata.file_type().is_symlink() || !metadata.is_file() {
+                        return Err(PlanError::new(
+                            "timestamp",
+                            format!("compared output {} is not a regular file", file.display()),
+                        ));
+                    }
+                    let mtime = mtime_ns(&metadata)?;
+                    latest = Some(latest.map_or(mtime, |value: i128| value.max(mtime)));
+                }
+                latest.ok_or_else(|| {
+                    PlanError::new(
+                        "timestamp",
+                        format!(
+                            "prerequisite {}/{} has no compared outputs",
+                            facts[*dependency].package, facts[*dependency].hash
+                        ),
+                    )
+                })?
+            };
+            anchor = Some(anchor.map_or(latest, |value: i128| value.max(latest)));
+        }
+    }
+    Ok(anchor)
+}
+
+/// Resolve the outputs Cargo's fingerprint compares for one external unit.
+///
+/// `Fingerprint::outputs` contains the primary rustc artifact and, for rlib
+/// units, the `.rmeta`; debug-info and auxiliary files are filtered out by
+/// Cargo. The unit's raw rustc `.d` names the primary artifact exactly, so it is
+/// the authority here rather than a filename guess. A build-script run unit is
+/// compared through its `run/stdout` or `run/output` file. Any other ambiguity
+/// fails closed.
+fn external_unit_outputs(
+    donor_target: &Path,
+    facts: &UnitFacts,
+) -> Result<ExternalOutputs, PlanError> {
+    let directory = donor_target.join(&facts.directory);
+    let fingerprint = directory.join("fingerprint");
+    if external_is_run_build_script(&fingerprint)? {
+        // A run-build-script unit's fingerprint output is the file Cargo
+        // rewinds and later compares: its stdout, stored as `run/stdout` in
+        // the modern layout and `run/output` in the legacy one.
+        let run = directory.join("run");
+        let mut output = None;
+        for name in ["stdout", "output"] {
+            let candidate = run.join(name);
+            match fs::symlink_metadata(&candidate) {
+                Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_file() => {
+                    output = Some(candidate);
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(PlanError::new(
+                        "timestamp",
+                        format!(
+                            "cannot inspect build-script run output {}: {error}",
+                            candidate.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        let output = output.ok_or_else(|| {
+            PlanError::new(
+                "timestamp",
+                format!(
+                    "build-script run prerequisite {}/{} has no compared output",
+                    facts.package, facts.hash
+                ),
+            )
+        })?;
+        return Ok(ExternalOutputs {
+            files: BTreeSet::from([output]),
+            rmeta: None,
+            requires_upstream_objects: true,
+        });
+    }
+    let out = directory.join("out");
+    let out_metadata = fs::symlink_metadata(&out).map_err(|error| {
+        PlanError::new(
+            "timestamp",
+            format!(
+                "cannot inspect prerequisite external output directory {}: {error}",
+                out.display()
+            ),
+        )
+    })?;
+    if out_metadata.file_type().is_symlink() || !out_metadata.is_dir() {
+        return Err(PlanError::new(
+            "timestamp",
+            format!(
+                "prerequisite external output directory {} is not a real directory",
+                out.display()
+            ),
+        ));
+    }
+    let mut dep_infos = Vec::new();
+    for entry in read_dir_sorted(&out).map_err(|error| {
+        PlanError::new(
+            "timestamp",
+            format!(
+                "cannot enumerate prerequisite external outputs {}: {error}",
+                out.display()
+            ),
+        )
+    })? {
+        let metadata = fs::symlink_metadata(&entry).map_err(|error| {
+            PlanError::new(
+                "timestamp",
+                format!(
+                    "cannot inspect prerequisite external output {}: {error}",
+                    entry.display()
+                ),
+            )
+        })?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_file()
+            && entry.extension().and_then(|extension| extension.to_str()) == Some("d")
+        {
+            dep_infos.push(entry);
+        }
+    }
+    let [dep_info] = dep_infos.as_slice() else {
+        return Err(PlanError::new(
+            "timestamp",
+            format!(
+                "prerequisite external unit {}/{} has {} raw dep-info files; \
+                 refusing ambiguous compared outputs",
+                facts.package,
+                facts.hash,
+                dep_infos.len()
+            ),
+        ));
+    };
+    let bytes = read_limited(dep_info, MAX_RAW_DEP_INFO_BYTES)?;
+    let parsed = parse_rustc_dep_info(&bytes).map_err(|detail| {
+        PlanError::new(
+            "timestamp",
+            format!(
+                "prerequisite external raw dep-info {} is not usable: {detail}",
+                dep_info.display()
+            ),
+        )
+    })?;
+    let mut primary = Vec::new();
+    for target in &parsed.targets {
+        if target == dep_info
+            || target.extension().and_then(|extension| extension.to_str()) == Some("d")
+        {
+            // rustc records its own dep-info as a rule target; Cargo does not
+            // compare it.
+            continue;
+        }
+        if !target.is_absolute() {
+            return Err(PlanError::new(
+                "timestamp",
+                format!(
+                    "prerequisite external output {} is not absolute; \
+                     refusing ambiguous compared outputs",
+                    target.display()
+                ),
+            ));
+        }
+        if !target.starts_with(&out) {
+            return Err(PlanError::new(
+                "timestamp",
+                format!(
+                    "prerequisite external output {} escapes {}",
+                    target.display(),
+                    out.display()
+                ),
+            ));
+        }
+        let metadata = fs::symlink_metadata(target).map_err(|error| {
+            PlanError::new(
+                "timestamp",
+                format!(
+                    "cannot inspect compared output {}: {error}",
+                    target.display()
+                ),
+            )
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(PlanError::new(
+                "timestamp",
+                format!("compared output {} is not a regular file", target.display()),
+            ));
+        }
+        primary.push(target.clone());
+    }
+    if primary.is_empty() {
+        return Err(PlanError::new(
+            "timestamp",
+            format!(
+                "prerequisite external unit {}/{} names no compared outputs",
+                facts.package, facts.hash
+            ),
+        ));
+    }
+    // Cargo computes a branch of `only_requires_rmeta` from the dependency
+    // target kind: it is false only for a unit whose sole crate type is rlib.
+    let requires_upstream_objects = !(primary.len() == 1
+        && primary[0]
+            .extension()
+            .and_then(|extension| extension.to_str())
+            == Some("rlib"));
+    let mut files = BTreeSet::new();
+    let mut rmeta = None;
+    for target in primary {
+        if !requires_upstream_objects {
+            let candidate = target.with_extension("rmeta");
+            let metadata = fs::symlink_metadata(&candidate).map_err(|error| {
+                PlanError::new(
+                    "timestamp",
+                    format!(
+                        "rlib prerequisite {}/{} has no compared rmeta output {}: {error}",
+                        facts.package,
+                        facts.hash,
+                        candidate.display()
+                    ),
+                )
+            })?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(PlanError::new(
+                    "timestamp",
+                    format!(
+                        "rlib prerequisite {}/{} compared rmeta output {} is not a regular file",
+                        facts.package,
+                        facts.hash,
+                        candidate.display()
+                    ),
+                ));
+            }
+            files.insert(candidate.clone());
+            rmeta = Some(candidate);
+        }
+        files.insert(target);
+    }
+    Ok(ExternalOutputs {
+        files,
+        rmeta,
+        requires_upstream_objects,
+    })
+}
+
+/// Whether an external unit is Cargo's build-script *run* step, whose
+/// fingerprint compares its stdout/output file rather than rustc artifacts.
+fn external_is_run_build_script(fingerprint: &Path) -> Result<bool, PlanError> {
+    let metadata = match fs::symlink_metadata(fingerprint) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(PlanError::new(
+                "timestamp",
+                format!(
+                    "cannot inspect prerequisite external fingerprint {}: {error}",
+                    fingerprint.display()
+                ),
+            ));
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Ok(false);
+    }
+    for entry in read_dir_sorted(fingerprint).map_err(|error| {
+        PlanError::new(
+            "timestamp",
+            format!(
+                "cannot enumerate prerequisite external fingerprint {}: {error}",
+                fingerprint.display()
+            ),
+        )
+    })? {
+        let Some(name) = entry.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.starts_with("run-build-script-") && name.ends_with(".json") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn time_from_ns(nanos: i128) -> Option<SystemTime> {
@@ -2120,7 +2550,7 @@ pub(crate) fn reject_legacy_layout(profile_root: &Path) -> Result<(), PlanError>
 fn summary_reasons(
     admitted: usize,
     excluded: usize,
-    offset: i128,
+    timestamp: i128,
     files: usize,
     excluded_report: &[ExcludedMember],
 ) -> Vec<String> {
@@ -2137,8 +2567,9 @@ fn summary_reasons(
          not authenticate an arbitrary donor and backdated sources can deceive a generic checker"
             .to_owned(),
         format!(
-            "one uniform offset of {offset} ns is applied to every admitted file, including \
-             invoked.timestamp and the dep-* freshness marker, preserving donor mtime order"
+            "one common timestamp of {timestamp} ns is assigned to every admitted local unit \
+             file, including invoked.timestamp and the dep-* freshness marker, so Cargo's \
+             inclusive source comparison is the only mtime boundary"
         ),
     ];
     if !counts.is_empty() {
@@ -4731,9 +5162,40 @@ fn dependency_cycles(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
 // Timestamp seam
 // ---------------------------------------------------------------------------
 
-impl TimestampSeam for UniformOffset {
+impl TimestampSeam for UniformTimestamp {
     fn assign(&self, staged: &[StagedArtifact]) -> io::Result<Tick> {
-        let mut max = i128::MIN;
+        let timestamp = self.timestamp_ns;
+        if timestamp < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "common timestamp is before the Unix epoch".to_owned(),
+            ));
+        }
+        let time = time_from_ns(timestamp).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "common timestamp is not representable".to_owned(),
+            )
+        })?;
+        // The planning clock must still be ahead. Otherwise assigning the
+        // planned value now would expose a mtime at or after the current time.
+        if timestamp >= now_ns() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "common timestamp {timestamp} is not before the assignment clock; refusing \
+                     future exposure"
+                ),
+            ));
+        }
+        if staged.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no staged files received a timestamp",
+            ));
+        }
+        let mut minimum = i128::MAX;
+        let mut maximum = i128::MIN;
         for artifact in staged {
             let current = identity_of(&artifact.staged).map_err(|error| {
                 io::Error::new(
@@ -4750,68 +5212,36 @@ impl TimestampSeam for UniformOffset {
                     ),
                 ));
             }
-            let moved = artifact
-                .identity
-                .mtime_ns
-                .checked_add(self.offset_ns)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "timestamp offset overflowed".to_owned(),
-                    )
-                })?;
-            if moved < 0 {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&artifact.staged)?;
+            file.set_times(FileTimes::new().set_modified(time))?;
+            let after = identity_of(&artifact.staged).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    identity_message("timestamped clone", &artifact.staged, error),
+                )
+            })?;
+            if !after.same_object(&current) || after.mtime_ns != timestamp {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "timestamp offset moved a file before the Unix epoch".to_owned(),
+                    format!(
+                        "staged clone {} did not read back the common timestamp {timestamp}",
+                        artifact.staged.display()
+                    ),
                 ));
             }
-            if self.offset_ns != 0 {
-                let time = time_from_ns(moved).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "timestamp offset is not representable".to_owned(),
-                    )
-                })?;
-                let file = OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(&artifact.staged)?;
-                file.set_times(FileTimes::new().set_modified(time))?;
-                let after = identity_of(&artifact.staged).map_err(|error| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        identity_message("shifted clone", &artifact.staged, error),
-                    )
-                })?;
-                if !after.same_object(&current) || after.mtime_ns != moved {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "staged clone {} did not accept the planned timestamp",
-                            artifact.staged.display()
-                        ),
-                    ));
-                }
-            }
-            max = max.max(moved);
+            minimum = minimum.min(after.mtime_ns);
+            maximum = maximum.max(after.mtime_ns);
         }
-        if max == i128::MIN {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "no staged files received a timestamp",
-            ));
-        }
-        if max > self.planned_max_mtime_ns {
+        if minimum != timestamp || maximum != timestamp {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!(
-                    "assigned mtime {max} exceeds the planned maximum {}",
-                    self.planned_max_mtime_ns
-                ),
+                format!("timestamped files span {minimum}..={maximum}, not the common {timestamp}"),
             ));
         }
-        Ok(Tick::from_unix_nanos(max))
+        Ok(Tick::from_unix_nanos(timestamp))
     }
 }
 
@@ -4828,6 +5258,16 @@ mod tests {
     use super::*;
     use std::process::Command;
     use tempfile::TempDir;
+
+    fn set_test_mtime(path: &Path, nanos: i128) {
+        let time = time_from_ns(nanos).expect("representable test mtime");
+        let file = OpenOptions::new()
+            .read(true)
+            .open(path)
+            .unwrap_or_else(|error| panic!("open {} for mtime: {error}", path.display()));
+        file.set_times(FileTimes::new().set_modified(time))
+            .unwrap_or_else(|error| panic!("set mtime on {}: {error}", path.display()));
+    }
 
     #[test]
     fn raw_dep_info_parser_keeps_paths_and_env_separate() {
@@ -5370,6 +5810,7 @@ crate/src/lib.rs:
             &donor_worktree,
             b"Cargo.toml\nLICENSE\nREADME.md\nsrc/lib.rs\n",
             &package,
+            None,
         )
         .expect("workspace-inherited readme and license are mapped");
         assert_eq!(
@@ -5389,6 +5830,7 @@ crate/src/lib.rs:
             &donor_worktree,
             b"Cargo.toml\nNOTES.md\nsrc/lib.rs\n",
             &package,
+            None,
         )
         .expect_err("an unmapped missing file must fail closed");
         assert!(error.contains("missing"), "{error}");
@@ -5404,6 +5846,7 @@ crate/src/lib.rs:
             &donor_worktree,
             b"Cargo.toml\nescape.md\nsrc/lib.rs\n",
             &escape,
+            None,
         )
         .expect_err("a readme outside the worktree must fail closed");
         assert!(error.contains("boundary"), "{error}");
@@ -5677,16 +6120,281 @@ crate/src/lib.rs:
     }
 
     #[test]
-    fn uniform_offset_is_strict_and_refuses_future_mtimes() {
-        // Already later than every source: no shift.
-        assert_eq!(plan_offset(10, 20, 30, 100).unwrap(), (0, 30));
-        // Equal source and earliest file: exactly +1 ns.
-        assert_eq!(plan_offset(20, 20, 30, 100).unwrap(), (1, 31));
-        // One common offset preserves the file range.
-        assert_eq!(plan_offset(25, 20, 30, 100).unwrap(), (6, 36));
-        // The shifted maximum must be strictly before the planning clock.
-        assert_eq!(plan_offset(25, 20, 30, 36).unwrap_err().kind(), "timestamp");
-        assert_eq!(plan_offset(25, 20, 30, 37).unwrap(), (6, 36));
+    fn common_timestamp_uses_cargo_inclusive_source_and_external_boundaries() {
+        // Cargo's freshness comparison is inclusive: a source at exactly the
+        // output timestamp is fresh. The common timestamp must therefore be at
+        // least the newest verified recipient source.
+        assert_eq!(plan_common_timestamp(20, None, 100).unwrap(), 20);
+        // A prerequisite external unit is preserved verbatim, so its own
+        // latest file timestamp is also a lower bound.
+        assert_eq!(plan_common_timestamp(20, Some(10), 100).unwrap(), 20);
+        assert_eq!(plan_common_timestamp(20, Some(30), 100).unwrap(), 30);
+        // The timestamp is strictly earlier than the planning clock; equality
+        // would be a future exposure at assignment time.
+        assert_eq!(
+            plan_common_timestamp(20, Some(30), 30).unwrap_err().kind(),
+            "timestamp"
+        );
+        assert_eq!(
+            plan_common_timestamp(20, None, 19).unwrap_err().kind(),
+            "timestamp"
+        );
+        assert_eq!(
+            plan_common_timestamp(-1, None, 100).unwrap_err().kind(),
+            "timestamp"
+        );
+    }
+
+    #[test]
+    fn common_timestamp_seam_rewinds_every_file_and_reads_back_exactly() {
+        let temp = TempDir::new().unwrap();
+        let relatives = [
+            "fingerprint/invoked.timestamp",
+            "fingerprint/dep-lib-app",
+            "out/libapp-0123456789abcdef.rlib",
+        ];
+        let mut staged = Vec::new();
+        for (index, relative) in relatives.iter().enumerate() {
+            let path = temp.path().join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, format!("file {index}")).unwrap();
+            // Give the files distinct input timestamps; the seam must replace
+            // all of them with the one planned value, not preserve a delta.
+            let input = 10 + i128::try_from(index).unwrap();
+            set_test_mtime(&path, input);
+            staged.push(StagedArtifact {
+                relative: PathBuf::from(relative),
+                staged: path.clone(),
+                identity: identity_of(&path).unwrap(),
+            });
+        }
+
+        let timestamp = 1_000_000_000;
+        let seam = UniformTimestamp::new(timestamp);
+        let tick = seam.assign(&staged).expect("timestamp assignment");
+        assert_eq!(tick.unix_nanos(), timestamp);
+        for artifact in &staged {
+            let metadata = fs::symlink_metadata(&artifact.staged).unwrap();
+            assert_eq!(
+                mtime_ns(&metadata).unwrap(),
+                timestamp,
+                "{} must read back exactly the common timestamp",
+                artifact.staged.display()
+            );
+        }
+    }
+
+    #[test]
+    fn common_timestamp_seam_refuses_assignment_at_or_before_the_clock() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("invoked.timestamp");
+        fs::write(&path, b"x").unwrap();
+        let staged = vec![StagedArtifact {
+            relative: PathBuf::from("invoked.timestamp"),
+            identity: identity_of(&path).unwrap(),
+            staged: path,
+        }];
+        let seam = UniformTimestamp::new(now_ns().saturating_add(1_000_000_000));
+        assert!(seam.assign(&staged).is_err());
+        let empty = UniformTimestamp::new(1);
+        assert!(empty.assign(&[]).is_err());
+    }
+
+    fn write_test_external_outputs(
+        root: &Path,
+        package: &str,
+        hash: &str,
+        rlib: i128,
+        rmeta: i128,
+    ) -> (PathBuf, PathBuf) {
+        let write = |relative: &str, nanos: i128| {
+            let path = root.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"x").unwrap();
+            set_test_mtime(&path, nanos);
+            path
+        };
+        let source = write("source/lib.rs", 1);
+        let rlib_path = write(
+            &format!("debug/build/{package}/{hash}/out/libpackage.rlib"),
+            rlib,
+        );
+        let rmeta_path = write(
+            &format!("debug/build/{package}/{hash}/out/libpackage.rmeta"),
+            rmeta,
+        );
+        let dep_info = root
+            .join("debug/build")
+            .join(package)
+            .join(hash)
+            .join("out/package.d");
+        fs::write(
+            &dep_info,
+            format!(
+                "{}: {}\n{}: {}\n\n{}:\n",
+                dep_info.display(),
+                source.display(),
+                rlib_path.display(),
+                source.display(),
+                source.display()
+            ),
+        )
+        .unwrap();
+        set_test_mtime(&dep_info, 90);
+        (rlib_path, rmeta_path)
+    }
+
+    fn test_external_facts(units: &[UnitDraft]) -> Vec<UnitFacts> {
+        units
+            .iter()
+            .map(|unit| UnitFacts {
+                package: unit.package.clone(),
+                hash: unit.hash.clone(),
+                origin: unit.origin,
+                directory: PathBuf::from("debug/build")
+                    .join(&unit.package)
+                    .join(&unit.hash),
+                uplift: Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn external_anchor_uses_only_cargo_compared_outputs_for_rlib_edges() {
+        let temp = TempDir::new().unwrap();
+        let (rlib, rmeta) =
+            write_test_external_outputs(temp.path(), "ext", "1111111111111111", 25, 21);
+        // None of these are in Cargo's `Fingerprint::outputs`; a future warning
+        // log or fingerprint bookkeeping file must not raise the timestamp.
+        let write = |relative: &str, nanos: i128| {
+            let path = temp.path().join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"x").unwrap();
+            set_test_mtime(&path, nanos);
+        };
+        write(
+            "debug/build/ext/1111111111111111/out/warning.log",
+            test_mtime(&rlib) + 10,
+        );
+        write(
+            "debug/build/ext/1111111111111111/out/libpackage.o",
+            test_mtime(&rlib) + 20,
+        );
+        write(
+            "debug/build/ext/1111111111111111/fingerprint/dep-lib-package",
+            test_mtime(&rlib) + 30,
+        );
+        write(
+            "debug/build/ext/1111111111111111/fingerprint/invoked.timestamp",
+            test_mtime(&rlib) + 40,
+        );
+        assert_eq!((test_mtime(&rlib), test_mtime(&rmeta)), (25, 21));
+
+        // An external that no admitted local unit depends on must not influence
+        // the timestamp, even though its outputs are newer.
+        write_test_external_outputs(temp.path(), "unrelated", "2222222222222222", 100, 100);
+
+        let mut units = vec![
+            test_unit_draft("app", "0000000000000000", PackageOrigin::LocalPath),
+            test_unit_draft("ext", "1111111111111111", PackageOrigin::Registry),
+            test_unit_draft("unrelated", "2222222222222222", PackageOrigin::Git),
+        ];
+        let facts = test_external_facts(&units);
+        let edges = vec![vec![1], Vec::new(), Vec::new()];
+        // An rlib consumer compares only the prerequisite rmeta.
+        assert_eq!(
+            prerequisite_external_anchor(temp.path(), &units, &facts, &edges, &BTreeMap::new())
+                .unwrap(),
+            Some(21)
+        );
+        // A bin consumer requires upstream objects, so Cargo compares every
+        // normal/linkable output (the newer rlib), still not the warning log.
+        units[0].requires_uplift = true;
+        assert_eq!(
+            prerequisite_external_anchor(temp.path(), &units, &facts, &edges, &BTreeMap::new())
+                .unwrap(),
+            Some(25)
+        );
+    }
+
+    #[test]
+    fn external_anchor_uses_build_script_run_output() {
+        let temp = TempDir::new().unwrap();
+        let fingerprint = temp
+            .path()
+            .join("debug/build/ext/1111111111111111/fingerprint");
+        fs::create_dir_all(&fingerprint).unwrap();
+        fs::write(
+            fingerprint.join("run-build-script-build-script-build.json"),
+            b"{}",
+        )
+        .unwrap();
+        let generated = temp
+            .path()
+            .join("debug/build/ext/1111111111111111/out/generated.h");
+        fs::create_dir_all(generated.parent().unwrap()).unwrap();
+        fs::write(&generated, b"x").unwrap();
+        set_test_mtime(&generated, 10);
+        let run = temp.path().join("debug/build/ext/1111111111111111/run");
+        fs::create_dir_all(&run).unwrap();
+        let output = run.join("stdout");
+        fs::write(&output, b"x").unwrap();
+        set_test_mtime(&output, 100);
+
+        let units = vec![
+            test_unit_draft("app", "0000000000000000", PackageOrigin::LocalPath),
+            test_unit_draft("ext", "1111111111111111", PackageOrigin::Registry),
+        ];
+        let facts = test_external_facts(&units);
+        let edges = vec![vec![1], Vec::new()];
+        assert_eq!(
+            prerequisite_external_anchor(temp.path(), &units, &facts, &edges, &BTreeMap::new())
+                .unwrap(),
+            Some(100),
+            "Cargo compares the run-build-script stdout output, not generated OUT_DIR files"
+        );
+    }
+
+    #[test]
+    fn external_anchor_refuses_ambiguous_compared_outputs() {
+        let temp = TempDir::new().unwrap();
+        let out = temp.path().join("debug/build/ext/1111111111111111/out");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("one.d"), b"x").unwrap();
+        fs::write(out.join("two.d"), b"x").unwrap();
+
+        let units = vec![
+            test_unit_draft("app", "0000000000000000", PackageOrigin::LocalPath),
+            test_unit_draft("ext", "1111111111111111", PackageOrigin::Registry),
+        ];
+        let facts = test_external_facts(&units);
+        let edges = vec![vec![1], Vec::new()];
+        let error =
+            prerequisite_external_anchor(temp.path(), &units, &facts, &edges, &BTreeMap::new())
+                .unwrap_err();
+        assert_eq!(error.kind(), "timestamp");
+    }
+
+    fn test_mtime(path: &Path) -> i128 {
+        mtime_ns(&fs::symlink_metadata(path).unwrap()).unwrap()
+    }
+
+    fn test_unit_draft(package: &str, hash: &str, origin: PackageOrigin) -> UnitDraft {
+        UnitDraft {
+            package: package.to_owned(),
+            hash: hash.to_owned(),
+            origin,
+            requires_uplift: false,
+            files: Vec::new(),
+            uplift: Vec::new(),
+            has_consumer: false,
+            own_hash: None,
+            dep_hashes: Vec::new(),
+            invoked_mtime: None,
+            anchor_mtime: None,
+            sources: Vec::new(),
+            failure: None,
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -6308,6 +7016,93 @@ crate/src/lib.rs:
         }
 
         #[test]
+        fn final_inventory_ignores_only_the_held_staging_root_and_refuses_replacement() {
+            let cargo = Path::new(env!("CARGO")).canonicalize().unwrap();
+            let version = Command::new(&cargo).arg("--version").output().unwrap();
+            if !version.stdout.starts_with(b"cargo 1.100.1 ") {
+                eprintln!("skipping: compile the test with the real Cargo 1.100.1");
+                return;
+            }
+            let temp = TempDir::new().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let donor = root.join("donor");
+            let recipient = root.join("recipient");
+            let scratch = root.join("scratch");
+            let home = root.join("home");
+            fs::create_dir(&scratch).unwrap();
+            fs::create_dir(&home).unwrap();
+            for worktree in [&donor, &recipient] {
+                fs::create_dir_all(worktree.join("src")).unwrap();
+                fs::write(worktree.join("Cargo.toml"), "[package]\nname = 'fixture'\nversion = '0.1.0'\nedition = '2024'\ninclude = ['**/*']\n").unwrap();
+                fs::write(
+                    worktree.join("Cargo.lock"),
+                    "version = 4\n[[package]]\nname = 'fixture'\nversion = '0.1.0'\n",
+                )
+                .unwrap();
+                fs::write(worktree.join("src/lib.rs"), "pub fn fixture() {}\n").unwrap();
+            }
+            let staged = ".ferun-seed-v1.owned/clone/artifact";
+            let untracked = ".ferun-seed-v1.owned-neighbor/source";
+            for relative in [staged, untracked] {
+                let path = recipient.join(relative);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, b"fixture").unwrap();
+            }
+            let staging = recipient.join(".ferun-seed-v1.owned");
+            let identity = super::super::super::staging::directory_identity_of(&staging).unwrap();
+            let held = CheckedParent::open_path(&staging, identity).unwrap();
+            let environment = [(
+                "RUSTC".into(),
+                cargo.with_file_name("rustc").into_os_string(),
+            )];
+            let metadata = CargoMetadata {
+                workspace_root: donor.clone(),
+                target_directory: donor.join("target"),
+                workspace_members: vec![],
+                packages: vec![MetadataPackage {
+                    name: "fixture".to_owned(),
+                    manifest_path: donor.join("Cargo.toml"),
+                    ..Default::default()
+                }],
+            };
+            let inventory = |held| {
+                list_package_inventory_with_staging(
+                    &cargo,
+                    &donor,
+                    &recipient,
+                    &metadata,
+                    &environment,
+                    &scratch,
+                    &home,
+                    held,
+                )
+            };
+            let during = inventory(None).unwrap();
+            assert!(
+                during.entries["fixture"]
+                    .recipient
+                    .as_ref()
+                    .unwrap()
+                    .contains(Path::new(staged))
+            );
+            let final_inventory = inventory(Some(&held)).unwrap();
+            let files = final_inventory.entries["fixture"]
+                .recipient
+                .as_ref()
+                .unwrap();
+            assert!(!files.contains(Path::new(staged)));
+            assert!(files.contains(Path::new(untracked)));
+            fs::rename(&staging, root.join("moved-staging")).unwrap();
+            fs::create_dir(&staging).unwrap();
+            assert!(
+                inventory(Some(&held))
+                    .unwrap_err()
+                    .detail
+                    .contains("staging root changed")
+            );
+        }
+
+        #[test]
         fn package_inventory_uses_cargo_include_exclude_and_git_selection() {
             let Some(cargo) = cargo_1_100_1() else {
                 eprintln!("skipping: no Cargo 1.100.1 available");
@@ -6428,8 +7223,8 @@ crate/src/lib.rs:
             build_donor(&cargo, &donor).unwrap();
 
             // Copy the source tree without the donor target. Fresh copy mtimes
-            // would sit in the middle of the donor build; pin them below the
-            // earliest unit file so the required offset is positive but tiny.
+            // would sit in the middle of the donor build; pin them to the
+            // earliest unit file so the expected common timestamp is exact.
             copy_without_target(&donor, &recipient).unwrap();
             let minimum = min_unit_mtime(&donor.join("target"));
             set_tree_mtime(&recipient, minimum);
@@ -6437,12 +7232,16 @@ crate/src/lib.rs:
             let (_, plan) = plan_for(&cargo, &donor, &recipient);
             assert_eq!(plan.admitted.len(), 2, "{:?}", plan.excluded);
             assert!(plan.excluded.is_empty(), "{:?}", plan.excluded);
-            assert!(
-                plan.offset_ns > 0,
-                "recipient sources are not older than every admitted file"
+            let timestamp = plan.timestamp_ns;
+            assert_eq!(
+                timestamp, minimum,
+                "Cargo's inclusive comparison needs exactly the newest recipient source"
             );
-            assert!(plan.timestamps.planned_max_mtime_ns() < now_ns());
-            let planned_offset = plan.offset_ns;
+            assert!(
+                timestamp < now_ns(),
+                "common timestamp must be before the clock"
+            );
+            assert_eq!(plan.offset_ns, 0, "legacy offset is always zero");
 
             let seed_plan = plan.plan.as_ref().expect("a non-empty plan");
             let donor_target = donor.join("target");
@@ -6466,13 +7265,15 @@ crate/src/lib.rs:
                     "staged bytes differ for {}",
                     relative.display()
                 );
-                let donor_mtime = mtime_ns(&fs::symlink_metadata(&donor_path).unwrap()).unwrap();
                 let recipient_mtime =
                     mtime_ns(&fs::symlink_metadata(&recipient_path).unwrap()).unwrap();
-                assert_eq!(recipient_mtime, donor_mtime + planned_offset);
+                assert_eq!(
+                    recipient_mtime, timestamp,
+                    "staged file must read back the common timestamp"
+                );
                 assert!(
-                    recipient_mtime > minimum,
-                    "every staged file must be strictly later than recipient sources"
+                    recipient_mtime >= minimum,
+                    "every staged file must be no earlier than recipient sources"
                 );
             }
             assert!(fs::symlink_metadata(recipient.join("target/debug/.cargo-lock")).is_err());

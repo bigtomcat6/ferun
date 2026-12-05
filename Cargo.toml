@@ -20,10 +20,6 @@ default = ["platform-backend"]
 # verified by their owners. The feature still lets an embedder build a
 # read-only core without any platform backend.
 platform-backend = []
-# Opt-in compiled surface for the explicit hosted seed/GC trial. It is not a
-# production default: every trial command also requires FERUN_HOSTED_TRIAL=1
-# and an APFS trial root at run time.
-hosted-trial = []
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -818,6 +818,25 @@ impl WholeTargetPlan {
         prune: Vec<PruneEntry>,
         timestamp_files: Vec<PathBuf>,
     ) -> Result<Self, PlanError> {
+        Self::new_with_parent_identity(source, destination, prune, timestamp_files, None)
+    }
+
+    /// Validate a whole-target clone plan against a caller-held parent
+    /// identity.
+    ///
+    /// The caller must have captured `expected_parent_identity` before it ran
+    /// any Cargo probe that could expose or substitute the recipient. Validation
+    /// refuses if the parent no longer has that identity, and the plan retains
+    /// the caller's identity rather than adopting a fresh lookup. This binds
+    /// both staging revalidation and the anchored publication to the original
+    /// recipient directory.
+    pub fn new_with_parent_identity(
+        source: SourceScope,
+        destination: impl Into<PathBuf>,
+        prune: Vec<PruneEntry>,
+        timestamp_files: Vec<PathBuf>,
+        expected_parent_identity: Option<DirIdentity>,
+    ) -> Result<Self, PlanError> {
         let destination = absolute_lexical(&destination.into())?;
         reject_link_components(&destination)?;
         if destination.starts_with(source.root())
@@ -856,6 +875,11 @@ impl WholeTargetPlan {
         }
         let parent_identity =
             directory_identity_of(&parent).map_err(|error| identity_plan(&parent, error))?;
+        if let Some(expected) = expected_parent_identity
+            && parent_identity != expected
+        {
+            return Err(PlanError::DestinationParentChanged { path: parent });
+        }
 
         let tag_path = source.root().join("CACHEDIR.TAG");
         let cachedir_tag = inspect_cachedir_tag(&tag_path)?;
@@ -1069,6 +1093,9 @@ pub enum PlanError {
         source: PathBuf,
         destination: PathBuf,
     },
+    DestinationParentChanged {
+        path: PathBuf,
+    },
     MissingDestinationParent {
         path: PathBuf,
     },
@@ -1122,6 +1149,12 @@ impl fmt::Display for PlanError {
                 write!(
                     f,
                     "staging destination {destination:?} is inside the held source scope {source:?}"
+                )
+            }
+            Self::DestinationParentChanged { path } => {
+                write!(
+                    f,
+                    "destination parent {path:?} no longer has the caller-held identity"
                 )
             }
             Self::MissingDestinationParent { path } => {
@@ -1185,6 +1218,9 @@ pub enum Refusal {
     MissingEntry,
     StagingRootReplaced,
     StagingNameExhausted,
+    FinalRevalidationFailed {
+        reason: String,
+    },
     FutureMtime {
         staged_mtime_ns: i128,
         tick_ns: i128,
@@ -1226,6 +1262,10 @@ impl fmt::Display for Refusal {
             Self::StagingNameExhausted => {
                 write!(f, "could not allocate a unique staging directory name")
             }
+            Self::FinalRevalidationFailed { reason } => write!(
+                f,
+                "final recipient/Git/graph/source revalidation failed: {reason}"
+            ),
             Self::FutureMtime {
                 staged_mtime_ns,
                 tick_ns,
@@ -1639,6 +1679,40 @@ fn stage_seed_inner(
     }
 }
 
+/// Caller-supplied final revalidation immediately before publication.
+///
+/// The callback runs after the clone, prune, timestamp seam, and every internal
+/// staging revalidation, while the destination target is still absent. The
+/// supplied [`CheckedParent`] is the checked descriptor for the destination
+/// parent, so a callback can bind its checks to the exact directory staging is
+/// about to publish into. The second descriptor identifies the single private
+/// staging root created by this transaction. Returning an error leaves the
+/// target absent and discards the private staging tree.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub trait PublicationCheck {
+    fn revalidate(
+        &self,
+        destination_parent: &CheckedParent,
+        staging_root: &CheckedParent,
+    ) -> Result<(), String>;
+}
+
+/// A no-op final check retained for callers that have no extra binding.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoPublicationCheck;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl PublicationCheck for NoPublicationCheck {
+    fn revalidate(
+        &self,
+        _destination_parent: &CheckedParent,
+        _staging_root: &CheckedParent,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 /// Stage a whole donor target as one native directory clone, prune the
 /// caller-proven local entries, run the timestamp seam, and publish atomically.
 ///
@@ -1655,6 +1729,17 @@ pub fn stage_whole_target(
     backend: &dyn StagingBackend,
     timestamps: &dyn TimestampSeam,
 ) -> Result<Published, StageError> {
+    stage_whole_target_with_check(plan, backend, timestamps, &NoPublicationCheck)
+}
+
+/// Stage with a caller-supplied final check just before publication.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn stage_whole_target_with_check(
+    plan: &WholeTargetPlan,
+    backend: &dyn StagingBackend,
+    timestamps: &dyn TimestampSeam,
+    check: &dyn PublicationCheck,
+) -> Result<Published, StageError> {
     let mut guard = WholeStageGuard {
         tree: StagedTree::default(),
         staging_parent: None,
@@ -1663,7 +1748,7 @@ pub fn stage_whole_target(
         clone_identity: None,
         armed: true,
     };
-    match stage_whole_target_inner(plan, backend, timestamps, &mut guard) {
+    match stage_whole_target_inner(plan, backend, timestamps, check, &mut guard) {
         Ok(published) => {
             guard.armed = false;
             Ok(published)
@@ -1851,6 +1936,7 @@ fn stage_whole_target_inner(
     plan: &WholeTargetPlan,
     backend: &dyn StagingBackend,
     timestamps: &dyn TimestampSeam,
+    check: &dyn PublicationCheck,
     guard: &mut WholeStageGuard,
 ) -> Result<Published, StageError> {
     ensure_link_free(plan.source.root())?;
@@ -1993,6 +2079,28 @@ fn stage_whole_target_inner(
     if clone_now != clone_identity {
         return Err(refused(&clone_path, Refusal::StagingRootReplaced));
     }
+    // Caller-held recipient/Git/graph/config/source-selection binding. The
+    // checked descriptor is the exact destination parent staging will publish
+    // into; a failure here leaves the target absent and discards staging.
+    let destination_parent = guard
+        .tree
+        .parent
+        .as_ref()
+        .expect("checked destination parent");
+    let staging_root = guard.tree.open_root(destination_parent).map_err(|source| {
+        staging_io("open checked private staging root", &staging_parent, source)
+    })?;
+    check
+        .revalidate(destination_parent, &staging_root)
+        .map_err(|reason| {
+            refused(
+                &plan.destination,
+                Refusal::FinalRevalidationFailed { reason },
+            )
+        })?;
+    // The callback must not leave destination state behind; preserve the
+    // no-replace guarantee by rechecking absence after it runs.
+    ensure_target_absent(&plan.destination)?;
     let now = Tick::now();
     if now.unix_nanos() <= tick.unix_nanos() {
         return Err(refused(

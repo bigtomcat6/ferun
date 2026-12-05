@@ -1,26 +1,23 @@
 //! Explicit hosted regressions for member seeding of build inputs.
 //!
-//! This file compiles only with the opt-in `hosted-trial` feature on macOS.
-//! Every test is `#[ignore]`d so an ordinary suite run never touches them.
-//! An explicit invocation must supply a dedicated APFS mount point and a real
-//! Cargo 1.100.1 binary, for example:
+//! This file compiles only on macOS. Every test is `#[ignore]`d so an ordinary
+//! suite run never touches them. An explicit invocation must supply a
+//! dedicated APFS mount point and a real Cargo 1.100.1 binary, for example:
 //!
 //! ```sh
 //! FERUN_HOSTED_TEST_VOLUME=/Volumes/FerunSeedEnv \
 //! FERUN_TEST_CARGO="$HOME/.rustup/toolchains/1.100.1-aarch64-apple-darwin/bin/cargo" \
-//! cargo test --features hosted-trial --test hosted_seed_env -- \
-//!     --ignored --nocapture
+//! cargo test --test hosted_seed_env -- --ignored --nocapture
 //! ```
 //!
 //! The fixture creates one Git repository and two disposable linked worktrees
 //! at the same commit, then builds the donor. Every fixture Cargo and Ferun
 //! command runs with `CARGO_CACHE_RUSTC_INFO=0` so the donor build and the
-//! observed hosted metadata probe cannot cache rustc version information in a
-//! target root. It invokes the settled hosted interface verbatim:
+//! observed metadata probe cannot cache rustc version information in a target
+//! root. It invokes the ordinary production interface verbatim:
 //!
 //! ```text
-//! FERUN_HOSTED_TRIAL=1 ferun seed DST --donor DONOR --cargo CARGO \
-//!     --trial-root ROOT --reuse-members
+//! ferun seed DST --donor DONOR --cargo CARGO
 //! ```
 //!
 //! `leaf` is a pure workspace member and must be admitted, so recipient Cargo
@@ -41,8 +38,8 @@
 //! survives while rejected local units are pruned, and that no private staging
 //! directory remains beside the destination.
 //!
-//! Two further cases use the same fixture and `ferun seed --reuse-members`
-//! interface:
+//! Two further cases use the same fixture and `ferun seed DEST --donor DONOR
+//! --cargo CARGO` interface:
 //!
 //! * A local proc macro expands by reading a consumer-package file that rustc
 //!   never records in dep-info. The consumer's raw `.d` and Cargo's encoded
@@ -62,11 +59,11 @@
 //!   the seed verbatim. Recipient Cargo is then run with a different value and
 //!   must report the unit recompiled, with the new value observed at runtime.
 //!
-//! No test runs against an implicit location: without both environment
+//! No test runs against an implicit location: without both fixture environment
 //! variables a test refuses to start, and it refuses a volume that is not the
 //! dedicated APFS mount point itself (or is `/` or another system volume).
 
-#![cfg(all(feature = "hosted-trial", target_os = "macos"))]
+#![cfg(target_os = "macos")]
 
 use serde_json::Value;
 use std::ffi::{CStr, CString, OsStr, OsString};
@@ -77,11 +74,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const VOLUME_ENV: &str = "FERUN_HOSTED_TEST_VOLUME";
 const CARGO_ENV: &str = "FERUN_TEST_CARGO";
-const GUARD_ENV: &str = "FERUN_HOSTED_TRIAL";
 const EXPECTED_ENV: &str = "FERUN_HOSTED_EXPECTED_ENV_PROBE";
 const KEEP_ENV: &str = "FERUN_HOSTED_TEST_KEEP";
 const TAG_XATTR: &str = "user.ferun.hosted.tag";
@@ -372,11 +368,15 @@ mod tests {
     #[test]
     fn ordinary_env_reaches_the_recipient_runtime() {
         let actual = env_unit_value();
-        println!("HOSTED_SEED_ENV_VALUE={}", actual.unwrap_or("<unset>"));
+        println!("HOSTED_SEED_ENV_VALUE={}", actual.as_deref().unwrap_or("<unset>"));
+        // The same target graph runs twice: once as a donor-value control and
+        // once with a changed value. Expect the runtime value of the process,
+        // not a fixed recipient spelling, so the control is truthful too.
+        let expected = std::env::var("FERUN_TEST_X").ok();
         assert_eq!(
-            actual,
-            Some("recipient-value"),
-            "the recipient Cargo run must recompile option_env! with its own FERUN_TEST_X"
+            actual.map(str::to_owned),
+            expected,
+            "the recipient Cargo run must observe its own FERUN_TEST_X value"
         );
         assert_eq!(leaf_value(), 7);
     }
@@ -410,6 +410,78 @@ dependencies = [
 [[package]]
 name = "env-unit"
 version = "0.1.0"
+
+[[package]]
+name = "leaf"
+version = "0.1.0"
+"#;
+
+// ---------------------------------------------------------------------------
+// Common-timestamp case
+// ---------------------------------------------------------------------------
+
+/// A pure workspace member and a pure consumer, both admitted. The recipient
+/// worktree is created with a real `git worktree add` *after* the donor build,
+/// so its source mtimes are newer than every donor artifact. The common
+/// timestamp must move all local unit files forward to that source boundary.
+const TIMESTAMP_ROOT_MANIFEST: &str = r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+members = ["leaf"]
+resolver = "2"
+
+[dependencies]
+leaf = { path = "leaf" }
+"#;
+
+const TIMESTAMP_APP_SOURCE: &str = r#"pub fn leaf_value() -> u32 {
+    leaf::PURE_LEAF
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seeded_value_is_visible() {
+        let value = leaf_value();
+        println!("HOSTED_SEED_TIMESTAMP_VALUE={value}");
+        assert_eq!(value, 7);
+    }
+}
+"#;
+
+const TIMESTAMP_APP_SOURCE_EDITED: &str = r#"pub fn leaf_value() -> u32 {
+    leaf::PURE_LEAF + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seeded_value_is_visible() {
+        let value = leaf_value();
+        println!("HOSTED_SEED_TIMESTAMP_VALUE={value}");
+        assert_eq!(value, 8);
+    }
+}
+"#;
+
+const TIMESTAMP_CARGO_LOCK: &str = r#"# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = [
+ "leaf",
+]
 
 [[package]]
 name = "leaf"
@@ -485,7 +557,7 @@ impl HostedFixture {
             ferun,
         };
         fixture.assert_cargo_100_1();
-        fixture.assert_hosted_trial_surface();
+        fixture.assert_seed_surface();
         fixture
     }
 
@@ -504,7 +576,7 @@ impl HostedFixture {
         command
             .env("CARGO_HOME", &self.cargo_home)
             .env("CARGO_INCREMENTAL", "0")
-            // The donor build and every hosted Ferun trial invocation share
+            // The donor build and every hosted Ferun seed invocation share
             // this exact observed environment. Cargo metadata otherwise
             // updates the donor target's .rustc_info.json even when the
             // invocation was meant to be read-only.
@@ -545,7 +617,7 @@ impl HostedFixture {
         );
     }
 
-    fn assert_hosted_trial_surface(&self) {
+    fn assert_seed_surface(&self) {
         let output = self
             .command(&self.ferun)
             .arg("--help")
@@ -554,9 +626,17 @@ impl HostedFixture {
         assert_success(&output, "ferun --help");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            stdout.contains("seed DEST") && stdout.contains("--reuse-members"),
-            "{} was not built with the hosted-trial feature: --help does not expose the \
-             member seed surface\nstdout:\n{}",
+            stdout.contains("seed DEST")
+                && stdout.contains("--donor")
+                && stdout.contains("--cargo")
+                && stdout.contains("--no-local-reuse"),
+            "{} does not expose the ordinary member seed surface\nstdout:\n{}",
+            self.ferun.display(),
+            preview(&output.stdout)
+        );
+        assert!(
+            !stdout.contains("--trial-") && !stdout.contains("--reuse-members"),
+            "{} still exposes the removed hosted trial surface\nstdout:\n{}",
             self.ferun.display(),
             preview(&output.stdout)
         );
@@ -701,16 +781,9 @@ impl HostedFixture {
             .arg(&donor)
             .arg("--cargo")
             .arg(&self.cargo)
-            .arg("--trial-root")
-            .arg(self.root())
-            .arg("--reuse-members")
-            .env(GUARD_ENV, "1")
             .output()
-            .unwrap_or_else(|error| panic!("run hosted ferun seed: {error}"));
-        assert_success(
-            &output,
-            "FERUN_HOSTED_TRIAL=1 ferun seed ... --reuse-members",
-        );
+            .unwrap_or_else(|error| panic!("run ferun seed: {error}"));
+        assert_success(&output, "ferun seed ...");
         eprintln!(
             "hosted_seed_env: seed stdout: {}",
             String::from_utf8_lossy(&output.stdout).trim()
@@ -867,7 +940,7 @@ impl HostedFixture {
         target
     }
 
-    /// Invoke the settled hosted member-seed interface and return its JSON.
+    /// Invoke the ordinary member-seed interface and return its JSON.
     fn seed_members(&self, donor: &Path, destination: &Path, extra_env: &[(&str, &str)]) -> Value {
         assert!(
             !destination.join("target").exists() && !destination.join("target").is_symlink(),
@@ -882,21 +955,14 @@ impl HostedFixture {
             .arg("--donor")
             .arg(donor)
             .arg("--cargo")
-            .arg(&self.cargo)
-            .arg("--trial-root")
-            .arg(self.root())
-            .arg("--reuse-members")
-            .env(GUARD_ENV, "1");
+            .arg(&self.cargo);
         for (key, value) in extra_env {
             command.env(key, value);
         }
         let output = command
             .output()
-            .unwrap_or_else(|error| panic!("run hosted ferun seed: {error}"));
-        assert_success(
-            &output,
-            "FERUN_HOSTED_TRIAL=1 ferun seed ... --reuse-members",
-        );
+            .unwrap_or_else(|error| panic!("run ferun seed: {error}"));
+        assert_success(&output, "ferun seed ...");
         eprintln!(
             "hosted_seed_env: seed stdout: {}",
             String::from_utf8_lossy(&output.stdout).trim()
@@ -962,6 +1028,10 @@ publish = false
 struct Artifact {
     target: String,
     kinds: Vec<String>,
+    /// Whether this artifact is the test harness rather than the library
+    /// compiler output itself. A `cargo test` run emits both for the tested
+    /// crate; freshness assertions are about the reusable library unit.
+    test: bool,
     fresh: Option<bool>,
 }
 
@@ -995,6 +1065,11 @@ fn parse_messages(stdout: &[u8]) -> (Vec<Artifact>, Option<bool>) {
                             .collect()
                     })
                     .unwrap_or_default(),
+                test: value
+                    .get("profile")
+                    .and_then(|profile| profile.get("test"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 fresh: value.get("fresh").and_then(Value::as_bool),
             }),
             Some("build-finished") => {
@@ -1418,6 +1493,274 @@ fn member_seed_preserves_ordinary_option_env_and_cargo_recompiles_on_value_chang
     );
 }
 
+/// Case (d): the recipient worktree is created with a real `git worktree add`
+/// *after* the donor build, so its checked-out sources are newer than every
+/// donor unit file. A single common timestamp must move every admitted local
+/// unit file, including `invoked.timestamp` and the encoded `dep-*` marker, to
+/// exactly the newest recipient source. Cargo must then report both local units
+/// Fresh. Editing one source strictly newer than that timestamp must rebuild it
+/// with the changed observable value while the untouched leaf stays Fresh.
+#[test]
+#[ignore = "explicit owned APFS fixture only: set FERUN_HOSTED_TEST_VOLUME and \
+            FERUN_TEST_CARGO, then run with --ignored"]
+fn member_seed_common_timestamp_reuses_worktree_added_recipient_and_rebuilds_newer_edit() {
+    let fixture = HostedFixture::prepare();
+    let repo = fixture.root().join("repo");
+    fixture.write_files(
+        &repo,
+        &[
+            ("Cargo.toml", TIMESTAMP_ROOT_MANIFEST),
+            ("Cargo.lock", TIMESTAMP_CARGO_LOCK),
+            (".gitignore", GITIGNORE),
+            ("src/lib.rs", TIMESTAMP_APP_SOURCE),
+            ("leaf/Cargo.toml", leaf_manifest()),
+            ("leaf/src/lib.rs", LEAF_SOURCE),
+        ],
+    );
+    fixture.git(&repo, &["init", "-q", "-b", "main"]);
+    fixture.git(&repo, &["add", "-A"]);
+    fixture.git(
+        &repo,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "test(fixture): hosted common timestamp",
+        ],
+    );
+    let donor = fixture.root().join("donor");
+    fixture.git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "donor",
+            path_str(&donor),
+            "HEAD",
+        ],
+    );
+    fixture.build_donor(&donor, &[]);
+
+    // The recipient did not exist while the donor was built. Create it with a
+    // real Git worktree checkout only now, so its source mtimes are newer than
+    // the donor artifacts and the common timestamp must move forward.
+    let destination = fixture.root().join("dst");
+    assert!(
+        !destination.exists() && !destination.is_symlink(),
+        "the recipient worktree must not be pre-created: {}",
+        destination.display()
+    );
+    fixture.git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "dst",
+            path_str(&destination),
+            "HEAD",
+        ],
+    );
+    assert!(
+        !destination.join("target").exists() && !destination.join("target").is_symlink(),
+        "fixture invalid: destination target existed before seed"
+    );
+
+    let source_paths = [
+        destination.join("src/lib.rs"),
+        destination.join("leaf/src/lib.rs"),
+    ];
+    let source_max = source_paths
+        .iter()
+        .map(|path| {
+            fs::metadata(path)
+                .unwrap_or_else(|error| panic!("stat source {}: {error}", path.display()))
+                .modified()
+                .unwrap_or_else(|error| panic!("source mtime {}: {error}", path.display()))
+        })
+        .max()
+        .expect("two source files");
+
+    // The donor artifacts predate the recipient checkout. Measure the real
+    // unit files Cargo reads before seeding: no artificial donor rewrite may
+    // manufacture this ordering. Every admitted unit file, including the
+    // encoded dep-* marker and invoked.timestamp, must be strictly older.
+    let donor_target = donor.join("target");
+    let mut newest_donor_artifact = None;
+    for package in ["app", "leaf"] {
+        let unit = single_unit(&donor_target, package);
+        let mut files = Vec::new();
+        collect_regular_files(&unit, &mut files);
+        assert!(!files.is_empty(), "donor {package} unit has no files");
+        for file in files {
+            let modified = fs::metadata(&file)
+                .unwrap_or_else(|error| panic!("stat donor artifact {}: {error}", file.display()))
+                .modified()
+                .unwrap_or_else(|error| panic!("donor artifact mtime {}: {error}", file.display()));
+            newest_donor_artifact = Some(
+                newest_donor_artifact.map_or(modified, |current: SystemTime| current.max(modified)),
+            );
+        }
+    }
+    let newest_donor_artifact = newest_donor_artifact.expect("donor units contain files");
+    assert!(
+        newest_donor_artifact < source_max,
+        "preseed donor artifact mtime {newest_donor_artifact:?} must be strictly older than the \
+         newest recipient source {source_max:?}"
+    );
+
+    let seed = fixture.seed_members(&donor, &destination, &[]);
+    assert_member_seed_published(&seed, &destination);
+    assert_eq!(
+        seed["member"]["report"]["admitted_count"].as_u64(),
+        Some(2),
+        "the pure app and leaf must both be admitted: {seed}"
+    );
+    assert_eq!(
+        seed["member"]["report"]["excluded_count"].as_u64(),
+        Some(0),
+        "no local unit may be excluded: {seed}"
+    );
+    let timestamp = seed["member"]["report"]["timestamp_ns"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("member report has no timestamp_ns: {seed}"))
+        as i128;
+    let timestamp_time = system_time_from_unix_nanos(timestamp);
+    assert_eq!(
+        timestamp_time, source_max,
+        "the all-local fixture has no external prerequisite outputs, so the common timestamp \
+         must equal the independently measured newest recipient source"
+    );
+    assert!(
+        timestamp_time < SystemTime::now(),
+        "common timestamp {timestamp} must not be in the future"
+    );
+
+    // Exact filesystem readback: every file of every admitted local unit, and
+    // its uplifted output when present, carries the one reported timestamp.
+    let destination_target = destination.join("target");
+    for package in ["app", "leaf"] {
+        let unit = single_unit(&destination_target, package);
+        let mut files = Vec::new();
+        collect_regular_files(&unit, &mut files);
+        assert!(!files.is_empty(), "{package} unit has no files");
+        for file in &files {
+            assert_eq!(
+                fs::metadata(file)
+                    .unwrap_or_else(|error| panic!("stat {}: {error}", file.display()))
+                    .modified()
+                    .expect("unit file mtime"),
+                timestamp_time,
+                "{} must read back the common timestamp",
+                file.display()
+            );
+        }
+        let invoked = unit.join("fingerprint/invoked.timestamp");
+        assert!(invoked.is_file(), "{} is missing", invoked.display());
+        assert_eq!(
+            fs::metadata(&invoked)
+                .expect("invoked mtime")
+                .modified()
+                .expect("mtime"),
+            timestamp_time,
+            "invoked.timestamp must read back the common timestamp"
+        );
+        let marker = dep_marker(&unit);
+        assert_eq!(
+            fs::metadata(&marker)
+                .expect("dep marker mtime")
+                .modified()
+                .expect("mtime"),
+            timestamp_time,
+            "encoded dep-* marker must read back the common timestamp"
+        );
+    }
+    for uplift in ["libapp.rlib", "libleaf.rlib"] {
+        let path = destination_target.join("debug").join(uplift);
+        if let Ok(metadata) = fs::metadata(&path) {
+            assert_eq!(
+                metadata.modified().expect("uplift mtime"),
+                timestamp_time,
+                "{} must read back the common timestamp",
+                path.display()
+            );
+        }
+    }
+
+    // First recipient run: both local units are genuinely Cargo-Fresh, so an
+    // all-cold seed cannot pass this case.
+    let output = fixture.recipient_test(&destination, &[], false);
+    assert_success(&output, "recipient cargo test (seeded)");
+    let (artifacts, finished) = parse_messages(&output.stdout);
+    assert_eq!(
+        finished,
+        Some(true),
+        "recipient Cargo did not report build-finished.success=true; artifacts:\n{artifacts:#?}"
+    );
+    assert_lib_fresh(&artifacts, "leaf", true);
+    assert_lib_fresh(&artifacts, "app", true);
+    let first = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        first.contains("HOSTED_SEED_TIMESTAMP_VALUE=7"),
+        "the seeded recipient test did not observe the original value; stdout:\n{}",
+        preview(&output.stdout)
+    );
+
+    // Edit one source strictly newer than the common timestamp. This is the
+    // real invalidation boundary: Cargo compares inclusively, so an edit at or
+    // before the timestamp could legitimately stay Fresh and prove nothing.
+    fixture.write_files(&destination, &[("src/lib.rs", TIMESTAMP_APP_SOURCE_EDITED)]);
+    let edited = destination.join("src/lib.rs");
+    let mut edited_mtime = fs::metadata(&edited)
+        .unwrap_or_else(|error| panic!("stat edited source: {error}"))
+        .modified()
+        .expect("edited source mtime");
+    if edited_mtime <= timestamp_time {
+        set_modified(&edited, SystemTime::now());
+        edited_mtime = fs::metadata(&edited)
+            .expect("restat edited source")
+            .modified()
+            .expect("edited source mtime");
+    }
+    assert!(
+        edited_mtime > timestamp_time,
+        "edited source must be strictly newer than the common timestamp"
+    );
+
+    let output = fixture.recipient_test(&destination, &[], false);
+    assert_success(&output, "recipient cargo test (edited source)");
+    let (artifacts, finished) = parse_messages(&output.stdout);
+    assert_eq!(
+        finished,
+        Some(true),
+        "recipient Cargo did not report build-finished.success=true; artifacts:\n{artifacts:#?}"
+    );
+    assert_lib_fresh(&artifacts, "app", false);
+    assert_lib_fresh(&artifacts, "leaf", true);
+    let edited_output = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        edited_output.contains("HOSTED_SEED_TIMESTAMP_VALUE=8"),
+        "the rebuild did not observe the edited value; stdout:\n{}",
+        preview(&output.stdout)
+    );
+    assert!(
+        !edited_output.contains("HOSTED_SEED_TIMESTAMP_VALUE=7"),
+        "the stale seeded value survived the strictly newer edit; stdout:\n{}",
+        preview(&output.stdout)
+    );
+}
+
+fn system_time_from_unix_nanos(nanos: i128) -> SystemTime {
+    UNIX_EPOCH
+        + Duration::from_nanos(
+            u64::try_from(nanos)
+                .unwrap_or_else(|_| panic!("timestamp {nanos} is not representable")),
+        )
+}
+
 fn set_xattr(path: &Path, name: &str, value: &[u8]) {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .unwrap_or_else(|_| panic!("xattr path contains NUL: {}", path.display()));
@@ -1672,7 +2015,7 @@ fn assert_excluded_package(seed: &Value, package: &str, reason: &str) {
 
 /// Assert the published member seed evidence shared by all three cases.
 fn assert_member_seed_published(seed: &Value, destination: &Path) {
-    assert_eq!(seed["schema"], "ferun.trial.seed/v1", "{seed}");
+    assert_eq!(seed["schema"], "ferun.seed/v1", "{seed}");
     assert_eq!(seed["complete"], true, "{seed}");
     assert_eq!(seed["mode"], "members", "{seed}");
     assert_eq!(seed["whole_target_clone"], true, "{seed}");
@@ -1710,12 +2053,16 @@ fn assert_member_seed_published(seed: &Value, destination: &Path) {
 }
 
 /// Every library compiler-artifact for `target` must report the expected
-/// freshness. At least one artifact must exist.
+/// freshness. A `cargo test` run of the target also emits a test-harness
+/// artifact; freshness here means the reusable library unit, so test harnesses
+/// are not part of this assertion.
 fn assert_lib_fresh(artifacts: &[Artifact], target: &str, expected: bool) {
     let matches: Vec<&Artifact> = artifacts
         .iter()
         .filter(|artifact| {
-            artifact.target == target && artifact.kinds.iter().any(|kind| kind == "lib")
+            !artifact.test
+                && artifact.target == target
+                && artifact.kinds.iter().any(|kind| kind == "lib")
         })
         .collect();
     assert!(
@@ -1750,6 +2097,7 @@ fn assert_whole_target_evidence(
     assert_eq!(json["whole_target_clone"], Value::Bool(true));
     assert_eq!(json["complete"], Value::Bool(true));
     assert_eq!(json["mode"], "members");
+    assert_eq!(json["schema"], "ferun.seed/v1");
     let published = json["published_target"]
         .as_str()
         .expect("published_target string");
@@ -1823,7 +2171,7 @@ fn required_canonical_dir(name: &str, hint: &str) -> PathBuf {
             "{name} is required for this explicit hosted regression: {hint}. Example:\n\
              {VOLUME_ENV}=/Volumes/FerunSeedEnv \\\n\
              {CARGO_ENV}=$HOME/.rustup/toolchains/1.100.1-aarch64-apple-darwin/bin/cargo \\\n\
-             cargo test --features hosted-trial --test hosted_seed_env -- --ignored --nocapture"
+             cargo test --test hosted_seed_env -- --ignored --nocapture"
         )
     });
     let path = PathBuf::from(raw);

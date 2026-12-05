@@ -20,10 +20,7 @@ pub(crate) mod inventory;
 pub mod lock;
 pub mod report;
 pub mod roots;
-#[cfg(all(
-    feature = "hosted-trial",
-    any(target_os = "macos", target_os = "linux")
-))]
+#[cfg(target_os = "macos")]
 pub mod seed;
 pub mod util;
 
