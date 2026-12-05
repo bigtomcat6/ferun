@@ -9,40 +9,51 @@
 #   stock  Rust 1.100.1 stock Cargo, five independent cold builds.
 #   fork   the pinned official huacnlee/cargo Intel release installed as the
 #          runner's actual ~/.cargo/bin/cargo, same five builds.
-#   ferun  stock Cargo plus the Ferun hosted-trial seed/gc contract.  Worktree
-#          zero is built once as the donor; worktrees one through four are
-#          seeded from it and rebuilt cold.  Slim debuginfo is requested only
-#          inside this arm's isolated CARGO_HOME.
+#   ferun  stock Cargo plus the normal Ferun seed/gc CLI.  Worktree zero is
+#          built once as the donor; worktrees one through four are created
+#          just-in-time, seeded from it with `--no-local-reuse`, and rebuilt
+#          cold.  Slim debuginfo is requested only inside this arm's isolated
+#          CARGO_HOME.
 #   ferun-members
 #          identical to `ferun` (same A commit, image size, Leptos pin,
 #          packages, Rust 1.100.1, slim config, GC schedule) except every
-#          seeded recipient also passes `--reuse-members` to `ferun seed`.
+#          seeded recipient omits `--no-local-reuse`, so local reuse stays on
+#          by default.
 #
 # Bootstrap/-Z policy: the harness only forbids *adding* RUSTC_BOOTSTRAP or -Z
 # for stock/Ferun.  The factory fork may inject its own bootstrap/-Z into its
 # child; that behavior is left untouched rather than disabled.
 #
 # Measured state stays on the mounted sparse image: the git object store, the
-# five linked worktrees, their targets, an isolated HOME (Cargo registry/git
-# caches plus the fork's hard-coded $HOME/.cargo/targets), temporary files, and
-# the Ferun trial root.  Toolchains and the Ferun binary build live outside the
-# image on the runner disk.
+# five linked worktrees (the donor before the post-fetch checkpoint, the other
+# four just-in-time inside the measured window), their targets, an isolated
+# HOME (Cargo registry/git caches plus the fork's hard-coded
+# $HOME/.cargo/targets), temporary files, and the Ferun trial root.  Toolchains
+# and the Ferun binary build live outside the image on the runner disk.
 #
 # Contract supplied by A (arguments are used verbatim):
-#   FERUN_HOSTED_TRIAL=1 ferun seed <absolute destination worktree> \
+#   ferun seed <absolute destination worktree> \
 #     --donor <absolute donor worktree> --cargo <absolute real stock Cargo> \
-#     --trial-root <absolute APFS mount>
-#   FERUN_HOSTED_TRIAL=1 ferun gc <absolute workspace/target> --apply \
-#     --audit <outside-target measured root file> \
-#     --trial-worktree <absolute workspace> \
-#     --trial-cargo <absolute real Cargo> --trial-root <absolute APFS mount> --json
-#   A clean zero plan is not treatment; evictions need matching audit rows and absent paths.
+#     [--no-local-reuse]
+#   Local reuse is on by default; only the basic `ferun` arm passes
+#   `--no-local-reuse`, and `ferun-members` omits it.
+#   ferun gc <absolute workspace/target> --worktree <absolute workspace> \
+#     --cargo <absolute real stock Cargo> --apply \
+#     --audit <outside-target measured root file> --json
+#   A clean zero plan is not treatment; evictions need matching audit rows and
+#   absent paths.  The requested GC proof is `evict-incremental` on a real
+#   modern Cargo 1.100 profile; modern-unit observations are report-only and
+#   are never the proof.
 #
-# Disk headline: the only headline/ratio number is raw APFS `final - post-fetch`
-# (the five builds, seed and GC), persisted per worktree as a signed physical
-# delta whose sum reconciles exactly to that headline.  Common dependency
-# downloads and the git object store/five-worktree materialization happen
-# before the post-fetch checkpoint and are reported only as excluded context.
+# Disk headline: raw APFS `final - post-fetch` is reported alongside a
+# build-only headline that subtracts the signed just-in-time worktree-add
+# deltas measured after the post-fetch checkpoint.  Both reconcile per
+# worktree: raw bucket totals to raw final-minus-post-fetch, and build-only
+# totals to raw less those post-fetch worktree adds.  Every worktree also reports
+# its signed add, seed, build and GC phases and the bucket-minus-phases residual.
+# Common dependency downloads and the git object store/donor worktree
+# materialization happen before the post-fetch checkpoint and are reported only
+# as excluded context.
 #
 # Classification: every compiler-artifact package id is mapped through the
 # exact package id/source returned by locked, offline `cargo metadata` from the
@@ -103,8 +114,8 @@ HOST_BUILD="$BASE/host"
 FERUN_A_REPO="${FERUN_A_REPO:-https://github.com/bigtomcat6/ferun.git}"
 FERUN_A_COMMIT="${FERUN_A_COMMIT:-}"
 
-CONTRACT_SEED='FERUN_HOSTED_TRIAL=1 ferun seed <absolute destination worktree> --donor <absolute donor worktree> --cargo <absolute real stock Cargo> --trial-root <absolute APFS mount>'
-CONTRACT_GC='FERUN_HOSTED_TRIAL=1 ferun gc <absolute workspace/target> --apply --audit <outside-target measured root file> --trial-worktree <absolute workspace> --trial-cargo <absolute real Cargo> --trial-root <absolute APFS mount> --json'
+CONTRACT_SEED='ferun seed <absolute destination worktree> --donor <absolute donor worktree> --cargo <absolute real stock Cargo> [--no-local-reuse] (local reuse on by default)'
+CONTRACT_GC='ferun gc <absolute workspace/target> --worktree <absolute workspace> --cargo <absolute real stock Cargo> --apply --audit <outside-target measured root file> --json'
 
 STATUS="running"
 REASON=""
@@ -123,7 +134,17 @@ FIXTURE_IMAGE=""
 METADATA_DELTA_KIB=0
 WORKFLOW_RESTORE_COMMIT="b014193be5f18131207c86645b07c84690f79570"
 MANIFEST_HELPER="$BASE/manifest-delta.py"
-FIXTURE_EXPECTED_IGNORED_CASES=3
+FIXTURE_EXPECTED_IGNORED_CASES=4
+HOSTED_GC_MODERN_TEST="hosted_gc_modern"
+# Exact assertion marker the delivered A hosted regression emits only after all
+# of its evict-incremental assertions pass, followed by `audit_rows=<positive
+# count>`.  A missing marker (including an environment skip), audit_rows=0, or
+# report-only output is not mutation evidence and never becomes supported proof.
+HOSTED_GC_MODERN_EVIDENCE_MARKER="FERUN_HOSTED_GC_EVIDENCE action=evict-incremental status=evicted"
+# `unset` means the add happened before the post-fetch checkpoint (or was not
+# measured); a real post-fetch delta may be any signed integer, including a
+# negative one.  Entries 1..4 are set only for just-in-time adds after it.
+WORKTREE_ADD_KIB=(unset unset unset unset unset)
 
 mkdir -p "$BASE" "$REPORT_DIR" "$LOGS" "$RAW_DIR/logs" "$REPORT_DIR/builds" \
   "$REPORT_DIR/seed" "$REPORT_DIR/gc" "$REPORT_DIR/df" "$REPORT_DIR/manifests"
@@ -743,13 +764,27 @@ write_report() {
       tail -n 300 "$RAW_DIR/logs/$logfile.log" > "$LOGS/$logfile.tail.log" 2>/dev/null || true
     fi
   done
-  "$PYTHON" - "$REPORT_DIR" "$ARM" "$STATUS" "$REASON" "$rc" "$CONTRACT_SEED" "$CONTRACT_GC" <<'PY' || true
+  "$PYTHON" - "$REPORT_DIR" "$ARM" "$STATUS" "$REASON" "$rc" "$CONTRACT_SEED" "$CONTRACT_GC" \
+    "${WORKTREE_ADD_KIB[*]}" <<'PY' || true
 import glob, json, os, sys
 from pathlib import Path
 
 report_dir = Path(sys.argv[1])
 arm, status, reason, rc = sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
 seed_contract, gc_contract = sys.argv[6], sys.argv[7]
+def add_value(value):
+    # `unset` (and any other non-numeric token) means not measured.  A real
+    # signed delta, including -1 KiB, stays an int.
+    try:
+        return int(value)
+    except ValueError:
+        return None
+try:
+    worktree_add_kib = [add_value(value) for value in sys.argv[8].split()]
+except IndexError:
+    worktree_add_kib = [None] * 5
+if len(worktree_add_kib) != 5:
+    worktree_add_kib = [None] * 5
 
 def load(name):
     path = report_dir / name
@@ -858,6 +893,11 @@ def worktree_endpoint(index):
         return build_record["used_kib_after"]
     return None
 
+def add_delta(index):
+    if 0 <= index < len(worktree_add_kib):
+        return worktree_add_kib[index]
+    return None
+
 per_worktree = {}
 previous_endpoint = post_fetch if isinstance(post_fetch, int) else None
 for index in range(5):
@@ -870,6 +910,7 @@ for index in range(5):
         "worktree": (build_record.get("worktree")
                      or gc_record.get("worktree")
                      or seed_record.get("destination")),
+        "worktree_add_kib": add_delta(index),
         "seed_kib": checkpoint_delta(seed_record),
         "build_kib": checkpoint_delta(build_record),
         "gc_kib": checkpoint_delta(gc_record),
@@ -882,6 +923,7 @@ for index in range(5):
         "bucket_minus_phases_kib": None,
         "deferred_donor_gc_included_kib": None,
         "wt_total_kib": None,
+        "build_only_wt_total_kib": None,
         "measured": False,
     }
     endpoint = worktree_endpoint(index)
@@ -891,7 +933,9 @@ for index in range(5):
         row["bucket_kib"] = endpoint - previous_endpoint
     if endpoint is not None:
         previous_endpoint = endpoint
-    phases = [row["seed_kib"], row["build_kib"], row["gc_kib"]]
+    phases = [
+        row["worktree_add_kib"], row["seed_kib"], row["build_kib"], row["gc_kib"]
+    ]
     phases = [value for value in phases if isinstance(value, int)]
     if phases:
         row["phase_sum_kib"] = sum(phases)
@@ -927,23 +971,42 @@ for index, row in per_worktree.items():
             row["post_last_build_tail_kib"] = tail_kib
         row["wt_total_kib"] = total
         row["measured"] = True
+        add = row["worktree_add_kib"]
+        if index == 0 or isinstance(add, int):
+            row["build_only_wt_total_kib"] = total - (add or 0)
 
-headline_kib = None
+raw_headline_kib = None
 if isinstance(final_used, int) and isinstance(post_fetch, int):
-    headline_kib = final_used - post_fetch
+    raw_headline_kib = final_used - post_fetch
+post_fetch_worktree_add_kib = None
+if all(isinstance(add_delta(index), int) for index in range(1, 5)):
+    post_fetch_worktree_add_kib = sum(add_delta(index) for index in range(1, 5))
+build_only_headline_kib = None
+if (isinstance(raw_headline_kib, int)
+        and isinstance(post_fetch_worktree_add_kib, int)):
+    build_only_headline_kib = raw_headline_kib - post_fetch_worktree_add_kib
 attributed_kib = sum(
     row["wt_total_kib"] for row in per_worktree.values()
     if isinstance(row["wt_total_kib"], int)
+)
+attributed_build_only_kib = sum(
+    row["build_only_wt_total_kib"] for row in per_worktree.values()
+    if isinstance(row["build_only_wt_total_kib"], int)
 )
 metadata_total_kib = sum(
     row["metadata_harness_kib"] for row in per_worktree.values()
     if isinstance(row["metadata_harness_kib"], int)
 )
-reconciles = None
-residual_kib = None
-if headline_kib is not None:
-    residual_kib = headline_kib - attributed_kib
-    reconciles = residual_kib == 0
+raw_reconciles = None
+raw_residual_kib = None
+if raw_headline_kib is not None:
+    raw_residual_kib = raw_headline_kib - attributed_kib
+    raw_reconciles = raw_residual_kib == 0
+build_only_reconciles = None
+build_only_residual_kib = None
+if build_only_headline_kib is not None:
+    build_only_residual_kib = build_only_headline_kib - attributed_build_only_kib
+    build_only_reconciles = build_only_residual_kib == 0
 
 worktree_setup_kib = None
 dependency_download_kib = None
@@ -964,27 +1027,43 @@ physical = {
         "final",
     ],
     "headline": {
-        "metric": "apfs_final_minus_post_fetch_kib",
-        "value_kib": headline_kib,
+        "metric": "apfs_final_minus_post_fetch_minus_post_fetch_worktree_adds_kib",
+        "value_kib": build_only_headline_kib,
         "basis": (
+            "raw df -kP on the dedicated APFS image; final minus post-fetch, "
+            "less the signed just-in-time worktree-add deltas measured after "
+            "the post-fetch checkpoint"
+        ),
+        "raw_final_minus_post_fetch_kib": raw_headline_kib,
+        "post_fetch_worktree_add_kib": post_fetch_worktree_add_kib,
+        "basis_raw": (
             "raw df -kP on the dedicated APFS image; final minus post-fetch "
-            "(the five builds, seed and GC only)"
+            "(the five builds, seed, GC and any just-in-time worktree adds)"
         ),
         "ratio_basis_only": True,
         "excludes": [
             "common cargo dependency downloads (post-setup-pre-fetch -> post-fetch)",
-            "git object store and five linked worktree materialization "
+            "git object store and donor worktree materialization "
             "(baseline-pre-install-fetch -> post-setup-pre-fetch)",
             "toolchains, fork payload installation, and the Ferun A build "
             "outside the measured image",
         ],
+        "excludes_note": (
+            "worktrees one through four are added just-in-time after the "
+            "post-fetch checkpoint; their signed df deltas are measured "
+            "individually, subtracted into the build-only headline above, and "
+            "reported per worktree as `worktree_add_kib`."
+        ),
         "includes": [
             "signed per-worktree seed, build and GC deltas",
             "the deferred donor GC, included in wt-0's total",
         ],
-        "per_worktree_sum_kib": attributed_kib,
-        "residual_kib": residual_kib,
-        "reconciles_exactly": reconciles,
+        "per_worktree_sum_kib": attributed_build_only_kib,
+        "raw_per_worktree_sum_kib": attributed_kib,
+        "residual_kib": build_only_residual_kib,
+        "reconciles_exactly": build_only_reconciles,
+        "raw_residual_kib": raw_residual_kib,
+        "raw_reconciles_exactly": raw_reconciles,
     },
     "excluded_setup": {
         "worktree_setup_kib": worktree_setup_kib,
@@ -1014,15 +1093,23 @@ physical = {
     },
     "metadata_harness_kib_total": metadata_total_kib,
     "reconciliation": {
-        "headline_kib": headline_kib,
-        "attributed_kib": attributed_kib,
-        "residual_kib": residual_kib,
-        "exact": reconciles,
+        "headline_kib": build_only_headline_kib,
+        "raw_headline_kib": raw_headline_kib,
+        "attributed_kib": attributed_build_only_kib,
+        "attributed_raw_kib": attributed_kib,
+        "post_fetch_worktree_add_kib": post_fetch_worktree_add_kib,
+        "residual_kib": build_only_residual_kib,
+        "raw_residual_kib": raw_residual_kib,
+        "exact": build_only_reconciles,
+        "raw_exact": raw_reconciles,
         "note": (
             "Per-worktree buckets are consecutive df checkpoints from post-fetch "
-            "to final, so their signed sum is the headline by construction. The "
-            "metadata harness phase and any inter-phase df noise are reported by "
-            "bucket_minus_phases_kib, not discarded."
+            "to final, so their signed sum equals raw final-minus-post-fetch by "
+            "construction. Subtracting each post-fetch just-in-time worktree add "
+            "gives the build-only headline, and the per-worktree build-only totals "
+            "reconcile to it exactly. The metadata harness phase and any "
+            "inter-phase df noise are reported by bucket_minus_phases_kib, not "
+            "discarded."
         ),
     },
     "logical_bytes_used_as_freed": False,
@@ -1043,6 +1130,7 @@ payload = {
     "fork": load("fork.json"),
     "ferun_build": load("ferun-build.json"),
     "fixture": load("fixture.json"),
+    "fixture_gc_modern": load("fixture-gc-modern.json"),
     "slim_config": load("slim-config.json"),
     "image": load("image.json"),
     "df_summary": df_summary,
@@ -1067,28 +1155,37 @@ lines = [
 ]
 if reason:
     lines.append(f"- Reason: {reason}")
-if headline_kib is not None:
+if build_only_headline_kib is not None:
     excluded = physical["excluded_setup"]
     lines.extend([
         "",
-        "## Headline APFS disk (final minus post-fetch)",
-        f"- **Headline:** `{headline_kib}` KiB (`{physical['headline']['metric']}`)",
-        "- This is the only headline/ratio basis.",
-        f"- Signed per-worktree seed/build/GC sum: `{attributed_kib}` KiB; "
-        f"deferred donor GC is in wt-0's total; residual `{residual_kib}` KiB; "
-        f"reconciles exactly `{reconciles}`",
+        "## Headline APFS disk (build-only; raw final minus post-fetch reported too)",
+        f"- **Build-only headline:** `{build_only_headline_kib}` KiB "
+        f"(`{physical['headline']['metric']}`)",
+        f"- Raw final minus post-fetch: `{raw_headline_kib}` KiB; "
+        f"post-fetch just-in-time worktree adds subtracted: "
+        f"`{post_fetch_worktree_add_kib}` KiB",
+        "- The build-only headline is the ratio basis; the raw value is reported "
+        "beside it, not hidden.",
+        f"- Signed per-worktree build-only sum: `{attributed_build_only_kib}` KiB; "
+        f"deferred donor GC is in wt-0's total; residual "
+        f"`{build_only_residual_kib}` KiB; reconciles exactly "
+        f"`{build_only_reconciles}`",
+        f"- Raw signed per-worktree bucket sum: `{attributed_kib}` KiB; "
+        f"residual `{raw_residual_kib}` KiB; reconciles exactly `{raw_reconciles}`",
         f"- Excluded common dependency download: `{excluded['dependency_download_kib']}` KiB "
         f"(post-setup-pre-fetch -> post-fetch)",
-        f"- Excluded git/worktree setup: `{excluded['worktree_setup_kib']}` KiB "
+        f"- Excluded git/donor-worktree setup: `{excluded['worktree_setup_kib']}` KiB "
         f"(baseline -> post-setup-pre-fetch)",
         "- Final used and baseline-relative growth are context only; they are not the headline.",
     ])
 else:
     lines.extend([
         "",
-        "## Headline APFS disk (final minus post-fetch)",
-        "- Not available because the final or post-fetch checkpoint is missing "
-        "(blocked run); raw checkpoints and phase deltas are retained.",
+        "## Headline APFS disk (build-only; raw final minus post-fetch reported too)",
+        "- Not available because the final or post-fetch checkpoint is missing, "
+        "or a post-fetch worktree-add delta was not measured (blocked run); raw "
+        "checkpoints and phase deltas are retained.",
     ])
 if df_summary:
     lines.extend([
@@ -1210,23 +1307,28 @@ if physical.get("worktrees"):
     lines.extend([
         "",
         "## Per-worktree signed physical delta (APFS `df -kP`)",
-        "| # | worktree | seed KiB | build KiB | GC KiB | deferred donor GC KiB | metadata harness KiB | bucket minus phases KiB | wt total KiB |",
-        "|---:|---|---:|---:|---:|---:|---:|---:|---:|",
+        "| # | worktree | add KiB | seed KiB | build KiB | GC KiB | deferred donor GC KiB | metadata harness KiB | bucket minus phases KiB | wt total KiB | build-only wt total KiB |",
+        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for row in physical["worktrees"]:
         lines.append(
             f"| {row.get('index')} | `{row.get('worktree')}` | "
-            f"{kib(row.get('seed_kib'))} | {kib(row.get('build_kib'))} | "
-            f"{kib(row.get('gc_kib'))} | {kib(row.get('donor_gc_kib'))} | "
+            f"{kib(row.get('worktree_add_kib'))} | {kib(row.get('seed_kib'))} | "
+            f"{kib(row.get('build_kib'))} | {kib(row.get('gc_kib'))} | "
+            f"{kib(row.get('donor_gc_kib'))} | "
             f"{kib(row.get('metadata_harness_kib'))} | "
             f"{kib(row.get('bucket_minus_phases_kib'))} | "
-            f"{kib(row.get('wt_total_kib'))} |"
+            f"{kib(row.get('wt_total_kib'))} | {kib(row.get('build_only_wt_total_kib'))} |"
         )
     lines.extend([
-        f"- Signed sum of wt totals: `{physical['reconciliation']['attributed_kib']}` KiB; "
-        f"headline `{physical['reconciliation']['headline_kib']}` KiB; "
-        f"residual `{physical['reconciliation']['residual_kib']}` KiB; "
-        f"exact `{physical['reconciliation']['exact']}`.",
+        f"- Raw signed sum of wt totals: `{physical['reconciliation']['attributed_raw_kib']}` KiB; "
+        f"raw headline `{physical['reconciliation']['raw_headline_kib']}` KiB; "
+        f"raw residual `{physical['reconciliation']['raw_residual_kib']}` KiB; "
+        f"raw exact `{physical['reconciliation']['raw_exact']}`.",
+        f"- Build-only signed sum of wt totals: `{physical['reconciliation']['attributed_kib']}` KiB; "
+        f"build-only headline `{physical['reconciliation']['headline_kib']}` KiB; "
+        f"build-only residual `{physical['reconciliation']['residual_kib']}` KiB; "
+        f"build-only exact `{physical['reconciliation']['exact']}`.",
     ])
     if physical["donor_gc"].get("deferred"):
         lines.append(
@@ -1713,17 +1815,18 @@ case "$ARM" in ferun|ferun-members)
     cd "$A_SRC" || exit 1
     env -u RUSTC_BOOTSTRAP -u RUSTUP_HOME -u RUSTUP_TOOLCHAIN \
       -u RUSTFLAGS -u RUSTC_WRAPPER -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET \
+      -u FERUN_HOSTED_TRIAL \
       HOME="$REAL_HOME" CARGO_HOME="$HOST_BUILD/cargo-home" \
       CARGO_TARGET_DIR="$HOST_BUILD/target" CARGO_TERM_COLOR=never \
       PATH="$STOCK_BIN:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin" \
       RUSTC="$STOCK_RUSTC" RUSTDOC="$STOCK_RUSTDOC" \
-      "$STOCK_CARGO" build --locked --features hosted-trial
+      "$STOCK_CARGO" build --locked
   ) >> "$RAW_DIR/logs/ferun-build.log" 2>&1
   a_build_rc=$?
   set -e
   if [ "$a_build_rc" -ne 0 ]; then
     tail -n 120 "$RAW_DIR/logs/ferun-build.log" || true
-    block "Ferun A hosted-trial build failed (exit $a_build_rc)"
+    block "Ferun A build failed (exit $a_build_rc)"
   fi
   [ -f "$FERUN_BIN" ] && [ -x "$FERUN_BIN" ] ||
     block "Ferun A build did not produce an executable $FERUN_BIN"
@@ -1758,7 +1861,9 @@ payload = {
     "commit_matches_pin": head == pin,
     "source_dir": src,
     "build_cwd": src,
-    "argv": ["cargo", "build", "--locked", "--features", "hosted-trial"],
+    "argv": ["cargo", "build", "--locked"],
+    "hosted_trial_feature": False,
+    "ferun_hosted_trial_env": False,
     "build_exit_code": int(build_rc),
     "binary": binary,
     "binary_absolute": binary.startswith("/"),
@@ -1776,11 +1881,14 @@ payload = {
 }
 open(out, "w", encoding="utf-8").write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
 PY
-  log "Ferun hosted-trial binary built outside the image: $FERUN_BIN (HEAD $A_HEAD)"
+  log "Ferun binary built outside the image: $FERUN_BIN (HEAD $A_HEAD)"
 ;; esac
 
 #
-# Five distinct linked worktrees from the same immutable Leptos commit.
+# One immutable Leptos commit, materialized just-in-time.  The donor worktree
+# must exist before the shared dependency fetch; worktrees one through four are
+# added only immediately before their own seed/build, after the donor has
+# actually been built.
 #
 {
   git init --quiet --bare "$GIT_DIR"
@@ -1790,39 +1898,39 @@ PY
   ACTUAL_COMMIT="$(git --git-dir="$GIT_DIR" rev-parse "refs/tags/$LEPTOS_TAG^{commit}")"
   [ "$ACTUAL_COMMIT" = "$LEPTOS_COMMIT" ] ||
     fail_arm "Leptos tag $LEPTOS_TAG resolved to $ACTUAL_COMMIT, expected $LEPTOS_COMMIT"
-  for i in 0 1 2 3 4; do
-    git --git-dir="$GIT_DIR" worktree add --quiet --detach "$GIT_ROOT/wt-$i" "$LEPTOS_COMMIT"
-  done
-} > "$RAW_DIR/logs/fetch.log" 2>&1 || fail_arm "could not create the five linked worktrees"
+} > "$RAW_DIR/logs/fetch.log" 2>&1 || fail_arm "could not fetch the pinned Leptos commit"
 
-WORKTREE_COUNT="$(git --git-dir="$GIT_DIR" worktree list --porcelain | grep -c '^worktree ' || true)"
-[ "$WORKTREE_COUNT" = "$((WORKTREES + 1))" ] ||
-  fail_arm "expected $WORKTREES linked worktrees plus the bare repository, found $WORKTREE_COUNT entries"
-"$PYTHON" - "$REPORT_DIR/worktrees.json" "$GIT_ROOT" "$LEPTOS_URL" "$LEPTOS_TAG" \
-  "$LEPTOS_COMMIT" "$GIT_DIR" "$WORKTREES" <<'PY'
-import json, subprocess, sys
-out, root, url, tag, commit, git_dir, count = sys.argv[1:8]
-trees = []
-for index in range(int(count)):
-    path = f"{root}/wt-{index}"
-    head = subprocess.run(["git", "-C", path, "rev-parse", "HEAD"],
-                          capture_output=True, text=True, check=False).stdout.strip()
-    trees.append({"index": index, "path": path, "head": head,
-                  "same_commit": head == commit})
-payload = {
-    "schema": "ferun.scenario-one.worktrees/v1",
-    "repo": url,
-    "tag": tag,
-    "commit": commit,
-    "git_dir": git_dir,
-    "count": int(count),
-    "worktrees": trees,
-    "all_same_commit": all(item["same_commit"] for item in trees),
+# Add a linked worktree immediately before it is used.  A post-fetch add is
+# measured as its own signed df phase for the build-only headline; the donor
+# add happens before the post-fetch checkpoint and is setup context only.
+create_worktree() {
+  local index="$1" measure="$2"
+  local wt="$GIT_ROOT/wt-$index" before after
+  if [ -d "$wt" ]; then
+    return 0
+  fi
+  if [ "$measure" = "post-fetch" ]; then
+    before="$(used_kib "$MOUNT")"
+    df -kP "$MOUNT" > "$REPORT_DIR/df/worktree-add-$index-before.txt"
+  fi
+  if ! git --git-dir="$GIT_DIR" worktree add --quiet --detach \
+    "$wt" "$LEPTOS_COMMIT" >> "$RAW_DIR/logs/fetch.log" 2>&1; then
+    fail_arm "could not add linked worktree wt-$index just-in-time"
+  fi
+  [ -d "$wt" ] || fail_arm "linked worktree wt-$index was not created"
+  if [ "$measure" = "post-fetch" ]; then
+    after="$(used_kib "$MOUNT")"
+    WORKTREE_ADD_KIB[index]=$((after - before))
+    df -kP "$MOUNT" > "$REPORT_DIR/df/worktree-add-$index-after.txt"
+    emit worktree_add "index=$index" \
+      "used_kib_before=$before" "used_kib_after=$after" \
+      "delta_kib=${WORKTREE_ADD_KIB[index]}"
+  else
+    emit worktree_add "index=$index" "checkpoint=pre-post-fetch" "measured=0"
+  fi
 }
-open(out, "w", encoding="utf-8").write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-if not payload["all_same_commit"]:
-    raise SystemExit("worktree HEAD mismatch")
-PY
+
+create_worktree 0 pre-post-fetch
 
 #
 # Same isolated HOME/CARGO_HOME layout in every arm.  The Ferun arm alone adds
@@ -1877,6 +1985,7 @@ measured_env+=(
   -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET -u CARGO_BUILD_BUILD_DIR
   -u SCCACHE_DIR -u SCCACHE_CACHE_SIZE
   -u CARGO_INCREMENTAL -u __CARGO_FORK_DEFAULTS_OPT_OUT
+  -u FERUN_HOSTED_TRIAL
   HOME="$MEASURED_HOME"
   CARGO_HOME="$MEASURED_CARGO_HOME"
   TMPDIR="$MEASURED_TMP" TMP="$MEASURED_TMP" TEMP="$MEASURED_TMP"
@@ -1909,10 +2018,11 @@ measured_env+=(
 } > "$RAW_DIR/logs/measured-env.log" 2>&1
 cat "$RAW_DIR/logs/measured-env.log"
 
-# Capture the setup checkpoint after the git object store, the five linked
-# worktrees and the arm-local Cargo config, but before the shared dependency
-# download.  Both buckets are excluded from the final-minus-post-fetch
-# headline and reported only as context.
+# Capture the setup checkpoint after the git object store, the donor worktree
+# and the arm-local Cargo config, but before the shared dependency download.
+# The donor add is excluded from the measured window; worktrees one through
+# four are added just-in-time after post-fetch and subtracted into the
+# build-only headline.
 df -kP "$MOUNT" > "$REPORT_DIR/df/post-setup-pre-fetch.txt"
 POST_SETUP_PRE_FETCH_USED_KIB="$(used_kib "$MOUNT")"
 emit post_setup_pre_fetch_df "used_kib=$POST_SETUP_PRE_FETCH_USED_KIB" "mount=$MOUNT"
@@ -2242,15 +2352,15 @@ PY
 run_gc() {
   local target="$1" audit="$2" worktree="$3" index="$4"
   local rc used_before used_after delta validation_rc gc_stdout
-  local gc_argv=(gc "$target" --apply --audit "$audit" --trial-worktree "$worktree"
-    --trial-cargo "$STOCK_CARGO" --trial-root "$MOUNT" --json)
+  local gc_argv=(gc "$target" --worktree "$worktree" --cargo "$STOCK_CARGO"
+    --apply --audit "$audit" --json)
   # The audit writer appends; this run must own every row at this path.
   [ ! -e "$audit" ] && [ ! -L "$audit" ] || block "GC audit already exists: $audit"
   gc_stdout="$RAW_DIR/logs/gc-$index.stdout.json"
   used_before="$(used_kib "$MOUNT")"
   df -kP "$MOUNT" > "$REPORT_DIR/df/gc-$index-before.txt"
   set +e
-  ( cd "$MOUNT" && "${measured_env[@]}" FERUN_HOSTED_TRIAL=1 \
+  ( cd "$MOUNT" && "${measured_env[@]}" \
       "$FERUN_BIN" "${gc_argv[@]}" ) > "$gc_stdout" 2> "$RAW_DIR/logs/gc-$index.log"
   rc=$?
   set -e
@@ -2285,12 +2395,15 @@ def u64(value):
 
 target_root = os.path.realpath(target)
 
-# Scoped GC only plans incremental eviction. Modern units and other GC
-# actions can appear as report-only observations, not attempted mutations.
+# The requested proof is `evict-incremental` on a real modern Cargo 1.100
+# profile.  Modern-unit, loose-object, quarantine and legacy observations may
+# be reported, but they must stay report-only: only `evict-incremental` rows are
+# accepted as audited mutations.  Stale-unit/.o deletion is not enabled here.
 report_actions = (
     "evict-incremental", "evict-modern-unit", "remove-loose-object",
     "cleanup-quarantine", "legacy-unit",
 )
+requested_proof_action = "evict-incremental"
 
 def eviction(entry, reclaimable):
     path = entry.get("path")
@@ -2439,6 +2552,9 @@ payload_out = {
     "treatment_applied": removed > 0,
     "evidence_ok": evidence_ok,
     "evidence_errors": evidence_errors,
+    "requested_proof_action": requested_proof_action,
+    "modern_unit_report_only": True,
+    "stale_unit_or_loose_object_enabled": False,
     "argv": sys.argv[17:],
     "du_target_kib": int(du_target),
     "du_debug_kib": int(du_debug),
@@ -2471,25 +2587,29 @@ ferun_arm=0
 case "$ARM" in ferun|ferun-members) ferun_arm=1 ;; esac
 for i in 0 1 2 3 4; do
   WT="$GIT_ROOT/wt-$i"
+  # Just in time: wt-0 was added before the shared fetch; wt-1..4 are added
+  # immediately before their own seed/build, after the donor has been built.
+  create_worktree "$i" post-fetch
   [ -d "$WT" ] || fail_arm "missing linked worktree $WT"
   check_capacity "build wt-$i"
 
   seed_mode="cold"
   if [ "$ferun_arm" -eq 1 ] && [ "$i" -gt 0 ]; then
     if [ "$ARM" = "ferun-members" ]; then
-      seed_mode="seeded-reuse-members-cold-expected"
+      seed_mode="seeded-local-reuse-default-cold-expected"
     else
       seed_mode="seeded-cold-expected"
     fi
     seed_used_before="$(used_kib "$MOUNT")"
     df -kP "$MOUNT" > "$REPORT_DIR/df/seed-$i-before.txt"
-    seed_args=(seed "$WT" --donor "$GIT_ROOT/wt-0" --cargo "$STOCK_CARGO" --trial-root "$MOUNT")
-    if [ "$ARM" = "ferun-members" ]; then
-      seed_args+=(--reuse-members)
+    # Local reuse is on by default; only the basic `ferun` arm disables it.
+    seed_args=(seed "$WT" --donor "$GIT_ROOT/wt-0" --cargo "$STOCK_CARGO")
+    if [ "$ARM" = "ferun" ]; then
+      seed_args+=(--no-local-reuse)
     fi
     seed_rc=0
     set +e
-    ( cd "$MOUNT" && "${measured_env[@]}" FERUN_HOSTED_TRIAL=1 \
+    ( cd "$MOUNT" && "${measured_env[@]}" \
         "$FERUN_BIN" "${seed_args[@]}" ) \
       > "$RAW_DIR/logs/seed-$i.stdout.json" 2> "$RAW_DIR/logs/seed-$i.log"
     seed_rc=$?
@@ -2709,9 +2829,11 @@ payload = {
     "arm": arm,
     "destination": dest,
     "donor": donor,
-    "argv": ["seed", dest, "--donor", donor, "--cargo", "<stock-cargo>",
-             "--trial-root", "<mount>"]
-            + (["--reuse-members"] if arm == "ferun-members" else []),
+    "argv": ["seed", dest, "--donor", donor, "--cargo", "<stock-cargo>"]
+            + (["--no-local-reuse"] if arm == "ferun" else []),
+    "no_local_reuse": arm == "ferun",
+    "reuse_members": arm == "ferun-members",
+    "ferun_hosted_trial_env": False,
     "exit_code": int(rc),
     "used_kib_before": int(before),
     "used_kib_after": int(after),
@@ -2964,6 +3086,38 @@ if [ "$ferun_arm" -eq 1 ]; then
   note "both Ferun cells (ferun, ferun-members) use the identical pinned A commit $FERUN_A_COMMIT."
 fi
 
+# All five worktrees exist now (JIT adds are complete); record their immutable
+# common HEAD and the bare-repository count once.
+WORKTREE_COUNT="$(git --git-dir="$GIT_DIR" worktree list --porcelain | grep -c '^worktree ' || true)"
+[ "$WORKTREE_COUNT" = "$((WORKTREES + 1))" ] ||
+  fail_arm "expected $WORKTREES linked worktrees plus the bare repository, found $WORKTREE_COUNT entries"
+"$PYTHON" - "$REPORT_DIR/worktrees.json" "$GIT_ROOT" "$LEPTOS_URL" "$LEPTOS_TAG" \
+  "$LEPTOS_COMMIT" "$GIT_DIR" "$WORKTREES" <<'PY'
+import json, subprocess, sys
+out, root, url, tag, commit, git_dir, count = sys.argv[1:8]
+trees = []
+for index in range(int(count)):
+    path = f"{root}/wt-{index}"
+    head = subprocess.run(["git", "-C", path, "rev-parse", "HEAD"],
+                          capture_output=True, text=True, check=False).stdout.strip()
+    trees.append({"index": index, "path": path, "head": head,
+                  "same_commit": head == commit})
+payload = {
+    "schema": "ferun.scenario-one.worktrees/v1",
+    "repo": url,
+    "tag": tag,
+    "commit": commit,
+    "git_dir": git_dir,
+    "count": int(count),
+    "worktrees": trees,
+    "all_same_commit": all(item["same_commit"] for item in trees),
+    "materialization": "jit-worktree-add-before-each-seed-or-build",
+}
+open(out, "w", encoding="utf-8").write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+if not payload["all_same_commit"]:
+    raise SystemExit("worktree HEAD mismatch")
+PY
+
 # Record the fork's hard-coded shared target directory if this arm exercised it.
 if [ -d "$MEASURED_CARGO_HOME/targets" ]; then
   du -sk "$MEASURED_CARGO_HOME/targets" > "$REPORT_DIR/df/cargo-targets-shared.txt" 2>&1 || true
@@ -2980,6 +3134,177 @@ emit final_df "used_kib=$FINAL_USED_KIB" "mount=$MOUNT" \
 log "final measured df used KiB: $FINAL_USED_KIB"
 log "baseline pre-install/fetch -> final growth KiB: $BASELINE_TO_FINAL_GROWTH_KIB"
 log "post-fetch -> final growth KiB (five builds only): $POST_FETCH_TO_FINAL_GROWTH_KIB"
+
+# Hosted modern GC regression from the checked-out A commit. This runs outside
+# the measured APFS volume, after the benchmark final df, on the same dedicated
+# fixture volume with the same absolute stock Cargo and isolated environment,
+# inheriting GITHUB_ACTIONS from the caller. The exact command is
+# `cargo test --locked --test hosted_gc_modern -- --ignored --nocapture`.
+# If the test, volume, or environment is unavailable, record not_run without
+# failing the arm; never claim a pass without a real passing test and positive
+# audit rows.
+run_hosted_gc_modern_fixture() {
+  local FIXTURE_GC_MODERN_STATUS="not_run"
+  local FIXTURE_GC_MODERN_REASON=""
+  local FIXTURE_GC_MODERN_RC=""
+  local FIXTURE_GC_MODERN_ELAPSED_MS=""
+  local FIXTURE_GC_MODERN_PASSED="0"
+  local FIXTURE_GC_MODERN_FAILED="0"
+  local FIXTURE_GC_MODERN_IGNORED="0"
+  local FIXTURE_GC_MODERN_EVIDENCE_COUNT="0"
+  local FIXTURE_GC_MODERN_EVIDENCE_AUDIT_ROWS="0"
+  local FIXTURE_GC_MODERN_TEST_PATH="$A_SRC/tests/${HOSTED_GC_MODERN_TEST}.rs"
+  if [ ! -f "$FIXTURE_GC_MODERN_TEST_PATH" ]; then
+    FIXTURE_GC_MODERN_REASON="tests/${HOSTED_GC_MODERN_TEST}.rs is absent from the checked-out A commit $(git -C "$A_SRC" rev-parse HEAD 2>/dev/null || true); hosted regression not run, result unsupported"
+  elif [ -z "$FIXTURE_MOUNT" ] || ! mount | grep -F " on $FIXTURE_MOUNT " >/dev/null 2>&1; then
+    FIXTURE_GC_MODERN_REASON="fixture APFS mount unavailable for the hosted modern GC regression; result unsupported"
+  else
+    FIXTURE_GC_MODERN_HOME="$FIXTURE_MOUNT/gc-modern-home"
+    FIXTURE_GC_MODERN_CARGO_HOME="$FIXTURE_GC_MODERN_HOME/.cargo"
+    FIXTURE_GC_MODERN_TARGET="$FIXTURE_GC_MODERN_HOME/target"
+    FIXTURE_GC_MODERN_TMP="$FIXTURE_GC_MODERN_HOME/tmp"
+    mkdir -p "$FIXTURE_GC_MODERN_HOME" "$FIXTURE_GC_MODERN_CARGO_HOME" \
+      "$FIXTURE_GC_MODERN_TARGET" "$FIXTURE_GC_MODERN_TMP"
+    FIXTURE_GC_MODERN_START_MS="$(now_ms)"
+    set +e
+    (
+      cd "$A_SRC" || exit 1
+      "${measured_env[@]}" \
+        FERUN_HOSTED_TEST_VOLUME="$FIXTURE_MOUNT" \
+        FERUN_TEST_CARGO="$STOCK_CARGO" \
+        HOME="$FIXTURE_GC_MODERN_HOME" \
+        CARGO_HOME="$FIXTURE_GC_MODERN_CARGO_HOME" \
+        TMPDIR="$FIXTURE_GC_MODERN_TMP" TMP="$FIXTURE_GC_MODERN_TMP" TEMP="$FIXTURE_GC_MODERN_TMP" \
+        CARGO_TARGET_DIR="$FIXTURE_GC_MODERN_TARGET" \
+        "$STOCK_CARGO" test --locked --test "$HOSTED_GC_MODERN_TEST" -- --ignored --nocapture
+    ) > "$REPORT_DIR/fixture-gc-modern.stdout.log" 2> "$REPORT_DIR/fixture-gc-modern.stderr.log"
+    FIXTURE_GC_MODERN_RC=$?
+    set -e
+    FIXTURE_GC_MODERN_END_MS="$(now_ms)"
+    FIXTURE_GC_MODERN_ELAPSED_MS=$((FIXTURE_GC_MODERN_END_MS - FIXTURE_GC_MODERN_START_MS))
+    FIXTURE_GC_MODERN_SUMMARY="$("$PYTHON" - "$REPORT_DIR/fixture-gc-modern.stdout.log" \
+      "$REPORT_DIR/fixture-gc-modern.stderr.log" "$HOSTED_GC_MODERN_EVIDENCE_MARKER" <<'PY'
+import re, sys
+raw = ""
+for path in sys.argv[1:3]:
+    try:
+        raw += open(path, encoding="utf-8", errors="replace").read() + "\n"
+    except Exception:
+        pass
+marker = sys.argv[3] if len(sys.argv) > 3 else ""
+summary = None
+for match in re.finditer(
+    r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed(?:; (\d+) ignored)?",
+    raw, re.MULTILINE,
+):
+    summary = {
+        "result": match.group(1).lower(),
+        "passed": int(match.group(2)),
+        "failed": int(match.group(3)),
+        "ignored": int(match.group(4)) if match.group(4) else 0,
+    }
+evidence = [
+    int(match.group(1))
+    for match in re.finditer(
+        r"^\s*" + re.escape(marker) + r" audit_rows=(\d+)\s*$",
+        raw, re.MULTILINE,
+    )
+] if marker else []
+if summary is None:
+    print("none 0 0 0 0 0")
+else:
+    print(f"{summary['result']} {summary['passed']} {summary['failed']} {summary['ignored']} "
+          f"{len(evidence)} {sum(evidence)}")
+PY
+    )"
+    read -r FIXTURE_GC_MODERN_RESULT_WORD FIXTURE_GC_MODERN_PASSED \
+      FIXTURE_GC_MODERN_FAILED FIXTURE_GC_MODERN_IGNORED \
+      FIXTURE_GC_MODERN_EVIDENCE_COUNT FIXTURE_GC_MODERN_EVIDENCE_AUDIT_ROWS \
+      <<< "$FIXTURE_GC_MODERN_SUMMARY"
+    # Require at least one actual passing test case and at least one exact
+    # evict-incremental assertion with a positive audit row count: `0 passed;
+    # 0 failed`, report-only output and an empty audit are not mutation
+    # evidence and are never reported as passed.
+    if [ "$FIXTURE_GC_MODERN_RC" -eq 0 ] \
+        && [ "$FIXTURE_GC_MODERN_RESULT_WORD" = "ok" ] \
+        && [ "$FIXTURE_GC_MODERN_PASSED" -gt 0 ] 2>/dev/null \
+        && [ "$FIXTURE_GC_MODERN_FAILED" -eq 0 ] 2>/dev/null \
+        && [ "$FIXTURE_GC_MODERN_EVIDENCE_COUNT" -gt 0 ] 2>/dev/null \
+        && [ "$FIXTURE_GC_MODERN_EVIDENCE_AUDIT_ROWS" -gt 0 ] 2>/dev/null; then
+      FIXTURE_GC_MODERN_STATUS="passed"
+      note "${HOSTED_GC_MODERN_TEST} hosted regression passed in ${FIXTURE_GC_MODERN_ELAPSED_MS} ms (passed=${FIXTURE_GC_MODERN_PASSED}, failed=${FIXTURE_GC_MODERN_FAILED}, ignored=${FIXTURE_GC_MODERN_IGNORED}, evict-incremental markers=${FIXTURE_GC_MODERN_EVIDENCE_COUNT}, audit rows=${FIXTURE_GC_MODERN_EVIDENCE_AUDIT_ROWS}); supported evict-incremental proof recorded."
+    elif [ "$FIXTURE_GC_MODERN_RC" -ne 0 ]; then
+      FIXTURE_GC_MODERN_STATUS="failed"
+      FIXTURE_GC_MODERN_REASON="${HOSTED_GC_MODERN_TEST} exited ${FIXTURE_GC_MODERN_RC}; proof unsupported, raw output retained"
+      note "${HOSTED_GC_MODERN_TEST} hosted regression failed with exit ${FIXTURE_GC_MODERN_RC}; raw stdout/stderr retained, no proof claimed."
+    elif [ "$FIXTURE_GC_MODERN_RESULT_WORD" != "ok" ] \
+        || [ "$FIXTURE_GC_MODERN_PASSED" -le 0 ] 2>/dev/null; then
+      FIXTURE_GC_MODERN_STATUS="not_run"
+      FIXTURE_GC_MODERN_REASON="${HOSTED_GC_MODERN_TEST} cargo exited 0 but no successful test case ran (result=${FIXTURE_GC_MODERN_RESULT_WORD}, passed=${FIXTURE_GC_MODERN_PASSED}); proof unsupported"
+      note "${HOSTED_GC_MODERN_TEST} did not run a successful test case (including an environment skip); raw output retained, no proof claimed."
+    else
+      FIXTURE_GC_MODERN_STATUS="not_run"
+      FIXTURE_GC_MODERN_REASON="${HOSTED_GC_MODERN_TEST} passed ${FIXTURE_GC_MODERN_PASSED} test(s) but emitted no positive ${HOSTED_GC_MODERN_EVIDENCE_MARKER} audit_rows=N assertion (markers=${FIXTURE_GC_MODERN_EVIDENCE_COUNT}, audit rows=${FIXTURE_GC_MODERN_EVIDENCE_AUDIT_ROWS}); report-only or skipped output is not mutation evidence and proof is unsupported"
+      note "${HOSTED_GC_MODERN_TEST} produced no positive evict-incremental evidence; raw output retained, no proof claimed."
+    fi
+  fi
+
+  "$PYTHON" - "$REPORT_DIR/fixture-gc-modern.json" "$FIXTURE_GC_MODERN_STATUS" \
+  "$FIXTURE_GC_MODERN_REASON" "$FIXTURE_GC_MODERN_RC" "$FIXTURE_GC_MODERN_ELAPSED_MS" \
+  "$HOSTED_GC_MODERN_TEST" "$FIXTURE_GC_MODERN_PASSED" "$FIXTURE_GC_MODERN_FAILED" \
+  "$FIXTURE_GC_MODERN_IGNORED" "$FIXTURE_GC_MODERN_EVIDENCE_COUNT" \
+  "$HOSTED_GC_MODERN_EVIDENCE_MARKER" "$FIXTURE_GC_MODERN_EVIDENCE_AUDIT_ROWS" \
+  "$A_SRC" <<'PY'
+import json, os, sys
+(out, status, reason, rc, elapsed, test_name, passed, failed, ignored,
+ evidence_count, evidence_marker, evidence_audit_rows, a_src) = sys.argv[1:]
+positive_evidence = (
+    str(evidence_count).isdigit() and int(evidence_count) > 0
+    and str(evidence_audit_rows).isdigit() and int(evidence_audit_rows) > 0
+)
+payload = {
+    "schema": "ferun.scenario-one.fixture-gc-modern/v1",
+    "status": status,
+    "reason": reason or None,
+    "proof_supported": status == "passed" and positive_evidence,
+    "test_name": test_name,
+    "exit_code": int(rc) if str(rc).lstrip("-").isdigit() else None,
+    "elapsed_ms": int(elapsed) if str(elapsed).isdigit() else None,
+    "tests_passed": int(passed) if str(passed).isdigit() else 0,
+    "tests_failed": int(failed) if str(failed).isdigit() else 0,
+    "tests_ignored": int(ignored) if str(ignored).isdigit() else 0,
+    "evict_incremental_evidence_marker": evidence_marker or None,
+    "evict_incremental_evidence_count": (
+        int(evidence_count) if str(evidence_count).isdigit() else 0
+    ),
+    "evict_incremental_evidence_audit_rows": (
+        int(evidence_audit_rows) if str(evidence_audit_rows).isdigit() else 0
+    ),
+    "positive_evict_incremental_evidence": positive_evidence,
+    "command": [
+        "cargo", "test", "--locked", "--test", test_name,
+        "--", "--ignored", "--nocapture",
+    ],
+    "environment_reused_from_measured": True,
+    "environment_additions": ["FERUN_HOSTED_TEST_VOLUME", "FERUN_TEST_CARGO"],
+    "a_source_dir": a_src if a_src else None,
+    "stdout_path": os.path.join(os.path.dirname(out), "fixture-gc-modern.stdout.log"),
+    "stderr_path": os.path.join(os.path.dirname(out), "fixture-gc-modern.stderr.log"),
+    "note": (
+        "Hosted modern GC regression from the checked-out A commit. Runs "
+        "outside the measured volume after the benchmark final df with the "
+        "dedicated fixture-volume/absolute-stock-cargo environment and "
+        "inherited GITHUB_ACTIONS. Proof is supported only by a real passing "
+        "ignored test that emits the exact evict-incremental marker with "
+        "positive audit_rows; missing, environment-skipped, zero-row, or "
+        "report-only output is unsupported and never counts as overall "
+        "correctness."
+    ),
+}
+open(out, "w", encoding="utf-8").write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+PY
+}
+
 "$PYTHON" - "$REPORT_DIR/df-summary.json" "$BASELINE_USED_KIB" \
   "$POST_SETUP_PRE_FETCH_USED_KIB" "$POST_FETCH_USED_KIB" \
   "$FINAL_USED_KIB" "$BASELINE_TO_FINAL_GROWTH_KIB" \
@@ -3006,6 +3331,9 @@ payload = {
         "baseline-pre-install-fetch",
         "post-setup-pre-fetch",
         "post-fetch",
+        "jit worktree add wt-1..4",
+        "build/seed/gc per worktree",
+        "deferred donor gc",
         "final",
     ],
     "baseline_pre_install_fetch_used_kib": int(baseline),
@@ -3037,28 +3365,36 @@ payload = {
         "worktree_setup_kib": worktree_setup,
         "worktree_setup_basis": (
             "baseline-pre-install-fetch -> post-setup-pre-fetch: git object store, "
-            "five linked worktrees, and the arm-local Cargo config"
+            "donor worktree, and the arm-local Cargo config"
         ),
         "dependency_download_kib": dependency_download,
         "dependency_download_basis": (
             "post-setup-pre-fetch -> post-fetch: one shared cargo fetch --locked"
         ),
     },
+    "jit_worktree_adds_basis": (
+        "worktrees one through four are added just-in-time after the post-fetch "
+        "checkpoint; their signed df deltas are measured individually and "
+        "subtracted into the build-only headline"
+    ),
     "headline_excludes": [
         "common cargo dependency downloads",
-        "git object store and five linked worktree materialization",
+        "git object store and donor worktree materialization",
         "toolchains, fork payload installation, and Ferun A build outside the image",
     ],
     "note": (
         "Baseline-relative growth includes setup downloads and is not the "
-        "headline; only final-minus-post-fetch is headline/ratio basis."
+        "headline; raw final-minus-post-fetch is reported beside the build-only "
+        "headline that subtracts post-fetch just-in-time worktree adds."
     ),
     "checkpoint_note": (
         "Raw df -kP checkpoints: baseline is after APFS mount and before "
         "toolchain/fork/A/worktree/fetch; post-setup-pre-fetch is after the "
-        "five worktrees and arm-local config but before the shared dependency "
-        "download; post-fetch is after that fetch; final is after the five "
-        "builds and any GC. Only final-minus-post-fetch is the headline."
+        "donor worktree and arm-local config but before the shared dependency "
+        "download; post-fetch is after that fetch; worktrees one through four "
+        "are then added just-in-time with signed df deltas; final is after the "
+        "five builds and any GC. Both the raw and the build-only headline are "
+        "reconciled per worktree."
     ),
 }
 open(out, "w", encoding="utf-8").write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
@@ -3126,9 +3462,12 @@ fi
 # after the benchmark final df.  It runs from the checked-out A tree with the
 # same common measured environment (including RUSTUP_HOME/RUSTUP_TOOLCHAIN
 # unset and absolute stock compiler paths), only redirecting HOME/CARGO_HOME/
-# TMPDIR/CARGO_TARGET_DIR to a separate disposable APFS volume.  If the runner
-# cannot provide that volume, record not_run and a direct alternative; never
-# mark the fixture passed without an actual run.
+# TMPDIR/CARGO_TARGET_DIR to a separate disposable APFS volume.  Four actual
+# distinct ignored seed cases must pass, including the new late-wt-2/edit case;
+# the parser requires exactly four distinct passing case names and rejects a
+# count-only or duplicate-name result.  If the runner cannot provide that
+# volume, record not_run and a direct alternative; never mark the fixture
+# passed without an actual run.
 if [ "$ARM" = "ferun-members" ]; then
   FIXTURE_BASE="$BASE/fixture"
   FIXTURE_MOUNT="$FIXTURE_BASE/apfs"
@@ -3206,7 +3545,7 @@ if [ "$ARM" = "ferun-members" ]; then
             HOME="$FIXTURE_HOME" CARGO_HOME="$FIXTURE_CARGO_HOME" \
             TMPDIR="$FIXTURE_TMP" TMP="$FIXTURE_TMP" TEMP="$FIXTURE_TMP" \
             CARGO_TARGET_DIR="$FIXTURE_TARGET" \
-            "$STOCK_CARGO" test --locked --features hosted-trial \
+            "$STOCK_CARGO" test --locked \
               --test hosted_seed_env -- --ignored --nocapture
         ) > "$REPORT_DIR/fixture/stdout.log" 2> "$REPORT_DIR/fixture/stderr.log"
         fixture_rc=$?
@@ -3317,6 +3656,8 @@ PY
   if [ "$fixture_measured_df_delta" -ne 0 ]; then
     note "fixture measured-mount df changed by $fixture_measured_df_delta KiB during the fixture child; recorded evidence, not a pass/fail gate."
   fi
+  # Hosted modern GC regression from the checked-out A commit.
+  run_hosted_gc_modern_fixture
   "$PYTHON" - "$REPORT_DIR/fixture.json" "$fixture_status" "$fixture_reason" \
     "$fixture_rc" "$fixture_elapsed_ms" "$A_SRC" "$fixture_head" \
     "$A_SRC/tests/hosted_seed_env.rs" "$STOCK_CARGO" "$STOCK_RUSTC" \
@@ -3371,7 +3712,7 @@ payload = {
     "checked_out_head": head,
     "test_path": test_path,
     "test_exists": os.path.isfile(test_path),
-    "command": ["cargo", "test", "--locked", "--features", "hosted-trial",
+    "command": ["cargo", "test", "--locked",
                 "--test", "hosted_seed_env", "--", "--ignored", "--nocapture"],
     "cwd": src,
     "toolchain": {"cargo": cargo, "rustc": rustc, "rustdoc": rustdoc,
