@@ -7,10 +7,10 @@ the native Cargo and rustc ecosystem.
 ## Status
 
 **v0.1 build-space manager.** The binary now implements read-only inventory,
-conservative stale-state garbage collection, and same-volume physical
-deduplication for Cargo target directories. It does not execute builds, wrap
-rustc, provide a daemon, share remote caches, schedule CI work, or replace
-Cargo. Native Cargo remains the source of build truth.
+conservative stale-state garbage collection, same-volume physical deduplication
+for Cargo target directories, and a macOS APFS whole-target seed. It does not
+build projects, wrap rustc, provide a daemon, share remote caches, schedule CI
+work, or replace Cargo. Native Cargo remains the source of build truth.
 
 No API, command, report field, or on-disk format is stable yet. The project is
 at a pre-PoC stage; no performance claim is made here.
@@ -20,9 +20,11 @@ at a pre-PoC stage; no performance claim is made here.
 ```sh
 ferun du     [PATH ...] [--json] [--config FILE]
 ferun gc     [PATH ...] [--json] [--config FILE]
-ferun gc     TARGET ... --apply --audit FILE [--json] [--config FILE]
+ferun gc     TARGET --worktree WORKSPACE --cargo CARGO --apply [--audit FILE] [--json] [--config FILE]
+ferun gc     TARGET ... --apply [--audit FILE] [--json] [--config FILE]
+ferun seed   DEST --donor SOURCE --cargo CARGO [--no-local-reuse] [--json]
 ferun dedupe [PATH ...] [--json] [--config FILE]
-ferun dedupe TARGET ... --apply --audit FILE [--json] [--config FILE]
+ferun dedupe TARGET ... --apply [--audit FILE] [--json] [--config FILE]
 ```
 
 * `du` is strictly read-only. It performs no cache, lock, temporary, or audit
@@ -33,8 +35,17 @@ ferun dedupe TARGET ... --apply --audit FILE [--json] [--config FILE]
 * `gc` plans the whole target first. Without `--apply` it only prints that plan.
   It evicts complete, aged incremental cache directories through a same-volume
   quarantine rename. On modern Cargo layouts, whole build-unit directories are
-  **report-only** in v0.1: a unit is never deleted merely because another hash
-  for the same crate/class exists or because no fingerprint edge points at it.
+  **report-only** by default: a unit is never deleted merely because another
+  hash for the same crate/class exists or because no fingerprint edge points at
+  it. An explicit `gc TARGET --worktree WORKSPACE --cargo CARGO --apply` instead
+  binds one already-tagged modern target to the named default Cargo producer.
+  Ferun acquires that profile's exact complete three-lock set, observes the
+  explicit Cargo binary's metadata under those held locks, and evicts only
+  complete aged incremental directories. It does not auto-discover Cargo from
+  `PATH`, does not run Cargo from a scanned path, and does not widen modern
+  whole-unit, whole-target, or quarantine cleanup. Without the
+  two binding flags, ordinary GC keeps its legacy mutation protocol and never
+  runs Cargo.
   Legacy scattered artifacts, including a zero-length `lib-<crate>` marker, are
   report-only too. Candidates may still be listed with the uncertainty that
   makes them ineligible. A target whose newest build evidence is older than
@@ -42,6 +53,17 @@ ferun dedupe TARGET ... --apply --audit FILE [--json] [--config FILE]
   wholesale `cargo clean` or long-lived readers spawned by
   `cargo run`/`cargo test`; Cargo's normal compilation locks cover ordinary
   concurrent builds, not those actions. See **Cargo lock limits** below.
+* `seed` clones one donor worktree target into the absent `DEST/target` on
+  macOS APFS. The donor and destination must belong to the same Git repository
+  and share a volume. The commits need not match: equivalent locked Cargo
+  metadata and matching Cargo/rustc configuration inputs are the gate. By
+  default reviewed local whole units are preserved and every rejected local
+  unit is pruned; `--no-local-reuse` drops every local unit. Registry and git
+  units are preserved verbatim. A seed always writes one JSON object to stdout
+  (including a structured refusal), creates no target when nothing publishable
+  exists, and never claims Cargo freshness; the recipient Cargo invocation is
+  the measurement. `seed` is not available on non-macOS platforms and does not
+  take `--apply`, `--audit`, or `--config`.
 * `dedupe` groups byte-identical regular files that share a volume, are at
   least the configured floor (hard minimum 16 KiB), and are single-link. It
   replaces destinations only with a verified native copy-on-write clone:
@@ -70,7 +92,7 @@ path such as `symlink/../target` is never accepted because lexical normalization
 could name a different tree than the filesystem resolves. The only alias
 allowance is macOS's documented system alias `/var` or `/tmp` →
 `/private/var` or `/private/tmp`, needed for the platform temp spelling; no
-other alias is accepted. `--audit FILE` is required with `--apply` and records
+other alias is accepted. `--audit FILE` is optional with `--apply` and records
 JSONL for each attempted operation:
 
 ```json
@@ -85,12 +107,22 @@ JSONL for each attempted operation:
 `reclaimable_bytes` and `reclaim_basis`; those are allocated-block estimates,
 and they are never included for failed operations. `totals.reclaimed` in
 reports is likewise an estimate and is never claimed for a failed operation.
-The CLI requires `--audit FILE` at apply time; it does not invent a default
-destination. The parent directory must already exist and must resolve outside
-every authorized target root. Audit validation in the CLI is non-mutating: it
-does not create the parent, touch the audit file, or weaken the audit owner's
-checks. Externally supplied audit files must also be regular, single-link,
-user-owned, non-symlink, and outside target roots.
+An explicit `--audit FILE` overrides the destination. Its parent directory must
+already exist and must resolve outside every authorized target root. CLI
+validation of that path is non-mutating: it does not create the parent, touch
+the audit file, or weaken the audit owner's checks. Externally supplied audit
+files must also be regular, single-link, user-owned, non-symlink, and outside
+target roots. When `--audit` is omitted, apply uses a trusted account-derived
+default rather than inventing a path: `~/.local/state/ferun/audit.jsonl` on
+Linux and `~/Library/Application Support/ferun/audit.jsonl` on macOS, derived
+from the effective account record rather than `HOME` or another inherited
+state variable. Missing standard state directories below the account home may
+be created privately (mode 0700), only for an apply whose explicit or
+configured direct target roots were accepted, while opening the default log;
+previews never create or write an audit log, and a missing parent of an explicit
+`--audit` path is never created. The Windows CLI resolves a LocalAppData default
+path but still refuses `--apply` before any write, so that resolver does not
+make the CLI writable.
 
 ## Configuration
 
@@ -122,14 +154,16 @@ not a prediction of the applied plan.
 ## Safety model
 
 Ferun mutates only positively recognized Cargo profiles whose artifact layout
-is unambiguous and whose `CACHEDIR.TAG` has Cargo's exact signature. In v0.1
-the only positively recognized mutation protocol is a legacy
-`deps`/`.fingerprint` tree with legacy-only `.cargo-lock` (plus
-`.cargo-artifact-lock` when Cargo left one). Modern artifact trees and any
-complete three-lock set are report-only because active build/target
-co-location is unproven. Network, unknown, split, mixed, unreadable,
-symlinked, or report-only roots are left untouched. Excludes are honored.
-Symlinks are never followed by the scanner or the platform backends.
+is unambiguous and whose `CACHEDIR.TAG` has Cargo's exact signature. The
+ordinary mutation protocol is a legacy `deps`/`.fingerprint` tree with
+legacy-only `.cargo-lock` (plus `.cargo-artifact-lock` when Cargo left one).
+Modern artifact trees and any complete three-lock set are report-only unless
+the caller supplies the explicit `gc --worktree WORKSPACE --cargo CARGO
+--apply` producer binding. That binding admits only one modern debug profile
+with the complete three-lock set and only the existing incremental-directory
+eviction. Network, unknown, split, mixed, unreadable, symlinked, or report-only
+roots are left untouched. Excludes are honored. Symlinks are never followed by
+the scanner or the platform backends.
 
 Apply is additionally scoped before any planning or write. Every mutation root
 must be a direct, already-tagged Cargo target directory; project roots, profile
@@ -140,8 +174,9 @@ did not name. Any `..` component and any actual symlink/reparse prefix is
 rejected before lexical normalization. The platform spelling documented in
 **Commands** is the only alias allowance, so a macOS temp target may be named
 `/var/...` or `/tmp/...`; all other aliases must be spelled canonically.
-Invalid scope, a missing/invalid `--audit` destination, or a Windows CLI apply
-refusal stops before inventory, locks, quarantine, staging, or audit writes.
+Invalid scope, a missing or invalid explicit `--audit` destination, or a
+Windows CLI apply refusal stops before inventory, locks, quarantine, staging, or
+audit writes.
 
 Before an apply, affected profile locks are opened without creating,
 truncating, or following them, acquired non-blocking and exclusively, and every
@@ -159,14 +194,16 @@ the authority for `legacy` (`deps`/`.fingerprint`) versus modern
   `.cargo-build-lock`; `.cargo-artifact-lock` is also held when Cargo left
   one.
 * **Complete three-lock protocol**: `.cargo-build-lock`, `.cargo-lock`, and
-  `.cargo-artifact-lock` are **all** already present. In v0.1 this protocol is
-  **report-only** for both modern and legacy artifact layouts: Cargo 1.99 has
-  been observed writing all three locks while reusing a colocated directory as
-  a split `CARGO_BUILD_BUILD_DIR`, and a mixed 1.91/1.100 history can also
-  leave all three behind. Without reliable active co-location evidence all
-  three locks are necessary but not sufficient; Ferun refuses with
-  `Cargo build/target co-location unproven` rather than promoting by version,
-  layout marker, or stale artifact.
+  `.cargo-artifact-lock` are **all** already present. Under ordinary GC this
+  protocol is **report-only** for both modern and legacy artifact layouts:
+  Cargo 1.99 has been observed writing all three locks while reusing a
+  colocated directory as a split `CARGO_BUILD_BUILD_DIR`, and a mixed
+  1.91/1.100 history can also leave all three behind. Without reliable active
+  co-location evidence all three locks are necessary but not sufficient;
+  ordinary GC refuses with `Cargo build/target co-location unproven` rather
+  than promoting by version, layout marker, or stale artifact. The explicit
+  `--worktree`/`--cargo` binding is the separate, apply-only path that supplies
+  the missing producer evidence.
 * A modern artifact layout with only `.cargo-lock` is contradictory evidence
   and is reported and skipped. A partial three-lock set (build + target
   without the artifact gate) is uncertain: it can be a check-only run or real
@@ -181,30 +218,34 @@ the authority for `legacy` (`deps`/`.fingerprint`) versus modern
 
 Required locks must already exist; Ferun never creates one to make a profile
 appear safe. Missing, incomplete, ambiguous, symlinked, or otherwise suspicious
-evidence is reported and skipped. In v0.1 the only positively recognized
-protocol that authorizes mutation is legacy artifacts with the legacy-only
-`.cargo-lock` (plus `.cargo-artifact-lock` when Cargo left one). A profile whose
-existing evidence is the complete three-lock protocol is report-only even when
+evidence is reported and skipped. Ordinary GC authorizes mutation only for
+legacy artifacts with the legacy-only `.cargo-lock` (plus
+`.cargo-artifact-lock` when Cargo left one). A profile whose existing evidence
+is the complete three-lock protocol is report-only under ordinary GC even when
 its artifact tree is legacy or modern, because Cargo 1.99 can retain all three
 locks after reusing a colocated directory as a split build directory; the
-refusal reason is `Cargo build/target co-location unproven`. Every acquired
-lock is checked against the exact inspection evidence carried from planning
-(and, on Unix, against the path itself), and the whole held set is re-observed
-immediately after acquisition and immediately before every write, so a lock
-that appears, disappears, is replaced, or changes layout mid-acquisition
-refuses the affected operation. The whole held set is released when the run
-ends, and is never used for a fallback or to create a missing lock. Read-only
-planning uses the same inspection rule, so a preview and an apply agree on
-which profiles are lockable.
+refusal reason is `Cargo build/target co-location unproven`. The explicit
+`gc --worktree`/`--cargo` path acquires that exact complete set first and then
+binds the observed producer, but still admits only the incremental-directory
+eviction. Every acquired lock is checked against the exact inspection evidence
+carried from planning (and, on Unix, against the path itself), and the whole
+held set is re-observed immediately after acquisition and immediately before
+every write, so a lock that appears, disappears, is replaced, or changes
+layout mid-acquisition refuses the affected operation. The whole held set is
+released when the run ends, and is never used for a fallback or to create a
+missing lock. Read-only planning uses the same inspection rule, so a preview
+and an apply agree on which profiles are lockable.
 
 Modern Cargo layouts (`build/<package>/<unit-hash>/...` plus
-`.cargo-build-lock`) are **report-only** in v0.1. A newer unit for the same
-crate and class, or the absence of a fingerprint edge, is not proof that an
-older unit is dead: alternate features, flags, targets, or profiles can still
-reuse a healthy cached unit. Missing, unreadable, or incomplete fingerprint
-evidence likewise retains it. The report lists aged candidates with the
-uncertainty and zero claimed reclaim. Cargo writes fingerprint unit hashes as
-little-endian `u64` hex; Ferun parses that form for diagnostics, but an
+`.cargo-build-lock`) are **report-only** under ordinary GC. A newer unit for
+the same crate and class, or the absence of a fingerprint edge, is not proof
+that an older unit is dead: alternate features, flags, targets, or profiles can
+still reuse a healthy cached unit. Missing, unreadable, or incomplete
+fingerprint evidence likewise retains it. The explicit trusted producer binding
+admits the same modern profile only for complete aged incremental-directory
+eviction; whole units remain report-only. The report lists aged candidates with
+the uncertainty and zero claimed reclaim. Cargo writes fingerprint unit hashes
+as little-endian `u64` hex; Ferun parses that form for diagnostics, but an
 incomplete graph is never used as deletion authority.
 
 Legacy scattered artifacts, including a zero-length `lib-<crate>` fingerprint
@@ -212,10 +253,6 @@ marker, are also report-only. Whole legacy incremental directories remain
 eligible because they are self-contained caches; their age uses the newest file
 mtime as well as the directory mtime, so a recently used cache with an old
 directory timestamp is not called idle.
-
-Loose `.rcgu.o` objects are report-only. The previous macOS-only `nlink=1`
-plus sibling-rlib shape was based on one local probe; that shape is not proof
-of disuse and is no longer accepted as deletion authority.
 
 GC quarantine entries are never deleted from a `ferun-` name prefix alone. During the same
 apply process that created an entry, only a payload with exact exclude-aware
@@ -237,11 +274,14 @@ cover a wholesale `cargo clean` racing the plan, or arbitrary file readers a
 `cargo run`/`cargo test` process keeps open after compilation. A split build
 directory (`.cargo-build-lock` without `.cargo-lock`) is left untouched because
 it cannot be locked against a concurrent older Cargo. A complete three-lock set
-is also report-only in v0.1: Cargo 1.99 can keep all three locks after reusing
-a colocated directory as a split build directory, so build/target co-location
-is unproven even when the artifact tree looks consistent. `--apply` therefore
-requires that the uncovered actions are quiescent. A skipped or busy lock is
-reported truthfully; no universal guarantee is implied.
+is report-only under ordinary GC: Cargo 1.99 can keep all three locks after
+reusing a colocated directory as a split build directory, so build/target
+co-location is unproven even when the artifact tree looks consistent. The
+explicit `gc --worktree`/`--cargo` binding is the apply-only path that acquires
+that complete set first and proves the named producer; it still admits only
+incremental-directory eviction. `--apply` therefore requires that the uncovered
+actions are quiescent. A skipped or busy lock is reported truthfully; no
+universal guarantee is implied.
 
 If any recognized profile is withheld by the Cargo lock gate, `--apply` does
 not reinterpret the resulting no-op as success: when nothing remains planned
@@ -271,22 +311,23 @@ claim.
 ## Known limitations
 
 * The v0.1 GC intentionally does not remove legacy scattered `.rlib`/`.rmeta`/
-  `.o`/fingerprint artifacts even when aged; it reports them. A zero-length
+  fingerprint artifacts even when aged; it reports them. A zero-length
   `lib-<crate>` marker is evidence of Cargo invalidity, not proof that every
   associated metadata-only output can be removed without a trusted journal and
   crash-recovery proof, so that narrow exception remains report-only.
-* Modern whole-unit directories and loose `.rcgu.o` objects are likewise
-  report-only in v0.1. Healthy old-hash units may still be current for
-  alternate features, flags, targets, or profiles, and a fingerprint scan can
-  omit evidence (for example a binary unit in another profile). Report-only
-  candidates are shown with their bytes and uncertainty, but they are never
-  counted as planned, evicted, or reclaimed.
+* Modern whole-unit directories are likewise report-only. Healthy old-hash
+  units may still be current for alternate features, flags, targets, or
+  profiles, and a fingerprint scan can omit evidence (for example a binary unit
+  in another profile). Report-only candidates are shown with their bytes and
+  uncertainty, but they are never counted as planned, evicted, or reclaimed.
 * Modern layout handling follows Cargo 1.100+ build-directory rules. Modern
-  targets are recognized and reported, but v0.1 refuses mutation because
-  reliable active build/target co-location is unproven. Legacy targets whose
-  only lock evidence is the legacy-only `.cargo-lock` may have their complete,
-  aged incremental cache directories reclaimed; their scattered artifacts and
-  healthy unit hashes remain report-only.
+  targets are recognized and reported. Ordinary GC refuses modern mutation
+  because reliable active build/target co-location is unproven. The explicit
+  `--worktree`/`--cargo` binding may reclaim complete aged incremental
+  directories for its one bound modern profile; scattered artifacts and healthy
+  unit hashes remain report-only. Legacy targets whose only lock evidence is
+  the legacy-only `.cargo-lock` may also have their complete, aged incremental
+  cache directories reclaimed.
 * A split build directory (`CARGO_BUILD_BUILD_DIR`/`build-dir` with only
   `.cargo-build-lock`) is recognized but report-only. Cargo 1.91 and 1.100 use
   disjoint lock files in that directory, and Cargo 1.99 can leave all three

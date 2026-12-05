@@ -464,10 +464,20 @@ impl ProfileLock {
         &self.profile
     }
 
-    /// The lock protocol that was verified under these locks.
+    /// The exact lock protocol that was verified under these locks.
     #[must_use]
     pub fn kind(&self) -> ProfileLockKind {
         self.kind
+    }
+
+    /// Exact planning evidence these handles were acquired from.
+    ///
+    /// The evidence carries the lock paths, protocol, and native identities
+    /// observed before acquisition. A lock-first caller compares its carried
+    /// planning evidence against this value before mutating.
+    #[must_use]
+    pub fn evidence(&self) -> &LockEvidence {
+        &self.evidence
     }
 
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
@@ -606,6 +616,39 @@ pub fn inspect(profile: &Path) -> Result<LockEvidence, LockError> {
 pub fn lock_profile(profile: &Path) -> Result<ProfileLock, LockError> {
     let evidence = inspect(profile)?;
     lock_profile_with_evidence(profile, &evidence)
+}
+
+/// Lock exactly the complete three-lock protocol for one profile.
+///
+/// Ferun opens `.cargo-build-lock`, `.cargo-lock`, and
+/// `.cargo-artifact-lock` non-blocking and exclusively in that fixed Cargo
+/// order. Legacy, partial, ambiguous, missing, or replaced evidence refuses;
+/// no lock is ever created and no fallback set is acquired. This is the
+/// lock-first seam for ordinary scoped GC.
+pub fn lock_complete_profile(profile: &Path) -> Result<ProfileLock, LockError> {
+    let evidence = inspect(profile)?;
+    lock_complete_profile_with_evidence(profile, &evidence)
+}
+
+/// Acquire exactly the carried complete three-lock evidence for one profile.
+///
+/// The live evidence must still equal `evidence` exactly; all three paths must
+/// be present. Acquisition is non-blocking and uses Cargo's fixed order. A
+/// non-complete protocol is [`LockError::Ambiguous`] rather than a fallback.
+pub fn lock_complete_profile_with_evidence(
+    profile: &Path,
+    evidence: &LockEvidence,
+) -> Result<ProfileLock, LockError> {
+    if evidence.kind != ProfileLockKind::Complete {
+        return Err(LockError::Ambiguous {
+            profile: profile.to_path_buf(),
+            reason: format!(
+                "complete three-lock protocol required; found {}",
+                evidence.describe()
+            ),
+        });
+    }
+    lock_profile_with_evidence(profile, evidence)
 }
 
 /// Acquire exactly the locks named by already carried planning evidence.
@@ -1528,5 +1571,50 @@ mod tests {
             let err = lock_profile(dir.path()).unwrap_err();
             assert!(matches!(err, LockError::Unsafe { .. }), "{name}: {err:?}");
         }
+    }
+
+    #[test]
+    fn complete_profile_locking_requires_all_three_in_cargo_order() {
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path().join("debug");
+        fs::create_dir_all(&profile).unwrap();
+        for name in LOCK_NAMES {
+            fs::write(profile.join(name), b"").unwrap();
+        }
+        let evidence = inspect(&profile).unwrap();
+        assert_eq!(evidence.kind(), ProfileLockKind::Complete);
+        let lock = lock_complete_profile_with_evidence(&profile, &evidence).unwrap();
+        assert_eq!(lock.evidence(), &evidence);
+        assert_eq!(
+            names(&lock),
+            vec![
+                ".cargo-build-lock".to_owned(),
+                ".cargo-lock".to_owned(),
+                ".cargo-artifact-lock".to_owned(),
+            ]
+        );
+        drop(lock);
+
+        fs::remove_file(profile.join(".cargo-artifact-lock")).unwrap();
+        let partial = inspect(&profile).unwrap_err();
+        assert!(
+            matches!(partial, LockError::Ambiguous { .. }),
+            "{partial:?}"
+        );
+        assert!(matches!(
+            lock_complete_profile(&profile),
+            Err(LockError::Ambiguous { .. })
+        ));
+        assert!(!profile.join(".cargo-artifact-lock").exists());
+
+        fs::remove_file(profile.join(".cargo-build-lock")).unwrap();
+        let legacy = inspect(&profile).unwrap();
+        assert_eq!(legacy.kind(), ProfileLockKind::Legacy);
+        assert!(matches!(
+            lock_complete_profile_with_evidence(&profile, &legacy),
+            Err(LockError::Ambiguous { .. })
+        ));
+        assert!(!profile.join(".cargo-build-lock").exists());
+        assert!(!profile.join(".cargo-artifact-lock").exists());
     }
 }
