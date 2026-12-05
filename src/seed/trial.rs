@@ -27,11 +27,13 @@
 //!
 //! With `--reuse-members`, the same whole-target clone is pruned to only the
 //! local whole units the reviewed member planner admits under the existing
-//! mtime/byte/path-bound/env/build-script/proc-macro/closure rules. Registry and
-//! git units are never filtered or timestamp-adjusted; they are opaque
-//! dependency terminals whose freshness is measured by the recipient Cargo
-//! invocation. The arm still reports its real admitted/excluded local units,
-//! staged paths, bytes and reason counts and sets `whole_target_clone = true`.
+//! mtime/byte/path-bound/env/package-inventory/closure rules. Local
+//! proc-macro packages are no longer vetoed; build scripts and native links
+//! remain rejected. Registry and git units are never filtered or
+//! timestamp-adjusted; they are opaque dependency terminals whose freshness is
+//! measured by the recipient Cargo invocation. The arm still reports its real
+//! admitted/excluded local units, staged paths, bytes and reason counts and
+//! sets `whole_target_clone = true`.
 //!
 //! On success the seed command always writes one JSON object to stdout with
 //! `admitted`, `excluded`, and `reasons` counts for local path units (with
@@ -78,7 +80,7 @@ use crate::report::CommandReport;
 use crate::roots;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs;
 use std::io;
 use std::mem::MaybeUninit;
@@ -86,6 +88,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Run-time guard that must be exactly `1`.
 pub const ENV_GUARD: &str = "FERUN_HOSTED_TRIAL";
@@ -345,12 +348,18 @@ pub fn run_seed(options: &SeedTrialOptions) -> Result<SeedTrialReport, TrialErro
     verify_member_metadata(&metadata_bytes, &metadata, &proof, &donor, &donor_target)?;
 
     if options.reuse_members {
-        return seed_members(&donor, &destination, &donor_target, &metadata, &proof).map(
-            |mut report| {
-                report.head_commit = donor_git.head.clone();
-                report
-            },
-        );
+        return seed_members(
+            &donor,
+            &destination,
+            &donor_target,
+            &metadata,
+            &proof,
+            &trial.path,
+        )
+        .map(|mut report| {
+            report.head_commit = donor_git.head.clone();
+            report
+        });
     }
     seed_basic(&donor, &destination, &donor_target, &metadata, &proof).map(|mut report| {
         report.head_commit = donor_git.head.clone();
@@ -372,6 +381,72 @@ fn seed_basic(
     Ok(whole_target_report(&outcome, published))
 }
 
+/// Reusable temporary scratch root for read-only Cargo package listings.
+///
+/// The listing borrows Cargo's pinned `package --list` selection. Cargo's own
+/// listing never resolves the registry or rewrites lock files when run with
+/// `--exclude-lockfile`; combined with `--offline` and an empty isolated
+/// `CARGO_HOME` inside the verified trial root, it cannot touch the real
+/// `CARGO_HOME`, the global `.package-cache`, or the `.global-cache` tracker,
+/// and it never leaves owned scratch bytes behind.
+struct PackageInventoryScratch {
+    /// `CARGO_TARGET_DIR` sink; holds only Cargo-created target files.
+    target: PathBuf,
+    /// `CARGO_HOME`; kept empty (no config, credentials, registry, or caches).
+    cargo_home: PathBuf,
+}
+
+impl PackageInventoryScratch {
+    fn create(parent: &Path) -> Result<Self, TrialError> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = parent.join(format!(
+            "ferun-package-inventory-{}-{nanos}",
+            std::process::id()
+        ));
+        if root.exists() {
+            return Err(TrialError::Refused(format!(
+                "package inventory scratch root {} already exists",
+                root.display()
+            )));
+        }
+        fs::create_dir_all(&root).map_err(|error| {
+            TrialError::Refused(format!(
+                "cannot create package inventory scratch root {}: {error}",
+                root.display()
+            ))
+        })?;
+        fs::create_dir_all(root.join("target")).map_err(|error| {
+            TrialError::Refused(format!(
+                "cannot create package inventory scratch target {}: {error}",
+                root.join("target").display()
+            ))
+        })?;
+        fs::create_dir_all(root.join("cargo-home")).map_err(|error| {
+            TrialError::Refused(format!(
+                "cannot create package inventory scratch CARGO_HOME {}: {error}",
+                root.join("cargo-home").display()
+            ))
+        })?;
+        Ok(Self {
+            target: root.join("target"),
+            cargo_home: root.join("cargo-home"),
+        })
+    }
+}
+
+impl Drop for PackageInventoryScratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(
+            self.target
+                .parent()
+                .expect("package inventory scratch root has a parent"),
+        );
+    }
+}
+
 /// Plan the members arm: whole-target clone, drop rejected local units only.
 fn seed_members(
     donor: &Path,
@@ -379,8 +454,26 @@ fn seed_members(
     donor_target: &Path,
     metadata: &member_trial::CargoMetadata,
     proof: &ScopeProof,
+    trial_root: &Path,
 ) -> Result<SeedTrialReport, TrialError> {
-    let member_plan = member_trial::plan_existing_cache(donor, destination, "debug", metadata)?;
+    let scratch = PackageInventoryScratch::create(trial_root)?;
+    let environment: Vec<(OsString, OsString)> = proof
+        .invocation()
+        .environment()
+        .iter()
+        .map(|(key, value)| (key.to_os_string(), value.to_os_string()))
+        .collect();
+    let inventory = member_trial::list_package_inventory(
+        proof.invocation().program(),
+        donor,
+        destination,
+        metadata,
+        &environment,
+        &scratch.target,
+        &scratch.cargo_home,
+    )?;
+    let member_plan =
+        member_trial::plan_existing_cache(donor, destination, "debug", metadata, &inventory)?;
     if let Some(report) = member_seed_refusal(donor, destination, donor_target, &member_plan) {
         return Ok(report);
     }
@@ -1295,13 +1388,28 @@ mod tests {
                 name: package.to_owned(),
                 manifest_path: donor.join("Cargo.toml"),
                 source: source.map(str::to_owned),
+                version: None,
+                authors: Vec::new(),
+                description: None,
+                homepage: None,
+                repository: None,
+                license: None,
+                license_file: None,
+                readme: None,
+                rust_version: None,
                 targets: Vec::new(),
                 links: None,
             });
         }
         fs::write(donor_target.join(whole_target::CACHEDIR_TAG), b"fixture").unwrap();
-        let member_plan =
-            member_trial::plan_existing_cache(&donor, &destination, "debug", &metadata).unwrap();
+        let member_plan = member_trial::plan_existing_cache(
+            &donor,
+            &destination,
+            "debug",
+            &metadata,
+            &member_trial::PackageInventory::new(),
+        )
+        .unwrap();
         let report = member_seed_refusal(&donor, &destination, &donor_target, &member_plan)
             .expect("an inventory with zero admitted locals must be refused");
 

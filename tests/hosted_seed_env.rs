@@ -1,7 +1,7 @@
-//! Explicit hosted regression for member seeding of absolute build inputs.
+//! Explicit hosted regressions for member seeding of build inputs.
 //!
 //! This file compiles only with the opt-in `hosted-trial` feature on macOS.
-//! The single test is `#[ignore]`d so an ordinary suite run never touches it.
+//! Every test is `#[ignore]`d so an ordinary suite run never touches them.
 //! An explicit invocation must supply a dedicated APFS mount point and a real
 //! Cargo 1.100.1 binary, for example:
 //!
@@ -41,8 +41,29 @@
 //! survives while rejected local units are pruned, and that no private staging
 //! directory remains beside the destination.
 //!
-//! The test never runs against an implicit location: without both environment
-//! variables it refuses to start, and it refuses a volume that is not the
+//! Two further cases use the same fixture and `ferun seed --reuse-members`
+//! interface:
+//!
+//! * A local proc macro expands by reading a consumer-package file that rustc
+//!   never records in dep-info. The consumer's raw `.d` and Cargo's encoded
+//!   marker must not name the file. The proc macro unit is admitted and reused
+//!   fresh, while the file is created untracked and unignored in both worktrees
+//!   after checkout with different bytes; the recipient copy is
+//!   backdated to the donor input's mtime, so the observable difference is
+//!   bytes, not a newer input timestamp. The whole consumer unit must be
+//!   omitted because its untracked
+//!   input bytes changed (`changed-source`), recipient Cargo must report the
+//!   consumer `fresh: false`, the test must read the new expansion, and the
+//!   pure leaf must stay `fresh: true` so an all-cold seed cannot pass.
+//! * A local unit bakes an ordinary user environment variable through
+//!   `option_env!`. Ordinary non-path environment names are Cargo's own
+//!   freshness input, not a reason for Ferun to exclude the unit, so the exact
+//!   unit directory, its files and its encoded environment marker must survive
+//!   the seed verbatim. Recipient Cargo is then run with a different value and
+//!   must report the unit recompiled, with the new value observed at runtime.
+//!
+//! No test runs against an implicit location: without both environment
+//! variables a test refuses to start, and it refuses a volume that is not the
 //! dedicated APFS mount point itself (or is `/` or another system volume).
 
 #![cfg(all(feature = "hosted-trial", target_os = "macos"))]
@@ -56,6 +77,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::SystemTime;
 
 const VOLUME_ENV: &str = "FERUN_HOSTED_TEST_VOLUME";
 const CARGO_ENV: &str = "FERUN_TEST_CARGO";
@@ -63,6 +85,20 @@ const GUARD_ENV: &str = "FERUN_HOSTED_TRIAL";
 const EXPECTED_ENV: &str = "FERUN_HOSTED_EXPECTED_ENV_PROBE";
 const KEEP_ENV: &str = "FERUN_HOSTED_TEST_KEEP";
 const TAG_XATTR: &str = "user.ferun.hosted.tag";
+
+/// Ordinary user environment variable used by the `option_env!` regression.
+/// The donor build and the seed observe one value; the recipient Cargo run
+/// observes another. Cargo's encoded dep-info is the component that must carry
+/// the donor value through the seed so Cargo itself invalidates the unit.
+const ORDINARY_ENV: &str = "FERUN_TEST_X";
+const ORDINARY_ENV_DONOR: &str = "donor-value";
+const ORDINARY_ENV_RECIPIENT: &str = "recipient-value";
+
+/// Consumer-package file read by the proc macro only at expansion time. It is
+/// untracked in both worktrees: the donor gets the first value and the
+/// recipient gets the second after checkout.
+const PROC_MACRO_INPUT: &str = "donor-expansion\n";
+const PROC_MACRO_INPUT_RECIPIENT: &str = "recipient-expansion\n";
 
 const CARGO_VERSION: &str = "1.100.1";
 
@@ -193,6 +229,186 @@ dependencies = [
 
 [[package]]
 name = "env-probe"
+version = "0.1.0"
+
+[[package]]
+name = "leaf"
+version = "0.1.0"
+"#;
+
+// ---------------------------------------------------------------------------
+// Proc-macro consumer case
+// ---------------------------------------------------------------------------
+
+/// The proc macro reads `data/macro_input.txt` under the consumer package's
+/// `CARGO_MANIFEST_DIR`, observed with `std::env::var` rather than `env!`, so
+/// rustc records neither the file nor the environment variable in dep-info.
+const PROC_MACRO_ROOT_MANIFEST: &str = r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+members = ["leaf", "macros"]
+resolver = "2"
+
+[dependencies]
+leaf = { path = "leaf" }
+macros = { path = "macros" }
+"#;
+
+const PROC_MACRO_APP_SOURCE: &str = r#"pub fn leaf_value() -> u32 {
+    leaf::PURE_LEAF
+}
+
+pub fn consumer_input() -> &'static str {
+    macros::consumer_input!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consumer_input_is_recipient_bytes() {
+        let actual = consumer_input();
+        println!("HOSTED_SEED_MACRO_ACTUAL={actual}");
+        assert_eq!(
+            actual, "recipient-expansion",
+            "the proc macro must expand against the edited recipient consumer-package file"
+        );
+        assert_eq!(leaf_value(), 7);
+    }
+}
+"#;
+
+const MACROS_SOURCE: &str = r#"use proc_macro::TokenStream;
+
+/// Expand to the consumer package's `data/macro_input.txt` as a string literal.
+///
+/// `CARGO_MANIFEST_DIR` is read from the environment of the rustc process that
+/// expands this macro, which Cargo sets for the consumer crate. Reading it with
+/// `std::env::var` instead of `env!` keeps the path out of tracked dep-info.
+#[proc_macro]
+pub fn consumer_input(_input: TokenStream) -> TokenStream {
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
+        .expect("Cargo must set CARGO_MANIFEST_DIR for the consumer crate");
+    let path = std::path::Path::new(&manifest_dir).join("data/macro_input.txt");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    format!("{:?}", text.trim())
+        .parse()
+        .expect("a quoted string literal is a valid token stream")
+}
+"#;
+
+const MACROS_MANIFEST: &str = r#"[package]
+name = "macros"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+proc-macro = true
+"#;
+
+const PROC_MACRO_CARGO_LOCK: &str = r#"# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = [
+ "leaf",
+ "macros",
+]
+
+[[package]]
+name = "leaf"
+version = "0.1.0"
+
+[[package]]
+name = "macros"
+version = "0.1.0"
+"#;
+
+// ---------------------------------------------------------------------------
+// Ordinary environment case
+// ---------------------------------------------------------------------------
+
+/// `option_env!` bakes `FERUN_TEST_X` into the rlib. It is an ordinary
+/// non-path environment input that Cargo itself tracks, so the member rules
+/// must keep the unit and let recipient Cargo invalidate it on a value change.
+const ORDINARY_ENV_ROOT_MANIFEST: &str = r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+members = ["leaf"]
+exclude = ["env-unit"]
+resolver = "2"
+
+[dependencies]
+leaf = { path = "leaf" }
+env-unit = { path = "env-unit" }
+"#;
+
+const ORDINARY_ENV_APP_SOURCE: &str = r#"pub fn leaf_value() -> u32 {
+    leaf::PURE_LEAF
+}
+
+pub fn env_unit_value() -> Option<&'static str> {
+    env_unit::value()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_env_reaches_the_recipient_runtime() {
+        let actual = env_unit_value();
+        println!("HOSTED_SEED_ENV_VALUE={}", actual.unwrap_or("<unset>"));
+        assert_eq!(
+            actual,
+            Some("recipient-value"),
+            "the recipient Cargo run must recompile option_env! with its own FERUN_TEST_X"
+        );
+        assert_eq!(leaf_value(), 7);
+    }
+}
+"#;
+
+const ENV_UNIT_SOURCE: &str = r#"pub fn value() -> Option<&'static str> {
+    option_env!("FERUN_TEST_X")
+}
+"#;
+
+const ENV_UNIT_MANIFEST: &str = r#"[package]
+name = "env-unit"
+version = "0.1.0"
+edition = "2021"
+publish = false
+"#;
+
+const ORDINARY_ENV_CARGO_LOCK: &str = r#"# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = [
+ "env-unit",
+ "leaf",
+]
+
+[[package]]
+name = "env-unit"
 version = "0.1.0"
 
 [[package]]
@@ -346,7 +562,7 @@ impl HostedFixture {
         );
     }
 
-    fn git(&self, cwd: &Path, args: &[&str]) -> Output {
+    fn git_command(&self, cwd: &Path, args: &[&str]) -> Command {
         let mut command = self.command(Path::new("/usr/bin/git"));
         command
             .current_dir(cwd)
@@ -355,7 +571,12 @@ impl HostedFixture {
             .env("GIT_AUTHOR_EMAIL", "ferun-hosted-seed-env@ferun.invalid")
             .env("GIT_COMMITTER_NAME", "ferun-hosted-seed-env")
             .env("GIT_COMMITTER_EMAIL", "ferun-hosted-seed-env@ferun.invalid");
-        let output = command
+        command
+    }
+
+    fn git(&self, cwd: &Path, args: &[&str]) -> Output {
+        let output = self
+            .git_command(cwd, args)
             .output()
             .unwrap_or_else(|error| panic!("run /usr/bin/git {}: {error}", args.join(" ")));
         assert_success(
@@ -363,6 +584,40 @@ impl HostedFixture {
             &format!("git {} (cwd {})", args.join(" "), cwd.display()),
         );
         output
+    }
+
+    /// Assert Git neither tracks nor ignores `relative` in `worktree`.
+    fn assert_untracked_unignored(&self, worktree: &Path, relative: &str) {
+        let tracked = self
+            .git_command(worktree, &["ls-files", "--", relative])
+            .output()
+            .unwrap_or_else(|error| panic!("run git ls-files {relative}: {error}"));
+        assert_success(&tracked, "git ls-files");
+        assert!(
+            tracked.stdout.is_empty(),
+            "{relative} is tracked in {}: {}",
+            worktree.display(),
+            String::from_utf8_lossy(&tracked.stdout).trim()
+        );
+        let ignored = self
+            .git_command(worktree, &["check-ignore", "--", relative])
+            .output()
+            .unwrap_or_else(|error| panic!("run git check-ignore {relative}: {error}"));
+        assert_eq!(
+            ignored.status.code(),
+            Some(1),
+            "git check-ignore must report {relative} unignored in {}; status {}\nstdout:\n{}\nstderr:\n{}",
+            worktree.display(),
+            ignored.status,
+            preview(&ignored.stdout),
+            preview(&ignored.stderr)
+        );
+        assert!(
+            ignored.stdout.is_empty(),
+            "git check-ignore unexpectedly printed {relative} as ignored in {}: {}",
+            worktree.display(),
+            String::from_utf8_lossy(&ignored.stdout).trim()
+        );
     }
 
     fn cargo_in<'a>(&self, cwd: &Path, args: &'a [&'a str]) -> Command {
@@ -538,6 +793,151 @@ impl HostedFixture {
                 .unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
         }
     }
+
+    /// Write a complete fixture tree, creating every parent directory.
+    fn write_files(&self, repo: &Path, files: &[(&str, &str)]) {
+        for (relative, contents) in files {
+            let path = repo.join(relative);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .unwrap_or_else(|error| panic!("create {}: {error}", parent.display()));
+            }
+            fs::write(&path, contents)
+                .unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
+        }
+    }
+
+    /// Commit one fixture tree and create the donor and destination worktrees
+    /// at that commit. Both worktrees exist before the donor build, so their
+    /// checkout mtimes predate every donor artifact.
+    fn create_repository(&self, files: &[(&str, &str)]) -> (PathBuf, PathBuf, PathBuf) {
+        let repo = self.root().join("repo");
+        self.write_files(&repo, files);
+        self.git(&repo, &["init", "-q", "-b", "main"]);
+        self.git(&repo, &["add", "-A"]);
+        self.git(
+            &repo,
+            &["commit", "-q", "-m", "test(fixture): hosted seed env case"],
+        );
+        let donor = self.root().join("donor");
+        let destination = self.root().join("dst");
+        self.git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "donor",
+                path_str(&donor),
+                "HEAD",
+            ],
+        );
+        self.git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "dst",
+                path_str(&destination),
+                "HEAD",
+            ],
+        );
+        (repo, donor, destination)
+    }
+
+    /// Build `app` in the donor's default target directory.
+    fn build_donor(&self, donor: &Path, extra_env: &[(&str, &str)]) -> PathBuf {
+        let mut command = self.cargo_in(donor, &["build", "-p", "app", "--locked", "--offline"]);
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
+        let output = command
+            .output()
+            .unwrap_or_else(|error| panic!("run donor cargo build: {error}"));
+        assert_success(&output, "donor cargo build");
+        let target = donor.join("target");
+        assert!(
+            target.is_dir(),
+            "donor build did not create {}",
+            target.display()
+        );
+        target
+    }
+
+    /// Invoke the settled hosted member-seed interface and return its JSON.
+    fn seed_members(&self, donor: &Path, destination: &Path, extra_env: &[(&str, &str)]) -> Value {
+        assert!(
+            !destination.join("target").exists() && !destination.join("target").is_symlink(),
+            "fixture invalid: destination target existed before seed: {}",
+            destination.join("target").display()
+        );
+        let mut command = self.command(&self.ferun);
+        command
+            .current_dir(self.root())
+            .arg("seed")
+            .arg(destination)
+            .arg("--donor")
+            .arg(donor)
+            .arg("--cargo")
+            .arg(&self.cargo)
+            .arg("--trial-root")
+            .arg(self.root())
+            .arg("--reuse-members")
+            .env(GUARD_ENV, "1");
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
+        let output = command
+            .output()
+            .unwrap_or_else(|error| panic!("run hosted ferun seed: {error}"));
+        assert_success(
+            &output,
+            "FERUN_HOSTED_TRIAL=1 ferun seed ... --reuse-members",
+        );
+        eprintln!(
+            "hosted_seed_env: seed stdout: {}",
+            String::from_utf8_lossy(&output.stdout).trim()
+        );
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "seed stdout is not one JSON object ({error}): {}",
+                preview(&output.stdout)
+            )
+        })
+    }
+
+    /// Run the recipient's real Cargo test with JSON messages and `--nocapture`.
+    /// `verbose` adds `-vv`, which prints Cargo's fingerprint dirty reason on
+    /// stderr.
+    fn recipient_test(
+        &self,
+        destination: &Path,
+        extra_env: &[(&str, &str)],
+        verbose: bool,
+    ) -> Output {
+        let mut args = vec![
+            "test",
+            "-p",
+            "app",
+            "--locked",
+            "--offline",
+            "--message-format=json",
+        ];
+        if verbose {
+            args.push("-vv");
+        }
+        args.extend(["--", "--nocapture"]);
+        let mut command = self.cargo_in(destination, &args);
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
+        command
+            .output()
+            .unwrap_or_else(|error| panic!("run recipient cargo test: {error}"))
+    }
 }
 
 fn leaf_manifest() -> &'static str {
@@ -565,7 +965,9 @@ struct Artifact {
     fresh: Option<bool>,
 }
 
-fn assert_recipient_evidence(stdout: &[u8], expected: &Path) {
+/// Parse Cargo `--message-format=json` stdout for `compiler-artifact` entries
+/// and the `build-finished` signal. Returned vector is ordered as observed.
+fn parse_messages(stdout: &[u8]) -> (Vec<Artifact>, Option<bool>) {
     let text = String::from_utf8_lossy(stdout);
     let mut artifacts = Vec::new();
     let mut finished = None;
@@ -601,6 +1003,12 @@ fn assert_recipient_evidence(stdout: &[u8], expected: &Path) {
             _ => {}
         }
     }
+    (artifacts, finished)
+}
+
+fn assert_recipient_evidence(stdout: &[u8], expected: &Path) {
+    let text = String::from_utf8_lossy(stdout);
+    let (artifacts, finished) = parse_messages(stdout);
 
     assert_eq!(
         finished,
@@ -666,6 +1074,348 @@ fn assert_recipient_evidence(stdout: &[u8], expected: &Path) {
             FERUN_TEST_CARGO, then run with --ignored"]
 fn member_seed_rebuilds_manifest_dir_package_and_reuses_pure_leaf() {
     HostedFixture::prepare().run();
+}
+
+/// Case (a): a local proc macro reads a consumer-package file that rustc never
+/// records. The proc macro is a supported local path unit: the seed must retain
+/// it fresh. The changed consumer bytes must omit only the whole consumer unit
+/// (`changed-source`, not the old proc-macro veto), and the recipient Cargo test
+/// must observe the edited recipient bytes. The independent pure leaf stays
+/// fresh.
+#[test]
+#[ignore = "explicit owned APFS fixture only: set FERUN_HOSTED_TEST_VOLUME and \
+            FERUN_TEST_CARGO, then run with --ignored"]
+fn member_seed_omits_proc_macro_consumer_after_untracked_consumer_input_edit() {
+    let fixture = HostedFixture::prepare();
+    let (_repo, donor, destination) = fixture.create_repository(&[
+        ("Cargo.toml", PROC_MACRO_ROOT_MANIFEST),
+        ("Cargo.lock", PROC_MACRO_CARGO_LOCK),
+        (".gitignore", GITIGNORE),
+        ("src/lib.rs", PROC_MACRO_APP_SOURCE),
+        ("leaf/Cargo.toml", leaf_manifest()),
+        ("leaf/src/lib.rs", LEAF_SOURCE),
+        ("macros/Cargo.toml", MACROS_MANIFEST),
+        ("macros/src/lib.rs", MACROS_SOURCE),
+    ]);
+
+    // The macro input is created after the fixture commit in both worktrees,
+    // with different bytes, so it is a genuinely untracked and unignored
+    // consumer-package input rather than a checked-out tracked file. The
+    // recipient copy is backdated to the donor copy's mtime so the observable
+    // difference is bytes, never a newer input timestamp.
+    let donor_input = donor.join("data/macro_input.txt");
+    let recipient_input = destination.join("data/macro_input.txt");
+    fixture.write_files(&donor, &[("data/macro_input.txt", PROC_MACRO_INPUT)]);
+    fixture.write_files(
+        &destination,
+        &[("data/macro_input.txt", PROC_MACRO_INPUT_RECIPIENT)],
+    );
+    let donor_input_mtime = fs::metadata(&donor_input)
+        .unwrap_or_else(|error| panic!("stat {}: {error}", donor_input.display()))
+        .modified()
+        .expect("donor input mtime");
+    set_modified(&recipient_input, donor_input_mtime);
+    for worktree in [&donor, &destination] {
+        fixture.assert_untracked_unignored(worktree, "data/macro_input.txt");
+    }
+    let donor_target = fixture.build_donor(&donor, &[]);
+
+    // The macro input is read through the consumer's CARGO_MANIFEST_DIR at
+    // expansion time with `std::env::var`, so neither rustc's raw `.d` nor
+    // Cargo's encoded marker may name the file or the environment variable.
+    // If they did, this case would only test ordinary dep-info invalidation.
+    let donor_app_unit = single_unit(&donor_target, "app");
+    let raw_deps = files_with_extension(&donor_app_unit, "d");
+    assert!(
+        !raw_deps.is_empty(),
+        "expected raw rustc dep-info under {}",
+        donor_app_unit.display()
+    );
+    let mut saw_consumer_source = false;
+    for raw_dep in &raw_deps {
+        let text = fs::read_to_string(raw_dep)
+            .unwrap_or_else(|error| panic!("read {}: {error}", raw_dep.display()));
+        saw_consumer_source |= text.contains("src/lib.rs");
+        assert!(
+            !text.contains("macro_input"),
+            "{} must not track the proc macro's runtime input:\n{text}",
+            raw_dep.display()
+        );
+        assert!(
+            !text.contains("CARGO_MANIFEST_DIR"),
+            "{} must not capture the path-bound consumer environment:\n{text}",
+            raw_dep.display()
+        );
+    }
+    assert!(
+        saw_consumer_source,
+        "the donor app dep-info must name the consumer source, got {raw_deps:#?}"
+    );
+    let donor_dep_marker = dep_marker(&donor_app_unit);
+    let donor_marker_bytes = fs::read(&donor_dep_marker)
+        .unwrap_or_else(|error| panic!("read {}: {error}", donor_dep_marker.display()));
+    assert!(
+        !contains_bytes(&donor_marker_bytes, b"macro_input")
+            && !contains_bytes(&donor_marker_bytes, b"CARGO_MANIFEST_DIR"),
+        "Cargo's encoded dep-info must not capture the proc macro's runtime input"
+    );
+
+    // The untracked donor and recipient inputs were created with different
+    // bytes after the fixture commit, and the recipient mtime was backdated to
+    // the donor mtime. The timestamp is not newer than any donor output, so a
+    // rebuild cannot be blamed on mtime.
+    assert_eq!(
+        fs::read(&donor_input).expect("donor input bytes"),
+        PROC_MACRO_INPUT.as_bytes()
+    );
+    assert_eq!(
+        fs::read(&recipient_input).expect("recipient input bytes"),
+        PROC_MACRO_INPUT_RECIPIENT.as_bytes()
+    );
+    assert!(
+        fs::metadata(&recipient_input)
+            .expect("recipient input metadata")
+            .modified()
+            .expect("recipient input mtime")
+            < fs::metadata(&donor_dep_marker)
+                .expect("donor marker metadata")
+                .modified()
+                .expect("donor marker mtime"),
+        "the edited recipient input must be older than Cargo's donor freshness anchor"
+    );
+
+    let seed = fixture.seed_members(&donor, &destination, &[]);
+    assert_member_seed_published(&seed, &destination);
+    assert_eq!(
+        seed["admitted"].as_u64(),
+        Some(2),
+        "the pure leaf and the proc macro are admitted: {seed}"
+    );
+    assert_eq!(
+        seed["excluded"].as_u64(),
+        Some(1),
+        "only the consumer app is excluded: {seed}"
+    );
+    // The proc-macro veto is gone: the macro must not be excluded at all.
+    assert_eq!(
+        seed["reasons"]["proc-macro"].as_u64().unwrap_or(0),
+        0,
+        "the proc macro must not be excluded by the proc-macro veto: {seed}"
+    );
+    // The consumer is omitted as a whole unit because its untracked input
+    // bytes changed, not because a dependency was rejected.
+    assert_eq!(
+        seed["reasons"]["changed-source"].as_u64(),
+        Some(1),
+        "the consumer must be excluded as changed-source: {seed}"
+    );
+    assert_eq!(
+        seed["reasons"]["unresolved-dependency"]
+            .as_u64()
+            .unwrap_or(0),
+        0,
+        "no unit may be excluded by dependency propagation: {seed}"
+    );
+    admitted_unit(&seed, "leaf");
+    admitted_unit(&seed, "macros");
+    assert_excluded_package(&seed, "app", "changed-source");
+
+    // The whole consumer unit is pruned; the approved leaf and proc-macro
+    // units survive byte-for-byte.
+    let destination_target = destination.join("target");
+    assert!(
+        unit_directories(&destination_target, "app").is_empty(),
+        "the whole consumer app unit must be omitted, found {:?}",
+        unit_directories(&destination_target, "app")
+    );
+    assert_eq!(
+        unit_directories(&destination_target, "macros").len(),
+        1,
+        "the proc macro unit must be retained"
+    );
+    assert_tree_bytes_equal(
+        &single_unit(&donor_target, "leaf"),
+        &single_unit(&destination_target, "leaf"),
+    );
+    assert_tree_bytes_equal(
+        &single_unit(&donor_target, "macros"),
+        &single_unit(&destination_target, "macros"),
+    );
+
+    // Recipient Cargo: the pure leaf and the proc macro are reused fresh, the
+    // consumer app lib is recompiled, and the runtime reads the edited bytes.
+    let output = fixture.recipient_test(&destination, &[], false);
+    assert_success(&output, "recipient cargo test");
+    let (artifacts, finished) = parse_messages(&output.stdout);
+    assert_eq!(
+        finished,
+        Some(true),
+        "recipient Cargo did not report build-finished.success=true; artifacts:\n{artifacts:#?}"
+    );
+    assert_lib_fresh(&artifacts, "leaf", true);
+    let macros_artifacts: Vec<&Artifact> = artifacts
+        .iter()
+        .filter(|artifact| {
+            artifact.target == "macros" && artifact.kinds.iter().any(|kind| kind == "proc-macro")
+        })
+        .collect();
+    assert!(
+        !macros_artifacts.is_empty(),
+        "expected at least one macros proc-macro compiler-artifact; artifacts:\n{artifacts:#?}"
+    );
+    for artifact in macros_artifacts {
+        assert_eq!(
+            artifact.fresh,
+            Some(true),
+            "the retained local proc macro must be Cargo-fresh; got:\n{artifact:#?}"
+        );
+    }
+    assert_lib_fresh(&artifacts, "app", false);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("HOSTED_SEED_MACRO_ACTUAL=recipient-expansion"),
+        "the recipient test did not read the edited expansion; stdout:\n{}",
+        preview(&output.stdout)
+    );
+    assert!(
+        !text.contains("HOSTED_SEED_MACRO_ACTUAL=donor-expansion"),
+        "the consumer unit was reused with the donor expansion; stdout:\n{}",
+        preview(&output.stdout)
+    );
+}
+
+/// Case (b): an ordinary non-path environment variable baked with
+/// `option_env!` is Cargo's own freshness input. The exact unit, its files and
+/// its encoded environment marker must survive the seed, and a changed
+/// recipient value must make Cargo recompile with the new runtime value.
+#[test]
+#[ignore = "explicit owned APFS fixture only: set FERUN_HOSTED_TEST_VOLUME and \
+            FERUN_TEST_CARGO, then run with --ignored"]
+fn member_seed_preserves_ordinary_option_env_and_cargo_recompiles_on_value_change() {
+    let fixture = HostedFixture::prepare();
+    let (_repo, donor, destination) = fixture.create_repository(&[
+        ("Cargo.toml", ORDINARY_ENV_ROOT_MANIFEST),
+        ("Cargo.lock", ORDINARY_ENV_CARGO_LOCK),
+        (".gitignore", GITIGNORE),
+        ("src/lib.rs", ORDINARY_ENV_APP_SOURCE),
+        ("leaf/Cargo.toml", leaf_manifest()),
+        ("leaf/src/lib.rs", LEAF_SOURCE),
+        ("env-unit/Cargo.toml", ENV_UNIT_MANIFEST),
+        ("env-unit/src/lib.rs", ENV_UNIT_SOURCE),
+    ]);
+    let donor_target = fixture.build_donor(&donor, &[(ORDINARY_ENV, ORDINARY_ENV_DONOR)]);
+
+    // The donor unit must really carry the donor value in rustc's raw record
+    // and in Cargo's encoded marker; otherwise the later Cargo difference
+    // would not be observable.
+    let donor_env_unit = single_unit(&donor_target, "env-unit");
+    let donor_raw_dep = single_file(
+        files_with_extension(&donor_env_unit, "d"),
+        "donor env-unit raw dep-info",
+    );
+    let donor_raw_text = fs::read_to_string(&donor_raw_dep)
+        .unwrap_or_else(|error| panic!("read {}: {error}", donor_raw_dep.display()));
+    assert!(
+        donor_raw_text.contains(&format!("{ORDINARY_ENV}={ORDINARY_ENV_DONOR}")),
+        "donor raw dep-info must record the ordinary environment value:\n{donor_raw_text}"
+    );
+    let donor_dep_marker = dep_marker(&donor_env_unit);
+    let donor_marker_bytes = fs::read(&donor_dep_marker)
+        .unwrap_or_else(|error| panic!("read {}: {error}", donor_dep_marker.display()));
+    assert!(
+        contains_bytes(&donor_marker_bytes, ORDINARY_ENV.as_bytes())
+            && contains_bytes(&donor_marker_bytes, ORDINARY_ENV_DONOR.as_bytes()),
+        "Cargo's donor encoded marker must carry {ORDINARY_ENV}={ORDINARY_ENV_DONOR}"
+    );
+
+    let seed = fixture.seed_members(&donor, &destination, &[(ORDINARY_ENV, ORDINARY_ENV_DONOR)]);
+    assert_member_seed_published(&seed, &destination);
+    admitted_unit(&seed, "leaf");
+    let admitted_hash = admitted_unit(&seed, "env-unit");
+
+    // Before recipient Cargo: the exact admitted unit directory, every unit
+    // file and the ordinary encoded environment marker survived the seed.
+    let destination_target = destination.join("target");
+    let recipient_env_unit = single_unit(&destination_target, "env-unit");
+    assert_eq!(
+        recipient_env_unit.file_name().and_then(OsStr::to_str),
+        Some(admitted_hash.as_str()),
+        "the admitted env-unit hash must name the surviving recipient unit"
+    );
+    assert_tree_bytes_equal(&donor_env_unit, &recipient_env_unit);
+    let recipient_dep_marker = dep_marker(&recipient_env_unit);
+    let recipient_marker_bytes = fs::read(&recipient_dep_marker)
+        .unwrap_or_else(|error| panic!("read {}: {error}", recipient_dep_marker.display()));
+    assert_eq!(
+        recipient_marker_bytes, donor_marker_bytes,
+        "the ordinary encoded environment marker must survive verbatim"
+    );
+    assert!(
+        contains_bytes(&recipient_marker_bytes, ORDINARY_ENV_DONOR.as_bytes()),
+        "the surviving marker must still carry the donor value; Cargo is the component that \
+         compares it with the recipient environment"
+    );
+
+    // Control: with the donor value still set, the same seeded env-unit target
+    // must be genuinely Cargo-fresh. This proves the later `fresh: false` is
+    // not an always-stale unit that would pass for an unrelated reason.
+    let control =
+        fixture.recipient_test(&destination, &[(ORDINARY_ENV, ORDINARY_ENV_DONOR)], false);
+    assert_success(&control, "recipient cargo test (donor value control)");
+    let (control_artifacts, control_finished) = parse_messages(&control.stdout);
+    assert_eq!(
+        control_finished,
+        Some(true),
+        "control recipient Cargo did not report build-finished.success=true; \
+         artifacts:\n{control_artifacts:#?}"
+    );
+    assert_lib_fresh(&control_artifacts, "leaf", true);
+    assert_lib_fresh(&control_artifacts, "env_unit", true);
+    let control_text = String::from_utf8_lossy(&control.stdout);
+    assert!(
+        control_text.contains(&format!("HOSTED_SEED_ENV_VALUE={ORDINARY_ENV_DONOR}")),
+        "the control recipient runtime did not observe the donor value; stdout:\n{}",
+        preview(&control.stdout)
+    );
+
+    // Recipient Cargo then runs with a different ordinary user environment
+    // value and unchanged source. `-vv` prints Cargo's fingerprint dirty
+    // reason on stderr, so `fresh: false` is tied to FERUN_TEST_X rather than
+    // any unrelated staleness. Cargo 1.100.1's presentation for an
+    // `option_env!` value change stored in rustc's dep-info is the exact
+    // phrase `the environment variable FERUN_TEST_X changed`.
+    let output = fixture.recipient_test(
+        &destination,
+        &[(ORDINARY_ENV, ORDINARY_ENV_RECIPIENT)],
+        true,
+    );
+    assert_success(&output, "recipient cargo test");
+    let (artifacts, finished) = parse_messages(&output.stdout);
+    assert_eq!(
+        finished,
+        Some(true),
+        "recipient Cargo did not report build-finished.success=true; artifacts:\n{artifacts:#?}"
+    );
+    assert_lib_fresh(&artifacts, "leaf", true);
+    assert_lib_fresh(&artifacts, "env_unit", false);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("the environment variable {ORDINARY_ENV} changed")),
+        "the recompiled env-unit was not reported dirty for the changed \
+         {ORDINARY_ENV} value; stderr:\n{}",
+        preview(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains(&format!("HOSTED_SEED_ENV_VALUE={ORDINARY_ENV_RECIPIENT}")),
+        "the recipient runtime did not observe the new ordinary environment value; stdout:\n{}",
+        preview(&output.stdout)
+    );
+    assert!(
+        !text.contains(&format!("HOSTED_SEED_ENV_VALUE={ORDINARY_ENV_DONOR}")),
+        "the recipient runtime observed the donor value; stdout:\n{}",
+        preview(&output.stdout)
+    );
 }
 
 fn set_xattr(path: &Path, name: &str, value: &[u8]) {
@@ -734,6 +1484,251 @@ fn package_has_unit(target: &Path, package: &str) -> bool {
     fs::read_dir(target.join("debug/build").join(package))
         .map(|mut entries| entries.next().is_some())
         .unwrap_or(false)
+}
+
+/// Modern whole-unit directories for one package, sorted.
+fn unit_directories(target: &Path, package: &str) -> Vec<PathBuf> {
+    let root = target.join("debug/build").join(package);
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => panic!("read {}: {error}", root.display()),
+    };
+    let mut units: Vec<PathBuf> = entries
+        .map(|entry| entry.unwrap_or_else(|error| panic!("read {}: {error}", root.display())))
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    units.sort();
+    units
+}
+
+fn single_unit(target: &Path, package: &str) -> PathBuf {
+    let units = unit_directories(target, package);
+    assert_eq!(
+        units.len(),
+        1,
+        "expected exactly one {package} unit under {}; got {units:#?}",
+        target.display()
+    );
+    units.into_iter().next().expect("checked length")
+}
+
+/// Recursively collect regular files, refusing symlinks and other entries.
+fn collect_regular_files(root: &Path, output: &mut Vec<PathBuf>) {
+    let metadata = fs::symlink_metadata(root)
+        .unwrap_or_else(|error| panic!("stat {}: {error}", root.display()));
+    assert!(
+        !metadata.file_type().is_symlink(),
+        "unexpected symlink at {}",
+        root.display()
+    );
+    if metadata.is_dir() {
+        let mut entries: Vec<PathBuf> = fs::read_dir(root)
+            .unwrap_or_else(|error| panic!("read {}: {error}", root.display()))
+            .map(|entry| {
+                entry
+                    .unwrap_or_else(|error| panic!("read {}: {error}", root.display()))
+                    .path()
+            })
+            .collect();
+        entries.sort();
+        for entry in entries {
+            collect_regular_files(&entry, output);
+        }
+    } else if metadata.is_file() {
+        output.push(root.to_path_buf());
+    } else {
+        panic!("unexpected non-regular entry at {}", root.display());
+    }
+}
+
+fn files_with_extension(root: &Path, extension: &str) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    collect_regular_files(root, &mut files);
+    files.retain(|path| {
+        path.extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value == extension)
+    });
+    files.sort();
+    files
+}
+
+fn single_file(files: Vec<PathBuf>, what: &str) -> PathBuf {
+    assert_eq!(
+        files.len(),
+        1,
+        "expected exactly one {what}; got {files:#?}"
+    );
+    files.into_iter().next().expect("checked length")
+}
+
+/// Cargo's encoded `fingerprint/dep-*` freshness marker for one unit.
+fn dep_marker(unit: &Path) -> PathBuf {
+    let fingerprint = unit.join("fingerprint");
+    let mut markers: Vec<PathBuf> = fs::read_dir(&fingerprint)
+        .unwrap_or_else(|error| panic!("read {}: {error}", fingerprint.display()))
+        .map(|entry| {
+            entry
+                .unwrap_or_else(|error| panic!("read {}: {error}", fingerprint.display()))
+                .path()
+        })
+        .filter(|path| {
+            path.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.starts_with("dep-"))
+        })
+        .collect();
+    markers.sort();
+    single_file(markers, "fingerprint dep marker")
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+/// Set a file's mtime without changing its bytes.
+fn set_modified(path: &Path, modified: SystemTime) {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap_or_else(|error| panic!("open {} for mtime: {error}", path.display()));
+    file.set_modified(modified)
+        .unwrap_or_else(|error| panic!("set mtime on {}: {error}", path.display()));
+}
+
+/// Every regular file under `donor` must exist under `recipient` with the same
+/// bytes. The seed may shift mtimes but must never rewrite unit content.
+fn assert_tree_bytes_equal(donor: &Path, recipient: &Path) {
+    let mut donor_files = Vec::new();
+    collect_regular_files(donor, &mut donor_files);
+    donor_files.sort();
+    assert!(
+        !donor_files.is_empty(),
+        "donor unit {} has no files",
+        donor.display()
+    );
+    for donor_file in &donor_files {
+        let relative = donor_file.strip_prefix(donor).expect("walked under root");
+        let recipient_file = recipient.join(relative);
+        let donor_bytes = fs::read(donor_file)
+            .unwrap_or_else(|error| panic!("read {}: {error}", donor_file.display()));
+        let recipient_bytes = fs::read(&recipient_file)
+            .unwrap_or_else(|error| panic!("read {}: {error}", recipient_file.display()));
+        assert_eq!(
+            donor_bytes,
+            recipient_bytes,
+            "seeded unit file {} differs from its donor copy",
+            recipient_file.display()
+        );
+    }
+}
+
+/// Assert the exact admitted unit for `package` and return its unit hash.
+fn admitted_unit(seed: &Value, package: &str) -> String {
+    let admitted = seed["member"]["report"]["admitted"]
+        .as_array()
+        .unwrap_or_else(|| panic!("seed member report has no admitted array: {seed}"));
+    let matches: Vec<&Value> = admitted
+        .iter()
+        .filter(|member| member["package"] == package)
+        .collect();
+    assert_eq!(
+        matches.len(),
+        1,
+        "expected exactly one admitted {package} unit; member report:\n{}",
+        serde_json::to_string_pretty(&seed["member"]["report"]).unwrap_or_default()
+    );
+    matches[0]["unit_hash"]
+        .as_str()
+        .unwrap_or_else(|| panic!("admitted {package} unit has no unit_hash: {seed}"))
+        .to_owned()
+}
+
+fn assert_excluded_package(seed: &Value, package: &str, reason: &str) {
+    let excluded = seed["member"]["report"]["excluded"]
+        .as_array()
+        .unwrap_or_else(|| panic!("seed member report has no excluded array: {seed}"));
+    let matches: Vec<&Value> = excluded
+        .iter()
+        .filter(|member| member["package"] == package)
+        .collect();
+    assert!(
+        !matches.is_empty(),
+        "expected {package} to be excluded; member report:\n{}",
+        serde_json::to_string_pretty(&seed["member"]["report"]).unwrap_or_default()
+    );
+    for member in matches {
+        assert_eq!(
+            member["reason"], reason,
+            "unexpected exclusion reason for {package}: {member}"
+        );
+    }
+}
+
+/// Assert the published member seed evidence shared by all three cases.
+fn assert_member_seed_published(seed: &Value, destination: &Path) {
+    assert_eq!(seed["schema"], "ferun.trial.seed/v1", "{seed}");
+    assert_eq!(seed["complete"], true, "{seed}");
+    assert_eq!(seed["mode"], "members", "{seed}");
+    assert_eq!(seed["whole_target_clone"], true, "{seed}");
+    let published = seed["published_target"]
+        .as_str()
+        .unwrap_or_else(|| panic!("seed has no published_target: {seed}"));
+    assert_eq!(
+        fs::canonicalize(published).expect("canonicalize published_target"),
+        fs::canonicalize(destination.join("target")).expect("canonicalize recipient target")
+    );
+    let tag = &seed["preserved_cachedir_tag"];
+    assert_eq!(tag["relative"], "CACHEDIR.TAG", "{seed}");
+    assert!(tag["bytes"].as_u64().unwrap_or(0) > 0, "{seed}");
+    assert!(tag["blake3"].is_string(), "{seed}");
+    let member = &seed["member"];
+    assert!(member["published_target"].is_string(), "{seed}");
+    assert!(
+        member["report"]["admitted_count"].is_u64() && member["report"]["excluded_count"].is_u64(),
+        "member report counts missing: {seed}"
+    );
+    let leftovers: Vec<PathBuf> = fs::read_dir(destination.parent().expect("destination parent"))
+        .expect("read destination parent")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.starts_with(".ferun-seed-v1."))
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "private staging residue remains: {leftovers:?}"
+    );
+}
+
+/// Every library compiler-artifact for `target` must report the expected
+/// freshness. At least one artifact must exist.
+fn assert_lib_fresh(artifacts: &[Artifact], target: &str, expected: bool) {
+    let matches: Vec<&Artifact> = artifacts
+        .iter()
+        .filter(|artifact| {
+            artifact.target == target && artifact.kinds.iter().any(|kind| kind == "lib")
+        })
+        .collect();
+    assert!(
+        !matches.is_empty(),
+        "expected at least one {target} library compiler-artifact; artifacts:\n{artifacts:#?}"
+    );
+    for artifact in matches {
+        assert_eq!(
+            artifact.fresh,
+            Some(expected),
+            "{target} must be fresh: {expected}; got:\n{artifact:#?}"
+        );
+    }
 }
 
 /// Assert the explicit whole-target marker, tag evidence and local-only counts.

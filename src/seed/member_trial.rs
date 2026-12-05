@@ -42,7 +42,27 @@
 //! * the raw rustc `.d` records under the unit's `out/` directory;
 //! * Cargo's internal `fingerprint/dep-*` encoded dep-info marker;
 //! * `fingerprint/invoked.timestamp` and the fingerprint JSON dependency edges;
-//! * the donor and recipient source bytes.
+//! * the donor and recipient source bytes;
+//! * the complete Cargo package source set for the unit's local package
+//!   (Cargo-generated lock, VCS-info and manifest-copy entries excluded).
+//!
+//! Package sets come from pinned Cargo 1.100.1's own read-only
+//! `package --list` selection, which implements the exact `package.include`,
+//! `package.exclude`, tracked-file and unignored-untracked semantics. The
+//! listing runs with `--exclude-lockfile` so its list-only path never resolves
+//! the registry, and with an empty isolated `CARGO_HOME` plus `CARGO_TARGET_DIR`
+//! inside the verified trial root, so the real package cache, global cache
+//! tracker and donor target are untouched. Raw `.d` prerequisites outside that
+//! package are byte-compared as well. A proc macro can read an arbitrary
+//! package file that never appears in `.d`; identical package bytes make that
+//! unrecorded read reproducible, and every donor package file's mtime must not
+//! be newer than the unit's dep-* freshness anchor, so a file edited after the
+//! compilation cannot be mistaken for old output. Cargo archives a
+//! workspace-inherited `readme`/`license-file` that lives above the package
+//! root under its file name; those exact metadata-backed paths are mapped into
+//! the same union rather than guessed. Cross-package or out-of-package
+//! arbitrary macro I/O that is not a `.d` prerequisite remains unmodelled and
+//! is covered only by the same-commit trusted-trial boundary.
 //!
 //! This is **not** a claim that mtimes authenticate an arbitrary donor. A
 //! backdated source or a fabricated target can satisfy an mtime ordering. The
@@ -65,22 +85,51 @@
 //!   already absolute);
 //! * type 2 paths there are workspace-root relative.
 //!
+//! A path may climb with `..` (an in-worktree input above the package root),
+//! but every resolution is checked: the path may not leave the worktree (or,
+//! for a shared external package, that package root), and no component may be
+//! a symlink. Cargo keeps an absolute in-worktree path verbatim in its encoded
+//! marker; after relocation Cargo would stat that donor object rather than the
+//! recipient copy, so such a unit is omitted rather than left returning a stale
+//! `Fresh` on a later recipient edit. Absolute shared paths outside both
+//! worktrees (registry/git sources) are immutable terminals and remain
+//! admissible.
+//!
 //! The resolved raw source set must exactly equal the resolved internal
 //! dep-info source set. A mismatch is `unverified`, not a best-effort guess.
-//! Every source must stay inside a package root named by `cargo metadata` or the
-//! workspace; generated build-script/native inputs are rejected.
+//! Generated build-script/native inputs are rejected.
 //!
 //! # Environment inputs
 //!
 //! Every `# env-dep:` entry found in the raw `.d` records of a candidate unit is
-//! inspected. The four Cargo-synthesized path names
-//! (`OUT_DIR`, `CARGO_MANIFEST_DIR`, `CARGO_MANIFEST_PATH`, `CARGO`) and the
-//! `CARGO_BIN_EXE_*` prefix are rejected, as are values containing the donor
-//! worktree or donor target. Unknown names are rejected instead of assumed
-//! invariant. Package build scripts, proc-macro packages, packages with native
-//! `links`, `RerunIfChanged`/`RerunIfEnvChanged` fingerprints and generated
-//! source inputs are likewise rejected, and every transitive consumer of a
-//! rejected unit is rejected with `unresolved-dependency`.
+//! inspected. Cargo 1.100.1's encoded `dep-*` marker is the authority for what
+//! Cargo will actually compare after publication:
+//!
+//! * names present in the encoded marker are retained by Cargo's binary
+//!   fingerprint. Their recorded value, including absence, is preserved verbatim
+//!   and Cargo compares it in the recipient; `LEPTOS_OUTPUT_NAME` and
+//!   `FERUN_TEST_X` are examples of ordinary names that must not be rejected;
+//! * Cargo-injected names that the marker dropped (`CARGO_PKG_NAME`,
+//!   version components, `CARGO_CRATE_NAME`, and other metadata fields) are
+//!   admitted only when their recorded value exactly equals the authoritative
+//!   `cargo metadata` / pinned-manifest value; an unknown or different injected
+//!   value fails closed;
+//! * injection is target-dependent. A library's absent `CARGO_BIN_NAME` is
+//!   admitted only when the encoded marker retains the same absence; any value
+//!   there or a binary's name is admitted only when the encoded marker retains
+//!   the same state for Cargo to compare. A binary must have its exact injected
+//!   name;
+//! * `OUT_DIR`, `CARGO_MANIFEST_DIR`, `CARGO_MANIFEST_PATH`, `CARGO` and the
+//!   `CARGO_BIN_EXE_*` prefix are always rejected as path-sensitive, and any
+//!   recorded value containing the donor worktree or target alias is rejected.
+//!
+//! Local packages with build scripts, packages with native `links`,
+//! `RerunIfChanged`/`RerunIfEnvChanged` fingerprints and generated source
+//! inputs remain rejected; every transitive consumer of a rejected unit is
+//! rejected with `unresolved-dependency`. Local proc-macro packages are no
+//! longer vetoed: the whole-package byte comparison covers their unrecorded
+//! package-file reads, and dependency proc-macro dylibs are admitted without an
+//! uplift when Cargo does not uplift them.
 //!
 //! # Dependency closure
 //!
@@ -121,8 +170,9 @@
 //! The report fields are stable: [`MemberPlan::admitted`],
 //! [`MemberPlan::excluded`] and [`MemberPlan::reasons`], with reason labels
 //! `env-path`, `build-script`, `stale-source`, `changed-source`,
-//! `unresolved-dependency`, plus the narrower `env-unknown`, `proc-macro`,
-//! `native-input`, `unsupported-target` and `unverified`.
+//! `unresolved-dependency`, plus the narrower `env-unknown`,
+//! `native-input`, `unsupported-target` and `unverified`. The `proc-macro`
+//! label remains reserved but is no longer emitted for local packages.
 //!
 //! # Current scope
 //!
@@ -137,11 +187,13 @@ use super::staging::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, FileTimes, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Cargo version whose modern whole-unit layout this module was written for.
@@ -149,11 +201,12 @@ pub const MODERN_CARGO_VERSION: &str = "1.100.1";
 
 /// Stable reason labels used by the report.
 pub const REASON_ENV_PATH: &str = "env-path";
-/// An environment input that is not in the small Cargo-synthesized allowlist.
+/// An environment input that is not in the Cargo-retained or metadata set.
 pub const REASON_ENV_UNKNOWN: &str = "env-unknown";
 /// A build-script unit, or a unit whose package has a build script.
 pub const REASON_BUILD_SCRIPT: &str = "build-script";
-/// A proc-macro unit, or any of its consumers.
+/// Historical label retained for report compatibility. Local proc-macro
+/// packages are no longer vetoed by this planner.
 pub const REASON_PROC_MACRO: &str = "proc-macro";
 /// A native/linker/static-archive input the proof model cannot enumerate.
 pub const REASON_NATIVE_INPUT: &str = "native-input";
@@ -181,11 +234,6 @@ const PATH_ENV_NAMES: [&str; 4] = [
 /// Cargo-synthesized path-valued prefix rejected outright.
 const PATH_ENV_PREFIXES: [&str; 1] = ["CARGO_BIN_EXE_"];
 
-/// Non-path Cargo metadata env names. Values are still checked for absolute
-/// paths and for the donor worktree string before being accepted.
-const SAFE_METADATA_ENV_PREFIX: &str = "CARGO_PKG_";
-const SAFE_METADATA_ENV_NAMES: [&str; 2] = ["CARGO_CRATE_NAME", "CARGO_BIN_NAME"];
-
 /// Maximum raw `.d` size a single unit may contribute to evidence.
 const MAX_RAW_DEP_INFO_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum encoded dep-info size accepted from one fingerprint directory.
@@ -212,7 +260,7 @@ pub struct CargoMetadata {
     pub packages: Vec<MetadataPackage>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct MetadataPackage {
     #[serde(default)]
     pub id: String,
@@ -220,6 +268,24 @@ pub struct MetadataPackage {
     pub manifest_path: PathBuf,
     #[serde(default)]
     pub source: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub authors: Vec<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub homepage: Option<String>,
+    #[serde(default)]
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default)]
+    pub license_file: Option<String>,
+    #[serde(default)]
+    pub readme: Option<String>,
+    #[serde(default)]
+    pub rust_version: Option<String>,
     #[serde(default)]
     pub targets: Vec<MetadataTarget>,
     #[serde(default)]
@@ -305,7 +371,733 @@ pub(crate) struct UnitFacts {
     pub uplift: Vec<PathBuf>,
 }
 
-/// One rejected unit. Consumers rejected because of it are `unresolved-dependency`.
+/// One package's exact source file set as selected by Cargo's
+/// `include`/`exclude` semantics for pinned Cargo 1.100.1. Cargo-generated
+/// `Cargo.lock`, `.cargo_vcs_info.json` and `Cargo.toml.orig` archive entries
+/// are not source inputs and are not inventoried.
+pub type PackageFileSet = BTreeSet<PathBuf>;
+
+/// Donor and recipient inventories for one local package.
+#[derive(Clone, Debug, Default)]
+pub struct PackageInventory {
+    pub entries: BTreeMap<String, PackageInventoryEntry>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PackageInventoryEntry {
+    pub donor: Result<PackageFileSet, String>,
+    pub recipient: Result<PackageFileSet, String>,
+}
+
+impl PackageInventory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert_ready(
+        &mut self,
+        package: impl Into<String>,
+        donor: PackageFileSet,
+        recipient: PackageFileSet,
+    ) {
+        self.entries.insert(
+            package.into(),
+            PackageInventoryEntry {
+                donor: Ok(donor),
+                recipient: Ok(recipient),
+            },
+        );
+    }
+
+    pub fn insert_unavailable(&mut self, package: impl Into<String>, detail: impl Into<String>) {
+        let detail = detail.into();
+        self.entries.insert(
+            package.into(),
+            PackageInventoryEntry {
+                donor: Err(detail.clone()),
+                recipient: Err(detail),
+            },
+        );
+    }
+}
+
+/// Compare one local package's complete donor/recipient file set and bytes.
+///
+/// The set equality catches added and removed files in either worktree; the
+/// byte comparison catches edits. A missing or unavailable inventory is never
+/// treated as a fallback to `.d`-only reuse.
+///
+/// If `anchor_mtime` is supplied, each donor file's modification time is
+/// required to be no later than that anchor; a newer source would be considered
+/// stale and the unit excluded. This mirrors how Cargo's dep-* marker anchors
+/// the `.d` freshness checks, and applies the same principle to arbitrary
+/// inventoried source files.
+fn package_inventory_failure(
+    inventory: &PackageInventory,
+    package: &str,
+    facts: &PackageFacts,
+    donor_worktree: &Path,
+    recipient_worktree: &Path,
+    anchor_mtime: Option<i128>,
+) -> Option<(&'static str, String)> {
+    let Some(entry) = inventory.entries.get(package) else {
+        return Some((
+            REASON_UNVERIFIED,
+            format!("no authoritative package inventory was supplied for {package}"),
+        ));
+    };
+    let donor_files = match &entry.donor {
+        Ok(files) => files,
+        Err(error) => {
+            return Some((
+                REASON_UNVERIFIED,
+                format!("donor package inventory for {package} is unavailable: {error}"),
+            ));
+        }
+    };
+    let recipient_files = match &entry.recipient {
+        Ok(files) => files,
+        Err(error) => {
+            return Some((
+                REASON_UNVERIFIED,
+                format!("recipient package inventory for {package} is unavailable: {error}"),
+            ));
+        }
+    };
+    if donor_files != recipient_files {
+        return Some((
+            REASON_CHANGED_SOURCE,
+            format!("package {package} donor and recipient file sets differ"),
+        ));
+    }
+    let recipient_root =
+        match recipient_package_root(&facts.root, donor_worktree, recipient_worktree) {
+            Ok(root) => root,
+            Err(error) => return Some((error.kind, error.detail)),
+        };
+    if let Err(error) = canonical_real_dir("recipient package root", &recipient_root) {
+        return Some((REASON_CHANGED_SOURCE, error.detail));
+    }
+    for relative in donor_files {
+        if !is_safe_package_relative(relative) {
+            return Some((
+                REASON_UNVERIFIED,
+                format!("package inventory path {relative:?} is not a relative package path"),
+            ));
+        }
+        // Package-root-relative keys from the inventory normally name files
+        // inside the package; a workspace-inherited `readme`/`license-file`
+        // may climb with `..`. Both sides are resolved with checked no-follow
+        // ancestry and must stay inside their worktree.
+        let donor_boundary = if facts.root.starts_with(donor_worktree) {
+            donor_worktree
+        } else {
+            &facts.root
+        };
+        let recipient_boundary = if recipient_root.starts_with(recipient_worktree) {
+            recipient_worktree
+        } else {
+            &recipient_root
+        };
+        let donor_path = match resolve_checked_relative(&facts.root, relative, donor_boundary) {
+            Ok(path) => path,
+            Err(detail) => {
+                return Some((
+                    REASON_UNVERIFIED,
+                    format!("package file {relative:?} is unusable: {detail}"),
+                ));
+            }
+        };
+        let recipient_path =
+            match resolve_checked_relative(&recipient_root, relative, recipient_boundary) {
+                Ok(path) => path,
+                Err(detail) => {
+                    return Some((
+                        REASON_UNVERIFIED,
+                        format!("recipient package file {relative:?} is unusable: {detail}"),
+                    ));
+                }
+            };
+        for path in [&donor_path, &recipient_path] {
+            if path.starts_with(donor_worktree) && path.starts_with(donor_worktree.join("target")) {
+                return Some((
+                    REASON_NATIVE_INPUT,
+                    format!(
+                        "package file {} is generated under the donor target",
+                        relative.display()
+                    ),
+                ));
+            }
+            if path.starts_with(recipient_worktree.join("target")) {
+                return Some((
+                    REASON_UNVERIFIED,
+                    format!(
+                        "package file {} is generated under the recipient target",
+                        relative.display()
+                    ),
+                ));
+            }
+            match fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+                Ok(_) => {
+                    return Some((
+                        REASON_UNVERIFIED,
+                        format!(
+                            "package file {} is not a regular non-symlink file",
+                            path.display()
+                        ),
+                    ));
+                }
+                Err(error) => {
+                    return Some((
+                        REASON_CHANGED_SOURCE,
+                        format!("package file {} is unavailable: {error}", path.display()),
+                    ));
+                }
+            }
+        }
+        match same_file_bytes(&donor_path, &recipient_path) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Some((
+                    REASON_CHANGED_SOURCE,
+                    format!(
+                        "package file {} differs between donor and recipient",
+                        relative.display()
+                    ),
+                ));
+            }
+            Err(error) => {
+                return Some((
+                    REASON_UNVERIFIED,
+                    format!(
+                        "cannot compare package file {}: {error}",
+                        relative.display()
+                    ),
+                ));
+            }
+        }
+        // If a freshness anchor was recorded for this unit, ensure the donor
+        // file is not newer than that anchor. This mirrors Cargo's dep-* marker
+        // freshness checks for raw `.d` records and prevents seeding stale
+        // source files that were modified after the donor compilation.
+        if let Some(anchor) = anchor_mtime {
+            let metadata = match fs::symlink_metadata(&donor_path) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    return Some((
+                        REASON_CHANGED_SOURCE,
+                        format!(
+                            "package file {} is unavailable: {error}",
+                            donor_path.display()
+                        ),
+                    ));
+                }
+            };
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                return Some((
+                    REASON_UNVERIFIED,
+                    format!(
+                        "package file {} is not a regular non-symlink file",
+                        donor_path.display()
+                    ),
+                ));
+            }
+            match mtime_ns(&metadata) {
+                Ok(source_mtime_ns) if source_mtime_ns <= anchor => {}
+                Ok(_) => {
+                    return Some((
+                        REASON_STALE_SOURCE,
+                        format!(
+                            "donor source {} is newer than Cargo's freshness anchor",
+                            donor_path.display()
+                        ),
+                    ));
+                }
+                Err(error) => {
+                    return Some((error.kind, error.detail));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Build the authoritative donor and recipient package inventories.
+///
+/// Uses pinned Cargo 1.100.1's own `package --list` selection, which implements
+/// the exact `package.include`/`package.exclude` and Git tracked/unignored
+/// untracked semantics. The command is read-only on package source and locks:
+/// `--exclude-lockfile` makes the list-only path skip dependency resolution
+/// entirely, so locked offline registry dependencies need neither the real
+/// registry cache nor the network; `--locked` still refuses to generate or
+/// rewrite a lock, `CARGO_CACHE_RUSTC_INFO=0` disables the rustc-info cache,
+/// and both `CARGO_TARGET_DIR` and `CARGO_HOME` point at caller supplied
+/// scratch directories inside the verified trial root so no donor target,
+/// real Cargo cache, package cache lock, or global cache tracker is touched.
+pub fn list_package_inventory(
+    cargo: &Path,
+    donor_worktree: &Path,
+    recipient_worktree: &Path,
+    metadata: &CargoMetadata,
+    environment: &[(OsString, OsString)],
+    scratch_target: &Path,
+    scratch_cargo_home: &Path,
+) -> Result<PackageInventory, PlanError> {
+    let scratch_target = scratch_dir(scratch_target, "package inventory scratch target")?;
+    let scratch_cargo_home =
+        scratch_dir(scratch_cargo_home, "package inventory scratch CARGO_HOME")?;
+    let donor_worktree = canonical_real_dir("donor worktree", donor_worktree)?;
+    let recipient_worktree = canonical_real_dir("recipient worktree", recipient_worktree)?;
+    if scratch_target == scratch_cargo_home {
+        return Err(PlanError::new(
+            "usage",
+            "package inventory scratch target and CARGO_HOME must be distinct".to_owned(),
+        ));
+    }
+    for path in [&scratch_target, &scratch_cargo_home] {
+        if path.starts_with(&donor_worktree) || path.starts_with(&recipient_worktree) {
+            return Err(PlanError::new(
+                "usage",
+                format!(
+                    "package inventory scratch directory {} must be outside both worktrees",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    let effective_home = environment
+        .iter()
+        .find(|(key, _)| key == "CARGO_HOME")
+        .and_then(|(_, value)| fs::canonicalize(value).ok());
+    if effective_home.as_deref() == Some(scratch_cargo_home.as_path()) {
+        return Err(PlanError::new(
+            "usage",
+            "package inventory scratch CARGO_HOME must be isolated from the observed CARGO_HOME"
+                .to_owned(),
+        ));
+    }
+    require_pinned_cargo(cargo, &donor_worktree, environment, &scratch_cargo_home)?;
+    let mut by_name: BTreeMap<String, Vec<&MetadataPackage>> = BTreeMap::new();
+    for package in &metadata.packages {
+        if package.source.is_none() {
+            by_name
+                .entry(package.name.clone())
+                .or_default()
+                .push(package);
+        }
+    }
+    let mut inventory = PackageInventory::new();
+    for (name, packages) in by_name {
+        let [package] = packages.as_slice() else {
+            inventory.insert_unavailable(
+                name,
+                "package name is ambiguous in cargo metadata".to_owned(),
+            );
+            continue;
+        };
+        let donor_root = match package
+            .manifest_path
+            .parent()
+            .ok_or_else(|| {
+                PlanError::new(
+                    "metadata",
+                    format!("package {} has no manifest parent", package.name),
+                )
+            })
+            .and_then(|root| canonical_real_dir("package root", root))
+        {
+            Ok(root) => root,
+            Err(error) => {
+                inventory.insert_unavailable(package.name.clone(), error.detail);
+                continue;
+            }
+        };
+        let recipient_root =
+            match recipient_package_root(&donor_root, &donor_worktree, &recipient_worktree) {
+                Ok(root) => root,
+                Err(error) => {
+                    inventory.insert_unavailable(package.name.clone(), error.detail);
+                    continue;
+                }
+            };
+        let recipient_manifest = recipient_root.join("Cargo.toml");
+        // A local path package may live outside both worktrees (a shared
+        // external dependency). Its inventory is still byte-compared at its
+        // shared absolute root, but no `..` may climb out of that root.
+        let donor_boundary = if donor_root.starts_with(&donor_worktree) {
+            donor_worktree.as_path()
+        } else {
+            donor_root.as_path()
+        };
+        let recipient_boundary = if recipient_root.starts_with(&recipient_worktree) {
+            recipient_worktree.as_path()
+        } else {
+            recipient_root.as_path()
+        };
+        let donor_list = run_package_list(
+            cargo,
+            &donor_worktree,
+            &package.manifest_path,
+            environment,
+            &scratch_target,
+            &scratch_cargo_home,
+        );
+        let recipient_list = run_package_list(
+            cargo,
+            &recipient_worktree,
+            &recipient_manifest,
+            environment,
+            &scratch_target,
+            &scratch_cargo_home,
+        );
+        match (donor_list, recipient_list) {
+            (Ok(donor_bytes), Ok(recipient_bytes)) => {
+                match (
+                    parse_package_list(&donor_root, donor_boundary, &donor_bytes, package),
+                    parse_package_list(
+                        &recipient_root,
+                        recipient_boundary,
+                        &recipient_bytes,
+                        package,
+                    ),
+                ) {
+                    (Ok(donor), Ok(recipient)) => {
+                        inventory.insert_ready(package.name.clone(), donor, recipient);
+                    }
+                    (donor, recipient) => {
+                        let detail = donor
+                            .err()
+                            .or_else(|| recipient.err())
+                            .unwrap_or_else(|| "package list is unusable".to_owned());
+                        inventory.insert_unavailable(package.name.clone(), detail);
+                    }
+                }
+            }
+            (donor, recipient) => {
+                let detail = donor
+                    .err()
+                    .or_else(|| recipient.err())
+                    .unwrap_or_else(|| "cargo package --list failed".to_owned());
+                inventory.insert_unavailable(package.name.clone(), detail);
+            }
+        }
+    }
+    Ok(inventory)
+}
+
+fn require_pinned_cargo(
+    cargo: &Path,
+    cwd: &Path,
+    environment: &[(OsString, OsString)],
+    scratch_cargo_home: &Path,
+) -> Result<(), PlanError> {
+    let mut command = Command::new(cargo);
+    command
+        .current_dir(cwd)
+        .arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    replay_environment(&mut command, environment);
+    // Version probing must not touch the real package cache either.
+    command.env("CARGO_HOME", scratch_cargo_home);
+    command.env("CARGO_NET_OFFLINE", "true");
+    let output = command.output().map_err(|error| {
+        PlanError::new(
+            "metadata",
+            format!("cannot run Cargo {} --version: {error}", cargo.display()),
+        )
+    })?;
+    let version = String::from_utf8_lossy(&output.stdout);
+    let expected = format!("cargo {MODERN_CARGO_VERSION} ");
+    if !output.status.success() || !version.starts_with(&expected) {
+        return Err(PlanError::new(
+            "metadata",
+            format!(
+                "package inventory requires cargo {MODERN_CARGO_VERSION}, observed {:?}",
+                version.trim()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn run_package_list(
+    cargo: &Path,
+    cwd: &Path,
+    manifest: &Path,
+    environment: &[(OsString, OsString)],
+    scratch_target: &Path,
+    scratch_cargo_home: &Path,
+) -> Result<Vec<u8>, String> {
+    let mut command = Command::new(cargo);
+    command
+        .current_dir(cwd)
+        .arg("package")
+        .arg("--list")
+        .arg("--manifest-path")
+        .arg(manifest)
+        .args([
+            "--locked",
+            "--offline",
+            "--allow-dirty",
+            "--exclude-lockfile",
+            "--quiet",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    replay_environment(&mut command, environment);
+    command.env("CARGO_TARGET_DIR", scratch_target);
+    command.env("CARGO_HOME", scratch_cargo_home);
+    command.env("CARGO_CACHE_RUSTC_INFO", "0");
+    command.env("CARGO_NET_OFFLINE", "true");
+    let output = command
+        .output()
+        .map_err(|error| format!("cannot run cargo package --list: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo package --list failed for {}: {}",
+            manifest.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(output.stdout)
+}
+
+fn replay_environment(command: &mut Command, environment: &[(OsString, OsString)]) {
+    command.env_clear();
+    for (key, value) in environment {
+        command.env(key, value);
+    }
+}
+
+fn parse_package_list(
+    root: &Path,
+    boundary: &Path,
+    bytes: &[u8],
+    package: &MetadataPackage,
+) -> Result<PackageFileSet, String> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| format!("cargo package --list output is not UTF-8: {error}"))?;
+    let mut files = PackageFileSet::new();
+    // Cargo archives a workspace-inherited `readme`/`license-file` that lives
+    // above the package root under its file name in the archive root. The
+    // manifest metadata string is the only documented source path; map only
+    // exactly those archive names and never guess another outside path.
+    let mut aliases: Vec<(&str, &Path)> = Vec::new();
+    for field in [package.readme.as_deref(), package.license_file.as_deref()] {
+        let Some(field) = field else {
+            continue;
+        };
+        let path = Path::new(field);
+        if !is_safe_package_relative(path) {
+            return Err(format!(
+                "metadata source path {field:?} is not a relative package path"
+            ));
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return Err(format!("metadata source path {field:?} has no file name"));
+        };
+        aliases.push((name, path));
+    }
+    for line in text.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        if matches!(line, "Cargo.toml.orig" | ".cargo_vcs_info.json") {
+            continue;
+        }
+        if line.bytes().any(|byte| byte.is_ascii_control()) {
+            return Err(format!(
+                "package list path {line:?} contains a control byte"
+            ));
+        }
+        let relative = Path::new(line);
+        if !is_safe_package_relative(relative) {
+            return Err(format!(
+                "package list path {line:?} is not a normal relative path"
+            ));
+        }
+        let direct = root.join(relative);
+        match fs::symlink_metadata(&direct) {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                if let Err(detail) = resolve_checked_relative(root, relative, boundary) {
+                    return Err(format!("package list path {line:?} is unusable: {detail}"));
+                }
+                files.insert(relative.to_path_buf());
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "package file {} is not a regular non-symlink file",
+                    direct.display()
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // These are Cargo-generated package files, not source inputs.
+                if matches!(
+                    line,
+                    "Cargo.lock" | "Cargo.toml.orig" | ".cargo_vcs_info.json"
+                ) {
+                    continue;
+                }
+                let alias = aliases
+                    .iter()
+                    .find(|(name, _)| relative == Path::new(name))
+                    .map(|(_, path)| path);
+                let Some(alias) = alias else {
+                    return Err(format!(
+                        "package file {} is missing: {error}",
+                        direct.display()
+                    ));
+                };
+                validate_metadata_source(boundary, root, alias)?;
+                files.insert(alias.to_path_buf());
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect package file {}: {error}",
+                    direct.display()
+                ));
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// Verify a metadata-backed `readme`/`license-file` path that Cargo lists under
+/// its archive name. The path is package-root-relative and may climb with `..`,
+/// but it must stay inside the package's worktree boundary; no symlink is
+/// followed and the final path is a regular non-symlink file.
+fn validate_metadata_source(boundary: &Path, root: &Path, relative: &Path) -> Result<(), String> {
+    let resolved = resolve_checked_relative(root, relative, boundary).map_err(|detail| {
+        format!(
+            "metadata source {} is unusable: {detail}",
+            relative.display()
+        )
+    })?;
+    let metadata = fs::symlink_metadata(&resolved).map_err(|error| {
+        format!(
+            "cannot inspect metadata source {}: {error}",
+            resolved.display()
+        )
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(format!(
+            "metadata source {} is not a regular non-symlink file",
+            resolved.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve an inventory key relative to a package root, allowing leading
+/// `..` components while rejecting any escape from `boundary`.
+///
+/// Every ancestor below `boundary` is checked with `symlink_metadata`; a
+/// symlink anywhere on the path is refused rather than followed.
+fn resolve_checked_relative(
+    root: &Path,
+    relative: &Path,
+    boundary: &Path,
+) -> Result<PathBuf, String> {
+    if relative.as_os_str().is_empty() || relative.is_absolute() {
+        return Err("path is not relative and non-empty".to_owned());
+    }
+    if !root.starts_with(boundary) {
+        return Err(format!(
+            "package root {} is outside its worktree boundary {}",
+            root.display(),
+            boundary.display()
+        ));
+    }
+    let mut path = root.to_path_buf();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => path.push(part),
+            Component::ParentDir => {
+                if !path.pop() || !path.starts_with(boundary) {
+                    return Err("path climbs outside its worktree boundary".to_owned());
+                }
+            }
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("path contains a non-normal component".to_owned());
+            }
+        }
+    }
+    if !path.starts_with(boundary) {
+        return Err("path resolves outside its worktree boundary".to_owned());
+    }
+    let relative_to_boundary = path
+        .strip_prefix(boundary)
+        .map_err(|_| "path resolves outside its worktree boundary".to_owned())?;
+    let mut cursor = boundary.to_path_buf();
+    let components: Vec<_> = relative_to_boundary.components().collect();
+    for (index, part) in components.iter().enumerate() {
+        cursor.push(part.as_os_str());
+        let metadata = fs::symlink_metadata(&cursor)
+            .map_err(|error| format!("cannot inspect {}: {error}", cursor.display()))?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!("{} is a symlink", cursor.display()));
+        }
+        if index + 1 < components.len() && !metadata.is_dir() {
+            return Err(format!("{} is not a directory", cursor.display()));
+        }
+    }
+    let real = fs::canonicalize(&path)
+        .map_err(|error| format!("cannot canonicalize {}: {error}", path.display()))?;
+    if !real.starts_with(boundary) {
+        return Err(format!(
+            "{} canonicalizes outside its worktree boundary",
+            path.display()
+        ));
+    }
+    Ok(real)
+}
+
+/// Reject absolute, current or empty inventory spellings. Leading `..`
+/// components are permitted only when the final resolution stays inside the
+/// worktree boundary; callers check that with [`resolve_checked_relative`].
+fn is_safe_package_relative(path: &Path) -> bool {
+    if path.as_os_str().is_empty() || path.is_absolute() {
+        return false;
+    }
+    let mut seen_normal = false;
+    for component in path.components() {
+        match component {
+            Component::ParentDir if !seen_normal => {}
+            Component::Normal(_) => seen_normal = true,
+            _ => return false,
+        }
+    }
+    seen_normal
+}
+
+/// Map a donor package root into the recipient worktree when it lives inside
+/// the donor; a package outside both worktrees keeps its shared absolute path.
+fn recipient_package_root(
+    root: &Path,
+    donor_worktree: &Path,
+    recipient_worktree: &Path,
+) -> Result<PathBuf, PlanError> {
+    if root.starts_with(donor_worktree) {
+        let relative = root.strip_prefix(donor_worktree).map_err(|_| {
+            PlanError::new(
+                REASON_UNVERIFIED,
+                "donor package root is not under the donor worktree".to_owned(),
+            )
+        })?;
+        Ok(recipient_worktree.join(relative))
+    } else if root.starts_with(recipient_worktree) {
+        Err(PlanError::new(
+            REASON_CHANGED_SOURCE,
+            "donor package root already resolves under the recipient worktree".to_owned(),
+        ))
+    } else {
+        Ok(root.to_path_buf())
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ExcludedMember {
     pub package: String,
@@ -480,14 +1272,19 @@ impl From<io::Error> for PlanError {
 ///
 /// `profile` is the Cargo profile directory name, normally `debug`.
 ///
-/// The caller must supply `cargo_metadata` from the donor workspace. Running
-/// metadata is outside this module so the hosted adapter keeps control of the
-/// exact Cargo invocation and its environment.
+/// The caller must supply `cargo_metadata` from the donor workspace and an
+/// authoritative [`PackageInventory`] for every local package. Running Cargo is
+/// outside this module so the hosted adapter keeps control of the exact Cargo
+/// invocation and its environment.
+///
+/// The inventory is mandatory: a missing or unavailable package listing fails
+/// closed with `unverified`; it is never replaced by `.d`-only reuse.
 pub fn plan_existing_cache(
     donor_worktree: &Path,
     recipient_worktree: &Path,
     profile: &str,
     cargo_metadata: &CargoMetadata,
+    package_inventory: &PackageInventory,
 ) -> Result<MemberPlan, PlanError> {
     validate_profile(profile)?;
     let donor_worktree = canonical_real_dir("donor worktree", donor_worktree)?;
@@ -645,6 +1442,33 @@ pub fn plan_existing_cache(
         for index in cycle {
             edge_error[index] =
                 Some("dependency cycle in the observed fingerprint graph".to_owned());
+        }
+    }
+    for (index, unit) in units.iter_mut().enumerate() {
+        unit.has_consumer = edges
+            .iter()
+            .any(|dependencies| dependencies.contains(&index));
+    }
+    // Compare every local package's complete Cargo package file set and bytes.
+    // A proc macro can read an arbitrary tracked or untracked package file that
+    // never appears in `.d`; the unit and its downstream consumers must be
+    // omitted when those bytes differ.
+    for unit in &mut units {
+        if unit.origin != PackageOrigin::LocalPath {
+            continue;
+        }
+        let Some(Some(facts)) = package_table.get(&unit.package) else {
+            continue;
+        };
+        if let Some((reason, detail)) = package_inventory_failure(
+            package_inventory,
+            &unit.package,
+            facts,
+            &donor_worktree,
+            &recipient_worktree,
+            unit.anchor_mtime,
+        ) {
+            unit.failure.get_or_insert((reason, detail));
         }
     }
 
@@ -1150,6 +1974,35 @@ pub(crate) fn canonical_real_dir(role: &str, path: &Path) -> Result<PathBuf, Pla
     })
 }
 
+/// Require a caller-supplied scratch directory to be an absolute, normalized,
+/// real directory. Scratch paths are never followed through symlinks.
+fn scratch_dir(path: &Path, role: &str) -> Result<PathBuf, PlanError> {
+    if !path.is_absolute() || has_parent_component(path) {
+        return Err(PlanError::new(
+            "usage",
+            format!("{role} must be absolute and normalized: {}", path.display()),
+        ));
+    }
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        PlanError::new(
+            "io",
+            format!("cannot inspect {role} {}: {error}", path.display()),
+        )
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(PlanError::new(
+            "path",
+            format!("{role} {} is not a real directory", path.display()),
+        ));
+    }
+    fs::canonicalize(path).map_err(|error| {
+        PlanError::new(
+            "io",
+            format!("cannot canonicalize {role} {}: {error}", path.display()),
+        )
+    })
+}
+
 fn require_absent(path: &Path, role: &str) -> Result<(), PlanError> {
     match fs::symlink_metadata(path) {
         Ok(_) => Err(PlanError::new(
@@ -1299,14 +2152,32 @@ fn summary_reasons(
     reasons
 }
 
+/// Package metadata that Cargo injects into the rustc environment.
+///
+/// These values are authoritative `cargo metadata` fields (parsed from the same
+/// pinned manifest) rather than guesses from a build directory name.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PackageEnv {
+    pub(crate) name: String,
+    pub(crate) version: Option<String>,
+    pub(crate) authors: Vec<String>,
+    pub(crate) description: Option<String>,
+    pub(crate) homepage: Option<String>,
+    pub(crate) repository: Option<String>,
+    pub(crate) license: Option<String>,
+    pub(crate) license_file: Option<String>,
+    pub(crate) readme: Option<String>,
+    pub(crate) rust_version: Option<String>,
+}
+
 /// The stable package facts used for classification. The lookup key is the
 /// modern layout's package component (Cargo's package name), not a crate name.
 pub(crate) struct PackageFacts {
     pub(crate) root: PathBuf,
     pub(crate) origin: PackageOrigin,
     pub(crate) build_script: bool,
-    pub(crate) proc_macro: bool,
     pub(crate) native_links: bool,
+    pub(crate) env: PackageEnv,
 }
 
 pub(crate) fn package_table(
@@ -1331,14 +2202,22 @@ pub(crate) fn package_table(
                 .targets
                 .iter()
                 .any(|target| target.kind.iter().any(|kind| kind == "custom-build")),
-            proc_macro: package
-                .targets
-                .iter()
-                .any(|target| target.kind.iter().any(|kind| kind == "proc-macro")),
             native_links: package
                 .links
                 .as_deref()
                 .is_some_and(|links| !links.is_empty()),
+            env: PackageEnv {
+                name: package.name.clone(),
+                version: package.version.clone(),
+                authors: package.authors.clone(),
+                description: package.description.clone(),
+                homepage: package.homepage.clone(),
+                repository: package.repository.clone(),
+                license: package.license.clone(),
+                license_file: package.license_file.clone(),
+                readme: package.readme.clone(),
+                rust_version: package.rust_version.clone(),
+            },
         };
         match table.get_mut(&package.name) {
             None => {
@@ -1423,9 +2302,13 @@ struct UnitDraft {
     files: Vec<PathBuf>,
     /// Absolute uplifted output paths that belong to this unit.
     uplift: Vec<PathBuf>,
+    /// Whether another observed unit depends on this unit.
+    has_consumer: bool,
     own_hash: Option<u64>,
     dep_hashes: Vec<u64>,
     invoked_mtime: Option<i128>,
+    /// Cargo's internal dep-* freshness anchor mtime for this unit.
+    anchor_mtime: Option<i128>,
     /// Resolved absolute source paths shared by the raw and internal records.
     sources: Vec<PathBuf>,
     /// Initial classification reason and detail, if the unit is already rejected.
@@ -1462,13 +2345,6 @@ impl UnitDraft {
                     .to_owned(),
             ));
         }
-        if facts.proc_macro {
-            return Some((
-                REASON_PROC_MACRO,
-                "package contains a proc-macro target; arbitrary compile-time inputs are rejected"
-                    .to_owned(),
-            ));
-        }
         if facts.native_links {
             return Some((
                 REASON_NATIVE_INPUT,
@@ -1479,10 +2355,10 @@ impl UnitDraft {
         if let Some((reason, detail)) = &self.failure {
             return Some((reason, detail.clone()));
         }
-        if self.requires_uplift && self.uplift.is_empty() {
+        if self.requires_uplift && self.uplift.is_empty() && !self.has_consumer {
             return Some((
                 REASON_UNVERIFIED,
-                "compiled unit has no matching uplifted output".to_owned(),
+                "root compiled unit has no matching uplifted output".to_owned(),
             ));
         }
         None
@@ -1617,9 +2493,11 @@ fn scan_opaque_external_unit(
         requires_uplift: false,
         files: Vec::new(),
         uplift: Vec::new(),
+        has_consumer: false,
         own_hash: None,
         dep_hashes: Vec::new(),
         invoked_mtime: None,
+        anchor_mtime: None,
         sources: Vec::new(),
         failure: None,
     };
@@ -1702,9 +2580,11 @@ fn scan_unit(
         requires_uplift: false,
         files,
         uplift: Vec::new(),
+        has_consumer: false,
         own_hash: None,
         dep_hashes: Vec::new(),
         invoked_mtime: None,
+        anchor_mtime: None,
         sources: Vec::new(),
         failure: None,
     };
@@ -2099,16 +2979,33 @@ fn scan_unit(
     };
 
     // Resolve raw paths in the workspace coordinate space. Relative raw paths
-    // are workspace-root relative; they are NOT package-root relative.
+    // are workspace-root relative; they are NOT package-root relative. A raw
+    // path may legitimately climb above the package root (for example
+    // `include_str!("../../../README.md")`); it may not leave the donor
+    // worktree unless it is an absolute path to an already-shared external
+    // package source root.
+    let donor_source_boundary = if facts.root.starts_with(context.donor_worktree) {
+        context.donor_worktree
+    } else {
+        &facts.root
+    };
     let mut raw_sources = Vec::new();
     for source in &raw_union.sources {
-        match resolve_path(context.workspace_root, source) {
-            Some(path) => raw_sources.push(path),
-            None => {
+        let resolved = if source.is_absolute() {
+            resolve_absolute_checked(
+                source,
+                &[context.donor_worktree, context.donor_target, &facts.root],
+            )
+        } else {
+            resolve_path(context.workspace_root, source, donor_source_boundary)
+        };
+        match resolved {
+            Ok(path) => raw_sources.push(path),
+            Err(detail) => {
                 unit.failure.get_or_insert_with(|| {
                     (
                         REASON_UNVERIFIED,
-                        format!("raw source {source:?} cannot be normalized"),
+                        format!("raw source {source:?} cannot be normalized: {detail}"),
                     )
                 });
             }
@@ -2119,13 +3016,18 @@ fn scan_unit(
     raw_sources = canonicalize_source_set(raw_sources, REASON_STALE_SOURCE, &mut unit.failure);
     let mut raw_targets = Vec::new();
     for target in &raw_union.targets {
-        match resolve_path(context.workspace_root, target) {
-            Some(path) => raw_targets.push(path),
-            None => {
+        let resolved = if target.is_absolute() {
+            resolve_absolute_checked(target, &[context.donor_target])
+        } else {
+            resolve_path(context.workspace_root, target, context.workspace_root)
+        };
+        match resolved {
+            Ok(path) => raw_targets.push(path),
+            Err(detail) => {
                 unit.failure.get_or_insert_with(|| {
                     (
                         REASON_UNVERIFIED,
-                        format!("raw output {target:?} cannot be normalized"),
+                        format!("raw output {target:?} cannot be normalized: {detail}"),
                     )
                 });
             }
@@ -2142,7 +3044,11 @@ fn scan_unit(
         });
     }
 
-    // Resolve Cargo's encoded paths in their own coordinate spaces.
+    // Resolve Cargo's encoded paths in their own coordinate spaces. Package-
+    // and workspace-relative entries may contain `..` for in-worktree files
+    // above the package root; BuildRootRelative entries may also carry an
+    // absolute donor path, which Cargo's own `make_absolute_path` accepts
+    // verbatim. Every resolution is boundary- and no-follow-checked.
     let mut internal_sources = Vec::new();
     if let Some(encoded) = &encoded {
         for (path_type, path) in &encoded.files {
@@ -2160,13 +3066,51 @@ fn scan_unit(
                     continue;
                 }
             };
-            match resolve_path(&root, path) {
-                Some(resolved) => internal_sources.push(resolved),
-                None => {
+            let resolved = if path.is_absolute() {
+                resolve_absolute_checked(
+                    path,
+                    &[context.donor_worktree, context.donor_target, &facts.root],
+                )
+            } else {
+                let boundary = if facts.root.starts_with(context.donor_worktree) {
+                    context.donor_worktree
+                } else {
+                    facts.root.as_path()
+                };
+                resolve_path(&root, path, boundary)
+            };
+            match resolved {
+                Ok(resolved) => {
+                    // Cargo keeps an absolute path verbatim in its encoded
+                    // dep-info. After relocation it will stat that donor object,
+                    // not the recipient copy, so a later recipient edit could
+                    // stay Fresh forever. Such a unit is omitted rather than
+                    // claiming freshness Cargo cannot invalidate. Absolute
+                    // shared paths outside the worktree (registry/git sources)
+                    // are immutable terminals and stay admissible.
+                    if path.is_absolute()
+                        && resolved.starts_with(context.donor_worktree)
+                        && !resolved.starts_with(context.donor_target)
+                    {
+                        unit.failure.get_or_insert_with(|| {
+                            (
+                                REASON_UNVERIFIED,
+                                format!(
+                                    "encoded dep-info keeps absolute donor path {}; Cargo would                                      compare the donor object after relocation instead of the                                      recipient copy",
+                                    resolved.display()
+                                ),
+                            )
+                        });
+                    }
+                    internal_sources.push(resolved);
+                }
+                Err(detail) => {
                     unit.failure.get_or_insert_with(|| {
                         (
                             REASON_UNVERIFIED,
-                            format!("internal dep-info path {path:?} cannot be normalized"),
+                            format!(
+                                "internal dep-info path {path:?} cannot be normalized: {detail}"
+                            ),
                         )
                     });
                 }
@@ -2224,22 +3168,9 @@ fn scan_unit(
             });
             continue;
         }
-        let under_package = context
-            .packages
-            .values()
-            .flatten()
-            .any(|facts| source.starts_with(&facts.root));
-        if !under_package {
-            unit.failure.get_or_insert_with(|| {
-                (
-                    REASON_NATIVE_INPUT,
-                    format!(
-                        "source {} is outside every metadata package root",
-                        source.display()
-                    ),
-                )
-            });
-        }
+        // Raw `.d` prerequisites outside the unit's package are still build
+        // inputs. They are mapped into the recipient and byte-compared below;
+        // only generated target paths were rejected above.
     }
 
     // Recipient byte identity. The caller proved same commit; an uncommitted or
@@ -2355,46 +3286,17 @@ fn scan_unit(
             }
         }
     }
-    let donor_text = context.donor_worktree.to_string_lossy();
-    let target_text = context.donor_target.to_string_lossy();
-    for (name, value) in &raw_env {
-        if forbidden_env_name(name) {
-            unit.failure.get_or_insert_with(|| {
-                (
-                    REASON_ENV_PATH,
-                    format!("environment path input {name} is not relocatable"),
-                )
-            });
-            continue;
-        }
-        if let Some(value) = value {
-            if value.contains(donor_text.as_ref()) || value.contains(target_text.as_ref()) {
-                unit.failure.get_or_insert_with(|| {
-                    (
-                        REASON_ENV_PATH,
-                        format!("environment input {name} contains the donor path"),
-                    )
-                });
-                continue;
-            }
-            if Path::new(value).is_absolute() {
-                unit.failure.get_or_insert_with(|| {
-                    (
-                        REASON_ENV_PATH,
-                        format!("environment input {name} has an absolute path value"),
-                    )
-                });
-                continue;
-            }
-        }
-        if !safe_env_name(name) {
-            unit.failure.get_or_insert_with(|| {
-                (
-                    REASON_ENV_UNKNOWN,
-                    format!("environment input {name} is not in the Cargo non-path allowlist"),
-                )
-            });
-        }
+    let encoded_env = encoded.as_ref().map(|encoded| encoded.env.clone());
+    if let Some((reason, detail)) = classify_environment(
+        &raw_env,
+        encoded_env.as_ref(),
+        facts,
+        class_kind,
+        &class_name,
+        context.donor_worktree,
+        context.donor_target,
+    ) {
+        unit.failure.get_or_insert((reason, detail));
     }
 
     // Uplift association. Cargo 1.100.1 uplifts rlibs and binaries. The uplift
@@ -2451,7 +3353,9 @@ fn scan_unit(
     // Mtime ordering against the raw record, Cargo's marker, and the uplift.
     let dep_marker_mtime = match fs::symlink_metadata(&dep_marker) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-            mtime_ns(&metadata)?
+            let value = mtime_ns(&metadata)?;
+            unit.anchor_mtime = Some(value);
+            value
         }
         Ok(_) => {
             unit.failure.get_or_insert_with(|| {
@@ -3052,25 +3956,144 @@ fn collect_files_with_extension(
     Ok(())
 }
 
-/// Resolve a path written in a known coordinate space.
+/// Resolve a path written in a known coordinate space, allowing `..` while
+/// requiring the result to stay inside `boundary`.
 ///
-/// Relative paths are joined to `root`; absolute paths must already be normal.
-/// Any parent/current component is rejected rather than normalized silently.
-fn resolve_path(root: &Path, path: &Path) -> Option<PathBuf> {
-    let mut output = if path.is_absolute() {
-        PathBuf::new()
-    } else {
-        root.to_path_buf()
-    };
+/// Relative paths are joined to `root`; absolute paths are resolved from `/`.
+/// A parent component may climb but never out of `boundary` (for absolute
+/// external paths the caller passes `/` so only the filesystem root limits it).
+/// The resolved chain is no-follow checked: `canonicalize` must reproduce the
+/// lexical candidate exactly, which rejects a symlink anywhere in the ancestry
+/// and any alias spelling, so an escape cannot be hidden behind a link.
+fn resolve_path(root: &Path, path: &Path, boundary: &Path) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        return Err("absolute paths use resolve_absolute_checked".to_owned());
+    }
+    if !root.starts_with(boundary) {
+        return Err(format!(
+            "relative root {} is outside its boundary {}",
+            root.display(),
+            boundary.display()
+        ));
+    }
+    let mut output = root.to_path_buf();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                return Err("relative path contains an absolute component".to_owned());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if output.as_os_str() == boundary.as_os_str()
+                    || !output.pop()
+                    || !output.starts_with(boundary)
+                {
+                    return Err(format!("parent component escapes its boundary in {path:?}"));
+                }
+            }
+            Component::Normal(part) => output.push(part),
+        }
+    }
+    if !output.starts_with(boundary) {
+        return Err(format!(
+            "path {} resolves outside its boundary {}",
+            output.display(),
+            boundary.display()
+        ));
+    }
+    let real = fs::canonicalize(&output)
+        .map_err(|error| format!("cannot canonicalize {}: {error}", output.display()))?;
+    if real != output {
+        return Err(format!(
+            "path {} resolves through a symlink or alias to {}",
+            output.display(),
+            real.display()
+        ));
+    }
+    Ok(real)
+}
+
+/// Resolve an absolute path (possibly spelled through `..` or the macOS
+/// `/var` alias) and require its real object to live under one of `allowed`.
+///
+/// The lexical climb is bounded by the filesystem root; the canonical form is
+/// then membership-checked against the canonical worktree/target/package roots, so an alias
+/// spelling or a symlink cannot smuggle a foreign file into the source set.
+fn resolve_absolute_checked(path: &Path, allowed: &[&Path]) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err("path is not absolute".to_owned());
+    }
+    let mut output = PathBuf::new();
     for component in path.components() {
         match component {
             Component::Prefix(prefix) => output.push(prefix.as_os_str()),
             Component::RootDir => output.push(Path::new("/")),
-            Component::CurDir | Component::ParentDir => return None,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !output.pop() {
+                    return Err(format!(
+                        "absolute path escapes the root: {}",
+                        path.display()
+                    ));
+                }
+            }
             Component::Normal(part) => output.push(part),
         }
     }
-    Some(output)
+    let real = fs::canonicalize(&output)
+        .map_err(|error| format!("cannot canonicalize {}: {error}", output.display()))?;
+    let Some(boundary) = allowed
+        .iter()
+        .filter(|boundary| real.starts_with(boundary))
+        .max_by_key(|boundary| boundary.components().count())
+    else {
+        return Err(format!(
+            "{} resolves outside every allowed root",
+            real.display()
+        ));
+    };
+    // Locate the lexical spelling of the allowed boundary. On macOS `/var`
+    // often aliases `/private/var`; that alias is fine, but a real symlink
+    // below the boundary is not.
+    let mut lexical_boundary = None;
+    let mut prefix = PathBuf::new();
+    for component in output.components() {
+        match component {
+            Component::Prefix(prefix_component) => prefix.push(prefix_component.as_os_str()),
+            Component::RootDir => prefix.push(Path::new("/")),
+            Component::Normal(part) => prefix.push(part),
+            Component::CurDir | Component::ParentDir => {
+                return Err(format!("{} is not normalized", output.display()));
+            }
+        }
+        if fs::canonicalize(&prefix).is_ok_and(|candidate| candidate == *boundary) {
+            lexical_boundary = Some(prefix.clone());
+            break;
+        }
+    }
+    let Some(lexical_boundary) = lexical_boundary else {
+        return Err(format!(
+            "cannot locate the allowed root spelling for {}",
+            output.display()
+        ));
+    };
+    let rest = output
+        .strip_prefix(&lexical_boundary)
+        .map_err(|_| format!("{} is not below its allowed root", output.display()))?;
+    let mut cursor = lexical_boundary;
+    let parts: Vec<_> = rest.components().collect();
+    for (index, part) in parts.iter().enumerate() {
+        cursor.push(part.as_os_str());
+        let metadata = fs::symlink_metadata(&cursor)
+            .map_err(|error| format!("cannot inspect {}: {error}", cursor.display()))?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!("{} is a symlink", cursor.display()));
+        }
+        if index + 1 < parts.len() && !metadata.is_dir() {
+            return Err(format!("{} is not a directory", cursor.display()));
+        }
+    }
+    Ok(real)
 }
 
 fn is_unit_hash(hash: &str) -> bool {
@@ -3419,8 +4442,221 @@ fn forbidden_env_name(name: &str) -> bool {
             .any(|prefix| name.starts_with(prefix))
 }
 
-fn safe_env_name(name: &str) -> bool {
-    SAFE_METADATA_ENV_NAMES.contains(&name) || name.starts_with(SAFE_METADATA_ENV_PREFIX)
+/// Return `Ok(())` when every observed env input is acceptable for reuse, or
+/// `Some((reason, detail))` when it must be excluded.
+///
+/// Ordinary recorded env variables — including absent ones such as
+/// `LEPTOS_OUTPUT_NAME` and `FERUN_TEST_X` — are compared after publication
+/// and kept because Cargo's encoded fingerprint actually retains them.
+///
+/// Cargo-injected variables keep only exact known identical recipient values:
+/// `CARGO_PKG_*` plus `CARGO_CRATE_NAME`/`CARGO_BIN_NAME` must match the
+/// authoritative metadata fields for this package and target class. Any other
+/// injected value or a different value fails closed.
+#[must_use]
+fn classify_environment(
+    raw_env: &BTreeMap<String, Option<String>>,
+    encoded_env: Option<&Vec<(String, Option<String>)>>,
+    facts: &PackageFacts,
+    class_kind: ClassKind,
+    class_name: &str,
+    donor_worktree: &Path,
+    donor_target: &Path,
+) -> Option<(&'static str, String)> {
+    let donor_text = donor_worktree.to_string_lossy();
+    let target_text = donor_target.to_string_lossy();
+
+    for (name, value) in raw_env {
+        if forbidden_env_name(name) {
+            return Some((
+                REASON_ENV_PATH,
+                format!("environment path input {name} is not relocatable"),
+            ));
+        }
+        if let Some(value) = value
+            && (value.contains(donor_text.as_ref()) || value.contains(target_text.as_ref()))
+        {
+            return Some((
+                REASON_ENV_PATH,
+                format!("environment input {name} contains the donor path"),
+            ));
+        }
+        if is_safe_metadata_env(name) {
+            let Some(expected) = package_metadata_env(name, facts, class_kind, class_name) else {
+                return Some((
+                    REASON_ENV_UNKNOWN,
+                    format!("injected {name} has no Cargo metadata identity for {class_name}"),
+                ));
+            };
+            match expected {
+                InjectedEnv::Value(expected) => {
+                    if value.as_deref() == Some(expected.as_str()) {
+                        continue;
+                    }
+                    return Some((
+                        REASON_ENV_UNKNOWN,
+                        format!(
+                            "injected {name}={value:?} does not match Cargo metadata identity \
+                             {expected:?} for {class_name}"
+                        ),
+                    ));
+                }
+                InjectedEnv::Absent => {
+                    // Cargo does not inject this name for this target class.
+                    // Its presence or absence is admissible only when Cargo's
+                    // encoded marker retains the same state for comparison;
+                    // otherwise a later recipient environment could differ and
+                    // Cargo would still return a stale Fresh.
+                    if encoded_env_agrees(encoded_env, name, value.as_ref()) {
+                        continue;
+                    }
+                    return Some((
+                        REASON_ENV_UNKNOWN,
+                        format!(
+                            "environment input {name}={value:?} is not injected by Cargo for \
+                             {class_name} and is not retained by Cargo's encoded marker"
+                        ),
+                    ));
+                }
+            }
+        }
+        if retained_by_encoded(encoded_env, name) {
+            // Cargo's binary fingerprint retained this variable. It is compared
+            // after publication and stays invariant across worktrees.
+            continue;
+        }
+        return Some((
+            REASON_ENV_UNKNOWN,
+            format!("environment input {name} is not in the Cargo non-path allowlist"),
+        ));
+    }
+    if let Some(encoded) = encoded_env {
+        for (name, _) in encoded {
+            if !raw_env.contains_key(name) {
+                return Some((
+                    REASON_ENV_UNKNOWN,
+                    format!(
+                        "internal dep-info tracks an environment input {name} that the raw record did not show"
+                    ),
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Whether Cargo's encoded dep-info marker retained this env variable. The raw
+/// `.d` record is the broadest list; Cargo's encoded marker omits synthetic
+/// command env vars, so presence here keeps an ordinary recorded variable.
+fn retained_by_encoded(encoded: Option<&Vec<(String, Option<String>)>>, name: &str) -> bool {
+    encoded
+        .and_then(|entries| entries.iter().find(|(n, _)| n == name))
+        .is_some()
+}
+
+/// Whether this env name derives from authoritative Cargo metadata and may be
+/// admitted only at its exact metadata value.
+fn is_safe_metadata_env(name: &str) -> bool {
+    name.starts_with("CARGO_PKG_") || name == "CARGO_CRATE_NAME" || name == "CARGO_BIN_NAME"
+}
+
+/// Cargo's injection policy for one metadata-derived environment name.
+enum InjectedEnv {
+    /// Cargo injects this name with this exact value for the current class.
+    Value(String),
+    /// Cargo does not inject this name for the current class; the only
+    /// acceptable state is absence.
+    Absent,
+}
+
+/// The value Cargo injects for one metadata-derived env name.
+///
+/// Returns `None` only when the name is not metadata-derived at all. A
+/// metadata-derived name that Cargo does not inject for this target class
+/// returns [`InjectedEnv::Absent`], so callers can require agreement with
+/// actual injection instead of treating a Cargo-tracked absence as unknown.
+fn package_metadata_env(
+    name: &str,
+    facts: &PackageFacts,
+    class_kind: ClassKind,
+    class_name: &str,
+) -> Option<InjectedEnv> {
+    let value = match name {
+        "CARGO_PKG_NAME" => facts.env.name.clone(),
+        "CARGO_PKG_VERSION" => facts.env.version.clone()?,
+        "CARGO_PKG_VERSION_MAJOR" => major_of(facts.env.version.as_deref()?),
+        "CARGO_PKG_VERSION_MINOR" => minor_of(facts.env.version.as_deref()?),
+        "CARGO_PKG_VERSION_PATCH" => patch_of(facts.env.version.as_deref()?),
+        "CARGO_PKG_VERSION_PRE" => pre_of(facts.env.version.as_deref()?)
+            .unwrap_or_default()
+            .to_owned(),
+        "CARGO_PKG_AUTHORS" => facts.env.authors.join(":"),
+        "CARGO_PKG_DESCRIPTION" => facts.env.description.clone().unwrap_or_default(),
+        "CARGO_PKG_HOMEPAGE" => facts.env.homepage.clone().unwrap_or_default(),
+        "CARGO_PKG_REPOSITORY" => facts.env.repository.clone().unwrap_or_default(),
+        "CARGO_PKG_LICENSE" => facts.env.license.clone().unwrap_or_default(),
+        "CARGO_PKG_LICENSE_FILE" => facts.env.license_file.clone().unwrap_or_default(),
+        "CARGO_PKG_README" => facts.env.readme.clone().unwrap_or_default(),
+        "CARGO_PKG_RUST_VERSION" => facts.env.rust_version.clone().unwrap_or_default(),
+        "CARGO_CRATE_NAME" => crate_name(class_name),
+        "CARGO_BIN_NAME" => match class_kind {
+            ClassKind::Bin => return Some(InjectedEnv::Value(class_name.to_owned())),
+            ClassKind::Lib => return Some(InjectedEnv::Absent),
+        },
+        _ => return None,
+    };
+    Some(InjectedEnv::Value(value))
+}
+
+/// Whether Cargo's encoded marker retains the same presence and value as the
+/// raw record for one environment name. Cargo 1.100.1 tracks a library's
+/// `CARGO_BIN_NAME` absence exactly this way; an injected value that Cargo
+/// really tracks must not be rejected merely because it came from Cargo.
+fn encoded_env_agrees(
+    encoded_env: Option<&Vec<(String, Option<String>)>>,
+    name: &str,
+    raw_value: Option<&String>,
+) -> bool {
+    encoded_env
+        .and_then(|entries| entries.iter().find(|(n, _)| n == name))
+        .map(|(_, value)| value.as_ref() == raw_value)
+        .unwrap_or(false)
+}
+
+fn crate_name(name: &str) -> String {
+    name.replace('-', "_")
+}
+
+fn major_of(version: &str) -> String {
+    version_body(version)
+        .split('.')
+        .next()
+        .unwrap_or(version)
+        .to_owned()
+}
+
+fn minor_of(version: &str) -> String {
+    let mut parts = version_body(version).split('.');
+    parts.next();
+    parts.next().unwrap_or("0").to_owned()
+}
+
+fn patch_of(version: &str) -> String {
+    let mut parts = version_body(version).split('.');
+    parts.next();
+    parts.next();
+    let patch = parts.next().unwrap_or("0");
+    patch
+        .split_once('-')
+        .map_or_else(|| patch.to_owned(), |(p, _)| p.to_owned())
+}
+
+fn pre_of(version: &str) -> Option<&str> {
+    version_body(version).split_once('-').map(|(_, pre)| pre)
+}
+
+fn version_body(version: &str) -> &str {
+    version.split_once('+').map_or(version, |(body, _)| body)
 }
 
 fn dependency_cycles(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
@@ -3669,42 +4905,633 @@ crate/src/lib.rs:
     }
 
     #[test]
-    fn workspace_and_package_roots_are_not_interchangeable() {
-        let workspace = Path::new("/ws");
-        let package = Path::new("/ws/crate");
+    fn absolute_sources_require_no_follow_ancestry_inside_the_worktree() {
+        let dir = TempDir::new().unwrap();
+        let worktree = canonical_real_dir("worktree", dir.path()).unwrap();
+        fs::create_dir_all(worktree.join("real")).unwrap();
+        fs::write(worktree.join("real/input.txt"), b"input\n").unwrap();
+        std::os::unix::fs::symlink("real", worktree.join("link")).unwrap();
+
         assert_eq!(
-            resolve_path(workspace, Path::new("crate/src/lib.rs")),
-            Some(PathBuf::from("/ws/crate/src/lib.rs"))
+            resolve_absolute_checked(&worktree.join("real/input.txt"), &[&worktree]),
+            Ok(worktree.join("real/input.txt"))
+        );
+        let error = resolve_absolute_checked(&worktree.join("link/input.txt"), &[&worktree])
+            .expect_err("a symlink in the path is never followed");
+        assert!(error.contains("symlink"), "{error}");
+        let outside = TempDir::new().unwrap();
+        fs::write(outside.path().join("outside.txt"), b"outside\n").unwrap();
+        let error = resolve_absolute_checked(&outside.path().join("outside.txt"), &[&worktree])
+            .expect_err("a source outside the worktree is refused");
+        assert!(error.contains("outside every allowed root"), "{error}");
+    }
+
+    #[test]
+    fn workspace_and_package_roots_are_not_interchangeable() {
+        let dir = TempDir::new().unwrap();
+        let workspace = canonical_real_dir("workspace", dir.path()).unwrap();
+        let package = workspace.join("crate");
+        fs::create_dir_all(package.join("src")).unwrap();
+        fs::write(package.join("src/lib.rs"), b"source\n").unwrap();
+        let workspace = fs::canonicalize(&workspace).unwrap();
+        let package = fs::canonicalize(&package).unwrap();
+        assert_eq!(
+            resolve_path(&workspace, Path::new("crate/src/lib.rs"), &workspace),
+            Ok(workspace.join("crate/src/lib.rs"))
         );
         assert_eq!(
-            resolve_path(package, Path::new("src/lib.rs")),
-            Some(PathBuf::from("/ws/crate/src/lib.rs"))
+            resolve_path(&package, Path::new("src/lib.rs"), &workspace),
+            Ok(package.join("src/lib.rs"))
         );
         // The same relative spelling under the wrong coordinate space is a
         // different file; the planner must never silently substitute one.
         assert_ne!(
-            resolve_path(workspace, Path::new("src/lib.rs")),
-            resolve_path(package, Path::new("src/lib.rs"))
+            resolve_path(&workspace, Path::new("src/lib.rs"), &workspace),
+            resolve_path(&package, Path::new("src/lib.rs"), &workspace)
         );
-        assert_eq!(resolve_path(workspace, Path::new("../escape")), None);
+        // A parent component may climb within the boundary, but never out of it.
+        assert!(
+            resolve_path(&package, Path::new("../crate/src/lib.rs"), &workspace).is_ok(),
+            "a checked `..` inside the worktree is a legitimate in-worktree input"
+        );
+        assert!(
+            resolve_path(&workspace, Path::new("../escape"), &workspace).is_err(),
+            "a `..` that leaves the worktree must be refused"
+        );
+    }
+
+    fn env_entry(name: &str, value: Option<&str>) -> (String, Option<String>) {
+        (name.to_owned(), value.map(str::to_owned))
+    }
+
+    fn env_map(entries: &[(&str, Option<&str>)]) -> BTreeMap<String, Option<String>> {
+        entries
+            .iter()
+            .map(|(name, value)| env_entry(name, *value))
+            .collect()
+    }
+
+    fn env_list(entries: &[(&str, Option<&str>)]) -> Vec<(String, Option<String>)> {
+        entries
+            .iter()
+            .map(|(name, value)| env_entry(name, *value))
+            .collect()
+    }
+
+    fn env_facts(name: &str, version: &str) -> PackageFacts {
+        PackageFacts {
+            root: PathBuf::from("/fixture/pkg"),
+            origin: PackageOrigin::LocalPath,
+            build_script: false,
+            native_links: false,
+            env: PackageEnv {
+                name: name.to_owned(),
+                version: Some(version.to_owned()),
+                authors: vec!["A".to_owned(), "B".to_owned()],
+                description: Some("description".to_owned()),
+                homepage: None,
+                repository: None,
+                license: None,
+                license_file: None,
+                readme: None,
+                rust_version: Some("1.91.0".to_owned()),
+            },
+        }
     }
 
     #[test]
-    fn path_env_classifier_rejects_the_four_cargo_names_and_prefix() {
+    fn ordinary_env_inputs_retained_by_cargo_fingerprint_do_not_exclude() {
+        let facts = env_facts("app", "1.2.3");
+        let donor = Path::new("/trial/donor");
+        let target = Path::new("/trial/donor/target");
+        let raw = env_map(&[
+            ("LEPTOS_OUTPUT_NAME", None),
+            ("FERUN_TEST_X", Some("value")),
+            ("ORDINARY_RELATIVE", Some("sub/tool")),
+        ]);
+        let encoded = env_list(&[
+            ("LEPTOS_OUTPUT_NAME", None),
+            ("FERUN_TEST_X", Some("value")),
+            ("ORDINARY_RELATIVE", Some("sub/tool")),
+        ]);
+        assert_eq!(
+            classify_environment(
+                &raw,
+                Some(&encoded),
+                &facts,
+                ClassKind::Lib,
+                "app",
+                donor,
+                target
+            ),
+            None,
+            "a rustc env-dep recorded in Cargo's binary marker is compared after publication"
+        );
+    }
+
+    #[test]
+    fn injected_env_inputs_require_exact_metadata_identity() {
+        let facts = env_facts("app", "1.2.3");
+        let donor = Path::new("/trial/donor");
+        let target = Path::new("/trial/donor/target");
+        let encoded: Vec<(String, Option<String>)> = Vec::new();
+
+        let exact = env_map(&[
+            ("CARGO_PKG_NAME", Some("app")),
+            ("CARGO_PKG_VERSION", Some("1.2.3")),
+            ("CARGO_PKG_VERSION_MAJOR", Some("1")),
+            ("CARGO_PKG_VERSION_MINOR", Some("2")),
+            ("CARGO_PKG_VERSION_PATCH", Some("3")),
+            ("CARGO_PKG_VERSION_PRE", Some("")),
+            ("CARGO_PKG_AUTHORS", Some("A:B")),
+            ("CARGO_PKG_DESCRIPTION", Some("description")),
+            ("CARGO_PKG_RUST_VERSION", Some("1.91.0")),
+            ("CARGO_CRATE_NAME", Some("app")),
+        ]);
+        assert_eq!(
+            classify_environment(
+                &exact,
+                Some(&encoded),
+                &facts,
+                ClassKind::Lib,
+                "app",
+                donor,
+                target
+            ),
+            None,
+            "Cargo-injected values derived from the same metadata are identical"
+        );
+
+        let different = env_map(&[("CARGO_PKG_NAME", Some("other"))]);
+        assert_eq!(
+            classify_environment(
+                &different,
+                Some(&encoded),
+                &facts,
+                ClassKind::Lib,
+                "app",
+                donor,
+                target
+            )
+            .expect("a different injected value must fail closed")
+            .0,
+            REASON_ENV_UNKNOWN
+        );
+
+        let unknown = env_map(&[("SOME_BUILD_VALUE", Some("value"))]);
+        assert_eq!(
+            classify_environment(
+                &unknown,
+                Some(&encoded),
+                &facts,
+                ClassKind::Lib,
+                "app",
+                donor,
+                target
+            )
+            .expect("an unknown untracked value must fail closed")
+            .0,
+            REASON_ENV_UNKNOWN
+        );
+
         for name in [
             "OUT_DIR",
             "CARGO_MANIFEST_DIR",
             "CARGO_MANIFEST_PATH",
             "CARGO",
         ] {
-            assert!(forbidden_env_name(name), "{name} must be rejected");
+            let raw = env_map(&[(name, Some("/trial/donor/path"))]);
+            assert_eq!(
+                classify_environment(
+                    &raw,
+                    Some(&encoded),
+                    &facts,
+                    ClassKind::Lib,
+                    "app",
+                    donor,
+                    target
+                )
+                .expect("path inputs are never relocatable")
+                .0,
+                REASON_ENV_PATH,
+                "{name} must stay excluded"
+            );
         }
-        assert!(forbidden_env_name("CARGO_BIN_EXE_demo"));
-        assert!(!forbidden_env_name("CARGO_PKG_VERSION"));
-        assert!(safe_env_name("CARGO_PKG_VERSION"));
-        assert!(safe_env_name("CARGO_PKG_LICENSE_FILE"));
-        assert!(safe_env_name("CARGO_CRATE_NAME"));
-        assert!(!safe_env_name("LEPTOS_ENV"));
+        let bin_exe = env_map(&[("CARGO_BIN_EXE_demo", Some("/trial/donor/demo"))]);
+        assert_eq!(
+            classify_environment(
+                &bin_exe,
+                Some(&encoded),
+                &facts,
+                ClassKind::Lib,
+                "app",
+                donor,
+                target
+            )
+            .expect("bin exe paths are never relocatable")
+            .0,
+            REASON_ENV_PATH
+        );
+
+        let donor_value = env_map(&[("FERUN_TEST_X", Some("/trial/donor/value"))]);
+        let retained = env_list(&[("FERUN_TEST_X", Some("/trial/donor/value"))]);
+        assert_eq!(
+            classify_environment(
+                &donor_value,
+                Some(&retained),
+                &facts,
+                ClassKind::Lib,
+                "app",
+                donor,
+                target
+            )
+            .expect("a donor path is never relocatable")
+            .0,
+            REASON_ENV_PATH
+        );
+    }
+
+    #[test]
+    fn target_dependent_injected_env_must_agree_with_actual_injection() {
+        let facts = env_facts("app", "1.2.3");
+        let donor = Path::new("/trial/donor");
+        let target = Path::new("/trial/donor/target");
+
+        // A library has no Cargo-injected CARGO_BIN_NAME. Cargo's encoded
+        // marker records that absence, so the unit is genuinely Cargo-tracked
+        // and must not be rejected merely because the value is missing.
+        let lib_absent = env_map(&[("CARGO_BIN_NAME", None)]);
+        let lib_marker = env_list(&[("CARGO_BIN_NAME", None)]);
+        assert_eq!(
+            classify_environment(
+                &lib_absent,
+                Some(&lib_marker),
+                &facts,
+                ClassKind::Lib,
+                "app",
+                donor,
+                target
+            ),
+            None,
+            "a library's absent CARGO_BIN_NAME is Cargo-tracked, not unknown"
+        );
+        assert_eq!(
+            classify_environment(
+                &lib_absent,
+                Some(&Vec::new()),
+                &facts,
+                ClassKind::Lib,
+                "app",
+                donor,
+                target
+            )
+            .expect("an unretained absence must fail closed")
+            .0,
+            REASON_ENV_UNKNOWN
+        );
+
+        // A caller-provided value for a library is admissible only when the
+        // encoded marker retains the same value for Cargo's comparison.
+        let lib_value = env_map(&[("CARGO_BIN_NAME", Some("app"))]);
+        let lib_value_marker = env_list(&[("CARGO_BIN_NAME", Some("app"))]);
+        assert_eq!(
+            classify_environment(
+                &lib_value,
+                Some(&lib_value_marker),
+                &facts,
+                ClassKind::Lib,
+                "app",
+                donor,
+                target
+            ),
+            None,
+            "a retained CARGO_BIN_NAME value is Cargo-compared after publication"
+        );
+        assert_eq!(
+            classify_environment(
+                &lib_value,
+                Some(&Vec::new()),
+                &facts,
+                ClassKind::Lib,
+                "app",
+                donor,
+                target
+            )
+            .expect("an unretained value must fail closed")
+            .0,
+            REASON_ENV_UNKNOWN
+        );
+
+        // A binary really is injected with the target name; the exact value is
+        // required, and absence is not a valid binary state.
+        let bin_value = env_map(&[("CARGO_BIN_NAME", Some("app"))]);
+        assert_eq!(
+            classify_environment(
+                &bin_value,
+                Some(&Vec::new()),
+                &facts,
+                ClassKind::Bin,
+                "app",
+                donor,
+                target
+            ),
+            None
+        );
+        assert_eq!(
+            classify_environment(
+                &env_map(&[("CARGO_BIN_NAME", None)]),
+                Some(&Vec::new()),
+                &facts,
+                ClassKind::Bin,
+                "app",
+                donor,
+                target
+            )
+            .expect("a binary must have its injected name")
+            .0,
+            REASON_ENV_UNKNOWN
+        );
+    }
+
+    #[test]
+    fn local_proc_macro_dependency_without_uplift_is_admitted() {
+        let packages = BTreeMap::from([(
+            "macro".to_owned(),
+            Some(PackageFacts {
+                root: PathBuf::from("/fixture/macro"),
+                origin: PackageOrigin::LocalPath,
+                build_script: false,
+                native_links: false,
+                env: PackageEnv::default(),
+            }),
+        )]);
+        let mut unit = UnitDraft {
+            package: "macro".to_owned(),
+            hash: "0123456789abcdef".to_owned(),
+            origin: PackageOrigin::LocalPath,
+            requires_uplift: true,
+            files: Vec::new(),
+            uplift: Vec::new(),
+            own_hash: Some(1),
+            dep_hashes: Vec::new(),
+            invoked_mtime: None,
+            anchor_mtime: None,
+            sources: Vec::new(),
+            has_consumer: true,
+            failure: None,
+        };
+        assert!(
+            unit.classification_failure(&packages).is_none(),
+            "Cargo does not uplift a dependency proc-macro dylib"
+        );
+        unit.has_consumer = false;
+        assert_eq!(
+            unit.classification_failure(&packages)
+                .expect("a root unit without its uplift is unverified")
+                .0,
+            REASON_UNVERIFIED
+        );
+    }
+
+    #[test]
+    fn package_inventory_rejects_files_newer_than_the_freshness_anchor() {
+        let dir = TempDir::new().unwrap();
+        let donor_root = dir.path().join("donor/pkg");
+        let recipient_root = dir.path().join("recipient/pkg");
+        fs::create_dir_all(donor_root.join("src")).unwrap();
+        fs::create_dir_all(recipient_root.join("src")).unwrap();
+        fs::write(donor_root.join("README.md"), b"readme\n").unwrap();
+        fs::write(recipient_root.join("README.md"), b"readme\n").unwrap();
+        let donor_worktree =
+            canonical_real_dir("donor worktree", &dir.path().join("donor")).unwrap();
+        let recipient_worktree =
+            canonical_real_dir("recipient worktree", &dir.path().join("recipient")).unwrap();
+        let facts = PackageFacts {
+            root: canonical_real_dir("package root", &donor_root).unwrap(),
+            origin: PackageOrigin::LocalPath,
+            build_script: false,
+            native_links: false,
+            env: PackageEnv::default(),
+        };
+        let files = BTreeSet::from([PathBuf::from("README.md")]);
+        let mut inventory = PackageInventory::new();
+        inventory.insert_ready("pkg".to_owned(), files.clone(), files.clone());
+
+        // The donor file is newer than this anchor, so the unit output cannot
+        // be assumed to predate the current package bytes.
+        assert_eq!(
+            package_inventory_failure(
+                &inventory,
+                "pkg",
+                &facts,
+                &donor_worktree,
+                &recipient_worktree,
+                Some(0)
+            )
+            .expect("a source newer than the anchor must fail closed")
+            .0,
+            REASON_STALE_SOURCE
+        );
+
+        // A later anchor accepts the same file. The recipient mtime is not
+        // consulted: an unchanged or backdated recipient with identical bytes
+        // remains admissible.
+        assert_eq!(
+            package_inventory_failure(
+                &inventory,
+                "pkg",
+                &facts,
+                &donor_worktree,
+                &recipient_worktree,
+                Some(now_ns() + 1)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn package_inventory_maps_workspace_readme_and_license_aliases() {
+        let dir = TempDir::new().unwrap();
+        let donor_worktree = canonical_real_dir("donor worktree", dir.path()).unwrap();
+        let package_root = donor_worktree.join("crates/pkg");
+        fs::create_dir_all(package_root.join("src")).unwrap();
+        fs::write(package_root.join("Cargo.toml"), b"[package]\n").unwrap();
+        fs::write(package_root.join("src/lib.rs"), b"pub fn x() {}\n").unwrap();
+        fs::write(donor_worktree.join("README.md"), b"workspace readme\n").unwrap();
+        fs::write(donor_worktree.join("LICENSE"), b"workspace license\n").unwrap();
+        let package = MetadataPackage {
+            name: "pkg".to_owned(),
+            readme: Some("../../README.md".to_owned()),
+            license_file: Some("../../LICENSE".to_owned()),
+            ..MetadataPackage::default()
+        };
+        let files = parse_package_list(
+            &package_root,
+            &donor_worktree,
+            b"Cargo.toml\nLICENSE\nREADME.md\nsrc/lib.rs\n",
+            &package,
+        )
+        .expect("workspace-inherited readme and license are mapped");
+        assert_eq!(
+            files,
+            BTreeSet::from([
+                PathBuf::from("Cargo.toml"),
+                PathBuf::from("../../LICENSE"),
+                PathBuf::from("../../README.md"),
+                PathBuf::from("src/lib.rs"),
+            ]),
+            "the exact metadata-backed outside paths are added to the union"
+        );
+
+        // An unrelated archive name is never guessed into an outside path.
+        let error = parse_package_list(
+            &package_root,
+            &donor_worktree,
+            b"Cargo.toml\nNOTES.md\nsrc/lib.rs\n",
+            &package,
+        )
+        .expect_err("an unmapped missing file must fail closed");
+        assert!(error.contains("missing"), "{error}");
+
+        // A metadata path that escapes the worktree is refused.
+        let escape = MetadataPackage {
+            name: "pkg".to_owned(),
+            readme: Some("../../../escape.md".to_owned()),
+            ..MetadataPackage::default()
+        };
+        let error = parse_package_list(
+            &package_root,
+            &donor_worktree,
+            b"Cargo.toml\nescape.md\nsrc/lib.rs\n",
+            &escape,
+        )
+        .expect_err("a readme outside the worktree must fail closed");
+        assert!(error.contains("boundary"), "{error}");
+    }
+
+    #[test]
+    fn package_inventory_requires_identical_sets_and_bytes() {
+        let dir = TempDir::new().unwrap();
+        let donor_root = dir.path().join("donor/pkg");
+        let recipient_root = dir.path().join("recipient/pkg");
+        fs::create_dir_all(donor_root.join("src")).unwrap();
+        fs::create_dir_all(recipient_root.join("src")).unwrap();
+        fs::write(donor_root.join("src/lib.rs"), b"pub const X: u32 = 1;\n").unwrap();
+        fs::write(
+            recipient_root.join("src/lib.rs"),
+            b"pub const X: u32 = 1;\n",
+        )
+        .unwrap();
+        fs::write(donor_root.join("README.md"), b"readme\n").unwrap();
+        fs::write(recipient_root.join("README.md"), b"readme\n").unwrap();
+        let donor_worktree =
+            canonical_real_dir("donor worktree", &dir.path().join("donor")).unwrap();
+        let recipient_worktree =
+            canonical_real_dir("recipient worktree", &dir.path().join("recipient")).unwrap();
+        let facts = PackageFacts {
+            root: canonical_real_dir("package root", &donor_root).unwrap(),
+            origin: PackageOrigin::LocalPath,
+            build_script: false,
+            native_links: false,
+            env: PackageEnv::default(),
+        };
+        let files = BTreeSet::from([PathBuf::from("README.md"), PathBuf::from("src/lib.rs")]);
+        let mut inventory = PackageInventory::new();
+        inventory.insert_ready("pkg".to_owned(), files.clone(), files.clone());
+        assert_eq!(
+            package_inventory_failure(
+                &inventory,
+                "pkg",
+                &facts,
+                &donor_worktree,
+                &recipient_worktree,
+                None
+            ),
+            None
+        );
+
+        fs::write(recipient_root.join("README.md"), b"changed\n").unwrap();
+        assert_eq!(
+            package_inventory_failure(
+                &inventory,
+                "pkg",
+                &facts,
+                &donor_worktree,
+                &recipient_worktree,
+                None
+            )
+            .expect("different bytes must fail closed")
+            .0,
+            REASON_CHANGED_SOURCE
+        );
+        fs::write(recipient_root.join("README.md"), b"readme\n").unwrap();
+
+        let mut extra = files.clone();
+        extra.insert(PathBuf::from("src/extra.rs"));
+        fs::write(recipient_root.join("src/extra.rs"), b"extra\n").unwrap();
+        fs::write(donor_root.join("src/extra.rs"), b"extra\n").unwrap();
+        inventory.insert_ready("pkg".to_owned(), files.clone(), extra);
+        assert_eq!(
+            package_inventory_failure(
+                &inventory,
+                "pkg",
+                &facts,
+                &donor_worktree,
+                &recipient_worktree,
+                None
+            )
+            .expect("different package file sets must fail closed")
+            .0,
+            REASON_CHANGED_SOURCE
+        );
+
+        inventory.insert_unavailable("pkg".to_owned(), "cargo listing failed".to_owned());
+        assert_eq!(
+            package_inventory_failure(
+                &inventory,
+                "pkg",
+                &facts,
+                &donor_worktree,
+                &recipient_worktree,
+                None
+            )
+            .expect("an unavailable inventory must fail closed")
+            .0,
+            REASON_UNVERIFIED
+        );
+
+        let empty = PackageInventory::new();
+        assert_eq!(
+            package_inventory_failure(
+                &empty,
+                "pkg",
+                &facts,
+                &donor_worktree,
+                &recipient_worktree,
+                None,
+            )
+            .expect("missing inventory is never a fallback to .d-only reuse")
+            .0,
+            REASON_UNVERIFIED
+        );
+
+        std::os::unix::fs::symlink("src/lib.rs", donor_root.join("link.rs")).unwrap();
+        let mut symlinked = files.clone();
+        symlinked.insert(PathBuf::from("link.rs"));
+        inventory.insert_ready("pkg".to_owned(), symlinked.clone(), symlinked);
+        assert_eq!(
+            package_inventory_failure(
+                &inventory,
+                "pkg",
+                &facts,
+                &donor_worktree,
+                &recipient_worktree,
+                None
+            )
+            .expect("a symlink is outside the compared regular-file set")
+            .0,
+            REASON_UNVERIFIED
+        );
     }
 
     #[test]
@@ -3729,12 +5556,19 @@ crate/src/lib.rs:
             workspace_members: Vec::new(),
             packages: Vec::new(),
         };
-        let error = plan_existing_cache(&donor, &recipient, "debug", &metadata).unwrap_err();
+        let error = plan_existing_cache(
+            &donor,
+            &recipient,
+            "debug",
+            &metadata,
+            &PackageInventory::new(),
+        )
+        .unwrap_err();
         assert_eq!(error.kind(), "usage");
     }
 
     #[test]
-    fn package_facts_reject_build_script_proc_macro_and_native_links() {
+    fn package_facts_still_reject_build_script_and_native_links() {
         let root = PathBuf::from("/fixture/pkg");
         let unit = UnitDraft {
             package: "pkg".to_owned(),
@@ -3746,34 +5580,34 @@ crate/src/lib.rs:
             own_hash: Some(0),
             dep_hashes: Vec::new(),
             invoked_mtime: None,
+            anchor_mtime: None,
             sources: Vec::new(),
+            has_consumer: false,
             failure: None,
         };
-        let facts = |build_script, proc_macro, native_links| PackageFacts {
+        let facts = |build_script, native_links| PackageFacts {
             root: root.clone(),
             origin: PackageOrigin::LocalPath,
             build_script,
-            proc_macro,
             native_links,
+            env: PackageEnv::default(),
         };
         let mut packages = BTreeMap::new();
-        packages.insert("pkg".to_owned(), Some(facts(true, false, false)));
+        packages.insert("pkg".to_owned(), Some(facts(true, false)));
         assert_eq!(
             unit.classification_failure(&packages).expect("rejected").0,
             REASON_BUILD_SCRIPT
         );
-        packages.insert("pkg".to_owned(), Some(facts(false, true, false)));
-        assert_eq!(
-            unit.classification_failure(&packages).expect("rejected").0,
-            REASON_PROC_MACRO
-        );
-        packages.insert("pkg".to_owned(), Some(facts(false, false, true)));
+        packages.insert("pkg".to_owned(), Some(facts(false, true)));
         assert_eq!(
             unit.classification_failure(&packages).expect("rejected").0,
             REASON_NATIVE_INPUT
         );
-        packages.insert("pkg".to_owned(), Some(facts(false, false, false)));
-        assert!(unit.classification_failure(&packages).is_none());
+        packages.insert("pkg".to_owned(), Some(facts(false, false)));
+        assert!(
+            unit.classification_failure(&packages).is_none(),
+            "a local proc-macro package is no longer vetoed"
+        );
     }
 
     #[test]
@@ -3788,7 +5622,9 @@ crate/src/lib.rs:
             own_hash: Some(1),
             dep_hashes: Vec::new(),
             invoked_mtime: None,
+            anchor_mtime: None,
             sources: Vec::new(),
+            has_consumer: false,
             failure: None,
         };
         let consumer = UnitDraft {
@@ -3801,7 +5637,9 @@ crate/src/lib.rs:
             own_hash: Some(2),
             dep_hashes: vec![1],
             invoked_mtime: None,
+            anchor_mtime: None,
             sources: Vec::new(),
+            has_consumer: false,
             failure: None,
         };
         let packages = BTreeMap::from([(
@@ -3810,8 +5648,8 @@ crate/src/lib.rs:
                 root: PathBuf::from("/registry/leptos_macro"),
                 origin: PackageOrigin::Registry,
                 build_script: false,
-                proc_macro: true,
                 native_links: false,
+                env: PackageEnv::default(),
             }),
         )]);
         assert!(
@@ -4138,9 +5976,441 @@ crate/src/lib.rs:
 
         fn plan_for(cargo: &Path, donor: &Path, recipient: &Path) -> (CargoMetadata, MemberPlan) {
             let metadata = metadata(cargo, donor);
-            let plan = plan_existing_cache(donor, recipient, "debug", &metadata)
+            let environment: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+            let scratch = TempDir::new().unwrap();
+            let scratch_home = TempDir::new().unwrap();
+            let inventory = list_package_inventory(
+                cargo,
+                donor,
+                recipient,
+                &metadata,
+                &environment,
+                scratch.path(),
+                scratch_home.path(),
+            )
+            .expect("package inventory lists");
+            let plan = plan_existing_cache(donor, recipient, "debug", &metadata, &inventory)
                 .expect("planning succeeds");
             (metadata, plan)
+        }
+
+        fn write_metadata_lock(root: &Path, name: &str) -> io::Result<()> {
+            fs::write(
+                root.join("Cargo.lock"),
+                format!(
+                    "# This file is automatically @generated by Cargo.\n\
+                     # It is not intended for manual editing.\n\
+                     version = 4\n\n\
+                     [[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n"
+                ),
+            )
+        }
+
+        fn git_commit_fixture(git: &Path, root: &Path) -> io::Result<()> {
+            let run = |arguments: &[&str]| -> io::Result<()> {
+                let output = Command::new(git)
+                    .current_dir(root)
+                    .args(["-c", "core.hooksPath=/dev/null"])
+                    .args(arguments)
+                    .output()?;
+                if !output.status.success() {
+                    return Err(io::Error::other(format!(
+                        "git {:?} failed: {}",
+                        arguments,
+                        String::from_utf8_lossy(&output.stderr)
+                    )));
+                }
+                Ok(())
+            };
+            run(&["init", "-q"])?;
+            run(&["config", "user.name", "Ferun Inventory Test"])?;
+            run(&["config", "user.email", "ferun@example.invalid"])?;
+            run(&["config", "commit.gpgsign", "false"])?;
+            run(&["add", "-A"])?;
+            run(&[
+                "commit",
+                "-q",
+                "--no-verify",
+                "-m",
+                "chore(test): inventory fixture",
+            ])
+        }
+
+        fn write_include_fixture(root: &Path, name: &str) -> io::Result<()> {
+            fs::create_dir_all(root.join("src"))?;
+            fs::create_dir_all(root.join("data"))?;
+            fs::create_dir_all(root.join("ignored"))?;
+            fs::write(
+                root.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                     publish = false\ninclude = [\"src/**\", \"data/**\", \"Cargo.toml\"]\n"
+                ),
+            )?;
+            fs::write(root.join("src/lib.rs"), "pub fn x() -> u32 { 1 }\n")?;
+            fs::write(root.join("data/keep.txt"), "keep\n")?;
+            fs::write(root.join(".gitignore"), "*.tmp\n")?;
+            fs::write(root.join("ignored/no.txt"), "not included\n")?;
+            fs::write(root.join("outside.txt"), "not included\n")?;
+            write_metadata_lock(root, name)?;
+            fs::write(
+                root.join("data/ignored.tmp"),
+                "gitignored but include matches\n",
+            )?;
+            Ok(())
+        }
+
+        fn write_exclude_fixture(root: &Path, name: &str) -> io::Result<()> {
+            fs::create_dir_all(root.join("src"))?;
+            fs::create_dir_all(root.join("sub"))?;
+            fs::write(
+                root.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                     publish = false\nexclude = [\"excluded.txt\", \"sub/no.txt\"]\n"
+                ),
+            )?;
+            fs::write(root.join("src/lib.rs"), "pub fn x() -> u32 { 1 }\n")?;
+            fs::write(root.join(".gitignore"), "*.log\n")?;
+            fs::write(root.join("excluded.txt"), "excluded\n")?;
+            fs::write(root.join("sub/no.txt"), "excluded\n")?;
+            fs::write(root.join("debug.log"), "ignored\n")?;
+            write_metadata_lock(root, name)?;
+            Ok(())
+        }
+
+        fn write_registry_dep_fixture(root: &Path, name: &str) -> io::Result<()> {
+            fs::create_dir_all(root.join("src"))?;
+            fs::write(
+                root.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                     publish = false\n\n[dependencies]\nserde = \"1\"\n"
+                ),
+            )?;
+            fs::write(root.join("src/lib.rs"), "pub fn x() -> u32 { 1 }\n")?;
+            fs::write(
+                root.join("Cargo.lock"),
+                format!(
+                    "version = 4\n\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n\
+                     dependencies = [\"serde\"]\n\n[[package]]\nname = \"serde\"\n\
+                     version = \"1.0.229\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+                     checksum = \"0000000000000000000000000000000000000000000000000000000000000000\"\n"
+                ),
+            )?;
+            Ok(())
+        }
+
+        #[test]
+        fn package_inventory_isolates_cargo_home_for_locked_offline_registry_deps() {
+            let Some(cargo) = cargo_1_100_1() else {
+                eprintln!("skipping: no Cargo 1.100.1 available");
+                return;
+            };
+            let temp = TempDir::new().unwrap();
+            let root = temp.path().join("registry");
+            write_registry_dep_fixture(&root, "regdep").unwrap();
+            let claimed_home = temp.path().join("claimed-home");
+            fs::create_dir(&claimed_home).unwrap();
+            let scratch_target = temp.path().join("scratch-target");
+            let scratch_home = temp.path().join("scratch-home");
+            fs::create_dir(&scratch_target).unwrap();
+            fs::create_dir(&scratch_home).unwrap();
+
+            let mut environment: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+            environment.retain(|(key, _)| key != "CARGO_HOME");
+            environment.push((
+                OsString::from("CARGO_HOME"),
+                claimed_home.as_os_str().to_os_string(),
+            ));
+            // Build metadata without resolving the registry: a real
+            // `cargo metadata --locked` here would itself need the global
+            // cache this test is proving is not necessary.
+            let metadata = CargoMetadata {
+                workspace_root: root.clone(),
+                target_directory: root.join("target"),
+                workspace_members: Vec::new(),
+                packages: vec![MetadataPackage {
+                    name: "regdep".to_owned(),
+                    manifest_path: root.join("Cargo.toml"),
+                    source: None,
+                    ..MetadataPackage::default()
+                }],
+            };
+            let inventory = list_package_inventory(
+                &cargo,
+                &root,
+                &root,
+                &metadata,
+                &environment,
+                &scratch_target,
+                &scratch_home,
+            )
+            .expect("locked offline registry deps still list without the real CARGO_HOME");
+            let entry = inventory
+                .entries
+                .get("regdep")
+                .expect("regdep is inventoried");
+            assert!(
+                entry.donor.is_ok(),
+                "inventory must be ready: {:?}",
+                entry.donor
+            );
+            assert!(
+                fs::read_dir(&claimed_home).unwrap().next().is_none(),
+                "the observed CARGO_HOME must not receive any package-lock or global-cache writes"
+            );
+            assert!(
+                fs::read_dir(&scratch_home).unwrap().next().is_none(),
+                "the isolated CARGO_HOME stays empty for a list-only, lock-free-resolution run"
+            );
+            assert!(
+                fs::read_dir(&scratch_target).unwrap().next().is_none(),
+                "the isolated target stays empty; the listing must not build or cache"
+            );
+        }
+
+        #[test]
+        fn workspace_readme_alias_maps_but_absolute_encoded_donor_path_is_omitted() {
+            let Some(cargo) = cargo_1_100_1() else {
+                eprintln!("skipping: no Cargo 1.100.1 available");
+                return;
+            };
+            let temp = TempDir::new().unwrap();
+            let donor = temp.path().join("donor");
+            let recipient = temp.path().join("recipient");
+            fs::create_dir_all(donor.join("app/src")).unwrap();
+            fs::create_dir_all(donor.join("leaf/src")).unwrap();
+            fs::write(
+                donor.join("Cargo.toml"),
+                "[workspace]\nmembers = [\"app\", \"leaf\"]\nresolver = \"2\"\n\n\
+                 [workspace.package]\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 readme = \"README.md\"\nlicense-file = \"LICENSE\"\n",
+            )
+            .unwrap();
+            fs::write(
+                donor.join("app/Cargo.toml"),
+                "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n\
+                 readme.workspace = true\nlicense-file.workspace = true\n\n\
+                 [dependencies]\nleaf = { path = \"../leaf\" }\n",
+            )
+            .unwrap();
+            fs::write(
+                donor.join("app/src/lib.rs"),
+                "pub const R: &str = include_str!(\"../../README.md\");\n\
+                 pub fn value() -> u32 { leaf::value() }\n",
+            )
+            .unwrap();
+            fs::write(
+                donor.join("leaf/Cargo.toml"),
+                "[package]\nname = \"leaf\"\nversion.workspace = true\nedition.workspace = true\n",
+            )
+            .unwrap();
+            fs::write(
+                donor.join("leaf/src/lib.rs"),
+                "pub fn value() -> u32 { 7 }\n",
+            )
+            .unwrap();
+            fs::write(donor.join("README.md"), "workspace readme\n").unwrap();
+            fs::write(donor.join("LICENSE"), "workspace license\n").unwrap();
+            fs::write(
+                donor.join("Cargo.lock"),
+                "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+                 dependencies = [\"leaf\"]\n\n[[package]]\nname = \"leaf\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            copy_without_target(&donor, &recipient).unwrap();
+
+            let build_home = temp.path().join("build-home");
+            fs::create_dir(&build_home).unwrap();
+            let output = command(&cargo, &donor)
+                .args([
+                    "build",
+                    "-p",
+                    "app",
+                    "--offline",
+                    "--locked",
+                    "--target-dir",
+                ])
+                .arg(donor.join("target"))
+                .env("CARGO_HOME", &build_home)
+                .env("CARGO_CACHE_RUSTC_INFO", "0")
+                .env("CARGO_NET_OFFLINE", "true")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "donor build failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            let observed_home = temp.path().join("observed-home");
+            let scratch_target = temp.path().join("scratch-target");
+            let scratch_home = temp.path().join("scratch-home");
+            for path in [&observed_home, &scratch_target, &scratch_home] {
+                fs::create_dir(path).unwrap();
+            }
+            let mut environment: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+            environment.retain(|(key, _)| key != "CARGO_HOME");
+            environment.push((
+                OsString::from("CARGO_HOME"),
+                observed_home.as_os_str().to_os_string(),
+            ));
+            let metadata = metadata(&cargo, &donor);
+            let inventory = list_package_inventory(
+                &cargo,
+                &donor,
+                &recipient,
+                &metadata,
+                &environment,
+                &scratch_target,
+                &scratch_home,
+            )
+            .unwrap();
+            let entry = inventory.entries.get("app").expect("app is inventoried");
+            let files = entry.donor.as_ref().expect("donor inventory is ready");
+            assert!(
+                files.contains(Path::new("../README.md")),
+                "workspace readme archive alias must map to its real source: {files:?}"
+            );
+            assert!(
+                files.contains(Path::new("../LICENSE")),
+                "workspace license-file alias must map to its real source: {files:?}"
+            );
+            assert_eq!(
+                entry.donor.as_ref().unwrap(),
+                entry.recipient.as_ref().unwrap(),
+                "both worktrees must select the exact same union"
+            );
+
+            let plan = plan_existing_cache(&donor, &recipient, "debug", &metadata, &inventory)
+                .expect("planning succeeds");
+            assert_eq!(
+                plan.admitted
+                    .iter()
+                    .filter(|member| member.package == "leaf")
+                    .count(),
+                1,
+                "the unaffected leaf unit must stay admitted: {:?}",
+                plan.excluded
+            );
+            let app = plan
+                .excluded
+                .iter()
+                .find(|member| member.package == "app")
+                .expect("app must be omitted");
+            assert_eq!(app.reason, REASON_UNVERIFIED);
+            assert!(
+                app.detail.contains("absolute donor path"),
+                "the omission must be tied to Cargo's absolute donor path: {}",
+                app.detail
+            );
+        }
+
+        #[test]
+        fn package_inventory_uses_cargo_include_exclude_and_git_selection() {
+            let Some(cargo) = cargo_1_100_1() else {
+                eprintln!("skipping: no Cargo 1.100.1 available");
+                return;
+            };
+            let Some(git) = find_on_path("git") else {
+                eprintln!("skipping: git is unavailable");
+                return;
+            };
+            let temp = TempDir::new().unwrap();
+            let include_root = temp.path().join("include");
+            let exclude_root = temp.path().join("exclude");
+            write_include_fixture(&include_root, "inc").unwrap();
+            git_commit_fixture(&git, &include_root).unwrap();
+            // Untracked but include-matched; ignored and include-matched files
+            // are both selected by Cargo's include walk.
+            fs::write(
+                include_root.join("data/untracked.txt"),
+                "untracked include\n",
+            )
+            .unwrap();
+            write_exclude_fixture(&exclude_root, "exc").unwrap();
+            git_commit_fixture(&git, &exclude_root).unwrap();
+            fs::write(exclude_root.join("untracked.txt"), "untracked\n").unwrap();
+
+            let environment: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+            let scratch = TempDir::new().unwrap();
+            let scratch_home = TempDir::new().unwrap();
+            let include_manifest_before = fs::read(include_root.join("Cargo.toml")).unwrap();
+            let include_lock_before = fs::read(include_root.join("Cargo.lock")).unwrap();
+            let include_metadata = metadata(&cargo, &include_root);
+            let include_inventory = list_package_inventory(
+                &cargo,
+                &include_root,
+                &include_root,
+                &include_metadata,
+                &environment,
+                scratch.path(),
+                scratch_home.path(),
+            )
+            .unwrap();
+            let include_entry = include_inventory
+                .entries
+                .get("inc")
+                .expect("inc is inventoried");
+            let include_files = include_entry
+                .donor
+                .as_ref()
+                .expect("inc inventory is ready");
+            // `--exclude-lockfile` keeps the list-only path from resolving
+            // dependencies or regenerating a lock; the generated Cargo.lock is
+            // not a source input and is intentionally absent from the set.
+            let expected_include = BTreeSet::from([
+                PathBuf::from("Cargo.toml"),
+                PathBuf::from("data/ignored.tmp"),
+                PathBuf::from("data/keep.txt"),
+                PathBuf::from("data/untracked.txt"),
+                PathBuf::from("src/lib.rs"),
+            ]);
+            assert_eq!(
+                include_files, &expected_include,
+                "include must select tracked and untracked matched files and ignore exclude/gitignore for include matches"
+            );
+            assert_eq!(
+                fs::read(include_root.join("Cargo.toml")).unwrap(),
+                include_manifest_before,
+                "package listing must not edit the donor manifest"
+            );
+            assert_eq!(
+                fs::read(include_root.join("Cargo.lock")).unwrap(),
+                include_lock_before,
+                "package listing must not rewrite the donor lock"
+            );
+
+            let exclude_metadata = metadata(&cargo, &exclude_root);
+            let exclude_inventory = list_package_inventory(
+                &cargo,
+                &exclude_root,
+                &exclude_root,
+                &exclude_metadata,
+                &environment,
+                scratch.path(),
+                scratch_home.path(),
+            )
+            .unwrap();
+            let exclude_entry = exclude_inventory
+                .entries
+                .get("exc")
+                .expect("exc is inventoried");
+            let exclude_files = exclude_entry
+                .donor
+                .as_ref()
+                .expect("exc inventory is ready");
+            let expected_exclude = BTreeSet::from([
+                PathBuf::from(".gitignore"),
+                PathBuf::from("Cargo.toml"),
+                PathBuf::from("src/lib.rs"),
+                PathBuf::from("untracked.txt"),
+            ]);
+            assert_eq!(
+                exclude_files, &expected_exclude,
+                "exclude must remove matched files, keep untracked unignored files, and drop gitignored files"
+            );
         }
 
         #[test]
