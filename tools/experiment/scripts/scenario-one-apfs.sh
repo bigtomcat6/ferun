@@ -38,6 +38,21 @@
 #     --trial-cargo <absolute real Cargo> --trial-root <absolute APFS mount> --json
 #   A clean zero plan is not treatment; evictions need matching audit rows and absent paths.
 #
+# Disk headline: the only headline/ratio number is raw APFS `final - post-fetch`
+# (the five builds, seed and GC), persisted per worktree as a signed physical
+# delta whose sum reconciles exactly to that headline.  Common dependency
+# downloads and the git object store/five-worktree materialization happen
+# before the post-fetch checkpoint and are reported only as excluded context.
+#
+# Classification: every compiler-artifact package id is mapped through the
+# exact package id/source returned by locked, offline `cargo metadata` from the
+# same Cargo binary and pinned project.  Local, registry, git and unknown
+# sources are counted separately; an id is never classified by path prefix.
+#
+# Workflow: .github/workflows/experiment.yml restores the scenario-one push
+# trigger from b014193be5f18131207c86645b07c84690f79570 and pins the current
+# immutable public A commit for the two Ferun cells.
+#
 # Usage: scenario-one-apfs.sh <stock|fork|ferun|ferun-members>
 set -euo pipefail
 
@@ -105,12 +120,15 @@ FORK_VERSION=""
 FORK_ARCH=""
 FIXTURE_MOUNT=""
 FIXTURE_IMAGE=""
+METADATA_DELTA_KIB=0
+WORKFLOW_RESTORE_COMMIT="b014193be5f18131207c86645b07c84690f79570"
 
 mkdir -p "$BASE" "$REPORT_DIR" "$LOGS" "$RAW_DIR/logs" "$REPORT_DIR/builds" \
   "$REPORT_DIR/seed" "$REPORT_DIR/gc" "$REPORT_DIR/df"
 
 log() { printf '%s\n' "$*"; }
 note() { printf '%s\n' "$*" >> "$REPORT_DIR/notes.txt"; }
+note "temporary scenario-one push trigger restored from $WORKFLOW_RESTORE_COMMIT; Ferun arms pin A commit $FERUN_A_COMMIT."
 sha256_file() { shasum -a 256 "$1" | awk '{print $1}'; }
 stat_size() { stat -f '%z' "$1"; }
 free_mib() { df -kP "$1" | awk 'NR==2 {printf "%d", $4 / 1024}'; }
@@ -235,6 +253,249 @@ notes_path = report_dir / "notes.txt"
 if notes_path.is_file():
     notes = [line for line in notes_path.read_text(encoding="utf-8").splitlines() if line]
 
+df_summary = load("df-summary.json")
+builds = [
+    x for x in load_many("builds")
+    if isinstance(x, dict) and x.get("schema") == "ferun.scenario-one.build/v1"
+]
+seeds = [
+    x for x in load_many("seed")
+    if isinstance(x, dict) and x.get("schema") == "ferun.scenario-one.seed/v1"
+]
+gcs = [
+    x for x in load_many("gc")
+    if isinstance(x, dict) and x.get("schema") == "ferun.scenario-one.gc/v1"
+]
+
+def checkpoint_delta(record):
+    before = record.get("used_kib_before")
+    after = record.get("used_kib_after")
+    if isinstance(before, int) and isinstance(after, int):
+        return after - before
+    return None
+
+builds_by_index = {
+    int(item["index"]): item for item in builds
+    if isinstance(item.get("index"), int)
+}
+seeds_by_index = {
+    int(item["index"]): item for item in seeds
+    if isinstance(item.get("index"), int)
+}
+gcs_by_index = {
+    int(item["index"]): item for item in gcs
+    if isinstance(item.get("index"), int)
+}
+donor_record = next((item for item in gcs if item.get("index") == "donor"), None)
+
+def df_used(name):
+    # Fallback for blocked runs: read the raw checkpoint when df-summary.json
+    # was never written.  Column 3 of `df -kP` is Used KiB.
+    try:
+        lines = [
+            line for line in (report_dir / "df" / name).read_text(
+                encoding="utf-8"
+            ).splitlines() if line.strip()
+        ]
+        return int(lines[1].split()[2])
+    except Exception:
+        return None
+
+post_fetch = (df_summary or {}).get("post_fetch_used_kib")
+if not isinstance(post_fetch, int):
+    post_fetch = df_used("post-fetch.txt")
+final_used = (df_summary or {}).get("final_used_kib")
+if not isinstance(final_used, int):
+    final_used = df_used("final.txt")
+baseline_used = (df_summary or {}).get("baseline_pre_install_fetch_used_kib")
+if not isinstance(baseline_used, int):
+    baseline_used = df_used("baseline-pre-install-fetch.txt")
+setup_used = (df_summary or {}).get("post_setup_pre_fetch_used_kib")
+if not isinstance(setup_used, int):
+    setup_used = df_used("post-setup-pre-fetch.txt")
+
+def worktree_endpoint(index):
+    gc_record = gcs_by_index.get(index)
+    if gc_record and isinstance(gc_record.get("used_kib_after"), int):
+        return gc_record["used_kib_after"]
+    build_record = builds_by_index.get(index)
+    if build_record and isinstance(build_record.get("used_kib_after"), int):
+        return build_record["used_kib_after"]
+    return None
+
+per_worktree = {}
+previous_endpoint = post_fetch if isinstance(post_fetch, int) else None
+for index in range(5):
+    build_record = builds_by_index.get(index) or {}
+    seed_record = seeds_by_index.get(index) or {}
+    gc_record = gcs_by_index.get(index) or {}
+    metadata = build_record.get("metadata") or {}
+    row = {
+        "index": index,
+        "worktree": (build_record.get("worktree")
+                     or gc_record.get("worktree")
+                     or seed_record.get("destination")),
+        "seed_kib": checkpoint_delta(seed_record),
+        "build_kib": checkpoint_delta(build_record),
+        "gc_kib": checkpoint_delta(gc_record),
+        "donor_gc_kib": None,
+        "metadata_harness_kib": metadata.get("used_kib_delta"),
+        "bucket_start_kib": None,
+        "bucket_end_kib": None,
+        "bucket_kib": None,
+        "phase_sum_kib": None,
+        "bucket_minus_phases_kib": None,
+        "deferred_donor_gc_included_kib": None,
+        "wt_total_kib": None,
+        "measured": False,
+    }
+    endpoint = worktree_endpoint(index)
+    if previous_endpoint is not None and endpoint is not None:
+        row["bucket_start_kib"] = previous_endpoint
+        row["bucket_end_kib"] = endpoint
+        row["bucket_kib"] = endpoint - previous_endpoint
+    if endpoint is not None:
+        previous_endpoint = endpoint
+    phases = [row["seed_kib"], row["build_kib"], row["gc_kib"]]
+    phases = [value for value in phases if isinstance(value, int)]
+    if phases:
+        row["phase_sum_kib"] = sum(phases)
+        if isinstance(row["bucket_kib"], int):
+            row["bucket_minus_phases_kib"] = row["bucket_kib"] - row["phase_sum_kib"]
+    per_worktree[index] = row
+
+donor_phase_kib = checkpoint_delta(donor_record) if donor_record else None
+last_worktree_end = worktree_endpoint(4)
+donor_attribution_kib = None
+tail_kib = None
+if isinstance(last_worktree_end, int) and isinstance(final_used, int):
+    if donor_record:
+        donor_attribution_kib = final_used - last_worktree_end
+    else:
+        # Non-Ferun arms have no deferred donor GC; keep any post-last-build
+        # tail (usually 0 KiB) in wt-4 so the signed sum still equals the
+        # headline exactly.
+        tail_kib = final_used - last_worktree_end
+if donor_record:
+    per_worktree[0]["donor_gc_kib"] = donor_phase_kib
+    per_worktree[0]["deferred_donor_gc_included_kib"] = donor_attribution_kib
+for index, row in per_worktree.items():
+    bucket = row["bucket_kib"]
+    if isinstance(bucket, int):
+        total = bucket
+        if (index == 0 and donor_record
+                and isinstance(donor_attribution_kib, int)):
+            total += donor_attribution_kib
+        if (index == 4 and not donor_record
+                and isinstance(tail_kib, int)):
+            total += tail_kib
+            row["post_last_build_tail_kib"] = tail_kib
+        row["wt_total_kib"] = total
+        row["measured"] = True
+
+headline_kib = None
+if isinstance(final_used, int) and isinstance(post_fetch, int):
+    headline_kib = final_used - post_fetch
+attributed_kib = sum(
+    row["wt_total_kib"] for row in per_worktree.values()
+    if isinstance(row["wt_total_kib"], int)
+)
+metadata_total_kib = sum(
+    row["metadata_harness_kib"] for row in per_worktree.values()
+    if isinstance(row["metadata_harness_kib"], int)
+)
+reconciles = None
+residual_kib = None
+if headline_kib is not None:
+    residual_kib = headline_kib - attributed_kib
+    reconciles = residual_kib == 0
+
+worktree_setup_kib = None
+dependency_download_kib = None
+if isinstance(setup_used, int) and isinstance(baseline_used, int):
+    worktree_setup_kib = setup_used - baseline_used
+if isinstance(post_fetch, int) and isinstance(setup_used, int):
+    dependency_download_kib = post_fetch - setup_used
+
+physical = {
+    "schema": "ferun.scenario-one.physical/v1",
+    "arm": arm,
+    "checkpoint_order": [
+        "baseline-pre-install-fetch",
+        "post-setup-pre-fetch",
+        "post-fetch",
+        "build/seed/gc per worktree",
+        "deferred donor gc",
+        "final",
+    ],
+    "headline": {
+        "metric": "apfs_final_minus_post_fetch_kib",
+        "value_kib": headline_kib,
+        "basis": (
+            "raw df -kP on the dedicated APFS image; final minus post-fetch "
+            "(the five builds, seed and GC only)"
+        ),
+        "ratio_basis_only": True,
+        "excludes": [
+            "common cargo dependency downloads (post-setup-pre-fetch -> post-fetch)",
+            "git object store and five linked worktree materialization "
+            "(baseline-pre-install-fetch -> post-setup-pre-fetch)",
+            "toolchains, fork payload installation, and the Ferun A build "
+            "outside the measured image",
+        ],
+        "includes": [
+            "signed per-worktree seed, build and GC deltas",
+            "the deferred donor GC, included in wt-0's total",
+        ],
+        "per_worktree_sum_kib": attributed_kib,
+        "residual_kib": residual_kib,
+        "reconciles_exactly": reconciles,
+    },
+    "excluded_setup": {
+        "worktree_setup_kib": worktree_setup_kib,
+        "dependency_download_kib": dependency_download_kib,
+        "worktree_setup_basis": (
+            "baseline-pre-install-fetch -> post-setup-pre-fetch; includes the git "
+            "object store, five linked worktrees, and the arm-local Cargo config"
+        ),
+        "dependency_download_basis": (
+            "post-setup-pre-fetch -> post-fetch; one shared cargo fetch --locked"
+        ),
+    },
+    "worktrees": [per_worktree[index] for index in range(5)],
+    "donor_gc": {
+        "deferred": donor_record is not None,
+        "phase_delta_kib": donor_phase_kib,
+        "attributed_bucket_kib": donor_attribution_kib,
+        "bucket_start_kib": last_worktree_end,
+        "bucket_end_kib": final_used,
+        "included_in_wt_0_total": donor_attribution_kib is not None,
+        "tail_after_last_worktree_kib": tail_kib,
+        "phase_minus_bucket_kib": (
+            donor_phase_kib - donor_attribution_kib
+            if isinstance(donor_attribution_kib, int)
+            and isinstance(donor_phase_kib, int) else None
+        ),
+    },
+    "metadata_harness_kib_total": metadata_total_kib,
+    "reconciliation": {
+        "headline_kib": headline_kib,
+        "attributed_kib": attributed_kib,
+        "residual_kib": residual_kib,
+        "exact": reconciles,
+        "note": (
+            "Per-worktree buckets are consecutive df checkpoints from post-fetch "
+            "to final, so their signed sum is the headline by construction. The "
+            "metadata harness phase and any inter-phase df noise are reported by "
+            "bucket_minus_phases_kib, not discarded."
+        ),
+    },
+    "logical_bytes_used_as_freed": False,
+}
+(report_dir / "physical-deltas.json").write_text(
+    json.dumps(physical, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+)
+
 payload = {
     "schema": "ferun.scenario-one/v1",
     "arm": arm,
@@ -249,11 +510,12 @@ payload = {
     "fixture": load("fixture.json"),
     "slim_config": load("slim-config.json"),
     "image": load("image.json"),
-    "df_summary": load("df-summary.json"),
+    "df_summary": df_summary,
+    "physical_deltas": physical,
     "worktrees": load("worktrees.json"),
-    "builds": [x for x in load_many("builds") if isinstance(x, dict) and x.get("schema") == "ferun.scenario-one.build/v1"],
-    "seed": [x for x in load_many("seed") if isinstance(x, dict) and x.get("schema") == "ferun.scenario-one.seed/v1"],
-    "gc": [x for x in load_many("gc") if isinstance(x, dict) and x.get("schema") == "ferun.scenario-one.gc/v1"],
+    "builds": builds,
+    "seed": seeds,
+    "gc": gcs,
     "timeline": timeline,
     "notes": notes,
 }
@@ -269,21 +531,44 @@ lines = [
 ]
 if reason:
     lines.append(f"- Reason: {reason}")
-df_summary = payload.get("df_summary") or {}
+if headline_kib is not None:
+    excluded = physical["excluded_setup"]
+    lines.extend([
+        "",
+        "## Headline APFS disk (final minus post-fetch)",
+        f"- **Headline:** `{headline_kib}` KiB (`{physical['headline']['metric']}`)",
+        "- This is the only headline/ratio basis.",
+        f"- Signed per-worktree seed/build/GC sum: `{attributed_kib}` KiB; "
+        f"deferred donor GC is in wt-0's total; residual `{residual_kib}` KiB; "
+        f"reconciles exactly `{reconciles}`",
+        f"- Excluded common dependency download: `{excluded['dependency_download_kib']}` KiB "
+        f"(post-setup-pre-fetch -> post-fetch)",
+        f"- Excluded git/worktree setup: `{excluded['worktree_setup_kib']}` KiB "
+        f"(baseline -> post-setup-pre-fetch)",
+        "- Final used and baseline-relative growth are context only; they are not the headline.",
+    ])
+else:
+    lines.extend([
+        "",
+        "## Headline APFS disk (final minus post-fetch)",
+        "- Not available because the final or post-fetch checkpoint is missing "
+        "(blocked run); raw checkpoints and phase deltas are retained.",
+    ])
 if df_summary:
     lines.extend([
         "",
-        "## Headline disk (raw `df -kP`)",
-        f"- **Final used KiB:** `{df_summary.get('final_used_kib')}`",
-        f"- **Baseline-relative growth KiB (pre-install/fetch -> final, parity interpretation):** "
+        "## Disk context (not the headline)",
+        f"- Final used KiB: `{df_summary.get('final_used_kib')}`",
+        f"- Baseline-relative growth KiB: "
         f"`{df_summary.get('baseline_relative_final_growth_kib')}` "
-        f"(baseline `{df_summary.get('baseline_pre_install_fetch_used_kib')}`)",
-        f"- **Post-fetch -> final growth KiB (five builds only):** "
-        f"`{df_summary.get('post_fetch_to_final_growth_kib')}` "
-        f"(post-fetch baseline `{df_summary.get('post_fetch_used_kib')}`)",
+        f"(baseline `{df_summary.get('baseline_pre_install_fetch_used_kib')}`); "
+        "context only, excluded from the headline",
+        f"- Post-fetch baseline used KiB: `{df_summary.get('post_fetch_used_kib')}`; "
+        f"post-setup-pre-fetch `{df_summary.get('post_setup_pre_fetch_used_kib')}`",
         f"- Equal-volume requested size: `{df_summary.get('equal_volume_requested_size')}`; "
         f"filesystem `{df_summary.get('filesystem')}`; clone probe `{df_summary.get('clone_probe')}`",
-        f"- Raw checkpoints: `df/baseline-pre-install-fetch.txt`, `df/post-fetch.txt`, `df/final.txt`",
+        "- Raw checkpoints: `df/baseline-pre-install-fetch.txt`, "
+        "`df/post-setup-pre-fetch.txt`, `df/post-fetch.txt`, `df/final.txt`",
         f"- Raw final `df -kP`: `{(df_summary.get('raw') or {}).get('final', '').strip().splitlines()[-1] if ((df_summary.get('raw') or {}).get('final') or '').strip() else 'missing'}`",
         "- Checkpoints are distinct; logical `du` is never counted as freed bytes.",
     ])
@@ -350,23 +635,63 @@ if fork:
         f"- Version/arch: `{fork.get('version')}` / `{fork.get('arch')}`",
         f"- Installed at: `{fork.get('installed_path')}` (rustup proxy hash unchanged: `{fork.get('rustup_proxy_unchanged')}`)",
     ])
+def kib(value):
+    return "missing" if value is None else str(value)
+
 builds = payload.get("builds") or []
 if builds:
     lines.extend([
         "",
         "## Five linked worktree builds",
-        "| # | worktree | rc | cold/seed | cold rebuild | elapsed ms | used KiB before/after | growth KiB | fresh total/local/dep | compiled | du incremental KiB | du output KiB |",
+        "| # | worktree | rc | seed | local cold rebuild | elapsed ms | used KiB before/after | build delta KiB | fresh local/registry/git/unknown | compiled local/registry/git/unknown | du incremental KiB | du output KiB |",
         "|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for item in builds:
         lines.append(
             f"| {item.get('index')} | `{item.get('worktree')}` | {item.get('exit_code')} | "
-            f"{item.get('seed_mode')} | {item.get('cold_rebuild')} | {item.get('elapsed_ms')} | "
+            f"{item.get('seed_mode')} | {item.get('local_cold_rebuild')} | {item.get('elapsed_ms')} | "
             f"{item.get('used_kib_before')}/{item.get('used_kib_after')} | "
             f"{item.get('growth_kib')} | "
-            f"{item.get('fresh')}/{item.get('fresh_local')}/{item.get('fresh_dependency')} | "
-            f"{item.get('compiled')} | {item.get('du_incremental_kib')} | "
-            f"{item.get('du_output_kib')} |"
+            f"{item.get('fresh_local')}/{item.get('fresh_registry')}/"
+            f"{item.get('fresh_git')}/{item.get('fresh_unknown')} | "
+            f"{item.get('compiled_local')}/{item.get('compiled_registry')}/"
+            f"{item.get('compiled_git')}/{item.get('compiled_unknown')} | "
+            f"{item.get('du_incremental_kib')} | {item.get('du_output_kib')} |"
+        )
+if physical.get("worktrees"):
+    lines.extend([
+        "",
+        "## Per-worktree signed physical delta (APFS `df -kP`)",
+        "| # | worktree | seed KiB | build KiB | GC KiB | deferred donor GC KiB | metadata harness KiB | bucket minus phases KiB | wt total KiB |",
+        "|---:|---|---:|---:|---:|---:|---:|---:|---:|",
+    ])
+    for row in physical["worktrees"]:
+        lines.append(
+            f"| {row.get('index')} | `{row.get('worktree')}` | "
+            f"{kib(row.get('seed_kib'))} | {kib(row.get('build_kib'))} | "
+            f"{kib(row.get('gc_kib'))} | {kib(row.get('donor_gc_kib'))} | "
+            f"{kib(row.get('metadata_harness_kib'))} | "
+            f"{kib(row.get('bucket_minus_phases_kib'))} | "
+            f"{kib(row.get('wt_total_kib'))} |"
+        )
+    lines.extend([
+        f"- Signed sum of wt totals: `{physical['reconciliation']['attributed_kib']}` KiB; "
+        f"headline `{physical['reconciliation']['headline_kib']}` KiB; "
+        f"residual `{physical['reconciliation']['residual_kib']}` KiB; "
+        f"exact `{physical['reconciliation']['exact']}`.",
+    ])
+    if physical["donor_gc"].get("deferred"):
+        lines.append(
+            f"- Deferred donor GC phase "
+            f"`{kib(physical['donor_gc'].get('phase_delta_kib'))}` KiB, "
+            f"attributed bucket "
+            f"`{kib(physical['donor_gc'].get('attributed_bucket_kib'))}` KiB; "
+            "included in wt-0's total."
+        )
+    if isinstance(physical["donor_gc"].get("tail_after_last_worktree_kib"), int):
+        lines.append(
+            "- Post-last-build tail in wt-4: "
+            f"`{physical['donor_gc']['tail_after_last_worktree_kib']}` KiB."
         )
 seeds = payload.get("seed") or []
 if seeds:
@@ -376,11 +701,17 @@ if seeds:
             f"- wt-{item.get('index')}: rc `{item.get('exit_code')}`; "
             f"stdout JSON valid `{item.get('seed_stdout_json_valid')}`; "
             f"admitted `{item.get('admitted')}`; excluded `{item.get('excluded')}`; "
-            f"reasons `{item.get('reasons')}`; "
+            f"reasons `{item.get('reasons')}`; counts scope `{item.get('counts_scope')}`; "
             f"structured no-candidate `{item.get('structured_no_candidate')}`; "
             f"seeded regular files `{item.get('seeded_regular_files')}`; "
             f"dot-d found `{item.get('dot_d_found')}`; "
             f"fresh-withheld clone evidence `{item.get('dot_d_clone_evidence')}`; "
+            f"whole-target clone `{item.get('whole_target_clone')}` "
+            f"(source `{item.get('whole_target_clone_source')}`); "
+            f"tag verified `{item.get('tag_verified')}`; "
+            f"published-tree tag `{item.get('published_tree_tag')}` "
+            f"(source `{item.get('tag_source')}`); "
+            f"copied source kinds `{item.get('copied_source_kinds')}`; "
             f"seed df growth `{item.get('growth_kib')}` KiB; "
             f"du target/incremental/output `{item.get('du_target_kib')}/"
             f"{item.get('du_incremental_kib')}/{item.get('du_output_kib')}` KiB"
@@ -402,6 +733,10 @@ lines.extend([
     "`du` values are logical estimates per directory, not physical APFS reclaim.",
     "No reclaim is derived from `du`; only raw `df -k` deltas are reported as",
     "measured disk effects.",
+    "",
+    "Package source kinds come from exact package ids in locked, offline `cargo",
+    "metadata` run with the same Cargo binary and pinned project. Unknown ids are",
+    "reported separately and are never counted as dependencies or as zero.",
 ])
 if notes:
     lines.extend(["", "## Notes"])
@@ -984,6 +1319,15 @@ measured_env+=(
 } > "$RAW_DIR/logs/measured-env.log" 2>&1
 cat "$RAW_DIR/logs/measured-env.log"
 
+# Capture the setup checkpoint after the git object store, the five linked
+# worktrees and the arm-local Cargo config, but before the shared dependency
+# download.  Both buckets are excluded from the final-minus-post-fetch
+# headline and reported only as context.
+df -kP "$MOUNT" > "$REPORT_DIR/df/post-setup-pre-fetch.txt"
+POST_SETUP_PRE_FETCH_USED_KIB="$(used_kib "$MOUNT")"
+emit post_setup_pre_fetch_df "used_kib=$POST_SETUP_PRE_FETCH_USED_KIB" "mount=$MOUNT"
+log "post-setup pre-fetch df used KiB: $POST_SETUP_PRE_FETCH_USED_KIB"
+
 # One dependency fetch, on the measured image, before the initial df.  The
 # same warm cache treatment applies to all four arms; builds do not carry
 # a target from anywhere except the explicit Ferun seed.
@@ -1011,9 +1355,106 @@ check_capacity() {
   fi
 }
 
+run_metadata() {
+  local worktree="$1" index="$2"
+  local raw_out="$RAW_DIR/logs/metadata-$index.json"
+  local raw_err="$RAW_DIR/logs/metadata-$index.log"
+  local out="$REPORT_DIR/builds/package-index-$index.json"
+  local before after rc sha cargo_version
+  before="$(used_kib "$MOUNT")"
+  df -kP "$MOUNT" > "$REPORT_DIR/df/metadata-$index-before.txt"
+  set +e
+  ( cd "$worktree" && "${measured_env[@]}" "$MEASURED_CARGO" \
+      metadata --locked --offline --format-version 1 ) \
+    > "$raw_out" 2> "$raw_err"
+  rc=$?
+  set -e
+  after="$(used_kib "$MOUNT")"
+  df -kP "$MOUNT" > "$REPORT_DIR/df/metadata-$index-after.txt"
+  METADATA_DELTA_KIB=$((after - before))
+  if [ "$rc" -ne 0 ]; then
+    tail -n 120 "$raw_err" || true
+    block "cargo metadata --locked --offline failed in wt-$index (exit $rc); exact package/source classification is unavailable"
+  fi
+  sha="$(sha256_file "$raw_out")"
+  cargo_version="$(CARGO_FORK_AUTO_UPDATE=0 "$MEASURED_CARGO" --version 2>&1 || true)"
+  "$PYTHON" - "$raw_out" "$out" "$worktree" "$index" "$rc" "$sha" \
+    "$MEASURED_CARGO" "$cargo_version" "$before" "$after" <<'PY'
+import hashlib, json, os, sys
+(raw_path, out, worktree, index, rc, sha, cargo, cargo_version,
+ before, after) = sys.argv[1:11]
+
+raw = open(raw_path, "rb").read()
+document = json.loads(raw)
+
+def kind_of(source):
+    if source is None:
+        return "local"
+    if not isinstance(source, str) or not source:
+        return "unknown"
+    if source.startswith(("registry+", "sparse+")):
+        return "registry"
+    if source.startswith("git+"):
+        return "git"
+    return "unknown"
+
+packages = []
+counts = {"local": 0, "registry": 0, "git": 0, "unknown": 0}
+for package in document.get("packages") or []:
+    source = package.get("source")
+    kind = kind_of(source)
+    counts[kind] += 1
+    packages.append({
+        "id": package.get("id"),
+        "name": package.get("name"),
+        "version": package.get("version"),
+        "source": source,
+        "kind": kind,
+        "manifest_path": package.get("manifest_path"),
+    })
+workspace_root = document.get("workspace_root")
+payload = {
+    "schema": "ferun.scenario-one.package-index/v1",
+    "index": int(index),
+    "worktree": worktree,
+    "workspace_root": workspace_root,
+    "workspace_root_matches": (
+        isinstance(workspace_root, str)
+        and os.path.realpath(workspace_root) == os.path.realpath(worktree)
+    ),
+    "target_directory": document.get("target_directory"),
+    "cargo": cargo,
+    "cargo_version": cargo_version,
+    "argv": ["cargo", "metadata", "--locked", "--offline",
+             "--format-version", "1"],
+    "metadata_path": raw_path,
+    "metadata_sha256": sha,
+    "metadata_sha256_recomputed": hashlib.sha256(raw).hexdigest(),
+    "exit_code": int(rc),
+    "used_kib_before": int(before),
+    "used_kib_after": int(after),
+    "used_kib_delta": int(after) - int(before),
+    "package_count": len(packages),
+    "source_counts": counts,
+    "packages": sorted(packages, key=lambda item: str(item.get("id"))),
+    "source_kind_rule": (
+        "metadata source null=local; registry+/sparse+=registry; git+=git; "
+        "anything else=unknown"
+    ),
+    "path_prefix_classification": False,
+}
+open(out, "w", encoding="utf-8").write(
+    json.dumps(payload, indent=2, sort_keys=True) + "\n"
+)
+PY
+  emit metadata "index=$index" "worktree=$worktree" "exit_code=$rc" \
+    "delta_kib=$METADATA_DELTA_KIB" "sha256=$sha"
+}
+
 parse_build_json() {
   local jsonl="$1" out="$2" index="$3" worktree="$4" exit_code="$5" elapsed_ms="$6"
   local used_before="$7" used_after="$8" seed_mode="$9" arm="${10}"
+  local package_index="${11}" metadata_delta="${12}"
   local debug_dir="$worktree/target/debug"
   local du_target du_debug du_incremental du_deps du_build du_output
   du_target="$(du_kib "$worktree/target")"
@@ -1025,12 +1466,19 @@ parse_build_json() {
   if [ "$du_output" -lt 0 ]; then du_output=0; fi
   "$PYTHON" - "$jsonl" "$out" "$index" "$worktree" "$exit_code" "$elapsed_ms" \
     "$used_before" "$used_after" "$seed_mode" "$du_target" "$du_debug" \
-    "$du_incremental" "$du_deps" "$du_build" "$du_output" "$arm" <<'PY'
-import json, os, sys
+    "$du_incremental" "$du_deps" "$du_build" "$du_output" "$arm" \
+    "$package_index" "$metadata_delta" <<'PY'
+import json, sys
 (jsonl, out, index, worktree, exit_code, elapsed_ms, before, after,
  seed_mode, du_target, du_debug, du_incremental, du_deps, du_build,
- du_output, arm) = sys.argv[1:18]
-worktree_real = os.path.realpath(worktree)
+ du_output, arm, package_index_path, metadata_delta) = sys.argv[1:20]
+
+with open(package_index_path, encoding="utf-8") as stream:
+    package_index = json.load(stream)
+kind_by_id = {
+    str(package.get("id")): package.get("kind")
+    for package in package_index.get("packages") or []
+}
 compiled_required = (
     arm == "stock"
     or (arm == "fork" and int(index) == 0)
@@ -1038,15 +1486,12 @@ compiled_required = (
     or (arm == "ferun" and int(index) > 0)
 )
 fresh_required = arm == "ferun-members" and int(index) > 0
-fresh = 0
-compiled = 0
+kinds = ("local", "registry", "git", "unknown")
+fresh_by_kind = {kind: 0 for kind in kinds}
+compiled_by_kind = {kind: 0 for kind in kinds}
 artifacts = 0
-fresh_local = 0
-fresh_dependency = 0
-fresh_other = 0
-compiled_local = 0
-compiled_dependency = 0
-compiled_other = 0
+mapped_ids = set()
+unmapped_ids = set()
 for line in open(jsonl, encoding="utf-8", errors="replace"):
     try:
         message = json.loads(line)
@@ -1056,25 +1501,21 @@ for line in open(jsonl, encoding="utf-8", errors="replace"):
         continue
     artifacts += 1
     package_id = str(message.get("package_id") or "")
-    is_local = "path+file://" in package_id and (
-        worktree in package_id or worktree_real in package_id
-    )
-    if message.get("fresh"):
-        fresh += 1
-        if is_local:
-            fresh_local += 1
-        elif package_id:
-            fresh_dependency += 1
-        else:
-            fresh_other += 1
+    kind = kind_by_id.get(package_id)
+    if kind not in kinds:
+        kind = "unknown"
+        unmapped_ids.add(package_id or "<empty>")
     else:
-        compiled += 1
-        if is_local:
-            compiled_local += 1
-        elif package_id:
-            compiled_dependency += 1
-        else:
-            compiled_other += 1
+        mapped_ids.add(package_id)
+    bucket = fresh_by_kind if message.get("fresh") else compiled_by_kind
+    bucket[kind] += 1
+
+fresh = sum(fresh_by_kind.values())
+compiled = sum(compiled_by_kind.values())
+fresh_local = fresh_by_kind["local"]
+fresh_dependency = fresh_by_kind["registry"] + fresh_by_kind["git"]
+compiled_local = compiled_by_kind["local"]
+compiled_dependency = compiled_by_kind["registry"] + compiled_by_kind["git"]
 payload = {
     "schema": "ferun.scenario-one.build/v1",
     "index": int(index),
@@ -1090,16 +1531,45 @@ payload = {
     "growth_kib": int(after) - int(before),
     "compiler_artifacts": artifacts,
     "fresh": fresh,
-    "fresh_local": fresh_local,
+    "fresh_local": fresh_by_kind["local"],
+    "fresh_registry": fresh_by_kind["registry"],
+    "fresh_git": fresh_by_kind["git"],
+    "fresh_unknown": fresh_by_kind["unknown"],
     "fresh_dependency": fresh_dependency,
-    "fresh_other": fresh_other,
+    "fresh_dependency_aggregate_includes_git": True,
+    "fresh_dependency_excludes_unknown": True,
+    "fresh_other": fresh_by_kind["unknown"],
     "compiled": compiled,
     "compiled_local": compiled_local,
+    "compiled_registry": compiled_by_kind["registry"],
+    "compiled_git": compiled_by_kind["git"],
+    "compiled_unknown": compiled_by_kind["unknown"],
     "compiled_dependency": compiled_dependency,
-    "compiled_other": compiled_other,
+    "compiled_other": compiled_by_kind["unknown"],
     "compiled_required": compiled_required,
     "fresh_required": fresh_required,
     "cold_rebuild": compiled > 0 and fresh == 0,
+    "local_cold_rebuild": compiled_local > 0 and fresh_local == 0,
+    "source_kind_classification": "exact-cargo-metadata-package-id",
+    "path_prefix_classification": False,
+    "metadata": {
+        "schema": package_index.get("schema"),
+        "path": package_index_path,
+        "metadata_path": package_index.get("metadata_path"),
+        "metadata_sha256": package_index.get("metadata_sha256"),
+        "cargo": package_index.get("cargo"),
+        "cargo_version": package_index.get("cargo_version"),
+        "package_count": package_index.get("package_count"),
+        "source_counts": package_index.get("source_counts"),
+        "workspace_root": package_index.get("workspace_root"),
+        "workspace_root_matches": package_index.get("workspace_root_matches"),
+        "mapped_distinct_package_ids": len(mapped_ids),
+        "unmapped_distinct_package_ids": len(unmapped_ids),
+        "unmapped_package_ids": sorted(unmapped_ids)[:50],
+        "used_kib_delta": int(metadata_delta),
+        "classification": "locked-offline-cargo-metadata-exact-id",
+    },
+    "unknown_source_kinds_reported_separately": True,
     "harness_added_rustc_bootstrap_or_z_flags": False,
     "factory_fork_may_inject_bootstrap": arm == "fork",
     "empty_compiler_artifact_stream": artifacts == 0,
@@ -1436,7 +1906,15 @@ for i in 0 1 2 3 4; do
     set -e
     seed_used_after="$(used_kib "$MOUNT")"
     df -kP "$MOUNT" > "$REPORT_DIR/df/seed-$i-after.txt"
-    seeded_regular_files="$(find "$WT/target" -type f 2>/dev/null | wc -l | tr -d ' ')"
+    # Preserve the refusal/success raw evidence before any inspection that
+    # could fail (a refused seed may not create target at all).
+    cp "$RAW_DIR/logs/seed-$i.stdout.json" \
+      "$REPORT_DIR/seed/seed-$i.stdout.raw.json" 2>/dev/null || true
+    cp "$RAW_DIR/logs/seed-$i.log" \
+      "$REPORT_DIR/seed/seed-$i.stderr.raw.log" 2>/dev/null || true
+    # `find` on a missing target must not abort under `set -e`/pipefail; a
+    # structured refusal is recorded as zero files and blocked afterwards.
+    seeded_regular_files="$( { find "$WT/target" -type f 2>/dev/null || true; } | wc -l | tr -d ' ')"
     seed_du_target="$(du_kib "$WT/target")"
     seed_du_debug="$(du_kib "$WT/target/debug")"
     seed_du_incremental="$(du_kib "$WT/target/debug/incremental")"
@@ -1452,15 +1930,16 @@ admitted = None
 excluded = None
 reasons = None
 error = None
+document = None
 try:
-    payload = json.loads(raw)
-    if not isinstance(payload, dict):
+    document = json.loads(raw)
+    if not isinstance(document, dict):
         raise ValueError("stdout JSON is not an object")
-    if "admitted" not in payload or "excluded" not in payload or "reasons" not in payload:
+    if "admitted" not in document or "excluded" not in document or "reasons" not in document:
         raise ValueError("stdout JSON is missing admitted/excluded/reasons")
-    admitted = payload["admitted"]
-    excluded = payload["excluded"]
-    reasons = payload["reasons"]
+    admitted = document["admitted"]
+    excluded = document["excluded"]
+    reasons = document["reasons"]
     if not isinstance(admitted, int) or isinstance(admitted, bool) or admitted < 0:
         raise ValueError("admitted is not a non-negative integer")
     if not isinstance(excluded, int) or isinstance(excluded, bool) or excluded < 0:
@@ -1480,6 +1959,38 @@ except Exception as err:
 structured_zero = bool(
     valid and admitted == 0 and excluded > 0 and reasons
 )
+whole_target_clone = None
+published_target = None
+mode = None
+complete = None
+status = None
+reason_code = None
+tag = None
+copied_source_kinds = {}
+copied_source_kinds_available = False
+if isinstance(document, dict):
+    whole_target_clone = document.get("whole_target_clone")
+    if not isinstance(whole_target_clone, bool):
+        whole_target_clone = None
+    published_target = document.get("published_target")
+    if not isinstance(published_target, str):
+        published_target = None
+    mode = document.get("mode")
+    complete = document.get("complete")
+    status = document.get("status")
+    reason_code = document.get("reason")
+    tag = document.get("tag")
+    if not isinstance(tag, str):
+        tag = None
+    member = document.get("member")
+    if isinstance(member, dict):
+        member_report = member.get("report")
+        if isinstance(member_report, dict) and isinstance(member_report.get("admitted"), list):
+            copied_source_kinds_available = True
+            for item in member_report["admitted"]:
+                origin = item.get("origin") if isinstance(item, dict) else None
+                if isinstance(origin, str):
+                    copied_source_kinds[origin] = copied_source_kinds.get(origin, 0) + 1
 open(out_path, "w", encoding="utf-8").write(json.dumps({
     "schema": "ferun.scenario-one.seed-stdout/v1",
     "stdout": raw,
@@ -1488,7 +1999,19 @@ open(out_path, "w", encoding="utf-8").write(json.dumps({
     "excluded": excluded,
     "reasons": reasons,
     "counts_disjoint": valid,
+    "counts_scope": "local path packages, including nonmembers",
     "structured_no_candidate": structured_zero,
+    "whole_target_clone": whole_target_clone,
+    "whole_target_clone_present": whole_target_clone is not None,
+    "published_target": published_target,
+    "mode": mode,
+    "complete": complete,
+    "status": status,
+    "reason_code": reason_code,
+    "tag": tag,
+    "tag_present": tag is not None,
+    "copied_source_kinds": copied_source_kinds,
+    "copied_source_kinds_available": copied_source_kinds_available,
     "error": error,
 }, indent=2, sort_keys=True) + "\n")
 print("true" if valid else "false")
@@ -1501,15 +2024,95 @@ PY
       "$seed_rc" "$seed_used_before" "$seed_used_after" "$dot_d_found" \
       "$dot_d_evidence" "$seed_stdout_valid" "$ARM" \
       "$REPORT_DIR/seed/seed-json-$i.json" "$seed_du_target" \
-      "$seed_du_incremental" "$seed_du_output" "$seeded_regular_files" <<'PY'
-import json, sys
+      "$seed_du_incremental" "$seed_du_output" "$seeded_regular_files" \
+      "$REPORT_DIR/seed/seed-$i.stdout.raw.json" \
+      "$REPORT_DIR/seed/seed-$i.stderr.raw.log" <<'PY'
+import hashlib, json, os, stat as stat_module, sys
 (out, index, dest, donor, rc, before, after, found, evidence,
  stdout_valid, arm, stdout_path, du_target, du_incremental,
- du_output, regular_files) = sys.argv[1:18]
+ du_output, regular_files, raw_stdout, raw_stderr) = sys.argv[1:20]
 try:
     seed_stdout = json.load(open(stdout_path, encoding="utf-8"))
 except Exception:
     seed_stdout = None
+seed_stdout = seed_stdout if isinstance(seed_stdout, dict) else {}
+published_target = seed_stdout.get("published_target")
+if not isinstance(published_target, str):
+    published_target = None
+whole_target_clone = seed_stdout.get("whole_target_clone")
+if not isinstance(whole_target_clone, bool):
+    whole_target_clone = None
+reported_tag = seed_stdout.get("tag")
+if not isinstance(reported_tag, str):
+    reported_tag = None
+signature = b"Signature: 8a477f597d28d172789f06886806bc55"
+expected_published_target = os.path.join(dest, "target")
+expected_mode = "members" if arm == "ferun-members" else "basic"
+published_target_matches_expected = (
+    isinstance(published_target, str)
+    and os.path.realpath(published_target) == os.path.realpath(expected_published_target)
+)
+recipient_tag_path = os.path.join(expected_published_target, "CACHEDIR.TAG")
+donor_tag_path = os.path.join(donor, "target", "CACHEDIR.TAG")
+
+def read_regular(path):
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        return None, None, f"{path}: {error}"
+    if not stat_module.S_ISREG(info.st_mode):
+        return None, None, f"{path}: not a regular file (mode {oct(info.st_mode)})"
+    try:
+        with open(path, "rb") as stream:
+            data = stream.read()
+    except OSError as error:
+        return None, info, f"{path}: {error}"
+    return data, info, None
+
+recipient_bytes, recipient_stat, recipient_error = read_regular(recipient_tag_path)
+donor_bytes, donor_stat, donor_error = read_regular(donor_tag_path)
+
+def first_line(data):
+    return data.split(b"\n", 1)[0] if data is not None else None
+
+recipient_signature_ok = first_line(recipient_bytes) == signature
+donor_signature_ok = first_line(donor_bytes) == signature
+tag_bytes_identical = (
+    recipient_bytes is not None and donor_bytes is not None
+    and recipient_bytes == donor_bytes
+)
+tag_errors = []
+if seed_stdout.get("complete") is not True:
+    tag_errors.append("A seed JSON complete is not true")
+if seed_stdout.get("mode") != expected_mode:
+    tag_errors.append(
+        f"A seed mode {seed_stdout.get('mode')!r} != expected {expected_mode!r}"
+    )
+if not published_target_matches_expected:
+    tag_errors.append(
+        "A published_target does not equal the expected published target "
+        f"{expected_published_target!r}: {published_target!r}"
+    )
+if whole_target_clone is not True:
+    tag_errors.append(
+        f"A whole_target_clone is {whole_target_clone!r}, not true"
+    )
+if recipient_error:
+    tag_errors.append(f"recipient tag: {recipient_error}")
+if donor_error:
+    tag_errors.append(f"donor tag: {donor_error}")
+if recipient_bytes is not None and not recipient_signature_ok:
+    tag_errors.append("recipient CACHEDIR.TAG signature is not authentic")
+if donor_bytes is not None and not donor_signature_ok:
+    tag_errors.append("donor CACHEDIR.TAG signature is not authentic")
+if recipient_bytes is not None and donor_bytes is not None and not tag_bytes_identical:
+    tag_errors.append("recipient CACHEDIR.TAG bytes differ from the donor tag")
+tag_verified = not tag_errors
+tag_value = (
+    first_line(recipient_bytes).decode("utf-8", "replace")
+    if recipient_bytes is not None else None
+)
+tag_source = "published-tree-cachedir-tag" if recipient_bytes is not None else "absent"
 payload = {
     "schema": "ferun.scenario-one.seed/v1",
     "index": int(index),
@@ -1527,11 +2130,67 @@ payload = {
     "dot_d_clone_evidence": evidence == "true",
     "freshness_withheld_cold_rebuild_expected": True,
     "seed_stdout_json_valid": stdout_valid == "true",
-    "admitted": (seed_stdout or {}).get("admitted"),
-    "excluded": (seed_stdout or {}).get("excluded"),
-    "reasons": (seed_stdout or {}).get("reasons"),
-    "counts_disjoint": (seed_stdout or {}).get("counts_disjoint"),
-    "structured_no_candidate": (seed_stdout or {}).get("structured_no_candidate"),
+    "admitted": seed_stdout.get("admitted"),
+    "excluded": seed_stdout.get("excluded"),
+    "reasons": seed_stdout.get("reasons"),
+    "counts_disjoint": seed_stdout.get("counts_disjoint"),
+    "counts_scope": "local path packages, including nonmembers",
+    "structured_no_candidate": seed_stdout.get("structured_no_candidate"),
+    "a_mode": seed_stdout.get("mode"),
+    "a_complete": seed_stdout.get("complete"),
+    "a_status": seed_stdout.get("status"),
+    "a_reason_code": seed_stdout.get("reason"),
+    "published_target": published_target,
+    "published_target_exists": (
+        isinstance(published_target, str) and os.path.isdir(published_target)
+    ),
+    "expected_published_target": expected_published_target,
+    "published_target_matches_expected": published_target_matches_expected,
+    "expected_seed_mode": expected_mode,
+    "whole_target_clone": whole_target_clone,
+    "whole_target_clone_present": whole_target_clone is not None,
+    "whole_target_clone_source": (
+        "a-json" if whole_target_clone is not None else "a-json-absent"
+    ),
+    "whole_target_clone_required": True,
+    "a_reported_tag": reported_tag,
+    "a_reported_tag_used_as_proof": False,
+    "published_tree_tag": tag_value,
+    "tag_source": tag_source,
+    "tag_verified": tag_verified,
+    "tag_errors": tag_errors,
+    "published_tree_cachedir_tag_path": recipient_tag_path,
+    "published_tree_cachedir_tag_exists": recipient_bytes is not None,
+    "published_tree_cachedir_tag_regular_file": recipient_stat is not None,
+    "published_tree_cachedir_tag_size": (
+        recipient_stat.st_size if recipient_stat is not None else None
+    ),
+    "published_tree_cachedir_tag_sha256": (
+        hashlib.sha256(recipient_bytes).hexdigest()
+        if recipient_bytes is not None else None
+    ),
+    "published_tree_cachedir_tag_signature_ok": recipient_signature_ok,
+    "donor_cachedir_tag_path": donor_tag_path,
+    "donor_cachedir_tag_exists": donor_bytes is not None,
+    "donor_cachedir_tag_regular_file": donor_stat is not None,
+    "donor_cachedir_tag_size": donor_stat.st_size if donor_stat is not None else None,
+    "donor_cachedir_tag_sha256": (
+        hashlib.sha256(donor_bytes).hexdigest() if donor_bytes is not None else None
+    ),
+    "donor_cachedir_tag_signature_ok": donor_signature_ok,
+    "tag_bytes_identical": tag_bytes_identical,
+    "copied_source_kinds": seed_stdout.get("copied_source_kinds"),
+    "copied_source_kinds_available": seed_stdout.get("copied_source_kinds_available"),
+    "copied_source_kinds_scope": "local path packages, including nonmembers",
+    "clone_metadata_note": (
+        "The completed whole-target clone must publish the actual regular "
+        "CACHEDIR.TAG with the authentic signature and bytes identical to the "
+        "regular donor tag; a JSON tag is recorded but never used as proof."
+    ),
+    "raw_stdout_path": raw_stdout,
+    "raw_stderr_path": raw_stderr,
+    "raw_stdout_preserved": os.path.isfile(raw_stdout),
+    "raw_stderr_preserved": os.path.isfile(raw_stderr),
     "seeded_regular_files": int(regular_files),
     "seeded_target_kib": int(du_target),
     "no_op_seed": int(regular_files) == 0,
@@ -1556,6 +2215,23 @@ PY
     [ -d "$WT/target" ] || block "Ferun seed did not produce a target directory in wt-$i"
     [ "$seeded_regular_files" -gt 0 ] && [ "$seed_du_target" -gt 0 ] ||
       block "Ferun seed produced no measurable regular files under $WT/target (files=$seeded_regular_files, du=$seed_du_target KiB); an empty/no-op target is not a pass"
+    seed_tag_verified="$("$PYTHON" -c 'import json,sys; print(str(json.load(open(sys.argv[1])).get("tag_verified")).lower())' "$REPORT_DIR/seed/seed-$i.json" 2>/dev/null || echo false)"
+    if [ "$seed_tag_verified" != "true" ]; then
+      "$PYTHON" - "$REPORT_DIR/seed/seed-$i.json" <<'PY' || true
+import json, sys
+record = json.load(open(sys.argv[1], encoding="utf-8"))
+print("tag verification failed:")
+for error in record.get("tag_errors") or ["unknown"]:
+    print(f"- {error}")
+for key in ("published_tree_cachedir_tag_path", "donor_cachedir_tag_path",
+            "published_tree_cachedir_tag_sha256", "donor_cachedir_tag_sha256",
+            "published_tree_cachedir_tag_size", "donor_cachedir_tag_size",
+            "whole_target_clone", "a_complete", "a_mode",
+            "published_target", "expected_published_target"):
+    print(f"- {key}: {record.get(key)!r}")
+PY
+      block "Ferun seed wt-$i completed without a verified whole-target CACHEDIR.TAG (whole_target_clone true, authentic signature, donor-identical regular files); raw and structured evidence retained"
+    fi
     if [ "$ARM" = "ferun-members" ]; then
       seed_admitted="$("$PYTHON" -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("admitted") or 0))' "$REPORT_DIR/seed/seed-json-$i.json" 2>/dev/null || echo 0)"
       seed_excluded="$("$PYTHON" -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("excluded") or 0))' "$REPORT_DIR/seed/seed-json-$i.json" 2>/dev/null || echo 0)"
@@ -1570,6 +2246,7 @@ PY
     fi
   fi
 
+  run_metadata "$WT" "$i"
   used_before="$(used_kib "$MOUNT")"
   df_before="$(df -kP "$MOUNT")"
   printf '%s\n' "$df_before" > "$REPORT_DIR/df/build-$i-before.txt"
@@ -1587,19 +2264,38 @@ PY
   df -kP "$MOUNT" > "$REPORT_DIR/df/build-$i-after.txt"
   parse_build_json "$RAW_DIR/logs/build-$i.jsonl" \
     "$REPORT_DIR/builds/build-$i.json" "$i" "$WT" "$build_rc" "$elapsed_ms" \
-    "$used_before" "$used_after" "$seed_mode" "$ARM"
-  fresh="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["fresh"])' "$REPORT_DIR/builds/build-$i.json" 2>/dev/null || echo 0)"
-  fresh_local="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["fresh_local"])' "$REPORT_DIR/builds/build-$i.json" 2>/dev/null || echo 0)"
-  fresh_dependency="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["fresh_dependency"])' "$REPORT_DIR/builds/build-$i.json" 2>/dev/null || echo 0)"
-  compiled="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["compiled"])' "$REPORT_DIR/builds/build-$i.json" 2>/dev/null || echo 0)"
-  compiled_local="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["compiled_local"])' "$REPORT_DIR/builds/build-$i.json" 2>/dev/null || echo 0)"
-  artifacts="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["compiler_artifacts"])' "$REPORT_DIR/builds/build-$i.json" 2>/dev/null || echo 0)"
-  log "build wt-$i rc=$build_rc elapsed=${elapsed_ms}ms used=$used_before->$used_after KiB fresh=$fresh local/dep=$fresh_local/$fresh_dependency compiled=$compiled artifacts=$artifacts"
+    "$used_before" "$used_after" "$seed_mode" "$ARM" \
+    "$REPORT_DIR/builds/package-index-$i.json" "$METADATA_DELTA_KIB"
+  if ! read -r fresh fresh_local fresh_registry fresh_git \
+    fresh_unknown fresh_dependency compiled compiled_local compiled_registry \
+    compiled_git compiled_unknown artifacts mapped_distinct unmapped_count \
+    <<< "$("$PYTHON" - "$REPORT_DIR/builds/build-$i.json" <<'PY'
+import json, sys
+record = json.load(open(sys.argv[1], encoding="utf-8"))
+metadata = record.get("metadata") or {}
+keys = [
+    "fresh", "fresh_local", "fresh_registry", "fresh_git",
+    "fresh_unknown", "fresh_dependency", "compiled", "compiled_local",
+    "compiled_registry", "compiled_git", "compiled_unknown",
+    "compiler_artifacts",
+]
+values = [record.get(key, 0) for key in keys]
+values.append(metadata.get("mapped_distinct_package_ids", 0))
+values.append(metadata.get("unmapped_distinct_package_ids", 0))
+print(" ".join(str(value) for value in values))
+PY
+)"; then
+    fail_arm "could not read build record wt-$i; refusing to guess source-kind counts"
+  fi
+  log "build wt-$i rc=$build_rc elapsed=${elapsed_ms}ms used=$used_before->$used_after KiB fresh=$fresh local/registry/git/unknown=$fresh_local/$fresh_registry/$fresh_git/$fresh_unknown compiled=$compiled local/registry/git/unknown=$compiled_local/$compiled_registry/$compiled_git/$compiled_unknown artifacts=$artifacts"
   tail -n 20 "$RAW_DIR/logs/build-$i.log" || true
   emit build_done "index=$i" "exit_code=$build_rc" "elapsed_ms=$elapsed_ms" \
     "used_kib_before=$used_before" "used_kib_after=$used_after" \
     "fresh=$fresh" "fresh_local=$fresh_local" \
-    "fresh_dependency=$fresh_dependency" "compiled=$compiled"
+    "fresh_registry=$fresh_registry" "fresh_git=$fresh_git" \
+    "fresh_unknown=$fresh_unknown" "fresh_dependency=$fresh_dependency" \
+    "compiled=$compiled" "mapped_distinct=$mapped_distinct" \
+    "unmapped_count=$unmapped_count"
   if [ "$build_rc" -ne 0 ]; then
     tail -n 160 "$RAW_DIR/logs/build-$i.log" || true
     fail_arm "cargo build wt-$i failed (exit $build_rc)"
@@ -1607,10 +2303,18 @@ PY
   if [ "$artifacts" -eq 0 ]; then
     fail_arm "cargo build wt-$i emitted no compiler-artifact messages; an empty stream is not a pass"
   fi
+  if [ "$mapped_distinct" -eq 0 ]; then
+    fail_arm "cargo metadata mapped no compiler-artifact package ids in wt-$i; exact source classification is unavailable"
+  fi
+  if [ "$unmapped_count" -gt 0 ]; then
+    note "wt-$i: $unmapped_count distinct compiler-artifact package ids were absent from locked offline cargo metadata and are reported as unknown (never as dependency or zero)."
+  fi
   case "$ARM" in
     stock)
       [ "$compiled_local" -gt 0 ] ||
         fail_arm "native stock build wt-$i compiled no local artifact; independent compilation is required"
+      [ "$fresh" -eq 0 ] ||
+        fail_arm "native stock build wt-$i observed $fresh Fresh artifacts; stock must be fully cold"
       ;;
     fork)
       if [ "$i" -eq 0 ]; then
@@ -1618,7 +2322,7 @@ PY
           fail_arm "fork first build wt-0 compiled no local artifact; a real build is required"
       else
         if [ "$compiled" -eq 0 ]; then
-          note "fork wt-$i was all-fresh (fresh=$fresh, local=$fresh_local); this is legitimate only after the first compiling fork build."
+          note "fork wt-$i was all-fresh (fresh=$fresh, local=$fresh_local registry=$fresh_registry git=$fresh_git unknown=$fresh_unknown); this is legitimate only after the first compiling fork build."
         fi
       fi
       ;;
@@ -1626,7 +2330,7 @@ PY
       [ "$compiled_local" -gt 0 ] ||
         fail_arm "cold ferun build wt-$i compiled no local artifact after seed; real local compilation is required"
       if [ "$i" -gt 0 ] && [ "$fresh" -gt 0 ]; then
-        note "cold ferun wt-$i observed $fresh fresh artifacts (local=$fresh_local dependency=$fresh_dependency) alongside compiled=$compiled; recorded, not fabricated."
+        note "cold ferun wt-$i observed $fresh fresh artifacts (local=$fresh_local registry=$fresh_registry git=$fresh_git unknown=$fresh_unknown) alongside compiled=$compiled; recorded, not fabricated."
       fi
       ;;
     ferun-members)
@@ -1672,22 +2376,35 @@ log "final measured df used KiB: $FINAL_USED_KIB"
 log "baseline pre-install/fetch -> final growth KiB: $BASELINE_TO_FINAL_GROWTH_KIB"
 log "post-fetch -> final growth KiB (five builds only): $POST_FETCH_TO_FINAL_GROWTH_KIB"
 "$PYTHON" - "$REPORT_DIR/df-summary.json" "$BASELINE_USED_KIB" \
-  "$POST_FETCH_USED_KIB" "$FINAL_USED_KIB" "$BASELINE_TO_FINAL_GROWTH_KIB" \
+  "$POST_SETUP_PRE_FETCH_USED_KIB" "$POST_FETCH_USED_KIB" \
+  "$FINAL_USED_KIB" "$BASELINE_TO_FINAL_GROWTH_KIB" \
   "$POST_FETCH_TO_FINAL_GROWTH_KIB" "$IMAGE_SIZE" "$FILESYSTEM" "$CLONE_PROBE" \
   "$REPORT_DIR/df/baseline-pre-install-fetch.txt" \
+  "$REPORT_DIR/df/post-setup-pre-fetch.txt" \
   "$REPORT_DIR/df/post-fetch.txt" "$REPORT_DIR/df/final.txt" <<'PY'
 import json, os, sys
-(out, baseline, post_fetch, final, baseline_growth, post_growth,
- size, filesystem, clone, baseline_path, post_path, final_path) = sys.argv[1:13]
+(out, baseline, post_setup_pre_fetch, post_fetch, final,
+ baseline_growth, post_growth,
+ size, filesystem, clone, baseline_path, setup_path,
+ post_path, final_path) = sys.argv[1:15]
 def raw(path):
     try:
         return open(path, encoding="utf-8").read()
     except Exception:
         return None
+worktree_setup = int(post_setup_pre_fetch) - int(baseline)
+dependency_download = int(post_fetch) - int(post_setup_pre_fetch)
+headline = int(final) - int(post_fetch)
 payload = {
     "schema": "ferun.scenario-one.df/v1",
-    "checkpoint_order": ["baseline-pre-install-fetch", "post-fetch", "final"],
+    "checkpoint_order": [
+        "baseline-pre-install-fetch",
+        "post-setup-pre-fetch",
+        "post-fetch",
+        "final",
+    ],
     "baseline_pre_install_fetch_used_kib": int(baseline),
+    "post_setup_pre_fetch_used_kib": int(post_setup_pre_fetch),
     "post_fetch_used_kib": int(post_fetch),
     "final_used_kib": int(final),
     "baseline_relative_final_growth_kib": int(baseline_growth),
@@ -1705,17 +2422,38 @@ payload = {
     "clone_probe": clone,
     "raw": {
         "baseline-pre-install-fetch": raw(baseline_path),
+        "post-setup-pre-fetch": raw(setup_path),
         "post-fetch": raw(post_path),
         "final": raw(final_path),
     },
     "logical_bytes_used_as_freed": False,
+    "headline_basis": "final-minus-post-fetch on the dedicated APFS image",
+    "excluded_setup_kib": {
+        "worktree_setup_kib": worktree_setup,
+        "worktree_setup_basis": (
+            "baseline-pre-install-fetch -> post-setup-pre-fetch: git object store, "
+            "five linked worktrees, and the arm-local Cargo config"
+        ),
+        "dependency_download_kib": dependency_download,
+        "dependency_download_basis": (
+            "post-setup-pre-fetch -> post-fetch: one shared cargo fetch --locked"
+        ),
+    },
+    "headline_excludes": [
+        "common cargo dependency downloads",
+        "git object store and five linked worktree materialization",
+        "toolchains, fork payload installation, and Ferun A build outside the image",
+    ],
     "note": (
+        "Baseline-relative growth includes setup downloads and is not the "
+        "headline; only final-minus-post-fetch is headline/ratio basis."
+    ),
+    "checkpoint_note": (
         "Raw df -kP checkpoints: baseline is after APFS mount and before "
-        "toolchain/fork/A/worktree/fetch; post-fetch is after the five "
-        "worktrees and isolated dependency fetch; final is after the five "
-        "builds and any GC. Baseline-relative growth mirrors the existing "
-        "parity pre-install-to-final interpretation; post-fetch-to-final is "
-        "the five-build-only delta."
+        "toolchain/fork/A/worktree/fetch; post-setup-pre-fetch is after the "
+        "five worktrees and arm-local config but before the shared dependency "
+        "download; post-fetch is after that fetch; final is after the five "
+        "builds and any GC. Only final-minus-post-fetch is the headline."
     ),
 }
 open(out, "w", encoding="utf-8").write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
@@ -1740,26 +2478,38 @@ PY
 if [ "$ferun_arm" -eq 1 ]; then
   ferun_summary="$("$PYTHON" - "$REPORT_DIR/builds" "$REPORT_DIR/seed" <<'PY'
 import glob, json, sys
-builds = [json.load(open(p, encoding="utf-8")) for p in glob.glob(sys.argv[1] + "/build-*.json")]
+builds = [json.load(open(p, encoding="utf-8"))
+          for p in glob.glob(sys.argv[1] + "/build-*.json")]
 seeded = [b for b in builds if b.get("index", 0) > 0]
-cold = [b for b in seeded if b.get("cold_rebuild")]
+local_cold = [b for b in seeded if b.get("local_cold_rebuild")]
 seeds = [
     value for value in (json.load(open(p, encoding="utf-8"))
                         for p in glob.glob(sys.argv[2] + "/seed-*.json"))
     if value.get("schema") == "ferun.scenario-one.seed/v1"
 ]
 invalid = [s for s in seeds if not s.get("seed_stdout_json_valid")]
+source_kinds = {}
+for seed in seeds:
+    for kind, count in (seed.get("copied_source_kinds") or {}).items():
+        source_kinds[kind] = source_kinds.get(kind, 0) + int(count)
 print(json.dumps({
     "seeded_builds": len(seeded),
-    "seeded_cold_rebuild_true": len(cold),
+    "seeded_local_cold_rebuild_true": len(local_cold),
     "seed_records": len(seeds),
     "seed_stdout_invalid": len(invalid),
     "fresh_local_total": sum(b.get("fresh_local", 0) for b in builds),
-    "fresh_dependency_total": sum(b.get("fresh_dependency", 0) for b in builds),
-    "members_admitted_total": sum(int(s.get("admitted") or 0) for s in seeds),
-    "members_structured_zero": sum(1 for s in seeds if s.get("structured_no_candidate")),
-    "members_seeded_fresh_total": sum(int(b.get("fresh") or 0) for b in seeded),
-    "members_seeded_compiled_total": sum(int(b.get("compiled") or 0) for b in seeded),
+    "fresh_registry_total": sum(b.get("fresh_registry", 0) for b in builds),
+    "fresh_git_total": sum(b.get("fresh_git", 0) for b in builds),
+    "fresh_unknown_total": sum(b.get("fresh_unknown", 0) for b in builds),
+    "compiled_local_total": sum(b.get("compiled_local", 0) for b in builds),
+    "compiled_registry_total": sum(b.get("compiled_registry", 0) for b in builds),
+    "compiled_git_total": sum(b.get("compiled_git", 0) for b in builds),
+    "compiled_unknown_total": sum(b.get("compiled_unknown", 0) for b in builds),
+    "admitted_local_path_packages_total": sum(int(s.get("admitted") or 0) for s in seeds),
+    "structured_zero_seed_count": sum(1 for s in seeds if s.get("structured_no_candidate")),
+    "copied_source_kinds_total": source_kinds,
+    "seeded_fresh_total": sum(int(b.get("fresh") or 0) for b in seeded),
+    "seeded_compiled_total": sum(int(b.get("compiled") or 0) for b in seeded),
 }, sort_keys=True))
 PY
 )"
