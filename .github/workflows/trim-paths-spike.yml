@@ -1,0 +1,173 @@
+# Ferun trim-paths CI spike.
+#
+# Throwaway Draft PR only: compare Cargo's `trim-paths` behavior between the
+# 1.101 beta line and stable 1.100.1 on the hosted Intel macOS image. The PR is
+# closed after the evidence is collected; this workflow is not a required check.
+#
+# Exposure and safety:
+#   - `pull_request` only (not the target-event variant), opened/synchronize only.
+#   - The job runs only for a same-repository pull request whose head branch is
+#     exactly `spike/trim-paths-ci`; fork pull requests are excluded by the job
+#     guard before checkout.
+#   - `contents: read`; no secrets; actions are pinned to full commits and
+#     checkout credentials are not persisted.
+#   - One hosted runner label, `macos-26-intel`, and a two-sample matrix
+#     (`ripgrep`/`leptos`) with `fail-fast: false`.
+#
+# The Python probe (`.github/scripts/trim-paths-probe.py`) owns the experiment.
+# This workflow installs the exact toolchain eras, gives the probe a fresh
+# job-local CARGO_HOME and TRIM_PATHS_REPORT, asserts the observed Cargo versions
+# and architecture, and uploads the report directory even when the probe fails.
+
+name: trim-paths-spike
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+    paths:
+      - .github/workflows/trim-paths-spike.yml
+      - .github/scripts/trim-paths-probe.py
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: trim-paths-spike (${{ matrix.sample }})
+    # The only branch selected here is the same-repository spike branch. Fork
+    # pull requests cannot match `github.repository`, so their workflow code is
+    # never executed for this experiment.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'spike/trim-paths-ci'
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        sample:
+          - ripgrep
+          - leptos
+    steps:
+      - name: Check out exact pull request head
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Verify checked-out head SHA
+        shell: bash
+        env:
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          printf 'checked-out HEAD: %s\n' "$actual"
+          printf 'PR head SHA:      %s\n' "$EXPECTED_HEAD_SHA"
+          if [[ "$actual" != "$EXPECTED_HEAD_SHA" ]]; then
+            printf 'error: checked-out HEAD does not match the pull request head SHA\n' >&2
+            exit 1
+          fi
+
+      - name: Install and assert Rust toolchains
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          arch="$(uname -m)"
+          printf 'runner architecture: %s\n' "$arch"
+          if [[ "$arch" != "x86_64" ]]; then
+            printf 'error: expected x86_64 macOS runner, got %s\n' "$arch" >&2
+            exit 1
+          fi
+
+          rustup toolchain install beta --profile minimal
+          rustup toolchain install 1.100.1 --profile minimal
+
+          beta_cargo="$(rustup which --toolchain beta cargo)"
+          stable_cargo="$(rustup which --toolchain 1.100.1 cargo)"
+          beta_version="$("$beta_cargo" --version)"
+          stable_version="$("$stable_cargo" --version)"
+
+          printf 'beta cargo:   %s\n' "$beta_version"
+          printf 'stable cargo: %s\n' "$stable_version"
+
+          case "$beta_version" in
+            "cargo 1.101.0-beta."*) ;;
+            *)
+              printf 'error: expected the Cargo 1.101 beta line, got: %s\n' "$beta_version" >&2
+              exit 1
+              ;;
+          esac
+
+          case "$stable_version" in
+            "cargo 1.100.1 "*) ;;
+            *)
+              printf 'error: expected Cargo 1.100.1, got: %s\n' "$stable_version" >&2
+              exit 1
+              ;;
+          esac
+
+          beta_rustc="$(rustup which --toolchain beta rustc)"
+          "$beta_rustc" -vV
+          "$beta_rustc" -vV | grep -Fq 'host: x86_64-apple-darwin'
+
+      - name: Prepare isolated Cargo home and run probe
+        shell: bash
+        env:
+          # Set CARGO_HOME only after installation: rustup keeps its proxies in
+          # the runner's default ~/.cargo/bin, while the fresh CARGO_HOME below
+          # isolates this experiment from the runner's Cargo caches.
+          CARGO_HOME: ${{ runner.temp }}/trim-paths-cargo-home
+          TRIM_PATHS_REPORT: ${{ runner.temp }}/trim-paths-report
+        run: |
+          set -euo pipefail
+
+          # Keep the default rustup proxy directory explicitly on PATH. The
+          # fresh CARGO_HOME is deliberately empty and is not where cargo/rustc
+          # were installed.
+          export PATH="$HOME/.cargo/bin:$PATH"
+
+          rm -rf "$CARGO_HOME" "$TRIM_PATHS_REPORT"
+          mkdir -p "$CARGO_HOME" "$TRIM_PATHS_REPORT"
+          if [[ -n "$(find "$CARGO_HOME" -mindepth 1 -print -quit)" ]]; then
+            printf 'error: CARGO_HOME is not empty: %s\n' "$CARGO_HOME" >&2
+            exit 1
+          fi
+
+          printf 'CARGO_HOME=%s (initially empty)\n' "$CARGO_HOME"
+          printf 'TRIM_PATHS_REPORT=%s\n' "$TRIM_PATHS_REPORT"
+          printf 'python3=%s\n' "$(command -v python3)"
+          printf 'cargo=%s\n' "$(command -v cargo)"
+
+          # Prove the rustup proxies the probe invokes still resolve from
+          # $HOME/.cargo/bin now that CARGO_HOME points at the empty directory.
+          beta_version="$(cargo +beta --version)"
+          stable_version="$(cargo +1.100.1 --version)"
+          printf 'cargo +beta:    %s\n' "$beta_version"
+          printf 'cargo +1.100.1: %s\n' "$stable_version"
+          case "$beta_version" in
+            "cargo 1.101.0-beta."*) ;;
+            *)
+              printf 'error: cargo +beta is not the Cargo 1.101 beta line: %s\n' "$beta_version" >&2
+              exit 1
+              ;;
+          esac
+          case "$stable_version" in
+            "cargo 1.100.1 "*) ;;
+            *)
+              printf 'error: cargo +1.100.1 is not Cargo 1.100.1: %s\n' "$stable_version" >&2
+              exit 1
+              ;;
+          esac
+
+          python3 .github/scripts/trim-paths-probe.py "${{ matrix.sample }}"
+
+      - name: Upload trim-paths evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: trim-paths-spike-${{ matrix.sample }}
+          path: ${{ runner.temp }}/trim-paths-report
+          if-no-files-found: warn
+          retention-days: 3
