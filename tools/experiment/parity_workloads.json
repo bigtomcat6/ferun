@@ -1,0 +1,77 @@
+{
+  "schema": "ferun.experiment.parity-workload-pins/v1",
+  "scenarios": {
+    "nsh-local-v1": ["nsh", "medium-pinned"],
+    "nsh-local-v2": ["nsh", "medium-pinned"],
+    "nsh-local-v3-second": ["nsh", "secondary-public"]
+  },
+  "pins": {
+    "nsh": {
+      "workload": "nsh",
+      "project": "nsh",
+      "origin": "https://github.com/longbridge/nsh.git",
+      "ref": "refs/tags/v0.8.1",
+      "commit": "98b97b1cca7ee1a316e22747458d11c112b44c47",
+      "verified_ref": "refs/tags/v0.8.1",
+      "verified_commit": "98b97b1cca7ee1a316e22747458d11c112b44c47",
+      "why": "One immutable public local nsh pin for all three local scenario runs.",
+      "build_args": ["build", "-p", "nsh-cli", "--locked"],
+      "scenarios": ["nsh-local-v1", "nsh-local-v2", "nsh-local-v3-second"],
+      "environments": ["local"],
+      "edit": {
+        "path": "crates/nsh-base/src/lib.rs",
+        "source_sha256": "d5628447cd4ae66597aca82f550ceef78763c792735de7a5b423fc358d225112",
+        "edits": [
+          {
+            "edit_id": "core-edit-1",
+            "append": "\n// ferun parity workload source edit 1\n#[used]\nstatic FERUN_PARITY_WORKLOAD_EDIT_1: [u8; 8] = *b\"fe1-ed01\";\n"
+          },
+          {
+            "edit_id": "core-edit-2",
+            "append": "\n// ferun parity workload source edit 2\n#[used]\nstatic FERUN_PARITY_WORKLOAD_EDIT_2: [u8; 8] = *b\"fe2-ed02\";\n"
+          }
+        ]
+      }
+    },
+    "medium-pinned": {
+      "workload": "medium-pinned",
+      "project": "medium-pinned",
+      "origin": "https://github.com/leptos-rs/leptos.git",
+      "ref": "refs/tags/v0.8.12",
+      "commit": "7f4b5eb4d1f89ab8fadfa1adca6b2acb7557e66d",
+      "verified_ref": "refs/tags/v0.8.12",
+      "verified_commit": "7f4b5eb4d1f89ab8fadfa1adca6b2acb7557e66d",
+      "why": "The one hosted pinned medium sample shared by scenarios 1 and 2.",
+      "build_args": ["build", "-p", "leptos", "--locked"],
+      "scenarios": ["nsh-local-v1", "nsh-local-v2"],
+      "environments": ["hosted"],
+      "edit": {
+        "path": "leptos/src/lib.rs",
+        "source_sha256": "37bf1f84e4987ba97a016d95bd9f7243525ca641f8a8323ab4c839f538e2f487",
+        "edits": [
+          {
+            "edit_id": "core-edit-1",
+            "append": "\n// ferun parity workload source edit 1\n#[used]\nstatic FERUN_PARITY_WORKLOAD_EDIT_1: [u8; 8] = *b\"fe1-ed01\";\n"
+          },
+          {
+            "edit_id": "core-edit-2",
+            "append": "\n// ferun parity workload source edit 2\n#[used]\nstatic FERUN_PARITY_WORKLOAD_EDIT_2: [u8; 8] = *b\"fe2-ed02\";\n"
+          }
+        ]
+      }
+    },
+    "secondary-public": {
+      "workload": "secondary-public",
+      "project": "secondary-public",
+      "origin": "https://github.com/BurntSushi/ripgrep.git",
+      "ref": "refs/tags/14.1.1",
+      "commit": "4649aa9700619f94cf9c66876e9549d83420e16c",
+      "verified_ref": "refs/tags/14.1.1",
+      "verified_commit": "4649aa9700619f94cf9c66876e9549d83420e16c",
+      "why": "Distinct public second sample, local scenario 3 only.",
+      "build_args": ["build", "-p", "ripgrep", "--locked"],
+      "scenarios": ["nsh-local-v3-second"],
+      "environments": ["local"]
+    }
+  }
+}

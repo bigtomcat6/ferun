@@ -1,0 +1,64 @@
+{
+  "schema": "ferun.experiment.pins/v1",
+  "repo": {
+    "name": "leptos",
+    "url": "https://github.com/leptos-rs/leptos.git",
+    "why": "Middle-weight real-world workspace with first-party build.rs scripts and first-party proc-macro crates.",
+    "commits": [
+      {
+        "tag": "v0.8.8",
+        "sha": "b54f80f5291d4b7a8f976f708981e57bd0f6940f",
+        "build_rs": ["leptos/build.rs"],
+        "proc_macro_manifest": ["leptos_macro/Cargo.toml"]
+      },
+      {
+        "tag": "v0.8.9",
+        "sha": "646cfc12ed1c9fc46a4057b367a18be48eb11aa3",
+        "build_rs": ["leptos/build.rs"],
+        "proc_macro_manifest": ["leptos_macro/Cargo.toml"]
+      },
+      {
+        "tag": "v0.8.10",
+        "sha": "bbf5bf9170aa862053619f5c939fc885beaa7e99",
+        "build_rs": ["leptos/build.rs"],
+        "proc_macro_manifest": ["leptos_macro/Cargo.toml"]
+      },
+      {
+        "tag": "v0.8.11",
+        "sha": "0edbd9b3b5e2745d9bea9949c11ea056e9dc83b3",
+        "build_rs": ["leptos/build.rs"],
+        "proc_macro_manifest": ["leptos_macro/Cargo.toml"]
+      },
+      {
+        "tag": "v0.8.12",
+        "sha": "7f4b5eb4d1f89ab8fadfa1adca6b2acb7557e66d",
+        "build_rs": ["leptos/build.rs"],
+        "proc_macro_manifest": ["leptos_macro/Cargo.toml"]
+      }
+    ],
+    "worktrees": 5,
+    "cargo": {
+      "locked": true,
+      "build": ["build", "-p", "leptos", "--locked"],
+      "check": ["check", "-p", "leptos", "--locked"],
+      "test_no_run": ["test", "-p", "leptos", "--lib", "--no-run", "--locked"],
+      "test": ["test", "-p", "leptos", "--lib", "--locked"],
+      "clippy": ["clippy", "-p", "leptos", "--lib", "--locked"],
+      "release": ["build", "--release", "-p", "leptos", "--locked"],
+      "clean_p": ["clean", "-p", "leptos"],
+      "packages": ["leptos"],
+      "clean_package": "leptos"
+    },
+    "update": {
+      "package": "libc",
+      "strategy": "previous_patch_version",
+      "max_patch_steps": 8
+    },
+    "edit_files": [
+      "leptos/src/lib.rs",
+      "leptos_macro/src/lib.rs",
+      "leptos/build.rs"
+    ],
+    "history_source": "pinned_commits"
+  }
+}
