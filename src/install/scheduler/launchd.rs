@@ -88,6 +88,76 @@ fn diagnostic_exec(
     })
 }
 
+/// launchd rejects a definition it cannot attribute ownership to with only an
+/// opaque exit 5. Name the real cause before any bootstrap attempt: a volume
+/// mounted with "Owners Disabled", or a definition owned by another user.
+fn ownership_defect(
+    path: &Path,
+    euid: u32,
+    owner: u32,
+    mount_flags: u32,
+) -> Option<SchedulerError> {
+    let defect = if mount_flags as c_int & libc::MNT_IGNORE_OWNERSHIP != 0 {
+        "the volume holding it ignores ownership (statfs flags include MNT_IGNORE_OWNERSHIP: Owners Disabled)".to_owned()
+    } else if owner != euid {
+        format!("it is owned by uid {owner}, not the invoking uid {euid}")
+    } else {
+        return None;
+    };
+    Some(SchedulerError(format!(
+        "launchd cannot register the receipt's definition at {}: {defect}; next step: use a HOME \
+         on an ownership-enabled volume and fix the verified owner, then repeat the install; \
+         sudo is not a fix",
+        path.display()
+    )))
+}
+
+fn mount_flags(path: &Path) -> Result<u32, SchedulerError> {
+    let path_text = CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| SchedulerError("launchd definition path contains NUL".into()))?;
+    let mut facts = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::statfs(path_text.as_ptr(), facts.as_mut_ptr()) } != 0 {
+        return Err(SchedulerError(format!(
+            "cannot inspect the volume holding {}: {}",
+            path.display(),
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(unsafe { facts.assume_init() }.f_flags)
+}
+
+/// Read-only preflight: never opens, rewrites, or removes the definition.
+fn check_definition_ownership(path: &Path) -> Result<(), SchedulerError> {
+    let euid = unsafe { libc::geteuid() };
+    let owner = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata.uid(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(SchedulerError(format!(
+                "cannot inspect launchd definition ownership: {error}"
+            )));
+        }
+    };
+    // statfs needs an existing path; the definition or its nearest ancestor
+    // (the LaunchAgents directory) identifies the same volume.
+    let mut probe = path;
+    loop {
+        match fs::symlink_metadata(probe) {
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => match probe.parent() {
+                Some(parent) => probe = parent,
+                None => return Ok(()),
+            },
+            Err(error) => {
+                return Err(SchedulerError(format!(
+                    "cannot inspect the launchd definition volume: {error}"
+                )));
+            }
+        }
+    }
+    ownership_defect(path, euid, owner, mount_flags(probe)?).map_or(Ok(()), Err)
+}
+
 fn open_directory_at(parent: &File, name: &CStr) -> io::Result<File> {
     let fd = unsafe {
         libc::openat(
@@ -670,10 +740,17 @@ pub(super) fn unregister(files: &[SchedulerFile]) -> Result<(), SchedulerError> 
 }
 
 pub(super) fn verify_live(files: &[SchedulerFile]) -> Result<(), SchedulerError> {
-    let domain = user_domain()?;
-    let job = Job::new(&domain, files)?;
-    job.require_enabled(&mut run)?;
-    if job.owned_if_present(&mut run)? {
+    verify_live_with(&mut run, &user_domain()?, files)
+}
+
+fn verify_live_with(
+    run: &mut Run<'_>,
+    domain: &str,
+    files: &[SchedulerFile],
+) -> Result<(), SchedulerError> {
+    let job = Job::new(domain, files)?;
+    job.require_enabled(run)?;
+    if job.owned_if_present(run)? {
         Ok(())
     } else {
         Err(SchedulerError(
@@ -725,6 +802,9 @@ fn register_with_diagnostics(
             "the receipt's launchd registration is already loaded".into(),
         ));
     }
+    // Name an unusable definition before bootstrapping: launchd would only
+    // report an opaque exit 5. Diagnostics still run on the real attempt.
+    check_definition_ownership(&job.file.path)?;
     job.require_enabled(run)?;
     let (path, bytes) = job.definition()?;
     let path_text = path
@@ -1897,5 +1977,92 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("already loaded"), "{error}");
         assert_eq!(calls, [format!("print {DOMAIN}/{LABEL}")]);
+    }
+
+    #[test]
+    fn live_receipt_verification_uses_only_the_exact_bound_target() {
+        let (_dir, files, live) = fixture();
+        let mut calls = Vec::new();
+        verify_live_with(
+            &mut |args: &[&str]| {
+                calls.push(args.join(" "));
+                Ok(if args[0] == "print-disabled" {
+                    no_override()
+                } else {
+                    status(0, &live, "")
+                })
+            },
+            DOMAIN,
+            &files,
+        )
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                format!("print-disabled {DOMAIN}"),
+                format!("print {DOMAIN}/{LABEL}")
+            ],
+            "verification never registers, reboots, or boots out"
+        );
+
+        let mut calls = Vec::new();
+        let error = verify_live_with(
+            &mut |args: &[&str]| {
+                calls.push(args.join(" "));
+                Ok(if args[0] == "print-disabled" {
+                    no_override()
+                } else {
+                    absent()
+                })
+            },
+            DOMAIN,
+            &files,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("absent"), "{error}");
+        assert_eq!(
+            calls,
+            [
+                format!("print-disabled {DOMAIN}"),
+                format!("print {DOMAIN}/{LABEL}")
+            ],
+            "absence is reported without bootout or re-registering"
+        );
+    }
+
+    #[test]
+    fn owners_disabled_volume_and_foreign_plist_owner_are_distinct_actionable_errors() {
+        let euid = unsafe { libc::geteuid() };
+        let path = Path::new("/Users/me/Library/LaunchAgents/io.example.plist");
+        let disabled = ownership_defect(path, euid, euid, libc::MNT_IGNORE_OWNERSHIP as u32)
+            .unwrap()
+            .to_string();
+        assert!(disabled.contains("Owners Disabled"), "{disabled}");
+        assert!(disabled.contains("ownership-enabled volume"), "{disabled}");
+        assert!(disabled.contains("fix the verified owner"), "{disabled}");
+        assert!(disabled.contains("sudo is not a fix"), "{disabled}");
+        assert!(!disabled.contains("exit status: 5"), "{disabled}");
+        assert!(
+            !disabled.contains("launchctl bootstrap failed"),
+            "{disabled}"
+        );
+
+        let foreign = ownership_defect(path, euid, euid + 1, 0)
+            .unwrap()
+            .to_string();
+        assert!(
+            foreign.contains(&format!("owned by uid {}", euid + 1)),
+            "{foreign}"
+        );
+        assert!(
+            foreign.contains(&format!("invoking uid {euid}")),
+            "{foreign}"
+        );
+        assert!(foreign.contains("ownership-enabled volume"), "{foreign}");
+        assert!(foreign.contains("sudo is not a fix"), "{foreign}");
+        assert!(
+            ownership_defect(path, euid, euid, 0).is_none(),
+            "an owner-matched definition on an ownership-enforcing volume passes"
+        );
     }
 }
