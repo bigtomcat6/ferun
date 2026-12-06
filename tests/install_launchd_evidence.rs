@@ -8,7 +8,7 @@ use ferun::install::{
     InstallEnvironment, InstallOptions, Platform, Scheduler, SchedulerError, SchedulerFile,
     UninstallOptions, install_with_environment, uninstall_with,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -18,12 +18,26 @@ use tempfile::TempDir;
 #[derive(Default)]
 struct FakeScheduler {
     events: Rc<RefCell<Vec<String>>>,
+    verify_live_calls: Rc<Cell<usize>>,
+    verify_live_error: Option<&'static str>,
+    prepare_error: Option<&'static str>,
     on_unregister: Option<Box<dyn FnOnce()>>,
     unverifiable_live_job: bool,
     fail_reload: bool,
 }
 
 impl Scheduler for FakeScheduler {
+    fn prepare_registration(
+        &mut self,
+        _platform: Platform,
+        _environment: &InstallEnvironment,
+    ) -> Result<(), SchedulerError> {
+        match self.prepare_error {
+            Some(message) => Err(SchedulerError(message.to_owned())),
+            None => Ok(()),
+        }
+    }
+
     fn register(
         &mut self,
         platform: Platform,
@@ -36,6 +50,19 @@ impl Scheduler for FakeScheduler {
             return Err(SchedulerError("bootstrap verification failed".into()));
         }
         Ok(())
+    }
+
+    fn verify_live(
+        &mut self,
+        _platform: Platform,
+        files: &[SchedulerFile],
+    ) -> Result<(), SchedulerError> {
+        assert_eq!(files.len(), 1, "verify the receipt-bound definition only");
+        self.verify_live_calls.set(self.verify_live_calls.get() + 1);
+        match self.verify_live_error {
+            Some(message) => Err(SchedulerError(message.to_owned())),
+            None => Ok(()),
+        }
     }
 
     fn unregister(
@@ -385,6 +412,78 @@ fn reinstall_keeps_appended_bytes_and_uninstall_removes_exact_paths() {
     assert!(!report.scheduler.stderr_path.unwrap().exists());
     assert!(!fixture.plist_path().exists());
     assert!(!fixture.receipt_path().exists());
+}
+
+#[test]
+fn rejected_registration_preparation_never_writes_install_artifacts_or_attempts_rollback() {
+    let fixture = Fixture::new();
+    let mut scheduler = FakeScheduler {
+        prepare_error: Some("diagnostic scratch refused"),
+        unverifiable_live_job: true,
+        ..FakeScheduler::default()
+    };
+    let error =
+        install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment())
+            .unwrap_err();
+    assert!(error.to_string().contains("diagnostic scratch refused"));
+    assert!(scheduler.events.borrow().is_empty());
+    assert!(!fixture.state_dir.exists());
+    assert!(!fixture.plist_path().exists());
+    assert!(fixture.hook_root.read_dir().unwrap().next().is_none());
+    assert!(fixture.cargo_home.read_dir().unwrap().next().is_none());
+    assert!(fs::read(&fixture.gitconfig).unwrap().is_empty());
+}
+
+#[test]
+fn repeat_owned_install_verifies_the_receipt_bound_service_without_re_registering() {
+    let fixture = Fixture::new();
+    let mut scheduler = FakeScheduler::default();
+    install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment()).unwrap();
+    let plist = fs::read(fixture.plist_path()).unwrap();
+    let receipt = fs::read(fixture.receipt_path()).unwrap();
+    assert_eq!(scheduler.verify_live_calls.get(), 0);
+    scheduler.prepare_error = Some("repeat must not prepare diagnostic scratch");
+
+    let again =
+        install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment())
+            .unwrap();
+    assert!(!again.changed);
+    assert_eq!(scheduler.verify_live_calls.get(), 1);
+    assert_eq!(
+        scheduler.events.borrow().as_slice(),
+        &["register:Launchd:1".to_owned()],
+        "a repeated install only verifies; it never registers or unregisters"
+    );
+    assert_eq!(fs::read(fixture.plist_path()).unwrap(), plist);
+    assert_eq!(fs::read(fixture.receipt_path()).unwrap(), receipt);
+}
+
+#[test]
+fn repeat_install_refuses_an_unknown_live_identity_without_re_registering_or_booting_out() {
+    let fixture = Fixture::new();
+    let mut scheduler = FakeScheduler::default();
+    install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment()).unwrap();
+    let plist = fs::read(fixture.plist_path()).unwrap();
+    let receipt = fs::read(fixture.receipt_path()).unwrap();
+
+    scheduler.verify_live_error = Some(
+        "launchd live identity differs from the receipt or cannot be verified; refusing to touch it",
+    );
+    let error =
+        install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment())
+            .unwrap_err();
+    assert!(
+        error.to_string().contains("refusing to touch it"),
+        "{error}"
+    );
+    assert_eq!(scheduler.verify_live_calls.get(), 1);
+    assert_eq!(
+        scheduler.events.borrow().as_slice(),
+        &["register:Launchd:1".to_owned()],
+        "an unknown matching label must not be booted out or re-registered"
+    );
+    assert_eq!(fs::read(fixture.plist_path()).unwrap(), plist);
+    assert_eq!(fs::read(fixture.receipt_path()).unwrap(), receipt);
 }
 
 #[test]

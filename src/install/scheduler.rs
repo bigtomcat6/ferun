@@ -247,6 +247,15 @@ pub trait Scheduler {
         Ok(())
     }
 
+    /// Prepare a fresh registration before install writes any artifacts.
+    fn prepare_registration(
+        &mut self,
+        _platform: Platform,
+        _environment: &super::InstallEnvironment,
+    ) -> Result<(), SchedulerError> {
+        Ok(())
+    }
+
     /// Check that the receipt still describes a live registration.
     fn verify_live(
         &mut self,
@@ -768,7 +777,10 @@ fn quote_windows_argument(value: &str) -> String {
 
 /// Real host scheduler registration.
 #[derive(Debug, Default)]
-pub struct SystemScheduler;
+pub struct SystemScheduler {
+    #[cfg(target_os = "macos")]
+    launchd_diagnostics: Option<launchd::Diagnostics>,
+}
 
 #[cfg(target_os = "macos")]
 mod launchd;
@@ -800,6 +812,18 @@ impl Scheduler for SystemScheduler {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    fn prepare_registration(
+        &mut self,
+        platform: Platform,
+        environment: &super::InstallEnvironment,
+    ) -> Result<(), SchedulerError> {
+        if platform == Platform::Launchd {
+            self.launchd_diagnostics = launchd::Diagnostics::from_environment(environment)?;
+        }
+        Ok(())
+    }
+
     fn non_registration(&self, platform: Platform) -> Option<SchedulerRefusal> {
         match platform {
             Platform::Launchd => None,
@@ -823,7 +847,7 @@ impl Scheduler for SystemScheduler {
         self.preflight(platform)?;
         #[cfg(target_os = "macos")]
         if platform == Platform::Launchd {
-            return launchd::register(files);
+            return launchd::register(files, self.launchd_diagnostics.take().as_ref());
         }
         let _ = files;
         Err(SchedulerError(format!(
@@ -1036,7 +1060,7 @@ mod tests {
     #[test]
     fn unvalidated_native_unregister_refuses_instead_of_discarding_the_receipt() {
         let platform = Platform::host();
-        let mut scheduler = SystemScheduler;
+        let mut scheduler = SystemScheduler::default();
         assert_eq!(
             scheduler
                 .non_registration(platform)

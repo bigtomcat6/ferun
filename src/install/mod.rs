@@ -246,7 +246,7 @@ impl InstallEnvironment {
 
 /// Install with the real host scheduler.
 pub fn install(options: &InstallOptions) -> Result<InstallReport, InstallError> {
-    let mut scheduler = SystemScheduler;
+    let mut scheduler = SystemScheduler::default();
     install_with(options, &mut scheduler)
 }
 
@@ -317,6 +317,7 @@ pub fn install_with_environment(
         return Ok(report_from_receipt(&existing, receipt_path, false));
     }
 
+    scheduler.prepare_registration(options.platform, environment)?;
     let argv = maintenance_argv(options);
     let hooks = preflight_hook(options)?;
     let profile = preflight_profile(options)?;
@@ -466,7 +467,7 @@ enum ProfileUndo {
 
 /// Uninstall with the real host scheduler.
 pub fn uninstall(options: &UninstallOptions) -> Result<UninstallReport, InstallError> {
-    let mut scheduler = SystemScheduler;
+    let mut scheduler = SystemScheduler::default();
     uninstall_with(options, &mut scheduler)
 }
 
