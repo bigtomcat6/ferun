@@ -1,0 +1,184 @@
+# Explicit hosted validation for the real Ferun install lifecycle on Linux and
+# Windows.
+#
+# This workflow is temporarily reachable from a push to the exact
+# feat/v0.1-compression-parity branch (PR4) so both hosted cells exercise the
+# current product behavior without changing repository variables, settings, or
+# secrets; it also remains manually dispatchable with explicit confirmation and
+# from a same-repository, non-draft pull request targeting main.
+#
+# Fork pull requests and other branches are excluded by the same-repository
+# head-ref guards. No secrets are referenced. Actions are pinned to full commit
+# SHAs, job permissions are contents:read only, and both jobs upload their
+# result.json and logs with `if: always()` so a non-pass or failure is as
+# visible as a pass.
+#
+# The scripts are expected to report `non-pass` (exit 3) when the current
+# product intentionally leaves the native scheduler unregistered after the
+# typed `unvalidated_native_scheduler` refusal, or fail closed. They do not
+# convert a refusal into a pass. A real hosted attempt is a separate verification
+# action; adding this file alone does not run it until a push reaches the exact
+# branch.
+#
+# The Linux and Windows jobs are intentionally separate so a platform-specific
+# product implementation can land in separate scheduler files later without
+# editing the mac-owned scheduler/module files.
+
+name: hosted-install
+
+on:
+  push:
+    branches:
+      - feat/v0.1-compression-parity
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type yes to confirm this explicitly approved hosted install attempt
+        required: true
+        type: choice
+        options:
+          - no
+          - yes
+        default: no
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hosted-install-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  hosted-install-linux:
+    name: hosted-install-linux
+    if: >-
+      github.repository == 'bigtomcat6/ferun' &&
+      (
+        (github.event_name == 'push' &&
+         github.ref == 'refs/heads/feat/v0.1-compression-parity') ||
+        (github.event_name == 'workflow_dispatch' &&
+         github.event.inputs.confirm == 'yes') ||
+        (github.event_name == 'pull_request' &&
+         github.event.pull_request.head.repo.full_name == github.repository &&
+         github.event.pull_request.head.ref == 'feat/v0.1-compression-parity' &&
+         github.event.pull_request.draft == false)
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Rust toolchain
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+      - name: Build ferun
+        shell: bash
+        run: cargo build --locked --bin ferun
+      - name: Prepare artifact directory
+        shell: bash
+        run: mkdir -p hosted-artifacts/linux
+      - name: Inert path check
+        shell: bash
+        env:
+          FERUN_HOSTED_ARTIFACT_DIR: ${{ github.workspace }}/hosted-artifacts/linux
+        run: bash .github/scripts/hosted-install-linux.sh --check
+      - name: Hosted install lifecycle
+        shell: bash
+        env:
+          FERUN_HOSTED_BIN: ${{ github.workspace }}/target/debug/ferun
+          FERUN_HOSTED_ARTIFACT_DIR: ${{ github.workspace }}/hosted-artifacts/linux
+        run: bash .github/scripts/hosted-install-linux.sh
+      - name: Summarize result
+        if: always()
+        shell: bash
+        run: |
+          if [ -f hosted-artifacts/linux/result.json ]; then
+            cat hosted-artifacts/linux/result.json
+          else
+            printf '%s\n' '{"status":"fail","reason":"result.json missing"}'
+          fi
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hosted-install-linux
+          path: hosted-artifacts/linux
+          if-no-files-found: warn
+          retention-days: 7
+
+  hosted-install-windows:
+    name: hosted-install-windows
+    if: >-
+      github.repository == 'bigtomcat6/ferun' &&
+      (
+        (github.event_name == 'push' &&
+         github.ref == 'refs/heads/feat/v0.1-compression-parity') ||
+        (github.event_name == 'workflow_dispatch' &&
+         github.event.inputs.confirm == 'yes') ||
+        (github.event_name == 'pull_request' &&
+         github.event.pull_request.head.repo.full_name == github.repository &&
+         github.event.pull_request.head.ref == 'feat/v0.1-compression-parity' &&
+         github.event.pull_request.draft == false)
+      )
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Rust toolchain
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+      - name: Build ferun
+        shell: pwsh
+        run: cargo build --locked --bin ferun
+      - name: Prepare artifact directory
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path hosted-artifacts/windows | Out-Null
+      - name: Inert path check
+        shell: pwsh
+        env:
+          FERUN_HOSTED_ARTIFACT_DIR: ${{ github.workspace }}/hosted-artifacts/windows
+        run: pwsh -NoProfile -File .github/scripts/hosted-install-windows.ps1 -Mode check
+      - name: Hosted install lifecycle
+        shell: pwsh
+        env:
+          FERUN_HOSTED_BIN: ${{ github.workspace }}/target/debug/ferun.exe
+          FERUN_HOSTED_ARTIFACT_DIR: ${{ github.workspace }}/hosted-artifacts/windows
+        run: pwsh -NoProfile -File .github/scripts/hosted-install-windows.ps1 -Mode run
+      - name: Summarize result
+        if: always()
+        shell: pwsh
+        run: |
+          $result = 'hosted-artifacts/windows/result.json'
+          if (Test-Path -LiteralPath $result) {
+            Get-Content -Raw -LiteralPath $result
+          } else {
+            '{"status":"fail","reason":"result.json missing"}'
+          }
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hosted-install-windows
+          path: hosted-artifacts/windows
+          if-no-files-found: warn
+          retention-days: 7

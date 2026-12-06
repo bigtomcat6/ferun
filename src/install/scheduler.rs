@@ -210,6 +210,35 @@ impl fmt::Display for SchedulerError {
 }
 
 impl std::error::Error for SchedulerError {}
+impl From<String> for SchedulerError {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+impl From<&str> for SchedulerError {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+/// Typed reason a platform intentionally leaves the native scheduler unregistered.
+///
+/// This is distinct from a general scheduler failure: it is a deliberate
+/// non-registration decision, not an error. Install proceeds with hook/profile
+/// and receipt only; no native scheduler entry is created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NonRegistration {
+    /// The platform's native scheduler is not validated in this release.
+    UnvalidatedNativeScheduler,
+}
+
+/// Scheduler refusal returned by `Scheduler::non_registration`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchedulerRefusal {
+    pub platform: Platform,
+    pub reason: NonRegistration,
+}
 
 /// Registration seam used by the transactional installer.
 pub trait Scheduler {
@@ -225,6 +254,12 @@ pub trait Scheduler {
         _files: &[SchedulerFile],
     ) -> Result<(), SchedulerError> {
         Ok(())
+    }
+
+    /// Report an intentional, typed non-registration decision for this platform.
+    /// `None` means the installer should register normally.
+    fn non_registration(&self, _platform: Platform) -> Option<SchedulerRefusal> {
+        None
     }
 
     /// Register the owned entry. Implementations must not touch unrelated
@@ -740,11 +775,16 @@ mod launchd;
 
 impl SystemScheduler {
     fn check_platform(platform: Platform) -> Result<(), SchedulerError> {
-        if cfg!(target_os = "macos") && platform == Platform::Launchd {
+        let supported = match platform {
+            Platform::Launchd => cfg!(target_os = "macos"),
+            Platform::SystemdUser => cfg!(target_os = "linux"),
+            Platform::WindowsTaskScheduler => cfg!(windows),
+        };
+        if supported {
             Ok(())
         } else {
             Err(SchedulerError(format!(
-                "{platform:?} live scheduler identity is unsupported; refusing native registration or removal"
+                "{platform:?} live scheduler identity is unsupported on this host; refusing native registration or removal"
             )))
         }
     }
@@ -754,8 +794,25 @@ impl Scheduler for SystemScheduler {
     fn preflight(&mut self, platform: Platform) -> Result<(), SchedulerError> {
         Self::check_platform(platform)?;
         #[cfg(target_os = "macos")]
-        launchd::user_domain()?;
+        if platform == Platform::Launchd {
+            launchd::user_domain()?;
+        }
         Ok(())
+    }
+
+    fn non_registration(&self, platform: Platform) -> Option<SchedulerRefusal> {
+        match platform {
+            Platform::Launchd => None,
+            Platform::SystemdUser if cfg!(target_os = "linux") => Some(SchedulerRefusal {
+                platform,
+                reason: NonRegistration::UnvalidatedNativeScheduler,
+            }),
+            Platform::WindowsTaskScheduler if cfg!(windows) => Some(SchedulerRefusal {
+                platform,
+                reason: NonRegistration::UnvalidatedNativeScheduler,
+            }),
+            _ => None,
+        }
     }
 
     fn register(
@@ -765,12 +822,13 @@ impl Scheduler for SystemScheduler {
     ) -> Result<(), SchedulerError> {
         self.preflight(platform)?;
         #[cfg(target_os = "macos")]
-        return launchd::register(files);
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = files;
-            unreachable!()
+        if platform == Platform::Launchd {
+            return launchd::register(files);
         }
+        let _ = files;
+        Err(SchedulerError(format!(
+            "{platform:?} native registration is not validated in this release; refusing native registration"
+        )))
     }
 
     fn unregister(
@@ -780,12 +838,16 @@ impl Scheduler for SystemScheduler {
     ) -> Result<(), SchedulerError> {
         self.preflight(platform)?;
         #[cfg(target_os = "macos")]
-        return launchd::unregister(files);
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = files;
-            unreachable!()
+        if platform == Platform::Launchd {
+            return launchd::unregister(files);
         }
+        // No non-macOS native entry was ever registered by the supported
+        // transaction. A receipt that still claims registration must fail
+        // closed instead of being discarded while the entry could remain live.
+        let _ = files;
+        Err(SchedulerError(format!(
+            "{platform:?} has no validated native scheduler that can be safely unregistered; refusing to remove the install receipt while a registration may remain"
+        )))
     }
 
     fn verify_live(
@@ -795,12 +857,13 @@ impl Scheduler for SystemScheduler {
     ) -> Result<(), SchedulerError> {
         self.preflight(platform)?;
         #[cfg(target_os = "macos")]
-        return launchd::verify_live(files);
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = files;
-            unreachable!()
+        if platform == Platform::Launchd {
+            return launchd::verify_live(files);
         }
+        let _ = files;
+        Err(SchedulerError(format!(
+            "{platform:?} has no validated live native registration to verify"
+        )))
     }
 
     #[cfg(target_os = "macos")]
@@ -967,5 +1030,22 @@ mod tests {
         assert!(text.contains("\"maintain\" \"--inputs\""));
         assert!(text.contains("<Interval>PT1H</Interval>"));
         assert!(text.contains("&amp;"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn unvalidated_native_unregister_refuses_instead_of_discarding_the_receipt() {
+        let platform = Platform::host();
+        let mut scheduler = SystemScheduler;
+        assert_eq!(
+            scheduler
+                .non_registration(platform)
+                .map(|refusal| refusal.reason),
+            Some(NonRegistration::UnvalidatedNativeScheduler)
+        );
+        assert!(
+            scheduler.unregister(platform, &[]).is_err(),
+            "a receipt claiming registration must fail closed on unvalidated platforms"
+        );
     }
 }

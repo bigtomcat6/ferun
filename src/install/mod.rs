@@ -26,7 +26,9 @@ pub use maintenance::{
     MaintenanceError, MaintenanceReport, MaintenanceTargetReport, run as run_maintenance,
 };
 pub use receipt::ReceiptError;
-pub use scheduler::{Platform, Scheduler, SchedulerError, SchedulerFile};
+pub use scheduler::{
+    NonRegistration, Platform, Scheduler, SchedulerError, SchedulerFile, SchedulerRefusal,
+};
 
 use git_hook::{ChainedHook, HookSpec};
 use receipt::{
@@ -144,6 +146,9 @@ pub struct SchedulerEvidence {
     pub definition_dir: PathBuf,
     pub files: Vec<PathBuf>,
     pub registered: bool,
+    /// Typed, intentional non-registration. Absent when an entry was registered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub non_registration: Option<NonRegistration>,
     /// `gui/<uid>/<unique_label>` for the receipt-owned launchd job.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_target: Option<String>,
@@ -306,14 +311,26 @@ pub fn install_with_environment(
             }
         }
         verify_installed_drift(&existing, options)?;
-        scheduler.verify_live(existing.platform, &existing.scheduler.files)?;
+        if existing.scheduler.registered {
+            scheduler.verify_live(existing.platform, &existing.scheduler.files)?;
+        }
         return Ok(report_from_receipt(&existing, receipt_path, false));
     }
 
     let argv = maintenance_argv(options);
     let hooks = preflight_hook(options)?;
     let profile = preflight_profile(options)?;
-    let mut scheduler_files = preflight_scheduler(options, &argv, environment)?;
+    let non_registration = scheduler
+        .non_registration(options.platform)
+        .filter(|refusal| {
+            refusal.platform == options.platform && options.platform != Platform::Launchd
+        });
+    let mut scheduler_files = if non_registration.is_some() {
+        // Deliberate, typed non-registration: hook/profile and receipt only.
+        Vec::new()
+    } else {
+        preflight_scheduler(options, &argv, environment)?
+    };
     if options.platform == Platform::Launchd {
         validate_launchd_directory(&hooks.hooks_dir, true)?;
         if profile.is_some() {
@@ -347,6 +364,7 @@ pub fn install_with_environment(
             definition_dir: scheduler::definition_dir(options.platform, &options.home),
             files: scheduler_files.clone(),
             registered: false,
+            non_registration: non_registration.as_ref().map(|refusal| refusal.reason),
         },
     };
     if let Err(error) = write_json_new(&receipt_path, &pending) {
@@ -407,12 +425,16 @@ pub fn install_with_environment(
             write_new(&file.path, &file.contents, 0o644)?;
             applied.scheduler_files.push(file.path.clone());
         }
-        applied.registration_attempted = true;
-        scheduler.register(options.platform, &scheduler_files)?;
 
         let mut complete = pending.clone();
         complete.pending = false;
-        complete.scheduler.registered = true;
+        if non_registration.is_some() {
+            complete.scheduler.registered = false;
+        } else {
+            applied.registration_attempted = true;
+            scheduler.register(options.platform, &scheduler_files)?;
+            complete.scheduler.registered = true;
+        }
         write_json_replace(&receipt_path, &complete)?;
         Ok(complete)
     })();
@@ -711,6 +733,7 @@ pub fn uninstall_with(
             &receipt.scheduler.definition_dir,
             &receipt.scheduler.files,
             false,
+            None,
         )),
         profile_path: receipt.profile.map(|profile| profile.path),
     })
@@ -730,6 +753,7 @@ fn scheduler_evidence(
     definition_dir: &Path,
     files: &[SchedulerFile],
     registered: bool,
+    non_registration: Option<NonRegistration>,
 ) -> SchedulerEvidence {
     let launchd = launchd_evidence_from(files);
     SchedulerEvidence {
@@ -737,6 +761,7 @@ fn scheduler_evidence(
         definition_dir: definition_dir.to_path_buf(),
         files: files.iter().map(|file| file.path.clone()).collect(),
         registered,
+        non_registration,
         service_target: launchd.map(|evidence| evidence.service_target.clone()),
         stdout_path: launchd.and_then(|evidence| evidence.stdout_path.clone()),
         stderr_path: launchd.and_then(|evidence| evidence.stderr_path.clone()),
@@ -782,10 +807,16 @@ fn report_from_receipt(
             &receipt.scheduler.definition_dir,
             &receipt.scheduler.files,
             receipt.scheduler.registered,
+            receipt.scheduler.non_registration,
         ),
         receipt: receipt_path,
         maintenance_apply_supported: !cfg!(windows),
-        maintenance_note: if cfg!(windows) {
+        maintenance_note: if receipt.scheduler.non_registration.is_some() {
+            Some(
+                "the native scheduler integration is not validated on this platform; the hook \
+                 and Cargo profile are installed, but no scheduler entry was registered",
+            )
+        } else if cfg!(windows) {
             Some(
                 "the scheduler is registered, but GC/dedupe --apply is unavailable on Windows in \
                  this release",
@@ -1603,17 +1634,19 @@ fn verify_installed_drift(
         }
     }
     for file in &receipt.scheduler.files {
-        let current = read_regular(&file.path)?.ok_or_else(|| {
-            InstallError::Drift(format!(
-                "owned scheduler definition {} is missing",
-                file.path.display()
-            ))
-        })?;
-        if current != file.contents {
-            return Err(InstallError::Drift(format!(
-                "owned scheduler definition {} changed after install",
-                file.path.display()
-            )));
+        if receipt.scheduler.non_registration.is_none() {
+            let current = read_regular(&file.path)?.ok_or_else(|| {
+                InstallError::Drift(format!(
+                    "owned scheduler definition {} is missing",
+                    file.path.display()
+                ))
+            })?;
+            if current != file.contents {
+                return Err(InstallError::Drift(format!(
+                    "owned scheduler definition {} changed after install",
+                    file.path.display()
+                )));
+            }
         }
     }
     validate_launchd_evidence_paths(&receipt.scheduler.files, &options.state_dir)?;

@@ -7,8 +7,8 @@
 #![cfg(unix)]
 
 use ferun::install::{
-    InstallError, InstallOptions, Platform, Scheduler, SchedulerFile, UninstallOptions,
-    install_with, uninstall_with,
+    InstallError, InstallOptions, NonRegistration, Platform, Scheduler, SchedulerFile,
+    SchedulerRefusal, UninstallOptions, install_with, uninstall_with,
 };
 use std::cell::RefCell;
 use std::fs;
@@ -22,9 +22,16 @@ struct FakeScheduler {
     events: Rc<RefCell<Vec<String>>>,
     fail_register: bool,
     fail_unregister: bool,
+    non_registration: Option<SchedulerRefusal>,
 }
 
 impl Scheduler for FakeScheduler {
+    fn non_registration(&self, platform: Platform) -> Option<SchedulerRefusal> {
+        self.non_registration
+            .clone()
+            .filter(|refusal| refusal.platform == platform)
+    }
+
     fn register(
         &mut self,
         platform: Platform,
@@ -392,6 +399,119 @@ fn install_is_real_idempotent_and_exactly_undoable() {
             .iter()
             .any(|event| event.starts_with("unregister:"))
     );
+}
+
+#[test]
+fn explicit_unvalidated_native_scheduler_installs_only_hook_profile_and_receipt() {
+    for platform in [Platform::SystemdUser, Platform::WindowsTaskScheduler] {
+        let fixture = Fixture::new("partial-native", false, false);
+        let mut options = fixture.options();
+        options.platform = platform;
+        let mut scheduler = FakeScheduler {
+            non_registration: Some(SchedulerRefusal {
+                platform,
+                reason: NonRegistration::UnvalidatedNativeScheduler,
+            }),
+            ..FakeScheduler::default()
+        };
+
+        let report = install_with(&options, &mut scheduler).unwrap();
+        assert!(report.changed);
+        assert!(
+            !report.scheduler.registered,
+            "{platform:?} must not claim native registration"
+        );
+        assert_eq!(
+            report.scheduler.non_registration,
+            Some(NonRegistration::UnvalidatedNativeScheduler)
+        );
+        assert!(
+            report.scheduler.files.is_empty(),
+            "{platform:?} must not write scheduler definition files"
+        );
+        assert!(scheduler.events.borrow().is_empty());
+
+        // Managed hook/profile exist; the receipt is complete and uninstallable.
+        assert!(fixture.hook_path().is_file());
+        assert_eq!(
+            fs::read(fixture.cargo_config()).unwrap(),
+            ferun::install::MANAGED_BLOCK
+        );
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(fixture.receipt_path()).unwrap()).unwrap();
+        assert_eq!(receipt["scheduler"]["registered"], false);
+        assert_eq!(
+            receipt["scheduler"]["non_registration"],
+            "unvalidated_native_scheduler"
+        );
+        assert_eq!(receipt["scheduler"]["files"].as_array().unwrap().len(), 0);
+        assert!(scheduler.events.borrow().is_empty());
+        for name in platform.definition_names() {
+            let path = report.scheduler.definition_dir.join(name);
+            assert!(!path.exists(), "unexpected scheduler artifact {path:?}");
+        }
+
+        // Idempotent reinstall verifies the partial receipt without touching a
+        // native scheduler, then uninstall restores the pre-install state.
+        let again = install_with(&options, &mut scheduler).unwrap();
+        assert!(!again.changed);
+        assert!(scheduler.events.borrow().is_empty());
+        let removed = uninstall_with(&fixture.uninstall_options(), &mut scheduler).unwrap();
+        assert!(removed.removed);
+        assert!(!removed.scheduler.unwrap().registered);
+        assert!(!fixture.hook_path().exists());
+        assert!(!fixture.cargo_config().exists());
+        assert!(!fixture.receipt_path().exists());
+        assert_eq!(fixture.global_hooks_path(), None);
+        assert!(
+            scheduler
+                .events
+                .borrow()
+                .iter()
+                .all(|event| !event.starts_with("register:") && !event.starts_with("unregister:")),
+            "deliberate non-registration must never attempt native registration or unregistration: {:?}",
+            scheduler.events.borrow()
+        );
+    }
+}
+
+#[test]
+fn partial_receipt_claiming_scheduler_files_or_launchd_fails_closed() {
+    let fixture = Fixture::new("partial-tamper", false, false);
+    let mut options = fixture.options();
+    options.platform = Platform::SystemdUser;
+    let mut scheduler = FakeScheduler {
+        non_registration: Some(SchedulerRefusal {
+            platform: Platform::SystemdUser,
+            reason: NonRegistration::UnvalidatedNativeScheduler,
+        }),
+        ..FakeScheduler::default()
+    };
+    install_with(&options, &mut scheduler).unwrap();
+
+    let receipt_path = fixture.receipt_path();
+    let original = fs::read(&receipt_path).unwrap();
+    let mut tampered: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    // Empty contents digest, so only the partial-claim rule can reject this.
+    tampered["scheduler"]["files"] = serde_json::json!([{
+        "path": "/tmp/ferun-owned.service",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "contents": [],
+    }]);
+    fs::write(&receipt_path, serde_json::to_vec_pretty(&tampered).unwrap()).unwrap();
+    let error = uninstall_with(&fixture.uninstall_options(), &mut scheduler).unwrap_err();
+    assert!(
+        error.to_string().contains("cannot claim scheduler files"),
+        "{error}"
+    );
+
+    fs::write(&receipt_path, &original).unwrap();
+    let mut launchd: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    launchd["platform"] = serde_json::json!("launchd");
+    launchd["scheduler"]["platform"] = serde_json::json!("launchd");
+    fs::write(&receipt_path, serde_json::to_vec_pretty(&launchd).unwrap()).unwrap();
+    let error = uninstall_with(&fixture.uninstall_options(), &mut scheduler).unwrap_err();
+    assert!(error.to_string().contains("or a launchd job"), "{error}");
 }
 
 #[test]

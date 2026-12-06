@@ -5,7 +5,7 @@
 //! bytes and verifies ownership before undoing any pending changes.
 
 use super::git_hook::ChainedHook;
-use super::scheduler::{Platform, SchedulerFile};
+use super::scheduler::{NonRegistration, Platform, SchedulerFile};
 use super::sha256;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -93,6 +93,10 @@ pub struct SchedulerReceipt {
     pub definition_dir: PathBuf,
     pub files: Vec<SchedulerFile>,
     pub registered: bool,
+    /// Deliberate typed non-registration. Present only when no native entry was
+    /// ever created or claimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_registration: Option<NonRegistration>,
 }
 
 /// Complete install receipt.
@@ -152,18 +156,32 @@ impl InstallReceipt {
         {
             return Err(ReceiptError::Invalid("profile digest mismatch".to_owned()));
         }
-        if self.scheduler.files.is_empty() || self.scheduler.files.iter().any(|file| !file.verify())
-        {
-            return Err(ReceiptError::Invalid(
-                "scheduler digest mismatch".to_owned(),
-            ));
-        }
         if self.scheduler.platform != self.platform {
             return Err(ReceiptError::Invalid(
                 "scheduler platform mismatch".to_owned(),
             ));
         }
-        let launchd = self.scheduler.files[0].launchd_evidence();
+        if self.scheduler.registered && self.scheduler.non_registration.is_some() {
+            return Err(ReceiptError::Invalid(
+                "a registered scheduler cannot carry a non-registration reason".to_owned(),
+            ));
+        }
+        if self.scheduler.files.is_empty() {
+            if self.scheduler.non_registration.is_none() {
+                return Err(ReceiptError::Invalid(
+                    "scheduler digest mismatch".to_owned(),
+                ));
+            }
+        } else if self.scheduler.files.iter().any(|file| !file.verify()) {
+            return Err(ReceiptError::Invalid(
+                "scheduler digest mismatch".to_owned(),
+            ));
+        }
+        let launchd = self
+            .scheduler
+            .files
+            .first()
+            .and_then(SchedulerFile::launchd_evidence);
         if (self.launchd_cleanup_started && launchd.is_none())
             || launchd.is_some_and(|evidence| {
                 evidence.stdout_log.is_none() || evidence.stderr_log.is_none()
@@ -173,15 +191,30 @@ impl InstallReceipt {
                 "launchd cleanup requires both receipt-bound log identities".to_owned(),
             ));
         }
-        let expected = super::scheduler::render_definitions(
-            self.platform,
-            &self.argv,
-            &self.scheduler.definition_dir,
-            self.scheduler.files[0].launchd_nonce(),
-            launchd,
-        )
-        .map_err(|error| ReceiptError::Invalid(error.to_string()))?;
-        if self.scheduler.files != expected || (!self.pending && !self.scheduler.registered) {
+        if self.scheduler.non_registration.is_some()
+            && (self.platform == Platform::Launchd || !self.scheduler.files.is_empty())
+        {
+            return Err(ReceiptError::Invalid(
+                "a partial receipt cannot claim scheduler files or a launchd job".to_owned(),
+            ));
+        }
+        let expected = if let Some(file) = self.scheduler.files.first() {
+            super::scheduler::render_definitions(
+                self.platform,
+                &self.argv,
+                &self.scheduler.definition_dir,
+                file.launchd_nonce(),
+                launchd,
+            )
+            .map_err(|error| ReceiptError::Invalid(error.to_string()))?
+        } else {
+            Vec::new()
+        };
+        if self.scheduler.files != expected
+            || (!self.pending
+                && !self.scheduler.registered
+                && self.scheduler.non_registration.is_none())
+        {
             return Err(ReceiptError::Invalid(
                 "scheduler definitions or registration state do not match the receipt".to_owned(),
             ));

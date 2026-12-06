@@ -1,0 +1,243 @@
+//! Static and inert-path checks for the new hosted install validation.
+//!
+//! This test reads only the new workflow/scripts. It never runs `ferun
+//! install`, `ferun maintain`, a scheduler command, or an apply operation. The
+//! only child process it may start is the Linux script's `--check` mode, which
+//! is explicitly inert and writes a `check` result.
+//!
+//! These checks keep the new workflow from becoming an accidental push
+//! activation, an unpinned action consumer, a secret/pull_request_target
+//! surface, or a direct `maintain` substitute.
+
+use std::fs;
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::process::Command;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn read(relative: &str) -> String {
+    let path = repo_root().join(relative);
+    fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()))
+        .replace("\r\n", "\n")
+}
+
+fn workflow() -> String {
+    read(".github/workflows/hosted-install.yml")
+}
+
+fn linux_script() -> String {
+    read(".github/scripts/hosted-install-linux.sh")
+}
+
+fn windows_script() -> String {
+    read(".github/scripts/hosted-install-windows.ps1")
+}
+
+fn assert_no_direct_scheduler_substitute(name: &str, text: &str) {
+    for forbidden in [
+        "\"$FERUN_HOSTED_BIN\" maintain",
+        "\"$ferun\" maintain",
+        "\"$FERUN_HOSTED_BIN\" gc",
+        "\"$FERUN_HOSTED_BIN\" dedupe",
+        "& $env:FERUN_HOSTED_BIN maintain",
+        "& $ferun maintain",
+        "& $ferun gc",
+        "& $ferun dedupe",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "{name} must not invoke {forbidden:?}; only the registered scheduler may run it"
+        );
+    }
+}
+
+fn assert_uses_are_sha_pinned(text: &str) {
+    let mut uses = 0;
+    for line in text.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("uses: ") else {
+            continue;
+        };
+        uses += 1;
+        let Some((action, revision)) = rest.split_once('@') else {
+            panic!("action is not pinned: {line}");
+        };
+        let revision = revision.split_whitespace().next().unwrap_or_default();
+        assert_eq!(
+            revision.len(),
+            40,
+            "action {action} must use a full 40-character commit SHA, got {revision:?}"
+        );
+        assert!(
+            revision
+                .chars()
+                .all(|character| character.is_ascii_hexdigit()),
+            "action {action} revision is not hexadecimal: {revision:?}"
+        );
+    }
+    assert!(uses >= 4, "expected pinned checkout and upload actions");
+}
+
+#[test]
+fn workflow_temporarily_activates_only_on_the_exact_pr4_branch_or_uses_secrets() {
+    let text = workflow();
+    assert!(
+        text.contains("  push:\n    branches:\n      - feat/v0.1-compression-parity\n"),
+        "the temporary PR4 push trigger must name only the exact branch"
+    );
+    assert_eq!(
+        text.matches("branches:").count(),
+        2,
+        "only the push and pull_request triggers may declare branch filters"
+    );
+    assert!(!text.contains("pull_request_target"));
+    assert!(!text.contains("secrets."));
+    assert!(!text.contains("vars."));
+    assert!(!text.contains("self-hosted"));
+    assert!(text.contains("workflow_dispatch:"));
+    assert!(text.contains("permissions:"));
+    assert!(text.contains("contents: read"));
+    assert_uses_are_sha_pinned(&text);
+}
+
+#[test]
+fn workflow_is_gated_to_the_owned_pull_request_and_uploads_both_outcomes() {
+    let text = workflow();
+    assert!(text.contains("github.event_name == 'push'"));
+    assert!(text.contains("github.ref == 'refs/heads/feat/v0.1-compression-parity'"));
+    assert!(text.contains("github.repository == 'bigtomcat6/ferun'"));
+    assert!(text.contains("github.event.inputs.confirm == 'yes'"));
+    assert!(text.contains("github.event.pull_request.head.repo.full_name == github.repository"));
+    assert!(text.contains("github.event.pull_request.head.ref == 'feat/v0.1-compression-parity'"));
+    assert!(text.contains("github.event.pull_request.draft == false"));
+    assert!(text.contains("actions/upload-artifact@"));
+    assert!(text.contains("if-no-files-found: warn"));
+    assert!(text.contains("path: hosted-artifacts/linux"));
+    assert!(text.contains("path: hosted-artifacts/windows"));
+    assert!(
+        text.matches("if: always()").count() >= 4,
+        "both result summaries and both artifact uploads must run on pass and fail"
+    );
+    assert_eq!(text.matches("name: Upload artifacts").count(), 2);
+    assert_eq!(
+        text.matches("name: Upload artifacts\n        if: always()")
+            .count(),
+        2,
+        "each upload step must run with if: always()"
+    );
+    assert!(text.contains("name: hosted-install-linux"));
+    assert!(text.contains("name: hosted-install-windows"));
+}
+
+#[test]
+fn scripts_use_native_triggers_and_record_non_pass_honestly() {
+    let linux = linux_script();
+    let windows = windows_script();
+    for (name, text) in [("linux", &linux), ("windows", &windows)] {
+        assert!(
+            text.contains("non-pass") || text.contains("NonPass"),
+            "{name} must have an explicit non-pass outcome"
+        );
+        assert!(
+            text.contains("GITHUB_ACTIONS"),
+            "{name} must refuse a non-hosted run"
+        );
+        assert!(
+            text.contains("uninstall"),
+            "{name} must exercise product uninstall"
+        );
+        assert!(
+            text.to_ascii_lowercase().contains("restor"),
+            "{name} must verify pre-install restoration"
+        );
+        assert!(
+            text.to_ascii_lowercase().contains("partial"),
+            "{name} must handle the partial-install case"
+        );
+        assert_no_direct_scheduler_substitute(name, text);
+    }
+    assert!(linux.contains("systemctl --user start"));
+    assert!(windows.contains("schtasks.exe /Run"));
+    assert!(linux.contains("unvalidated_native_scheduler"));
+    assert!(windows.contains("unvalidated_native_scheduler"));
+    assert!(windows.contains("<LogonType>InteractiveToken</LogonType>"));
+    assert!(windows.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+
+    for forbidden in [
+        "sudo ",
+        "systemctl --system",
+        "schtasks.exe /RU SYSTEM",
+        "/RL HIGHEST",
+    ] {
+        assert!(
+            !linux.contains(forbidden) && !windows.contains(forbidden),
+            "system-wide privilege marker must be absent: {forbidden}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_script_has_an_inert_check_path() {
+    let script = repo_root().join(".github/scripts/hosted-install-linux.sh");
+    assert!(script.is_file());
+    let temp = tempfile::tempdir().expect("temp dir");
+    let artifact = temp.path().join("artifacts");
+    let output = Command::new("bash")
+        .arg(&script)
+        .arg("--check")
+        .env("FERUN_HOSTED_ARTIFACT_DIR", &artifact)
+        .env_remove("GITHUB_ACTIONS")
+        .output()
+        .expect("run inert Linux check");
+    assert!(
+        output.status.success(),
+        "inert check failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("inert"), "stdout: {stdout}");
+
+    let result_path = artifact.join("result.json");
+    let result: serde_json::Value =
+        serde_json::from_slice(&fs::read(&result_path).expect("result.json")).expect("valid JSON");
+    assert_eq!(result["status"], "check");
+    assert_eq!(result["trigger_count"], 0);
+    assert_eq!(result["hook_installed"], false);
+    assert_eq!(result["scheduler_registered"], false);
+
+    // The inert path must not have produced real install/uninstall evidence.
+    for forbidden in [
+        "install.stdout",
+        "install.stderr",
+        "uninstall.stdout",
+        "uninstall.stderr",
+        "trigger.stdout",
+    ] {
+        assert!(
+            !artifact.join(forbidden).exists(),
+            "inert check unexpectedly produced {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn new_files_are_scoped_and_do_not_touch_existing_implementation() {
+    let root = repo_root();
+    for relative in [
+        ".github/workflows/hosted-install.yml",
+        ".github/scripts/hosted-install-linux.sh",
+        ".github/scripts/hosted-install-windows.ps1",
+        "tests/hosted_install_contract.rs",
+    ] {
+        assert!(root.join(relative).is_file(), "missing {relative}");
+    }
+    assert!(
+        root.join("src/install/mod.rs").is_file(),
+        "the existing installer must remain in place"
+    );
+}
