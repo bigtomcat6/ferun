@@ -1,11 +1,10 @@
 # Explicit hosted validation for the real Ferun install lifecycle on Linux and
 # Windows.
 #
-# This workflow is temporarily reachable from a push to the exact
-# feat/v0.1-compression-parity branch (PR4) so both hosted cells exercise the
-# current product behavior without changing repository variables, settings, or
-# secrets; it also remains manually dispatchable with explicit confirmation and
-# from a same-repository, non-draft pull request targeting main.
+# This workflow is manually dispatchable with explicit confirmation and runs
+# from a same-repository, non-draft pull request targeting main, so both hosted
+# cells exercise the current product behavior without changing repository
+# variables, settings, or secrets; it references none.
 #
 # Fork pull requests and other branches are excluded by the same-repository
 # head-ref guards. No secrets are referenced. Actions are pinned to full commit
@@ -17,8 +16,8 @@
 # product intentionally leaves the native scheduler unregistered after the
 # typed `unvalidated_native_scheduler` refusal, or fail closed. They do not
 # convert a refusal into a pass. A real hosted attempt is a separate verification
-# action; adding this file alone does not run it until a push reaches the exact
-# branch.
+# action; adding this file alone does not run it until a pull request or manual
+# dispatch reaches the workflow.
 #
 # The Linux and Windows jobs are intentionally separate so a platform-specific
 # product implementation can land in separate scheduler files later without
@@ -27,9 +26,6 @@
 name: hosted-install
 
 on:
-  push:
-    branches:
-      - feat/v0.1-compression-parity
   workflow_dispatch:
     inputs:
       confirm:
@@ -65,8 +61,6 @@ jobs:
     if: >-
       github.repository == 'bigtomcat6/ferun' &&
       (
-        (github.event_name == 'push' &&
-         github.ref == 'refs/heads/feat/v0.1-compression-parity') ||
         (github.event_name == 'workflow_dispatch' &&
          github.event.inputs.confirm == 'yes') ||
         (github.event_name == 'pull_request' &&
@@ -126,8 +120,6 @@ jobs:
     if: >-
       github.repository == 'bigtomcat6/ferun' &&
       (
-        (github.event_name == 'push' &&
-         github.ref == 'refs/heads/feat/v0.1-compression-parity') ||
         (github.event_name == 'workflow_dispatch' &&
          github.event.inputs.confirm == 'yes') ||
         (github.event_name == 'pull_request' &&

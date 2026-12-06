@@ -82,16 +82,16 @@ fn assert_uses_are_sha_pinned(text: &str) {
 }
 
 #[test]
-fn workflow_temporarily_activates_only_on_the_exact_pr4_branch_or_uses_secrets() {
+fn workflow_activates_only_manually_or_on_the_owned_pull_request() {
     let text = workflow();
     assert!(
-        text.contains("  push:\n    branches:\n      - feat/v0.1-compression-parity\n"),
-        "the temporary PR4 push trigger must name only the exact branch"
+        !text.contains("\n  push:"),
+        "the temporary exact-branch push trigger must stay removed"
     );
     assert_eq!(
         text.matches("branches:").count(),
-        2,
-        "only the push and pull_request triggers may declare branch filters"
+        1,
+        "only the pull_request trigger may declare a branch filter"
     );
     assert!(!text.contains("pull_request_target"));
     assert!(!text.contains("secrets."));
@@ -106,8 +106,8 @@ fn workflow_temporarily_activates_only_on_the_exact_pr4_branch_or_uses_secrets()
 #[test]
 fn workflow_is_gated_to_the_owned_pull_request_and_uploads_both_outcomes() {
     let text = workflow();
-    assert!(text.contains("github.event_name == 'push'"));
-    assert!(text.contains("github.ref == 'refs/heads/feat/v0.1-compression-parity'"));
+    assert!(!text.contains("github.event_name == 'push'"));
+    assert!(!text.contains("refs/heads/feat/v0.1-compression-parity"));
     assert!(text.contains("github.repository == 'bigtomcat6/ferun'"));
     assert!(text.contains("github.event.inputs.confirm == 'yes'"));
     assert!(text.contains("github.event.pull_request.head.repo.full_name == github.repository"));
