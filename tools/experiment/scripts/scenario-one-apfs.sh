@@ -136,11 +136,19 @@ WORKFLOW_RESTORE_COMMIT="b014193be5f18131207c86645b07c84690f79570"
 MANIFEST_HELPER="$BASE/manifest-delta.py"
 FIXTURE_EXPECTED_IGNORED_CASES=4
 HOSTED_GC_MODERN_TEST="hosted_gc_modern"
+HOSTED_GC_LOOSE_TEST="hosted_gc_loose"
 # Exact assertion marker the delivered A hosted regression emits only after all
 # of its evict-incremental assertions pass, followed by `audit_rows=<positive
 # count>`.  A missing marker (including an environment skip), audit_rows=0, or
 # report-only output is not mutation evidence and never becomes supported proof.
 HOSTED_GC_MODERN_EVIDENCE_MARKER="FERUN_HOSTED_GC_EVIDENCE action=evict-incremental status=evicted"
+# Exact succeeded assertion from the pinned `hosted_gc_loose` test.  Both the
+# deleted object count and audit row count must be positive; the marker alone
+# is not proof.
+HOSTED_GC_LOOSE_EVIDENCE_MARKER="FERUN_HOSTED_LOOSE_EVIDENCE action=remove-loose-object status=evicted"
+# Exact APFS df assertion emitted by the pinned `hosted_gc_modern` test.  The
+# direction spelling is `up` (lowercase) in tests/hosted_gc_modern.rs.
+HOSTED_GC_MODERN_DF_MARKER="FERUN_HOSTED_GC_EVIDENCE df_direction="
 # `unset` means the add happened before the post-fetch checkpoint (or was not
 # measured); a real post-fetch delta may be any signed integer, including a
 # negative one.  Entries 1..4 are set only for just-in-time adds after it.
@@ -658,10 +666,6 @@ PY
 
 manifest_enabled() {
   local index="$1"
-  case "$ARM" in
-    fork|ferun-members) ;;
-    *) return 1 ;;
-  esac
   [ "$index" -eq 0 ] || [ "$index" -eq 1 ]
 }
 
@@ -698,6 +702,612 @@ manifest_diff() {
     return 1
   fi
   emit manifest_delta "arm=$ARM" "index=$index" "path=$out"
+}
+
+record_final_output_identity() {
+  local out="$REPORT_DIR/final-output-identity.json"
+  if ! "$PYTHON" - "$out" "$GIT_ROOT" "$REPORT_DIR/builds" "$RAW_DIR/logs" \
+    "$ARM" "$WORKTREES" <<'PY'
+import hashlib, json, os, re, shlex, stat, sys
+out, git_root, builds_dir, logs_dir, arm, count = sys.argv[1:7]
+
+def digest(path):
+    sha = hashlib.sha256()
+    try:
+        with open(path, "rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                sha.update(chunk)
+        return sha.hexdigest()
+    except OSError:
+        return None
+
+def stat_record(path):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return {
+        "path": path,
+        "canonical_path": os.path.realpath(path),
+        "exists": True,
+        "nlink": int(info.st_nlink),
+        "dev": int(info.st_dev),
+        "ino": int(info.st_ino),
+        "size": int(info.st_size),
+        "regular_file": stat.S_ISREG(info.st_mode),
+        "symlink": stat.S_ISLNK(info.st_mode),
+    }
+
+def walk_regular(root):
+    if not root or not os.path.isdir(root) or os.path.islink(root):
+        return
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(
+            name for name in dirnames
+            if not os.path.islink(os.path.join(dirpath, name))
+        )
+        for name in sorted(filenames):
+            path = os.path.join(dirpath, name)
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                yield path
+
+def verbose_out_dirs(path):
+    found = {}
+    try:
+        raw = open(path, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return found
+    for match in re.finditer(r"^\s*Running `(.+?)`\s*$", raw, re.MULTILINE):
+        try:
+            argv = shlex.split(match.group(1))
+        except ValueError:
+            continue
+        crate = None
+        out_dir = None
+        for index, token in enumerate(argv):
+            if token == "--crate-name" and index + 1 < len(argv):
+                crate = argv[index + 1]
+            elif token.startswith("--crate-name="):
+                crate = token.split("=", 1)[1]
+            elif token == "--out-dir" and index + 1 < len(argv):
+                out_dir = argv[index + 1]
+            elif token.startswith("--out-dir="):
+                out_dir = token.split("=", 1)[1]
+        if crate and out_dir and os.path.basename(argv[0]).startswith("rustc"):
+            found.setdefault(out_dir, set()).add(crate)
+    return found
+
+worktrees = []
+for index in range(int(count)):
+    worktree = f"{git_root}/wt-{index}"
+    build_path = os.path.join(builds_dir, f"build-{index}.json")
+    jsonl_path = os.path.join(logs_dir, f"build-{index}.jsonl")
+    log_path = os.path.join(logs_dir, f"build-{index}.log")
+    debug = os.path.join(worktree, "target", "debug")
+    record = {
+        "index": index,
+        "worktree": worktree,
+        "target_debug": debug,
+        "build_record_path": build_path,
+        "build_record_exists": os.path.isfile(build_path),
+        "build_jsonl_path": jsonl_path,
+        "build_jsonl_exists": os.path.isfile(jsonl_path),
+        "status": "absent",
+        "top_level_outputs": [],
+        "build_outputs": [],
+        "skipped_top_level_directories": [],
+    }
+    worktrees.append(record)
+    if not os.path.isdir(debug):
+        record["status"] = "absent"
+        record["reason"] = "target/debug does not exist at final checkpoint"
+        continue
+
+    outputs = []
+    seen = set()
+
+    def add_output(path, source, unit_name=None, package_id=None, out_dir=None):
+        if not isinstance(path, str) or not os.path.isabs(path):
+            return
+        key = (path, source)
+        if key in seen:
+            return
+        seen.add(key)
+        item = stat_record(path)
+        if item is None:
+            item = {"path": path, "canonical_path": os.path.realpath(path),
+                    "exists": False}
+        item.update({
+            "unit_name": unit_name,
+            "package_id": package_id,
+            "source_field": source,
+            "build_script_out_dir": out_dir,
+        })
+        outputs.append(item)
+
+    if record["build_jsonl_exists"]:
+        for line in open(jsonl_path, encoding="utf-8", errors="replace"):
+            try:
+                message = json.loads(line)
+            except Exception:
+                continue
+            reason = message.get("reason")
+            if reason == "compiler-artifact":
+                unit = message.get("target") or {}
+                for field in ("filenames", "executable"):
+                    values = message.get(field)
+                    if isinstance(values, str):
+                        values = [values]
+                    for path in values or []:
+                        add_output(path, field, unit.get("name"),
+                                   message.get("package_id"))
+            elif reason == "build-script-executed":
+                out_dir = message.get("out_dir")
+                if isinstance(out_dir, str):
+                    unit = message.get("package_id")
+                    for path in walk_regular(out_dir):
+                        add_output(path, "build-script-executed.out_dir",
+                                   None, unit, out_dir)
+
+    for out_dir, crates in verbose_out_dirs(log_path).items():
+        for path in walk_regular(out_dir):
+            base = os.path.basename(path)
+            matching_crate = next((
+                crate for crate in crates
+                if base.startswith(crate)
+                or base.startswith("lib" + crate)
+                or base.startswith(crate.replace("-", "_"))
+                or base.startswith("lib" + crate.replace("-", "_"))
+            ), None)
+            if matching_crate:
+                add_output(path, "verbose-rustc-out-dir", matching_crate,
+                           None, out_dir)
+    record["build_outputs"] = outputs
+
+    top = []
+    with os.scandir(debug) as entries:
+        for entry in sorted(entries, key=lambda value: value.name):
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                record["skipped_top_level_directories"].append(entry.name)
+                continue
+            item = stat_record(entry.path)
+            if item is None:
+                continue
+            item["basename"] = entry.name
+            if item["regular_file"]:
+                item["sha256"] = digest(entry.path)
+            top.append(item)
+    record["top_level_outputs"] = top
+    if not top:
+        record["status"] = "absent"
+        record["reason"] = "no top-level regular files in target/debug at final checkpoint"
+        continue
+
+    matched = unproven = unmatched = 0
+    for item in top:
+        item_real = item["canonical_path"]
+        candidates = []
+        self_references = []
+        for build in record["build_outputs"]:
+            if not build.get("exists"):
+                continue
+            same_path = build.get("canonical_path") == item_real
+            same_inode = (
+                build.get("dev") == item.get("dev")
+                and build.get("ino") == item.get("ino")
+            )
+            same_basename = os.path.basename(build["path"]) == item["basename"]
+            unit_name = build.get("unit_name")
+            same_unit = bool(
+                unit_name
+                and (unit_name == item["basename"]
+                     or f"lib{unit_name}" == item["basename"]
+                     or unit_name == item["basename"].removeprefix("lib"))
+            )
+            # The compiler-artifact JSON often names only the public,
+            # un-hashed uplift path.  A final output must never be matched to
+            # that same canonical path: that is a self-reference, not a
+            # distinct build output.  Prefer real hashed deps or
+            # build/<pkg>/<hash>/out paths captured from JSON/verbose output.
+            if same_path:
+                self_references.append(build)
+                continue
+            if same_inode:
+                basis = "same_inode"
+            elif same_basename or same_unit:
+                if item.get("sha256") is None:
+                    item["sha256"] = digest(item["path"])
+                build["sha256"] = digest(build["path"])
+                if item.get("sha256") is None or item["sha256"] != build["sha256"]:
+                    continue
+                basis = "sha256+basename" if same_basename else "sha256+unit"
+            else:
+                continue
+            candidates.append((["same_inode", "sha256+basename",
+                                "sha256+unit"].index(basis), basis, build))
+        candidates.sort(key=lambda value: value[0])
+        if candidates:
+            _, basis, build = candidates[0]
+            item["match"] = {
+                "status": "matched",
+                "basis": basis,
+                "build_output": build,
+                "same_inode": (
+                    build.get("dev") == item.get("dev")
+                    and build.get("ino") == item.get("ino")
+                ),
+                "same_content_sha256": (
+                    item.get("sha256") is not None
+                    and item.get("sha256") == build.get("sha256")
+                ),
+                "relation": (
+                    "same_file_or_hardlink"
+                    if (build.get("dev") == item.get("dev")
+                        and build.get("ino") == item.get("ino"))
+                    else "copy_or_rebuilt_identical_content"
+                ),
+            }
+            matched += 1
+        elif self_references:
+            item["match"] = {
+                "status": "unproven",
+                "basis": None,
+                "build_output": None,
+                "self_reference_build_output": self_references[0],
+                "same_inode": False,
+                "same_content_sha256": False,
+                "relation": "self_reference_not_distinct",
+            }
+            unproven += 1
+        else:
+            item["match"] = {
+                "status": "unmatched",
+                "basis": None,
+                "build_output": None,
+                "same_inode": False,
+                "same_content_sha256": False,
+                "relation": "unmatched",
+            }
+            unmatched += 1
+    record["matched_top_level_outputs"] = matched
+    record["unproven_top_level_outputs"] = unproven
+    record["unmatched_top_level_outputs"] = unmatched
+    if matched == len(top):
+        record["status"] = "matched"
+    elif unproven or unmatched:
+        record["status"] = "partial" if matched else (
+            "unproven" if unproven and not unmatched else "unmatched"
+        )
+    record["matching_rule"] = (
+        "Match top-level target/debug files only to distinct compiler outputs "
+        "captured from compiler-artifact/build-script-executed JSON or actual "
+        "verbose rustc --out-dir paths: dev+ino first, else same filename or "
+        "JSON unit plus equal sha256. The uplift's own canonical path is "
+        "excluded as a self-reference; it is reported unproven, never matched. "
+        "File size alone is never a match basis."
+    )
+
+payload = {
+    "schema": "ferun.scenario-one.final-output-identity/v1",
+    "arm": arm,
+    "worktree_count": int(count),
+    "matching_rule": (
+        "Top-level target/debug files are compared only with distinct build "
+        "outputs (hashed target/debug/deps, build-script out_dir, or actual "
+        "verbose rustc --out-dir paths), never with the same canonical path "
+        "named by public compiler-artifact JSON. Same dev+ino proves "
+        "same-file/hardlink; equal sha256 plus same filename or JSON unit "
+        "proves copy/identical content; otherwise the output is unproven. "
+        "Every existing top-level output records nlink/dev/ino even when "
+        "unproven. Size alone is never used."
+    ),
+    "worktrees": worktrees,
+}
+with open(out, "w", encoding="utf-8") as stream:
+    stream.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+print(" ".join(
+    f"wt-{item['index']}={item['status']}"
+    f"({item.get('matched_top_level_outputs', 0)}/{len(item['top_level_outputs'])})"
+    for item in worktrees
+))
+PY
+  then
+    note "could not record final target/debug output identity for arm=$ARM"
+    return 0
+  fi
+  emit final_output_identity "path=$out"
+}
+record_rustc_commands() {
+  local index="$1" worktree="$2" rc="$3"
+  local out="$REPORT_DIR/builds/rustc-$index.json"
+  local summary
+  summary="$("$PYTHON" - "$out" "$RAW_DIR/logs/build-$index.log" "$ARM" \
+    "$index" "$worktree" "$rc" "$STOCK_RUSTC" "$STOCK_RUSTDOC" <<'PY'
+import json, os, re, shlex, sys
+(out, log_path, arm, index, worktree, rc, stock_rustc,
+ stock_rustdoc) = sys.argv[1:9]
+try:
+    raw = open(log_path, encoding="utf-8", errors="replace").read()
+except Exception:
+    raw = ""
+running_raw = [
+    match.group(1).strip()
+    for match in re.finditer(r"^\s*Running `(.+?)`\s*$", raw, re.MULTILINE)
+]
+running = []
+invalid = 0
+for command in running_raw:
+    try:
+        running.append(shlex.split(command))
+    except ValueError:
+        invalid += 1
+compiler_commands = []
+rustdoc_commands = []
+unrecognized = []
+build_script_programs = []
+noncompilation_compiler_programs = []
+for argv in running:
+    if not argv:
+        continue
+    program = argv[0]
+    has_crate_name = any(
+        token == "--crate-name" or token.startswith("--crate-name=")
+        for token in argv
+    )
+    if has_crate_name:
+        if program == stock_rustc:
+            compiler_commands.append(argv)
+        elif program == stock_rustdoc or os.path.basename(program).startswith("rustdoc"):
+            rustdoc_commands.append(argv)
+        else:
+            unrecognized.append(argv)
+    elif os.path.basename(program) in ("rustc", "rustdoc"):
+        # `rustc -vV` and similar queries are not compilation units and are
+        # not treated as an unrecognized compiler.
+        noncompilation_compiler_programs.append(argv)
+    else:
+        build_script_programs.append(argv)
+
+def incremental_flag(argv):
+    for position, token in enumerate(argv):
+        if token == "-C" and position + 1 < len(argv):
+            if argv[position + 1].startswith("incremental"):
+                return True
+        elif re.match(r"^-Cincremental(?:=|$)", token):
+            return True
+    return False
+
+def z_flags(argv):
+    found = []
+    for position, token in enumerate(argv):
+        if token == "-Z" and position + 1 < len(argv):
+            found.append("-Z" + argv[position + 1])
+        elif token.startswith("-Z") and token != "-Z":
+            found.append(token)
+    return found
+
+incremental = [argv for argv in compiler_commands if incremental_flag(argv)]
+all_z = [flag for argv in compiler_commands for flag in z_flags(argv)]
+if arm == "fork":
+    allowed_z = [
+        flag for flag in all_z
+        if flag == "-Zremap-cwd-prefix=."
+        or flag.startswith("-Zallow-features=")
+    ]
+else:
+    allowed_z = []
+disallowed_z = [flag for flag in all_z if flag not in allowed_z]
+program_ok = all(
+    argv and argv[0] == stock_rustc for argv in compiler_commands
+)
+payload = {
+    "schema": "ferun.scenario-one.rustc-commands/v2",
+    "arm": arm,
+    "index": int(index),
+    "worktree": worktree,
+    "build_exit_code": int(rc),
+    "log_path": log_path,
+    "cargo_verbose_logging_only": True,
+    "cargo_argv": [
+        "cargo", "build", "-p", "leptos", "--locked",
+        "--message-format=json", "-v",
+    ],
+    "raw_running_command_count": len(running_raw),
+    "parsed_running_command_count": len(running),
+    "invalid_running_command_count": invalid,
+    "compiler_command_count": len(compiler_commands),
+    "rustdoc_command_count": len(rustdoc_commands),
+    "build_script_program_count": len(build_script_programs),
+    "noncompilation_rustc_program_count": len(noncompilation_compiler_programs),
+    "unrecognized_compiler_command_count": len(unrecognized),
+    "unrecognized_compiler_commands": [
+        command[:32] for command in unrecognized[:16]
+    ],
+    "compiler_commands_nonempty": bool(compiler_commands),
+    "running_rustc_commands": [
+        " ".join(argv) for argv in compiler_commands[:64]
+    ],
+    "running_rustc_commands_truncated": len(compiler_commands) > 64,
+    "incremental_flag_command_count": len(incremental),
+    "incremental_split_or_joined_flag_seen": bool(incremental),
+    "z_flag_command_count": len(all_z),
+    "allowed_z_flags": allowed_z,
+    "disallowed_z_flags": disallowed_z,
+    "all_programs_are_absolute_stock_rustc": program_ok,
+    "stock_rustc": stock_rustc,
+    "stock_rustdoc": stock_rustdoc,
+    "harness_added_incremental_flag": False,
+    "harness_added_z_flag": False,
+    "rustc_wrapper_present": False,
+    "measured_state": {
+        "CARGO_INCREMENTAL": "unset",
+        "CI": "1",
+        "CARGO_FORK_AUTO_UPDATE": "0",
+        "CARGO_CACHE_RUSTC_INFO": "0",
+        "RUSTC_WRAPPER": "unset",
+        "RUSTFLAGS": "unset",
+        "RUSTC_BOOTSTRAP": "unset",
+    },
+    "note": (
+        "Only actual --crate-name rustc compilations are selected; build "
+        "script programs and rustdoc are excluded, and any other compiler "
+        "program is unrecognized. Cargo -v is observability only. "
+        "CARGO_INCREMENTAL/RUSTFLAGS/RUSTC_WRAPPER are unset and the harness "
+        "adds no -C incremental or -Z. Fork may carry only its exact default "
+        "-Zremap-cwd-prefix=. or -Zallow-features=... flags."
+    ),
+}
+with open(out, "w", encoding="utf-8") as stream:
+    stream.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+print(len(compiler_commands), len(incremental), len(all_z),
+      len(disallowed_z), len(unrecognized), str(program_ok).lower())
+PY
+)" || {
+    RUSTC_COMPILER_COUNT=0
+    RUSTC_INCREMENTAL_COUNT=0
+    RUSTC_Z_COUNT=0
+    RUSTC_DISALLOWED_Z_COUNT=0
+    RUSTC_UNRECOGNIZED_COUNT=0
+    RUSTC_PROGRAM_OK=false
+    note "could not record actual compiler commands for arm=$ARM wt-$index"
+    return 0
+  }
+  read -r RUSTC_COMPILER_COUNT RUSTC_INCREMENTAL_COUNT RUSTC_Z_COUNT \
+    RUSTC_DISALLOWED_Z_COUNT RUSTC_UNRECOGNIZED_COUNT RUSTC_PROGRAM_OK \
+    <<< "$summary"
+  emit rustc_commands "index=$index" "compiler_commands=$RUSTC_COMPILER_COUNT" \
+    "incremental=$RUSTC_INCREMENTAL_COUNT" "z_flags=$RUSTC_Z_COUNT" \
+    "disallowed_z=$RUSTC_DISALLOWED_Z_COUNT" \
+    "unrecognized=$RUSTC_UNRECOGNIZED_COUNT" \
+    "absolute_stock_rustc=$RUSTC_PROGRAM_OK"
+}
+
+write_measured_state() {
+  local out="$REPORT_DIR/measured-state.json"
+  local actual
+  actual="$("${measured_env[@]}" "$PYTHON" - <<'PY'
+import json, os
+keys = [
+    "CARGO_INCREMENTAL", "CI", "CARGO_FORK_AUTO_UPDATE",
+    "CARGO_CACHE_RUSTC_INFO", "RUSTC_WRAPPER", "RUSTFLAGS",
+    "RUSTC_BOOTSTRAP", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN",
+]
+print(json.dumps({key: os.environ.get(key, "unset") for key in keys},
+                 sort_keys=True))
+PY
+)" || actual='{}'
+  "$PYTHON" - "$out" "$ARM" "$actual" "$REPORT_DIR/builds" <<'PY'
+import glob, json, sys
+out, arm, actual, builds_dir = sys.argv[1:5]
+try:
+    actual_state = json.loads(actual)
+except Exception:
+    actual_state = {}
+files = []
+total = 0
+nonempty = True
+incremental = 0
+z_flags = 0
+program_ok = True
+for path in sorted(glob.glob(builds_dir + "/rustc-*.json")):
+    try:
+        record = json.load(open(path, encoding="utf-8"))
+    except Exception:
+        continue
+    count = int(record.get("compiler_command_count") or 0)
+    build_path = builds_dir + f"/build-{record.get('index')}.json"
+    all_fresh = False
+    try:
+        build = json.load(open(build_path, encoding="utf-8"))
+        all_fresh = (
+            int(build.get("compiled") or 0) == 0
+            and int(build.get("fresh") or 0) > 0
+            and int(build.get("compiler_artifacts") or 0) > 0
+        )
+    except Exception:
+        all_fresh = False
+    files.append({
+        "path": path,
+        "index": record.get("index"),
+        "compiler_command_count": count,
+        "compiler_commands_nonempty": bool(
+            record.get("compiler_commands_nonempty")
+        ),
+        "verified_all_fresh_from_build_json": all_fresh,
+        "incremental_flag_command_count": record.get(
+            "incremental_flag_command_count", 0
+        ),
+        "z_flag_command_count": record.get("z_flag_command_count", 0),
+        "disallowed_z_flag_count": len(record.get("disallowed_z_flags") or []),
+        "all_programs_are_absolute_stock_rustc": bool(
+            record.get("all_programs_are_absolute_stock_rustc")
+        ),
+    })
+    total += count
+    nonempty = nonempty and (count > 0 or all_fresh)
+    incremental += int(record.get("incremental_flag_command_count") or 0)
+    z_flags += int(record.get("z_flag_command_count") or 0)
+    program_ok = program_ok and bool(
+        record.get("all_programs_are_absolute_stock_rustc")
+    )
+expected = {
+    "CARGO_INCREMENTAL": "unset",
+    "CI": "1",
+    "CARGO_FORK_AUTO_UPDATE": "0",
+    "CARGO_CACHE_RUSTC_INFO": "0",
+    "RUSTC_WRAPPER": "unset",
+    "RUSTFLAGS": "unset",
+    "RUSTC_BOOTSTRAP": "unset",
+    "RUSTUP_HOME": "unset",
+    "RUSTUP_TOOLCHAIN": "unset",
+}
+payload = {
+    "schema": "ferun.scenario-one.measured-state/v1",
+    "arm": arm,
+    "actual_measured_child_env": actual_state,
+    "expected_same_run_constants": expected,
+    "same_run_constant_values_match": all(
+        actual_state.get(key) == value
+        for key, value in expected.items()
+        if key != "RUSTC_BOOTSTRAP" or arm != "fork"
+    ),
+    "pinned_cargo_defaults": {
+        "CARGO_FORK_AUTO_UPDATE": "0",
+        "CARGO_CACHE_RUSTC_INFO": "0",
+        "both_default_off": True,
+    },
+    "rustc_command_records": files,
+    "compiler_command_count_total": total,
+    "all_builds_have_compiler_commands_or_verified_all_fresh": (
+        nonempty and bool(files)
+    ),
+    "rustc_incremental_flag_command_count_total": incremental,
+    "rustc_z_flag_command_count_total": z_flags,
+    "all_rustc_programs_are_absolute_stock_rustc": program_ok and bool(files),
+    "harness_added_incremental_flag": False,
+    "harness_added_z_flag": False,
+    "rustc_wrapper_present": False,
+    "note": (
+        "Actual measured child environment and actual selected --crate-name "
+        "rustc compilations from build-0..4 stderr. Build-script programs and "
+        "rustdoc are excluded. CARGO_INCREMENTAL/RUSTFLAGS/RUSTC_WRAPPER are "
+        "unset, CI=1, and both pinned Cargo default switches are off; the "
+        "harness adds no -C incremental and no -Z, and any -C incremental "
+        "found in the actual command is an evidence failure."
+    ),
+}
+with open(out, "w", encoding="utf-8") as stream:
+    stream.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+PY
+  emit measured_state "path=$out"
 }
 
 block() {
@@ -1131,7 +1741,11 @@ payload = {
     "ferun_build": load("ferun-build.json"),
     "fixture": load("fixture.json"),
     "fixture_gc_modern": load("fixture-gc-modern.json"),
+    "fixture_gc_loose": load("fixture-gc-loose.json"),
+    "final_output_identity": load("final-output-identity.json"),
+    "measured_state": load("measured-state.json"),
     "slim_config": load("slim-config.json"),
+    "recipient_debug_provenance": load("recipient-debug-provenance.json"),
     "image": load("image.json"),
     "df_summary": df_summary,
     "physical_deltas": physical,
@@ -1303,6 +1917,52 @@ if builds:
             f"{item.get('compiled_git')}/{item.get('compiled_unknown')} | "
             f"{item.get('du_incremental_kib')} | {item.get('du_output_kib')} |"
         )
+provenance = payload.get("recipient_debug_provenance")
+if provenance and provenance.get("status") != "not_applicable":
+    provenance_status = provenance.get("status")
+    reasons = []
+    for unit in provenance.get("units") or []:
+        cu = unit.get("dwarfdump_phase1") or {}
+        p1 = unit.get("phase1") or {}
+        p2 = unit.get("phase2") or {}
+        rb1 = p1.get("recipient_breakpoint") or {}
+        rb2 = p2.get("recipient_breakpoint") or {}
+        rc1 = p1.get("recorded_path_breakpoint") or {}
+        rc2 = p2.get("recorded_path_breakpoint") or {}
+        reasons.append(
+            f"- `{unit.get('label')}` ({unit.get('kind')}): "
+            f"CU comp_dir `{cu.get('comp_dir')}` scope `{cu.get('comp_dir_scope')}`; "
+            f"requested absolute recipient probe `{unit.get('source_rel')}:{unit.get('line')}`: "
+            f"phase1 resolved `{rb1.get('resolved')}` "
+            f"actual stop `{rb1.get('actual_stop_path') or 'none'}:{rb1.get('actual_stop_line') or '?'}` "
+            f"bp moved `{rb1.get('bp_moved')}` source rendered `{rb1.get('source_available')}` "
+            f"no-source `{rb1.get('no_source')}`; "
+            f"phase2 resolved `{rb2.get('resolved')}` "
+            f"actual stop `{rb2.get('actual_stop_path') or 'none'}:{rb2.get('actual_stop_line') or '?'}` "
+            f"bp moved `{rb2.get('bp_moved')}` source rendered `{rb2.get('source_available')}` "
+            f"no-source `{rb2.get('no_source')}`; "
+            f"recorded-path control phase1 stopped `{rc1.get('stopped')}` "
+            f"actual stop `{rc1.get('actual_stop_path') or 'none'}:{rc1.get('actual_stop_line') or '?'}` "
+            f"source rendered `{rc1.get('source_available')}` no-source `{rc1.get('no_source')}`; "
+            f"recorded-path control phase2 stopped `{rc2.get('stopped')}` "
+            f"actual stop `{rc2.get('actual_stop_path') or 'none'}:{rc2.get('actual_stop_line') or '?'}` "
+            f"source rendered `{rc2.get('source_available')}` no-source `{rc2.get('no_source')}`; "
+            f"selected rlib unchanged `{unit.get('rlib_unchanged')}`"
+        )
+    lines.extend([
+        "",
+        "## Recipient debug provenance (ferun-members, after final df)",
+        f"- Status: **{provenance_status}**",
+        f"- Donor removed after final df: `{(provenance.get('donor_removal') or {}).get('removed')}` "
+        f"(donor gone `{(provenance.get('donor_removal') or {}).get('donor_gone')}`); "
+        f"selected recipient artifacts unchanged: "
+        f"`{(provenance.get('recipient_measurement') or {}).get('selected_rlib_hashes_unchanged')}`",
+        "Every unit below is selected from the actual wt-1 `builds/build-1.json`, "
+        "`raw/logs/build-1.jsonl`, `builds/package-index-1.json` only; full "
+        "logs/table: `provenance/` and `recipient-debug-provenance.json`.",
+    ])
+    lines.extend(reasons)
+
 if physical.get("worktrees"):
     lines.extend([
         "",
@@ -1347,7 +2007,7 @@ if manifest_deltas:
     lines.extend([
         "",
         "## Focused build manifests (logical stat evidence; not physical APFS reclaim)",
-        "Captures wt-0 and wt-1 builds only for fork and ferun-members. Scope: "
+        "Captures wt-0 and wt-1 builds for all four arms including stock. Scope: "
         "worktree target, fork shared targets (fork arm only), build tmp, and "
         "read-only registry/git dependency routes (excluded from retained counts). "
         "Identity is (dev, ino), counted once; symlinks not followed; contents not read.",
@@ -2221,9 +2881,13 @@ payload = {
     "index": int(index),
     "worktree": worktree,
     "seed_mode": seed_mode,
-    "argv": ["cargo", "build", "-p", "leptos", "--locked", "--message-format=json"],
+    "argv": [
+        "cargo", "build", "-p", "leptos", "--locked",
+        "--message-format=json", "-v",
+    ],
     "pinned_build_argv": ["cargo", "build", "-p", "leptos", "--locked"],
     "message_format_observability_only": True,
+    "verbose_logging_observability_only": True,
     "exit_code": int(exit_code),
     "elapsed_ms": int(elapsed_ms),
     "used_kib_before": int(before),
@@ -2973,12 +3637,13 @@ PY
   start_ms="$(now_ms)"
   set +e
   ( cd "$WT" && "${measured_env[@]}" "$MEASURED_CARGO" \
-      build -p leptos --locked --message-format=json ) \
+      build -p leptos --locked --message-format=json -v ) \
     > "$RAW_DIR/logs/build-$i.jsonl" 2> "$RAW_DIR/logs/build-$i.log"
   build_rc=$?
   set -e
   end_ms="$(now_ms)"
   elapsed_ms=$((end_ms - start_ms))
+  record_rustc_commands "$i" "$WT" "$build_rc"
   if [ "$manifest_this_build" -eq 1 ]; then
     if manifest_snapshot "$i" after "$WT"; then manifest_after_ok=1; fi
     if [ "$manifest_before_ok" -eq 1 ] && [ "$manifest_after_ok" -eq 1 ]; then
@@ -3026,6 +3691,25 @@ PY
   if [ "$build_rc" -ne 0 ]; then
     tail -n 160 "$RAW_DIR/logs/build-$i.log" || true
     fail_arm "cargo build wt-$i failed (exit $build_rc)"
+  fi
+  if [ "$RUSTC_COMPILER_COUNT" -eq 0 ]; then
+    all_fresh="$("$PYTHON" -c 'import json,sys; b=json.load(open(sys.argv[1])); print(str(b.get("compiled") == 0 and int(b.get("fresh") or 0) > 0 and int(b.get("compiler_artifacts") or 0) > 0).lower())' "$REPORT_DIR/builds/build-$i.json" 2>/dev/null || echo false)"
+    [ "$all_fresh" = "true" ] ||
+      fail_arm "wt-$i emitted zero actual --crate-name compiler commands but the build JSON is not verified all-fresh (compiled/fresh/artifacts); the compiler invocation is unproven"
+    note "wt-$i: no actual compiler command because the build JSON verified all-fresh (fresh=${fresh}, compiled=${compiled}); allowed only for that parsed state."
+  fi
+  [ "$RUSTC_UNRECOGNIZED_COUNT" -eq 0 ] ||
+    fail_arm "wt-$i emitted $RUSTC_UNRECOGNIZED_COUNT unrecognized compiler program(s) after --crate-name selection"
+  [ "$RUSTC_PROGRAM_OK" = "true" ] 2>/dev/null ||
+    fail_arm "wt-$i selected compiler command is not the absolute stock rustc ($STOCK_RUSTC)"
+  [ "$RUSTC_INCREMENTAL_COUNT" -eq 0 ] ||
+    fail_arm "wt-$i actual rustc commands contain $RUSTC_INCREMENTAL_COUNT -C incremental flag(s); measured env CARGO_INCREMENTAL is unset and no harness flag is allowed"
+  if [ "$ARM" != "fork" ]; then
+    [ "$RUSTC_Z_COUNT" -eq 0 ] ||
+      fail_arm "measured rustc command in wt-$i contains $RUSTC_Z_COUNT -Z flag(s) for arm $ARM"
+  else
+    [ "$RUSTC_DISALLOWED_Z_COUNT" -eq 0 ] ||
+      fail_arm "fork rustc command in wt-$i contains disallowed -Z flag(s): $RUSTC_DISALLOWED_Z_COUNT (only -Zremap-cwd-prefix=. and -Zallow-features= are allowed)"
   fi
   if [ "$artifacts" -eq 0 ]; then
     fail_arm "cargo build wt-$i emitted no compiler-artifact messages; an empty stream is not a pass"
@@ -3134,15 +3818,194 @@ emit final_df "used_kib=$FINAL_USED_KIB" "mount=$MOUNT" \
 log "final measured df used KiB: $FINAL_USED_KIB"
 log "baseline pre-install/fetch -> final growth KiB: $BASELINE_TO_FINAL_GROWTH_KIB"
 log "post-fetch -> final growth KiB (five builds only): $POST_FETCH_TO_FINAL_GROWTH_KIB"
+record_final_output_identity
+write_measured_state
+
+# Hosted loose-object GC regression from the checked-out A commit. Runs on the
+# same dedicated fixture APFS volume as hosted_seed_env, after the benchmark
+# final df, with the same absolute stock Cargo and isolated environment,
+# inheriting GITHUB_ACTIONS from the caller. The exact command is
+# `cargo test --locked --test hosted_gc_loose -- --ignored --nocapture`.
+# Evidence failure sets the arm failed; reports are retained by the EXIT trap.
+run_hosted_gc_loose_fixture() {
+  local FIXTURE_GC_LOOSE_STATUS="not_run"
+  local FIXTURE_GC_LOOSE_REASON=""
+  local FIXTURE_GC_LOOSE_RC=""
+  local FIXTURE_GC_LOOSE_ELAPSED_MS=""
+  local FIXTURE_GC_LOOSE_PASSED="0"
+  local FIXTURE_GC_LOOSE_FAILED="0"
+  local FIXTURE_GC_LOOSE_IGNORED="0"
+  local FIXTURE_GC_LOOSE_EVIDENCE_COUNT="0"
+  local FIXTURE_GC_LOOSE_DELETED_TOTAL="0"
+  local FIXTURE_GC_LOOSE_AUDIT_ROWS_TOTAL="0"
+  local FIXTURE_GC_LOOSE_POSITIVE_EVIDENCE="false"
+  local FIXTURE_GC_LOOSE_TEST_PATH="$A_SRC/tests/${HOSTED_GC_LOOSE_TEST}.rs"
+  if [ ! -f "$FIXTURE_GC_LOOSE_TEST_PATH" ]; then
+    FIXTURE_GC_LOOSE_REASON="tests/${HOSTED_GC_LOOSE_TEST}.rs is absent from the checked-out A commit $(git -C "$A_SRC" rev-parse HEAD 2>/dev/null || true); hosted regression not run"
+  elif [ -z "$FIXTURE_MOUNT" ] || ! mount | grep -F " on $FIXTURE_MOUNT " >/dev/null 2>&1; then
+    FIXTURE_GC_LOOSE_REASON="fixture APFS mount unavailable for the hosted loose-object GC regression"
+  else
+    FIXTURE_GC_LOOSE_HOME="$FIXTURE_MOUNT/gc-loose-home"
+    FIXTURE_GC_LOOSE_CARGO_HOME="$FIXTURE_GC_LOOSE_HOME/.cargo"
+    FIXTURE_GC_LOOSE_TARGET="$FIXTURE_GC_LOOSE_HOME/target"
+    FIXTURE_GC_LOOSE_TMP="$FIXTURE_GC_LOOSE_HOME/tmp"
+    mkdir -p "$FIXTURE_GC_LOOSE_HOME" "$FIXTURE_GC_LOOSE_CARGO_HOME" \
+      "$FIXTURE_GC_LOOSE_TARGET" "$FIXTURE_GC_LOOSE_TMP"
+    FIXTURE_GC_LOOSE_START_MS="$(now_ms)"
+    set +e
+    (
+      cd "$A_SRC" || exit 1
+      "${measured_env[@]}" \
+        FERUN_HOSTED_TEST_VOLUME="$FIXTURE_MOUNT" \
+        FERUN_TEST_CARGO="$STOCK_CARGO" \
+        HOME="$FIXTURE_GC_LOOSE_HOME" CARGO_HOME="$FIXTURE_GC_LOOSE_CARGO_HOME" \
+        TMPDIR="$FIXTURE_GC_LOOSE_TMP" TMP="$FIXTURE_GC_LOOSE_TMP" TEMP="$FIXTURE_GC_LOOSE_TMP" \
+        CARGO_TARGET_DIR="$FIXTURE_GC_LOOSE_TARGET" \
+        "$STOCK_CARGO" test --locked --test "$HOSTED_GC_LOOSE_TEST" -- --ignored --nocapture
+    ) > "$REPORT_DIR/fixture-gc-loose.stdout.log" 2> "$REPORT_DIR/fixture-gc-loose.stderr.log"
+    FIXTURE_GC_LOOSE_RC=$?
+    set -e
+    FIXTURE_GC_LOOSE_END_MS="$(now_ms)"
+    FIXTURE_GC_LOOSE_ELAPSED_MS=$((FIXTURE_GC_LOOSE_END_MS - FIXTURE_GC_LOOSE_START_MS))
+    FIXTURE_GC_LOOSE_SUMMARY="$("$PYTHON" - "$REPORT_DIR/fixture-gc-loose.stdout.log" \
+      "$REPORT_DIR/fixture-gc-loose.stderr.log" "$HOSTED_GC_LOOSE_EVIDENCE_MARKER" <<'PY'
+import re, sys
+raw = ""
+for path in sys.argv[1:3]:
+    try:
+        raw += open(path, encoding="utf-8", errors="replace").read() + "\n"
+    except Exception:
+        pass
+marker = sys.argv[3] if len(sys.argv) > 3 else ""
+summary = None
+for match in re.finditer(
+    r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed(?:; (\d+) ignored)?",
+    raw, re.MULTILINE,
+):
+    summary = {
+        "result": match.group(1).lower(),
+        "passed": int(match.group(2)),
+        "failed": int(match.group(3)),
+        "ignored": int(match.group(4)) if match.group(4) else 0,
+    }
+evidence = [
+    (int(match.group(1)), int(match.group(2)))
+    for match in re.finditer(
+        r"^\s*" + re.escape(marker) + r" deleted=(\d+) audit_rows=(\d+)\s*$",
+        raw, re.MULTILINE,
+    )
+] if marker else []
+positive = any(deleted > 0 and rows > 0 for deleted, rows in evidence)
+if summary is None:
+    print("none 0 0 0 0 0 0 false")
+else:
+    print(f"{summary['result']} {summary['passed']} {summary['failed']} "
+          f"{summary['ignored']} {len(evidence)} {sum(d for d, _ in evidence)} "
+          f"{sum(r for _, r in evidence)} {str(positive).lower()}")
+PY
+    )"
+    read -r FIXTURE_GC_LOOSE_RESULT_WORD FIXTURE_GC_LOOSE_PASSED \
+      FIXTURE_GC_LOOSE_FAILED FIXTURE_GC_LOOSE_IGNORED \
+      FIXTURE_GC_LOOSE_EVIDENCE_COUNT FIXTURE_GC_LOOSE_DELETED_TOTAL \
+      FIXTURE_GC_LOOSE_AUDIT_ROWS_TOTAL FIXTURE_GC_LOOSE_POSITIVE_EVIDENCE \
+      <<< "$FIXTURE_GC_LOOSE_SUMMARY"
+    if [ "$FIXTURE_GC_LOOSE_RC" -eq 0 ] \
+        && [ "$FIXTURE_GC_LOOSE_RESULT_WORD" = "ok" ] \
+        && [ "$FIXTURE_GC_LOOSE_PASSED" -gt 0 ] 2>/dev/null \
+        && [ "$FIXTURE_GC_LOOSE_FAILED" -eq 0 ] 2>/dev/null \
+        && [ "$FIXTURE_GC_LOOSE_POSITIVE_EVIDENCE" = "true" ] \
+        && [ "$FIXTURE_GC_LOOSE_DELETED_TOTAL" -gt 0 ] 2>/dev/null \
+        && [ "$FIXTURE_GC_LOOSE_AUDIT_ROWS_TOTAL" -gt 0 ] 2>/dev/null; then
+      FIXTURE_GC_LOOSE_STATUS="passed"
+      note "${HOSTED_GC_LOOSE_TEST} hosted regression passed in ${FIXTURE_GC_LOOSE_ELAPSED_MS} ms (passed=${FIXTURE_GC_LOOSE_PASSED}, failed=${FIXTURE_GC_LOOSE_FAILED}, ignored=${FIXTURE_GC_LOOSE_IGNORED}, loose markers=${FIXTURE_GC_LOOSE_EVIDENCE_COUNT}, deleted=${FIXTURE_GC_LOOSE_DELETED_TOTAL}, audit_rows=${FIXTURE_GC_LOOSE_AUDIT_ROWS_TOTAL}); supported loose-object proof recorded."
+    elif [ "$FIXTURE_GC_LOOSE_RC" -ne 0 ]; then
+      FIXTURE_GC_LOOSE_STATUS="failed"
+      FIXTURE_GC_LOOSE_REASON="${HOSTED_GC_LOOSE_TEST} exited ${FIXTURE_GC_LOOSE_RC}; proof unsupported, raw output retained"
+      note "${HOSTED_GC_LOOSE_TEST} hosted regression failed with exit ${FIXTURE_GC_LOOSE_RC}; raw stdout/stderr retained, no proof claimed."
+    elif [ "$FIXTURE_GC_LOOSE_RESULT_WORD" != "ok" ] \
+        || [ "$FIXTURE_GC_LOOSE_PASSED" -le 0 ] 2>/dev/null; then
+      FIXTURE_GC_LOOSE_STATUS="not_run"
+      FIXTURE_GC_LOOSE_REASON="${HOSTED_GC_LOOSE_TEST} cargo exited 0 but no successful test case ran (result=${FIXTURE_GC_LOOSE_RESULT_WORD}, passed=${FIXTURE_GC_LOOSE_PASSED}); proof unsupported"
+      note "${HOSTED_GC_LOOSE_TEST} did not run a successful test case (including an environment skip); raw output retained, no proof claimed."
+    else
+      FIXTURE_GC_LOOSE_STATUS="not_run"
+      FIXTURE_GC_LOOSE_REASON="${HOSTED_GC_LOOSE_TEST} passed ${FIXTURE_GC_LOOSE_PASSED} test(s) but emitted no positive ${HOSTED_GC_LOOSE_EVIDENCE_MARKER} deleted=N audit_rows=M assertion (markers=${FIXTURE_GC_LOOSE_EVIDENCE_COUNT}, deleted=${FIXTURE_GC_LOOSE_DELETED_TOTAL}, audit_rows=${FIXTURE_GC_LOOSE_AUDIT_ROWS_TOTAL}); report-only output is not mutation evidence"
+      note "${HOSTED_GC_LOOSE_TEST} produced no positive loose-object evidence; raw output retained, no proof claimed."
+    fi
+  fi
+
+  "$PYTHON" - "$REPORT_DIR/fixture-gc-loose.json" "$FIXTURE_GC_LOOSE_STATUS" \
+  "$FIXTURE_GC_LOOSE_REASON" "$FIXTURE_GC_LOOSE_RC" "$FIXTURE_GC_LOOSE_ELAPSED_MS" \
+  "$HOSTED_GC_LOOSE_TEST" "$FIXTURE_GC_LOOSE_PASSED" "$FIXTURE_GC_LOOSE_FAILED" \
+  "$FIXTURE_GC_LOOSE_IGNORED" "$FIXTURE_GC_LOOSE_EVIDENCE_COUNT" \
+  "$FIXTURE_GC_LOOSE_DELETED_TOTAL" "$FIXTURE_GC_LOOSE_AUDIT_ROWS_TOTAL" \
+  "$HOSTED_GC_LOOSE_EVIDENCE_MARKER" "$FIXTURE_GC_LOOSE_POSITIVE_EVIDENCE" \
+  "$A_SRC" <<'PY'
+import json, os, sys
+(out, status, reason, rc, elapsed, test_name, passed, failed, ignored,
+ evidence_count, deleted_total, audit_rows_total, evidence_marker,
+ positive_evidence, a_src) = sys.argv[1:]
+positive_evidence = str(positive_evidence).lower() == "true"
+payload = {
+    "schema": "ferun.scenario-one.fixture-gc-loose/v1",
+    "status": status,
+    "reason": reason or None,
+    "proof_supported": (
+        status == "passed" and positive_evidence
+    ),
+    "test_name": test_name,
+    "exit_code": int(rc) if str(rc).lstrip("-").isdigit() else None,
+    "elapsed_ms": int(elapsed) if str(elapsed).isdigit() else None,
+    "tests_passed": int(passed) if str(passed).isdigit() else 0,
+    "tests_failed": int(failed) if str(failed).isdigit() else 0,
+    "tests_ignored": int(ignored) if str(ignored).isdigit() else 0,
+    "loose_object_evidence_marker": evidence_marker or None,
+    "loose_object_evidence_count": (
+        int(evidence_count) if str(evidence_count).isdigit() else 0
+    ),
+    "loose_object_deleted_total": (
+        int(deleted_total) if str(deleted_total).isdigit() else 0
+    ),
+    "loose_object_audit_rows_total": (
+        int(audit_rows_total) if str(audit_rows_total).isdigit() else 0
+    ),
+    "positive_loose_object_evidence": positive_evidence,
+    "command": [
+        "cargo", "test", "--locked", "--test", test_name,
+        "--", "--ignored", "--nocapture",
+    ],
+    "environment_reused_from_measured": True,
+    "environment_additions": ["FERUN_HOSTED_TEST_VOLUME", "FERUN_TEST_CARGO"],
+    "a_source_dir": a_src if a_src else None,
+    "stdout_path": os.path.join(os.path.dirname(out), "fixture-gc-loose.stdout.log"),
+    "stderr_path": os.path.join(os.path.dirname(out), "fixture-gc-loose.stderr.log"),
+    "note": (
+        "Hosted loose-object GC regression from the checked-out A commit. "
+        "Runs outside the measured volume after the benchmark final df on the "
+        "dedicated fixture volume with absolute stock Cargo. Proof is "
+        "supported only by a real passing ignored test emitting the exact "
+        "FERUN_HOSTED_LOOSE_EVIDENCE action=remove-loose-object status=evicted "
+        "marker with positive deleted and audit_rows; otherwise status is "
+        "failed/not_run and the arm must fail while reports are retained."
+    ),
+}
+with open(out, "w", encoding="utf-8") as stream:
+    stream.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+PY
+  if [ "$FIXTURE_GC_LOOSE_STATUS" = "failed" ] || [ "$FIXTURE_GC_LOOSE_STATUS" = "not_run" ]; then
+    tail -n 160 "$REPORT_DIR/fixture-gc-loose.stderr.log" || true
+    fail_arm "${HOSTED_GC_LOOSE_TEST} fixture ${FIXTURE_GC_LOOSE_STATUS}: ${FIXTURE_GC_LOOSE_REASON}; benchmark evidence retained"
+  fi
+}
 
 # Hosted modern GC regression from the checked-out A commit. This runs outside
 # the measured APFS volume, after the benchmark final df, on the same dedicated
 # fixture volume with the same absolute stock Cargo and isolated environment,
 # inheriting GITHUB_ACTIONS from the caller. The exact command is
 # `cargo test --locked --test hosted_gc_modern -- --ignored --nocapture`.
-# If the test, volume, or environment is unavailable, record not_run without
-# failing the arm; never claim a pass without a real passing test and positive
-# audit rows.
+# If the test, volume, or environment is unavailable, record not_run; the
+# caller fails the arm. Never claim a pass without a real passing test, positive
+# evict-incremental audit rows, and the exact APFS df marker.
 run_hosted_gc_modern_fixture() {
   local FIXTURE_GC_MODERN_STATUS="not_run"
   local FIXTURE_GC_MODERN_REASON=""
@@ -3153,6 +4016,15 @@ run_hosted_gc_modern_fixture() {
   local FIXTURE_GC_MODERN_IGNORED="0"
   local FIXTURE_GC_MODERN_EVIDENCE_COUNT="0"
   local FIXTURE_GC_MODERN_EVIDENCE_AUDIT_ROWS="0"
+  local FIXTURE_GC_MODERN_DF_EVIDENCE="false"
+  local FIXTURE_GC_MODERN_DF_COUNT="0"
+  local FIXTURE_GC_MODERN_DF_DIRECTION="none"
+  local FIXTURE_GC_MODERN_DF_BEFORE="0"
+  local FIXTURE_GC_MODERN_DF_AFTER="0"
+  local FIXTURE_GC_MODERN_DF_RECLAIMED="0"
+  local FIXTURE_GC_MODERN_DF_EXPECTED="0"
+  local FIXTURE_GC_MODERN_DF_EXPECTED_INODES="0"
+  local FIXTURE_GC_MODERN_DF_EXTERNAL_INODES="0"
   local FIXTURE_GC_MODERN_TEST_PATH="$A_SRC/tests/${HOSTED_GC_MODERN_TEST}.rs"
   if [ ! -f "$FIXTURE_GC_MODERN_TEST_PATH" ]; then
     FIXTURE_GC_MODERN_REASON="tests/${HOSTED_GC_MODERN_TEST}.rs is absent from the checked-out A commit $(git -C "$A_SRC" rev-parse HEAD 2>/dev/null || true); hosted regression not run, result unsupported"
@@ -3210,17 +4082,59 @@ evidence = [
         raw, re.MULTILINE,
     )
 ] if marker else []
+df_evidence = []
+for match in re.finditer(
+    r"^FERUN_HOSTED_GC_EVIDENCE df_direction=(up|down|flat) "
+    r"df_before=(\d+) df_after=(\d+) reclaimed_kib=(\d+) "
+    r"expected_kib=(\d+) expected_inodes=(\d+) "
+    r"external_linked_inodes=(\d+)\s*$",
+    raw, re.MULTILINE,
+):
+    df_evidence.append({
+        "df_direction": match.group(1),
+        "df_before": int(match.group(2)),
+        "df_after": int(match.group(3)),
+        "reclaimed_kib": int(match.group(4)),
+        "expected_kib": int(match.group(5)),
+        "expected_inodes": int(match.group(6)),
+        "external_linked_inodes": int(match.group(7)),
+    })
+df = df_evidence[-1] if df_evidence else {
+    "df_direction": "none", "df_before": 0, "df_after": 0,
+    "reclaimed_kib": 0, "expected_kib": 0, "expected_inodes": 0,
+    "external_linked_inodes": 0,
+}
 if summary is None:
-    print("none 0 0 0 0 0")
+    print("none 0 0 0 0 0 0 none 0 0 0 0 0 0")
 else:
     print(f"{summary['result']} {summary['passed']} {summary['failed']} {summary['ignored']} "
-          f"{len(evidence)} {sum(evidence)}")
+          f"{len(evidence)} {sum(evidence)} {len(df_evidence)} "
+          f"{df['df_direction']} {df['df_before']} {df['df_after']} "
+          f"{df['reclaimed_kib']} {df['expected_kib']} "
+          f"{df['expected_inodes']} {df['external_linked_inodes']}")
 PY
     )"
     read -r FIXTURE_GC_MODERN_RESULT_WORD FIXTURE_GC_MODERN_PASSED \
       FIXTURE_GC_MODERN_FAILED FIXTURE_GC_MODERN_IGNORED \
       FIXTURE_GC_MODERN_EVIDENCE_COUNT FIXTURE_GC_MODERN_EVIDENCE_AUDIT_ROWS \
+      FIXTURE_GC_MODERN_DF_COUNT FIXTURE_GC_MODERN_DF_DIRECTION \
+      FIXTURE_GC_MODERN_DF_BEFORE FIXTURE_GC_MODERN_DF_AFTER \
+      FIXTURE_GC_MODERN_DF_RECLAIMED FIXTURE_GC_MODERN_DF_EXPECTED \
+      FIXTURE_GC_MODERN_DF_EXPECTED_INODES \
+      FIXTURE_GC_MODERN_DF_EXTERNAL_INODES \
       <<< "$FIXTURE_GC_MODERN_SUMMARY"
+    # The pinned test prints the exact df marker after its APFS assertion.
+    # Require an actual upward movement with positive reclaim; a marker with
+    # direction down/flat, zero reclaim, or missing inodes is not proof.
+    if [ "$FIXTURE_GC_MODERN_DF_COUNT" -gt 0 ] 2>/dev/null \
+        && [ "$FIXTURE_GC_MODERN_DF_DIRECTION" = "up" ] \
+        && [ "$FIXTURE_GC_MODERN_DF_AFTER" -gt "$FIXTURE_GC_MODERN_DF_BEFORE" ] 2>/dev/null \
+        && [ "$FIXTURE_GC_MODERN_DF_RECLAIMED" -gt 0 ] 2>/dev/null \
+        && [ "$FIXTURE_GC_MODERN_DF_EXPECTED_INODES" -gt 0 ] 2>/dev/null; then
+      FIXTURE_GC_MODERN_DF_EVIDENCE="true"
+    else
+      FIXTURE_GC_MODERN_DF_EVIDENCE="false"
+    fi
     # Require at least one actual passing test case and at least one exact
     # evict-incremental assertion with a positive audit row count: `0 passed;
     # 0 failed`, report-only output and an empty audit are not mutation
@@ -3230,9 +4144,10 @@ PY
         && [ "$FIXTURE_GC_MODERN_PASSED" -gt 0 ] 2>/dev/null \
         && [ "$FIXTURE_GC_MODERN_FAILED" -eq 0 ] 2>/dev/null \
         && [ "$FIXTURE_GC_MODERN_EVIDENCE_COUNT" -gt 0 ] 2>/dev/null \
-        && [ "$FIXTURE_GC_MODERN_EVIDENCE_AUDIT_ROWS" -gt 0 ] 2>/dev/null; then
+        && [ "$FIXTURE_GC_MODERN_EVIDENCE_AUDIT_ROWS" -gt 0 ] 2>/dev/null \
+        && [ "$FIXTURE_GC_MODERN_DF_EVIDENCE" = "true" ]; then
       FIXTURE_GC_MODERN_STATUS="passed"
-      note "${HOSTED_GC_MODERN_TEST} hosted regression passed in ${FIXTURE_GC_MODERN_ELAPSED_MS} ms (passed=${FIXTURE_GC_MODERN_PASSED}, failed=${FIXTURE_GC_MODERN_FAILED}, ignored=${FIXTURE_GC_MODERN_IGNORED}, evict-incremental markers=${FIXTURE_GC_MODERN_EVIDENCE_COUNT}, audit rows=${FIXTURE_GC_MODERN_EVIDENCE_AUDIT_ROWS}); supported evict-incremental proof recorded."
+      note "${HOSTED_GC_MODERN_TEST} hosted regression passed in ${FIXTURE_GC_MODERN_ELAPSED_MS} ms (passed=${FIXTURE_GC_MODERN_PASSED}, failed=${FIXTURE_GC_MODERN_FAILED}, ignored=${FIXTURE_GC_MODERN_IGNORED}, evict-incremental markers=${FIXTURE_GC_MODERN_EVIDENCE_COUNT}, audit rows=${FIXTURE_GC_MODERN_EVIDENCE_AUDIT_ROWS}, df_direction=${FIXTURE_GC_MODERN_DF_DIRECTION}, reclaimed=${FIXTURE_GC_MODERN_DF_RECLAIMED} KiB); supported evict-incremental proof recorded."
     elif [ "$FIXTURE_GC_MODERN_RC" -ne 0 ]; then
       FIXTURE_GC_MODERN_STATUS="failed"
       FIXTURE_GC_MODERN_REASON="${HOSTED_GC_MODERN_TEST} exited ${FIXTURE_GC_MODERN_RC}; proof unsupported, raw output retained"
@@ -3254,19 +4169,38 @@ PY
   "$HOSTED_GC_MODERN_TEST" "$FIXTURE_GC_MODERN_PASSED" "$FIXTURE_GC_MODERN_FAILED" \
   "$FIXTURE_GC_MODERN_IGNORED" "$FIXTURE_GC_MODERN_EVIDENCE_COUNT" \
   "$HOSTED_GC_MODERN_EVIDENCE_MARKER" "$FIXTURE_GC_MODERN_EVIDENCE_AUDIT_ROWS" \
+  "$FIXTURE_GC_MODERN_DF_COUNT" "$FIXTURE_GC_MODERN_DF_EVIDENCE" \
+  "$FIXTURE_GC_MODERN_DF_DIRECTION" "$FIXTURE_GC_MODERN_DF_BEFORE" \
+  "$FIXTURE_GC_MODERN_DF_AFTER" "$FIXTURE_GC_MODERN_DF_RECLAIMED" \
+  "$FIXTURE_GC_MODERN_DF_EXPECTED" "$FIXTURE_GC_MODERN_DF_EXPECTED_INODES" \
+  "$FIXTURE_GC_MODERN_DF_EXTERNAL_INODES" "$HOSTED_GC_MODERN_DF_MARKER" \
   "$A_SRC" <<'PY'
 import json, os, sys
 (out, status, reason, rc, elapsed, test_name, passed, failed, ignored,
- evidence_count, evidence_marker, evidence_audit_rows, a_src) = sys.argv[1:]
+ evidence_count, evidence_marker, evidence_audit_rows, df_count,
+ df_evidence, df_direction, df_before, df_after, reclaimed, expected_kib,
+ expected_inodes, external_inodes, df_marker, a_src) = sys.argv[1:]
 positive_evidence = (
     str(evidence_count).isdigit() and int(evidence_count) > 0
     and str(evidence_audit_rows).isdigit() and int(evidence_audit_rows) > 0
+)
+positive_df_evidence = (
+    str(df_count).isdigit() and int(df_count) > 0
+    and df_evidence == "true"
+    and df_direction == "up"
+    and str(df_after).lstrip("-").isdigit()
+    and str(df_before).lstrip("-").isdigit()
+    and int(df_after) > int(df_before)
+    and str(reclaimed).isdigit() and int(reclaimed) > 0
+    and str(expected_inodes).isdigit() and int(expected_inodes) > 0
 )
 payload = {
     "schema": "ferun.scenario-one.fixture-gc-modern/v1",
     "status": status,
     "reason": reason or None,
-    "proof_supported": status == "passed" and positive_evidence,
+    "proof_supported": (
+        status == "passed" and positive_evidence and positive_df_evidence
+    ),
     "test_name": test_name,
     "exit_code": int(rc) if str(rc).lstrip("-").isdigit() else None,
     "elapsed_ms": int(elapsed) if str(elapsed).isdigit() else None,
@@ -3281,6 +4215,17 @@ payload = {
         int(evidence_audit_rows) if str(evidence_audit_rows).isdigit() else 0
     ),
     "positive_evict_incremental_evidence": positive_evidence,
+    "df_marker": df_marker or None,
+    "df_marker_count": int(df_count) if str(df_count).lstrip("-").isdigit() else 0,
+    "df_evidence": df_evidence,
+    "df_direction": df_direction,
+    "df_before_kib": int(df_before) if str(df_before).lstrip("-").isdigit() else None,
+    "df_after_kib": int(df_after) if str(df_after).lstrip("-").isdigit() else None,
+    "reclaimed_kib": int(reclaimed) if str(reclaimed).isdigit() else 0,
+    "expected_kib": int(expected_kib) if str(expected_kib).isdigit() else 0,
+    "expected_inodes": int(expected_inodes) if str(expected_inodes).isdigit() else 0,
+    "external_linked_inodes": int(external_inodes) if str(external_inodes).isdigit() else 0,
+    "positive_df_evidence": positive_df_evidence,
     "command": [
         "cargo", "test", "--locked", "--test", test_name,
         "--", "--ignored", "--nocapture",
@@ -3415,6 +4360,19 @@ PY
 )"
 [ "$empty_streams" -eq 0 ] ||
   fail_arm "$empty_streams build(s) had an empty compiler-artifact stream; not a pass"
+compiled_units_total="$("$PYTHON" - "$REPORT_DIR/builds" <<'PY'
+import glob, json, sys
+total = 0
+for path in glob.glob(sys.argv[1] + "/build-*.json"):
+    try:
+        total += int(json.load(open(path, encoding="utf-8")).get("compiled") or 0)
+    except Exception:
+        pass
+print(total)
+PY
+)"
+[ "$compiled_units_total" -gt 0 ] ||
+  fail_arm "completed arm has zero compiled units across all five parsed build records; all-fresh output is not a completed treatment"
 
 if [ "$ferun_arm" -eq 1 ]; then
   ferun_summary="$("$PYTHON" - "$REPORT_DIR/builds" "$REPORT_DIR/seed" <<'PY'
@@ -3753,11 +4711,1906 @@ payload = {
 }
 open(out, "w", encoding="utf-8").write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
 PY
-  if [ "$fixture_status" = "failed" ]; then
+
+  if [ "$fixture_status" != "passed" ]; then
     tail -n 160 "$REPORT_DIR/fixture/stderr.log" || true
-    fail_arm "hosted_seed_env fixture failed (exit ${fixture_rc}); benchmark evidence retained"
+    fail_arm "hosted_seed_env fixture not passed (status=$fixture_status, exit=${fixture_rc}, reason=${fixture_reason:-none}); four actual passing ignored cases required, benchmark evidence retained"
   fi
+
+  modern_status="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status") or "missing")' "$REPORT_DIR/fixture-gc-modern.json" 2>/dev/null || echo missing)"
+  if [ "$modern_status" != "passed" ]; then
+    tail -n 160 "$REPORT_DIR/fixture-gc-modern.stderr.log" || true
+    fail_arm "${HOSTED_GC_MODERN_TEST} fixture evidence not passed (status=$modern_status); benchmark evidence retained"
+  fi
+
+  # Hosted loose-object GC regression from the checked-out A commit. Runs on
+  # the same dedicated fixture APFS volume as hosted_seed_env, after the
+  # benchmark final df, with the same absolute stock Cargo and isolated
+  # environment. Requires an actual passing ignored test and the exact
+  # FERUN_HOSTED_LOOSE_EVIDENCE marker with positive deleted + audit_rows; a
+  # missing marker, zero counts, or report-only output is not proof and fails
+  # the arm while retaining reports via the existing EXIT trap.
+  run_hosted_gc_loose_fixture
 fi
+
+
+# ---------------------------------------------------------------------------
+# Recipient debug provenance (ferun-members only; after the benchmark final df)
+#
+# This is a diagnostic, not a benchmark phase.  It reads only the actual wt-1
+# build-1.json / raw build-1.jsonl / package-index-1.json, links two tiny
+# external callers against the exact .rlibs those units name, asserts the
+# linked CU belongs to those actual units through dwarfdump, and reports
+# whether an absolute recipient file:line breakpoint actually stops (never
+# resolve-only), the displayed path, and explicit no-hit/no-source.  The donor
+# worktree is then removed inside the script's disposable hosted APFS and the
+# same probes are repeated.  It never runs cargo, never rebuilds a selected
+# artifact, and never rewrites the original manifests/config/source.
+# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Recipient debug provenance (ferun-members only; after the benchmark final df)
+#
+# This is a diagnostic, not a benchmark phase.  It reads only the actual wt-1
+# build-1.json / raw build-1.jsonl / package-index-1.json, links two tiny
+# external callers against the exact .rlibs those units name, asserts the
+# linked CU belongs to those actual units through dwarfdump, and reports
+# whether an absolute recipient file:line breakpoint actually stops (never
+# resolve-only), the displayed path, and explicit no-hit/no-source.  The donor
+# worktree is then removed inside the script's disposable hosted APFS and the
+# same probes are repeated.  It never runs cargo, never rebuilds a selected
+# artifact, and never rewrites the original manifests/config/source.
+# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Recipient debug provenance (ferun-members only; after the benchmark final df)
+#
+# This is a diagnostic, not a benchmark phase.  It reads only the actual wt-1
+# build-1.json / raw build-1.jsonl / package-index-1.json, links two tiny
+# external callers against the exact .rlibs those units name, asserts the
+# linked CU belongs to those actual units through dwarfdump, and reports
+# whether an absolute recipient file:line breakpoint actually stops (never
+# resolve-only), the displayed path, and explicit no-hit/no-source.  The donor
+# worktree is then removed inside the script's disposable hosted APFS and the
+# same probes are repeated.  It never runs cargo, never rebuilds a selected
+# artifact, and never rewrites the original manifests/config/source.
+# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Recipient debug provenance (ferun-members only; after the benchmark final df)
+#
+# This is a diagnostic, not a benchmark phase.  It reads only the actual wt-1
+# build-1.json / raw build-1.jsonl / package-index-1.json, links two tiny
+# external callers against the exact .rlibs those units name, asserts the
+# linked CU belongs to those actual units through dwarfdump, and reports
+# whether an absolute recipient file:line breakpoint actually stops (never
+# resolve-only), the displayed path, and explicit no-hit/no-source.  The donor
+# worktree is then removed inside the script's disposable hosted APFS and the
+# same probes are repeated.  It never runs cargo, never rebuilds a selected
+# artifact, and never rewrites the original manifests/config/source.
+# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Recipient debug provenance (ferun-members only; after the benchmark final df)
+#
+# This is a diagnostic, not a benchmark phase.  It reads only the actual wt-1
+# build-1.json / raw build-1.jsonl / package-index-1.json, links two tiny
+# external callers against the exact .rlibs those units name, asserts the
+# linked CU belongs to those actual units through dwarfdump, and reports
+# whether an absolute recipient file:line breakpoint actually stops (never
+# resolve-only), the displayed path, and explicit no-hit/no-source.  The donor
+# worktree is then removed inside the script's disposable hosted APFS and the
+# same probes are repeated.  It never runs cargo, never rebuilds a selected
+# artifact, and never rewrites the original manifests/config/source.
+# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Recipient debug provenance (ferun-members only; after the benchmark final df)
+#
+# This is a diagnostic, not a benchmark phase.  It reads only the actual wt-1
+# build-1.json / raw build-1.jsonl / package-index-1.json, links two tiny
+# external callers against the exact .rlibs those units name, asserts the
+# linked CU belongs to those actual units through dwarfdump, and reports
+# whether an absolute recipient file:line breakpoint actually stops (never
+# resolve-only), the displayed path, and explicit no-hit/no-source.  The donor
+# worktree is then removed inside the script's disposable hosted APFS and the
+# same probes are repeated.  It never runs cargo, never rebuilds a selected
+# artifact, and never rewrites the original manifests/config/source.
+# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Recipient debug provenance (ferun-members only; after the benchmark final df)
+#
+# This is a diagnostic, not a benchmark phase.  It reads only the actual wt-1
+# build-1.json / raw build-1.jsonl / package-index-1.json, links two tiny
+# external callers against the exact .rlibs those units name, asserts the
+# linked CU belongs to those actual units through dwarfdump, and reports
+# whether an absolute recipient file:line breakpoint actually stops (never
+# resolve-only), the displayed path, and explicit no-hit/no-source.  The donor
+# worktree is then removed inside the script's disposable hosted APFS and the
+# same probes are repeated.  It never runs cargo, never rebuilds a selected
+# artifact, and never rewrites the original manifests/config/source.
+# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Recipient debug provenance (ferun-members only; after the benchmark final df)
+#
+# This is a diagnostic, not a benchmark phase.  It reads only the actual wt-1
+# build-1.json / raw build-1.jsonl / package-index-1.json, links two tiny
+# external callers against the exact .rlibs those units name, asserts the
+# linked CU belongs to those actual units through dwarfdump, and reports
+# whether an absolute recipient file:line breakpoint actually stops (never
+# resolve-only), the displayed path, and explicit no-hit/no-source.  The donor
+# worktree is then removed inside the script's disposable hosted APFS and the
+# same probes are repeated.  It never runs cargo, never rebuilds a selected
+# artifact, and never rewrites the original manifests/config/source.
+# ---------------------------------------------------------------------------
+run_recipient_debug_provenance() {
+  if [ "$ARM" != "ferun-members" ]; then
+    return 0
+  fi
+  local out_json="$REPORT_DIR/recipient-debug-provenance.json"
+  local prov_dir="$REPORT_DIR/provenance"
+  local rc=0
+  mkdir -p "$prov_dir"
+  "$PYTHON" - "$ARM" "$GIT_ROOT/wt-1" "$GIT_ROOT/wt-0" "$GIT_DIR" \
+    "$STOCK_RUSTC" "$prov_dir" "$out_json" \
+    "$REPORT_DIR/builds/build-1.json" "$RAW_DIR/logs/build-1.jsonl" \
+    "$REPORT_DIR/builds/package-index-1.json" \
+    "$(command -v dwarfdump 2>/dev/null || true)" \
+    "$(command -v lldb 2>/dev/null || true)" \
+    "$MOUNT" "$BASE" \
+    "${FINAL_USED_KIB:-}" "$LEPTOS_COMMIT" <<'PY' || rc=$?
+"""External recipient debug-provenance diagnostic for scenario-one ferun-members.
+
+Runs only after the benchmark final df.  It reads the actual wt-1 Cargo build
+JSON, links two tiny external callers against the exact .rlibs that JSON names,
+asserts the linked CU belongs to those units, and reports the selected function
+file/line, the dwarfdump comp_dir, and whether an absolute recipient file:line
+breakpoint actually stops (never resolve-only), with the displayed path or an
+explicit no-hit/no-source.  The donor is then removed inside the script's owned
+disposable APFS and the same diagnostics are repeated without rewriting the
+selected artifacts.
+"""
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import traceback
+
+SCHEMA = "ferun.scenario-one.recipient-debug-provenance/v1"
+SELECTION_SCHEMA = "ferun.scenario-one.recipient-debug-selection/v1"
+LEPTOS_REPO = "https://github.com/leptos-rs/leptos.git"
+LEPTOS_TAG = "v0.8.12"
+
+SPECS = [
+    {
+        "label": "fresh-hydration_context",
+        "kind": "fresh",
+        "crate": "hydration_context",
+        "rel": "hydration_context/src/lib.rs",
+        "line": 50,
+        "line_text": "SerializedDataId(id)",
+        "function": "hydration_context::SerializedDataId::new",
+        "call_expression": "hydration_context::SerializedDataId::new(7usize)",
+        "expect_fresh": True,
+        "main_rs": (
+            "fn main() {\n"
+            "    let value = hydration_context::SerializedDataId::new(7usize);\n"
+            '    println!("PROVENANCE_CALLED unit=fresh-hydration_context value={}", '
+            "value.into_inner());\n"
+            "}\n"
+        ),
+    },
+    {
+        "label": "rebuilt-reactive_stores",
+        "kind": "rebuilt",
+        "crate": "reactive_stores",
+        "rel": "reactive_stores/src/path.rs",
+        "line": 32,
+        "line_text": "Self(Vec::new())",
+        "function": "reactive_stores::StorePath::new",
+        "call_expression": "reactive_stores::StorePath::new()",
+        "expect_fresh": False,
+        "main_rs": (
+            "fn main() {\n"
+            "    let value = reactive_stores::StorePath::new();\n"
+            '    println!("PROVENANCE_CALLED unit=rebuilt-reactive_stores len={}", '
+            "value.len());\n"
+            "}\n"
+        ),
+    },
+]
+
+
+def now_ms():
+    return time.time_ns() // 1_000_000
+
+
+def write_json(path, payload):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as stream:
+        json.dump(payload, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+    os.replace(tmp, path)
+
+
+def read_json(path):
+    with open(path, encoding="utf-8") as stream:
+        return json.load(stream)
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def tail_text(path, limit=4000):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as stream:
+            data = stream.read()
+    except OSError as err:
+        return f"<unreadable {path}: {err}>"
+    return data[-limit:]
+
+
+def real(path):
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return os.path.abspath(path)
+
+
+def under(path, root):
+    if not isinstance(path, str) or not path:
+        return False
+    left = real(path)
+    right = real(root)
+    if right == os.sep:
+        return left.startswith(os.sep)
+    return left == right or left.startswith(right + os.sep)
+
+
+def scope_of(path, wt1, donor):
+    if not isinstance(path, str) or not path:
+        return "missing"
+    if under(path, wt1):
+        return "recipient"
+    if under(path, donor):
+        return "donor"
+    return "other"
+
+
+def clean_env(prov_dir):
+    env = dict(os.environ)
+    for key in (
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTFLAGS",
+        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_TARGET",
+        "CARGO_BUILD_BUILD_DIR",
+        "SCCACHE_DIR",
+        "SCCACHE_CACHE_SIZE",
+        "CARGO_INCREMENTAL",
+        "RUSTC_BOOTSTRAP",
+        "FERUN_HOSTED_TRIAL",
+    ):
+        env.pop(key, None)
+    home = os.path.join(prov_dir, "home")
+    tmp = os.path.join(prov_dir, "tmp")
+    os.makedirs(home, exist_ok=True)
+    os.makedirs(tmp, exist_ok=True)
+    env["HOME"] = home
+    env["TMPDIR"] = tmp
+    env["TMP"] = tmp
+    env["TEMP"] = tmp
+    env["NO_COLOR"] = "1"
+    env["CI"] = "1"
+    return env
+
+
+def du_kib(path):
+    if not os.path.isdir(path):
+        return None
+    try:
+        proc = subprocess.run(
+            ["du", "-sk", path],
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        return int(proc.stdout.split()[0])
+    except (IndexError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Selection: actual JSON units only
+# ---------------------------------------------------------------------------
+
+
+class SelectionError(Exception):
+    pass
+
+
+class InsufficientSplit(Exception):
+    """The actual JSON did not yield one Fresh and one recompiled unit."""
+
+    def __init__(self, message, kinds):
+        super().__init__(message)
+        self.kinds = kinds
+
+
+def require(condition, message):
+    if not condition:
+        raise SelectionError(message)
+
+
+def select_units(ctx):
+    build_path = ctx["build_json"]
+    jsonl_path = ctx["build_jsonl"]
+    index_path = ctx["package_index"]
+    wt1 = ctx["wt1"]
+
+    build = read_json(build_path)
+    require(
+        build.get("schema") == "ferun.scenario-one.build/v1",
+        "wt-1 build record is not ferun.scenario-one.build/v1",
+    )
+    require(
+        build.get("index") == 1,
+        f"wt-1 build record index is {build.get('index')!r}, expected 1",
+    )
+    require(
+        real(str(build.get("worktree") or "")) == real(wt1),
+        "wt-1 build record does not belong to the actual recipient worktree",
+    )
+    metadata = build.get("metadata") or {}
+    require(
+        metadata.get("workspace_root_matches") is True,
+        "wt-1 locked offline metadata workspace root does not match the worktree",
+    )
+    require(
+        int(build.get("fresh_local") or 0) > 0,
+        "wt-1 build record has no local Cargo Fresh unit",
+    )
+    require(
+        int(build.get("compiled_local") or 0) > 0,
+        "wt-1 build record has no local recompiled unit",
+    )
+
+    package_index = read_json(index_path)
+    packages = {
+        str(package.get("id")): package
+        for package in (package_index.get("packages") or [])
+    }
+
+    artifacts = {}
+    search_dirs = set()
+    with open(jsonl_path, encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            try:
+                message = json.loads(line)
+            except Exception:
+                continue
+            if message.get("reason") != "compiler-artifact":
+                continue
+            package_id = str(message.get("package_id") or "")
+            artifacts.setdefault(package_id, []).append(message)
+            for name in message.get("filenames") or []:
+                if isinstance(name, str) and os.path.isabs(name):
+                    parent = os.path.dirname(name)
+                    if parent and os.path.isdir(parent):
+                        search_dirs.add(parent)
+
+    units = []
+    for spec in SPECS:
+        crate = spec["crate"]
+        matches = [
+            package_id
+            for package_id in packages
+            if f"/{crate}#" in package_id
+        ]
+        require(
+            len(matches) == 1,
+            f"{crate}: expected exactly one exact package id in the locked "
+            f"package index, found {len(matches)}",
+        )
+        package_id = matches[0]
+        package = packages[package_id]
+        require(
+            package.get("kind") == "local",
+            f"{crate}: package index source kind is {package.get('kind')!r}, not local",
+        )
+        manifest = package.get("manifest_path")
+        require(
+            isinstance(manifest, str) and os.path.isabs(manifest) and under(manifest, wt1),
+            f"{crate}: exact package manifest is not under the recipient worktree",
+        )
+        require(
+            os.path.isfile(manifest),
+            f"{crate}: exact package manifest does not exist: {manifest}",
+        )
+
+        libs = []
+        for message in artifacts.get(package_id) or []:
+            target = message.get("target") or {}
+            kinds = target.get("kind") or []
+            rlibs = [
+                name
+                for name in (message.get("filenames") or [])
+                if isinstance(name, str) and name.endswith(".rlib")
+            ]
+            if "lib" in kinds and len(rlibs) == 1:
+                libs.append((message, rlibs[0]))
+        require(
+            len(libs) == 1,
+            f"{crate}: expected exactly one local lib artifact in the actual "
+            f"build-1.jsonl, found {len(libs)}",
+        )
+        message, rlib = libs[0]
+        fresh = message.get("fresh")
+        require(
+            isinstance(fresh, bool),
+            f"{crate}: build JSON compiler-artifact fresh field is not boolean",
+        )
+        require(
+            isinstance(fresh, bool),
+            f"{crate}: compiler-artifact fresh flag is not boolean",
+        )
+        require(
+            os.path.isabs(rlib) and under(rlib, wt1),
+            f"{crate}: selected rlib is not an absolute recipient-worktree path: {rlib}",
+        )
+        require(os.path.isfile(rlib), f"{crate}: selected rlib does not exist: {rlib}")
+
+        source = os.path.join(wt1, spec["rel"])
+        require(
+            os.path.isfile(source),
+            f"{crate}: selected pinned source file does not exist in wt-1: {source}",
+        )
+        with open(source, encoding="utf-8", errors="replace") as stream:
+            lines = stream.read().splitlines()
+        line = int(spec["line"])
+        require(
+            1 <= line <= len(lines),
+            f"{crate}: selected line {line} is outside {spec['rel']}",
+        )
+        actual_text = lines[line - 1].strip()
+        require(
+            actual_text == spec["line_text"],
+            f"{crate}: pinned source drift at {spec['rel']}:{line}: "
+            f"{actual_text!r} != {spec['line_text']!r}",
+        )
+        require(
+            rlib in (message.get("filenames") or []),
+            f"{crate}: rlib is not one of the exact filenames in the actual JSON unit",
+        )
+        search_dirs.add(os.path.dirname(rlib))
+
+        units.append(
+            {
+                "label": spec["label"],
+                "kind": "fresh" if fresh else "rebuilt",
+                "crate": crate,
+                "function": spec["function"],
+                "call_expression": spec["call_expression"],
+                        "expected_line_text": spec["line_text"],
+                "main_rs": spec["main_rs"],
+                "source_rel": spec["rel"],
+                "source_abs_recipient": source,
+                "line": line,
+                "package_id": package_id,
+                "package_kind": package.get("kind"),
+                "manifest_path": manifest,
+                "target_name": (message.get("target") or {}).get("name"),
+                "target_kinds": (message.get("target") or {}).get("kind") or [],
+                "json_fresh": fresh,
+                "rlib": rlib,
+                "rlib_matches_json_filenames": True,
+                "rlib_sha256_at_selection": sha256_file(rlib),
+                "rlib_size_at_selection": os.path.getsize(rlib),
+            }
+        )
+
+    kinds = sorted({unit["kind"] for unit in units})
+    if kinds != ["fresh", "rebuilt"]:
+        raise InsufficientSplit(
+            "the actual wt-1 JSON units did not yield exactly one local Fresh "
+            f"and one local recompiled callable; observed kinds={kinds!r}",
+            kinds,
+        )
+
+    debug_root = os.path.join(wt1, "target", "debug")
+    if os.path.isdir(debug_root):
+        search_dirs.add(debug_root)
+
+    selection = {
+        "schema": SELECTION_SCHEMA,
+        "status": "selected",
+        "leptos": {
+            "repo": LEPTOS_REPO,
+            "tag": LEPTOS_TAG,
+            "commit": ctx.get("leptos_commit"),
+        },
+        "arm": ctx["arm"],
+        "worktree": wt1,
+        "worktree_real": real(wt1),
+        "donor": ctx["donor"],
+        "donor_real": real(ctx["donor"]),
+        "build_record": build_path,
+        "build_record_sha256": sha256_file(build_path),
+        "raw_jsonl": jsonl_path,
+        "raw_jsonl_sha256": sha256_file(jsonl_path),
+        "package_index": index_path,
+        "package_index_sha256": sha256_file(index_path),
+        "build_index": build.get("index"),
+        "fresh_local": build.get("fresh_local"),
+        "compiled_local": build.get("compiled_local"),
+        "workspace_root_matches": metadata.get("workspace_root_matches"),
+        "selected_units": units,
+        "search_dir_count": len(search_dirs),
+        "selection_rule": (
+            "exact locked package id + exact compiler-artifact fresh flag + "
+            "exact .rlib filename from the actual wt-1 JSON; never path-prefix "
+            "guessing"
+        ),
+    }
+    ctx["selection"] = selection
+    ctx["units"] = units
+    ctx["search_dirs"] = sorted(search_dirs)
+    ctx["build_record"] = build
+    return selection
+
+
+# ---------------------------------------------------------------------------
+# Compile the two external callers against the exact recipient rlibs
+# ---------------------------------------------------------------------------
+
+
+def compile_unit(ctx, unit):
+    unit_dir = os.path.join(ctx["prov_dir"], "unit-" + unit["label"])
+    os.makedirs(unit_dir, exist_ok=True)
+    main_path = os.path.join(unit_dir, "main.rs")
+    exe = os.path.join(unit_dir, "diagnostic")
+    with open(main_path, "w", encoding="utf-8") as stream:
+        stream.write(unit["main_rs"])
+
+    argv = [
+        ctx["stock_rustc"],
+        "--edition",
+        "2021",
+        "-C",
+        "debuginfo=0",
+        "-C",
+        "metadata=ferun-provenance-" + unit["label"],
+        "-C",
+        "strip=none",
+        "-o",
+        exe,
+        main_path,
+        "--extern",
+        f"{unit['crate']}={unit['rlib']}",
+    ]
+    for directory in ctx["search_dirs"]:
+        argv.extend(["-L", f"dependency={directory}"])
+        if "/build/" in directory and directory.endswith("/out"):
+            argv.extend(["-L", f"native={directory}"])
+
+    log_path = os.path.join(unit_dir, "compile.log")
+    env = clean_env(ctx["prov_dir"])
+    started = now_ms()
+    rc = None
+    timed_out = False
+    try:
+        with open(log_path, "w", encoding="utf-8") as log:
+            proc = subprocess.run(
+                argv,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env=env,
+                timeout=1800,
+                check=False,
+            )
+        rc = proc.returncode
+    except subprocess.TimeoutExpired:
+        timed_out = True
+    except OSError as err:
+        with open(log_path, "a", encoding="utf-8") as log:
+            log.write(f"\nspawn error: {err}\n")
+    elapsed = now_ms() - started
+
+    compiled = rc == 0 and os.path.isfile(exe) and os.access(exe, os.X_OK)
+    unit["compile"] = {
+        "status": "compiled" if compiled else "compile_failed",
+        "rc": rc,
+        "timed_out": timed_out,
+        "elapsed_ms": elapsed,
+        "exe": exe,
+        "exe_exists": os.path.isfile(exe),
+        "exe_executable": os.access(exe, os.X_OK),
+        "main_rs": main_path,
+        "log": log_path,
+        "argv": argv,
+        "argv_note": (
+            "pinned absolute stock rustc; exact actual wt-1 .rlib via --extern; "
+            "actual artifact directories via -L dependency/native; output outside "
+            "the recipient worktree"
+        ),
+        "selected_artifact_rebuilt_or_rewritten": False,
+        "cargo_invoked": False,
+    }
+    if compiled:
+        unit["compile"]["exe_sha256"] = sha256_file(exe)
+        unit["compile"]["exe_size"] = os.path.getsize(exe)
+    return compiled
+
+
+# ---------------------------------------------------------------------------
+# dwarfdump: assert the linked CU belongs to the selected actual JSON unit
+# ---------------------------------------------------------------------------
+
+
+def parse_cus(text):
+    units = []
+    current = None
+    for line in text.splitlines():
+        if "Compile Unit:" in line:
+            if current is not None:
+                units.append(current)
+            current = {"header": line.strip(), "name": None, "comp_dir": None,
+                       "producer": None}
+            continue
+        if current is None:
+            continue
+        for attribute, key in (("DW_AT_name", "name"),
+                               ("DW_AT_comp_dir", "comp_dir"),
+                               ("DW_AT_producer", "producer")):
+            if attribute not in line:
+                continue
+            match = re.search(
+                attribute + r"\s*\(\s*(?:\"([^\"]*)\"|'([^']*)'|([^)]*))\s*\)",
+                line,
+            )
+            if match and current.get(key) is None:
+                # The compile-unit DIE's producer/name/comp_dir are the first
+                # occurrences; later DW_AT_name entries belong to namespaces,
+                # types and subprograms and must not overwrite the CU name.
+                value = next(
+                    (group for group in match.groups() if group is not None), ""
+                )
+                current[key] = value.strip()
+    if current is not None:
+        units.append(current)
+    return units
+
+
+def absolute_cu_name(cu):
+    name = cu.get("name") or ""
+    comp_dir = cu.get("comp_dir") or ""
+    if name and not os.path.isabs(name):
+        return os.path.normpath(os.path.join(comp_dir, name))
+    return name
+
+
+def crate_root_of(cu):
+    name = absolute_cu_name(cu)
+    if not name:
+        return ""
+    # rustc 1.100 names a CU `<crate root>/@/<crate>.<hash>-cgu.N`; the
+    # crate root before `/@/` is the real source root for the unit.
+    return name.split("/@/", 1)[0]
+
+
+def find_cu(cus, crate):
+    def matches(cu):
+        name = absolute_cu_name(cu)
+        root = crate_root_of(cu)
+        return f"/{crate}/src/" in name or f"/{crate}/src/" in root
+
+    candidates = [
+        cu for cu in cus
+        if matches(cu) and "rustc" in (cu.get("producer") or "").lower()
+    ]
+    if not candidates:
+        candidates = [cu for cu in cus if matches(cu)]
+    return candidates
+
+
+def inspect_cu(ctx, unit, dump_text, dump_path, dump_rc, phase):
+    cus = parse_cus(dump_text)
+    candidates = find_cu(cus, unit["crate"])
+    roots = sorted({
+        crate_root_of(cu) for cu in candidates if crate_root_of(cu)
+    })
+    comp_dirs = sorted({
+        cu.get("comp_dir") or "" for cu in candidates
+    })
+    crate = unit["crate"]
+
+    def root_ok(root):
+        return bool(
+            root
+            and os.path.basename(root) == "lib.rs"
+            and os.path.basename(os.path.dirname(os.path.dirname(root))) == crate
+        )
+
+    preferred = [cu for cu in candidates if root_ok(crate_root_of(cu))]
+    cu = preferred[0] if preferred else (candidates[0] if candidates else None)
+    raw_name = cu.get("name") if cu else None
+    absolute_name = absolute_cu_name(cu) if cu else None
+    crate_root = crate_root_of(cu) if cu else None
+    comp_dir = cu.get("comp_dir") if cu else None
+    producer = cu.get("producer") if cu else None
+    recorded_source = None
+    if crate_root:
+        recorded_source = os.path.join(
+            os.path.dirname(crate_root), os.path.basename(unit["source_rel"])
+        )
+    crate_dir = (
+        os.path.basename(os.path.dirname(os.path.dirname(crate_root)))
+        if crate_root else None
+    )
+    # Multiple CGUs of the same crate are expected and acceptable; distinct
+    # crate roots are not (that would mix donor/recipient source in one unit).
+    same_root = len(roots) == 1
+    belongs = bool(
+        candidates
+        and crate_root
+        and root_ok(crate_root)
+        and same_root
+        and "rustc" in (producer or "").lower()
+    )
+    payload = {
+        "phase": phase,
+        "dwarfdump": ctx.get("dwarfdump_path"),
+        "dump_path": dump_path,
+        "dump_rc": dump_rc,
+        "parse_ok": bool(candidates),
+        "cu_count_in_dump": len(cus),
+        "matching_cu_dies": len(candidates),
+        "distinct_crate_roots": roots,
+        "distinct_comp_dirs": comp_dirs,
+        "distinct_name_comp_dir_pairs": [
+            {"name": (cu.get("name") or ""), "comp_dir": (cu.get("comp_dir") or "")}
+            for cu in candidates
+        ],
+        "cu_name": raw_name,
+        "cu_name_absolute": absolute_name,
+        "cu_crate_root": crate_root,
+        "cu_crate_dir": (
+            os.path.dirname(os.path.dirname(crate_root)) if crate_root else None
+        ),
+        "cu_crate_dir_basename": crate_dir,
+        "cu_basename_is_crate_root": bool(
+            crate_root and os.path.basename(crate_root) == "lib.rs"
+        ),
+        "comp_dir": comp_dir,
+        "comp_dir_scope": scope_of(comp_dir, ctx["wt1"], ctx["donor"]),
+        "cu_scope": scope_of(crate_root, ctx["wt1"], ctx["donor"]),
+        "producer": producer,
+        "producer_contains_rustc": "rustc" in (producer or "").lower(),
+        "recorded_source_for_selected_file": recorded_source,
+        "recorded_source_exists": bool(
+            recorded_source and os.path.exists(recorded_source)
+        ),
+        "selected_actual_json_unit": unit["label"],
+        "belongs_to_selected_actual_json_unit": belongs,
+        "multiple_cgus_same_crate_root": len(roots) == 1 and len(candidates) > 1,
+        "notes": [
+            "CU identity is matched by the crate root in the actual DWARF CU "
+            "name (`<crate root>/@/<crate>.<hash>-cgu.N`), never by the "
+            "executable name, directory listing or a path-prefix guess.",
+            "The selected rlib was passed to dwarfdump as the exact filename from the "
+            "actual wt-1 compiler-artifact JSON.",
+            "Several CGUs from the same crate root are accepted; mixed crate "
+            "roots are an explicit assertion failure.",
+        ],
+    }
+    if not belongs:
+        payload["assertion_error"] = (
+            f"no coherent rustc CU crate root for {crate!r} in the selected "
+            f"actual rlib; matches={len(candidates)}, roots={roots!r}, "
+            f"comp_dirs={comp_dirs!r}"
+        )
+    return payload
+
+
+def run_dwarfdump(ctx, unit, exe, phase):
+    unit_dir = os.path.join(ctx["prov_dir"], "unit-" + unit["label"])
+    log_path = os.path.join(unit_dir, f"dwarfdump-{phase}.log")
+    if not ctx.get("dwarfdump_path"):
+        return {
+            "phase": phase,
+            "status": "not_run",
+            "reason": "dwarfdump is unavailable",
+            "dump_path": None,
+        }
+    candidates = [unit["rlib"], exe]
+    dsym = os.path.join(
+        exe + ".dSYM", "Contents", "Resources", "DWARF", os.path.basename(exe)
+    )
+    if os.path.isfile(dsym):
+        candidates.append(dsym)
+    attempts = []
+    for candidate in candidates:
+        if not os.path.exists(candidate):
+            attempts.append({"path": candidate, "exists": False})
+            continue
+        try:
+            proc = subprocess.run(
+                [ctx["dwarfdump_path"], "--debug-info", candidate],
+                capture_output=True,
+                text=True,
+                timeout=600,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as err:
+            attempts.append({"path": candidate, "error": str(err)})
+            continue
+        text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        if "Compile Unit:" in text:
+            with open(log_path, "w", encoding="utf-8") as log:
+                log.write(text)
+            payload = inspect_cu(ctx, unit, text, log_path, proc.returncode, phase)
+            payload["attempts"] = attempts + [
+                {"path": candidate, "rc": proc.returncode, "selected": True}
+            ]
+            return payload
+        attempts.append(
+            {"path": candidate, "rc": proc.returncode, "has_cu": "Compile Unit:" in text}
+        )
+    with open(log_path, "w", encoding="utf-8") as log:
+        log.write(json.dumps({"attempts": attempts}, indent=2) + "\n")
+    return {
+        "phase": phase,
+        "status": "cu_missing",
+        "reason": "dwarfdump produced no identifiable Compile Unit",
+        "attempts": attempts,
+        "dump_path": log_path,
+        "belongs_to_selected_actual_json_unit": False,
+    }
+
+
+# ---------------------------------------------------------------------------
+# lldb: absolute file:line, real stop required; resolve-only is not a stop
+# ---------------------------------------------------------------------------
+
+
+def lldb_command_file(path, source, line):
+    with open(path, "w", encoding="utf-8") as stream:
+        stream.write("settings set target.process.stop-on-sharedlibrary-events false\n")
+        stream.write("settings set interpreter.prompt-on-quit false\n")
+        stream.write(f'breakpoint set --file "{source}" --line {line}\n')
+        stream.write("run\n")
+        stream.write("frame info\n")
+        stream.write(
+            "script import lldb; f=lldb.frame; le=(f.GetLineEntry() if f else None); "
+            'print("PROVENANCE_DISPLAYED=%s:%s" % '
+            "(le.GetFileSpec().fullpath if le else \"none\", "
+            "le.GetLine() if le else 0))\n"
+        )
+        # Actual LLDB source rendering for the stopped frame, explicitly bound
+        # to the frame's own file:line.  The marker strings are printed only as
+        # command output; the parser discards `(lldb)` command echoes.
+        stream.write(
+            "script import lldb; f=lldb.frame; le=(f.GetLineEntry() if f else None); "
+            "p=(le.GetFileSpec().fullpath if le else \"\"); "
+            "n=(le.GetLine() if le else 0); "
+            "ci=lldb.debugger.GetCommandInterpreter(); "
+            "ro=lldb.SBCommandReturnObject(); "
+            "ci.HandleCommand('source list -f \"%s\" -l %d -c 5' % (p, max(1, n - 2)), ro); "
+            'print("PROVENANCE_SOURCE_BEGIN"); print(ro.GetOutput()); '
+            'print("PROVENANCE_SOURCE_END"); '
+            'print("PROVENANCE_SOURCE_ERR_BEGIN"); print(ro.GetError() or ""); '
+            'print("PROVENANCE_SOURCE_ERR_END")\n'
+        )
+        stream.write("continue\n")
+        stream.write("quit\n")
+
+
+def lldb_output_text(text):
+    """Discard command echoes; markers are meaningful only as output."""
+    return "\n".join(
+        line for line in text.splitlines() if not line.startswith("(lldb)")
+    )
+
+
+def parse_lldb(text, expected_line_text):
+    visible = lldb_output_text(text)
+    stopped = bool(re.search(r"stop reason\s*=\s*breakpoint", visible, re.IGNORECASE))
+    no_locations = bool(
+        re.search(r"Breakpoint\s+1:\s+no locations", visible)
+        or re.search(r"Unable to resolve breakpoint", visible)
+    )
+    where = bool(re.search(r"Breakpoint\s+1:\s+where\s*=", visible))
+    location_added = bool(
+        re.search(r"\b\d+ locations? added to breakpoint 1", visible)
+        or re.search(r"Breakpoint 1: \d+ location", visible)
+    )
+    resolved = stopped or (where and not (no_locations and not location_added))
+
+    marker = re.search(
+        r"^PROVENANCE_DISPLAYED=(.+?):(\d+)\s*$", visible, re.MULTILINE
+    )
+    displayed_path = None
+    displayed_line = None
+    if marker and marker.group(1).strip() != "none":
+        displayed_path = marker.group(1).strip()
+        displayed_line = int(marker.group(2))
+
+    source_begin = visible.find("PROVENANCE_SOURCE_BEGIN")
+    source_end = (
+        visible.find("PROVENANCE_SOURCE_END", source_begin + 1)
+        if source_begin != -1 else -1
+    )
+    source_excerpt = (
+        visible[source_begin + len("PROVENANCE_SOURCE_BEGIN"):source_end]
+        .strip("\n") if source_begin != -1 and source_end != -1 else ""
+    )
+    err_begin = visible.find("PROVENANCE_SOURCE_ERR_BEGIN")
+    err_end = (
+        visible.find("PROVENANCE_SOURCE_ERR_END", err_begin + 1)
+        if err_begin != -1 else -1
+    )
+    source_render_error = (
+        visible[err_begin + len("PROVENANCE_SOURCE_ERR_BEGIN"):err_end]
+        .strip("\n") if err_begin != -1 and err_end != -1 else ""
+    )
+    source_rendered = bool(source_excerpt.strip())
+
+    launch_failed = bool(re.search(
+        r"(process launch failed|failed to launch|unable to launch|"
+        r"could not launch|launching .* failed|no such file or directory)",
+        visible, re.IGNORECASE,
+    ))
+    crashed = bool(re.search(
+        r"(stop reason = signal|program received signal|exc_bad_access|"
+        r"exc_crash|segmentation fault)",
+        visible, re.IGNORECASE,
+    ))
+    exited_zero = bool(re.search(
+        r"Process\s+\d+\s+exited with status\s*=\s*0\b", visible
+    ))
+    exited_nonzero = bool(re.search(
+        r"Process\s+\d+\s+exited with status\s*=\s*[1-9]\d*", visible
+    ))
+    launched = bool(re.search(r"Process\s+\d+\s+launched", visible))
+    caller = re.search(r"^PROVENANCE_CALLED\s+.*$", visible, re.MULTILINE)
+    caller_completed = bool(caller)
+
+    return {
+        "resolved": resolved,
+        "no_locations": no_locations,
+        "pending": bool(re.search(r"pending", visible, re.IGNORECASE)),
+        "stopped": stopped,
+        "hit_count": 1 if stopped else 0,
+        "displayed_path": displayed_path,
+        "displayed_line": displayed_line,
+        "displayed_path_marker": marker is not None,
+        "source_rendered": source_rendered,
+        "source_excerpt": source_excerpt[:4000],
+        "source_render_error": source_render_error[:2000],
+        "launch_failed": launch_failed,
+        "crashed": crashed,
+        "exited_zero": exited_zero,
+        "exited_nonzero": exited_nonzero,
+        "launched": launched,
+        "caller_completed": caller_completed,
+        "program_marker": caller.group(0).strip() if caller else None,
+        "program_ran": caller_completed,
+        "no_source": bool(stopped and not source_rendered),
+        "lldb_error": bool(re.search(r"^\s*error:", visible, re.MULTILINE)),
+    }
+
+
+def run_lldb(ctx, unit, exe, source, line, expected_line_text, tag):
+    unit_dir = os.path.join(ctx["prov_dir"], "unit-" + unit["label"])
+    command_path = os.path.join(unit_dir, f"lldb-{tag}.commands")
+    raw_path = os.path.join(unit_dir, f"lldb-{tag}.log")
+    lldb_command_file(command_path, source, line)
+    if not ctx.get("lldb_path"):
+        return {
+            "status": "not_run",
+            "reason": "lldb is unavailable",
+            "breakpoint_file": source,
+            "breakpoint_line": line,
+            "tool_failure": True,
+            "no_hit": False,
+            "stopped": False,
+            "source_rendered": False,
+            "no_source": False,
+        }
+    env = clean_env(ctx["prov_dir"])
+    rc = None
+    timed_out = False
+    spawn_error = None
+    try:
+        with open(raw_path, "w", encoding="utf-8") as log:
+            proc = subprocess.run(
+                [ctx["lldb_path"], "--batch", "--source", command_path, exe],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env=env,
+                timeout=600,
+                check=False,
+            )
+        rc = proc.returncode
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        with open(raw_path, "a", encoding="utf-8") as log:
+            log.write("\n<lldb timeout>\n")
+    except OSError as err:
+        spawn_error = str(err)
+        with open(raw_path, "a", encoding="utf-8") as log:
+            log.write(f"\n<lldb spawn error: {err}>\n")
+
+    text = tail_text(raw_path, limit=2_000_000)
+    parsed = parse_lldb(text, expected_line_text)
+    stopped = bool(parsed.get("stopped"))
+    resolved = bool(parsed.get("resolved"))
+    marker_present = bool(parsed.get("displayed_path_marker"))
+    ran_and_exited = bool(
+        parsed.get("launched")
+        and parsed.get("exited_zero")
+        and not parsed.get("crashed")
+        and not parsed.get("launch_failed")
+    )
+    caller_completed = bool(parsed.get("caller_completed"))
+    no_hit = bool(
+        ran_and_exited
+        and not stopped
+        and (caller_completed or parsed.get("exited_zero"))
+    )
+    tool_failure = bool(
+        timed_out
+        or spawn_error
+        or (rc is not None and rc != 0 and not stopped and not ran_and_exited)
+        or parsed.get("launch_failed")
+        or (parsed.get("crashed") and not stopped)
+        or (parsed.get("exited_nonzero") and not stopped)
+        or (not stopped and not ran_and_exited)
+        or (stopped and not marker_present)
+    )
+    if stopped and not tool_failure:
+        status = "stopped"
+    elif no_hit and not tool_failure:
+        status = "ran_no_hit"
+    else:
+        status = "tool_failure"
+    if stopped:
+        actual_stop_line = parsed.get("displayed_line")
+        actual_stop_path = parsed.get("displayed_path")
+        no_source = not bool(parsed.get("source_rendered"))
+    else:
+        actual_stop_line = None
+        actual_stop_path = None
+        no_source = False
+    parsed.update(
+        {
+            "status": status,
+            "rc": rc,
+            "timed_out": timed_out,
+            "spawn_error": spawn_error,
+            "tool_failure": tool_failure,
+            "ran_and_exited": ran_and_exited,
+            "caller_completed": caller_completed,
+            "no_hit": no_hit,
+            "resolved_only": bool(resolved and not stopped and no_hit),
+            "source_available": (
+                bool(parsed.get("source_rendered")) if stopped else None
+            ),
+            "no_source": no_source,
+            "actual_stop_line": actual_stop_line,
+            "actual_stop_path": actual_stop_path,
+            "requested_line": line,
+            "requested_file": source,
+            "bp_moved": bool(
+                stopped and actual_stop_line is not None
+                and int(actual_stop_line) != int(line)
+            ),
+            "stopped_at_requested_line": bool(
+                stopped
+                and actual_stop_path
+                and actual_stop_line is not None
+                and int(actual_stop_line) == int(line)
+                and os.path.realpath(actual_stop_path) == os.path.realpath(source)
+            ),
+            "expected_line_in_rendered_excerpt": bool(
+                stopped
+                and expected_line_text
+                and expected_line_text.strip()
+                in (parsed.get("source_excerpt") or "")
+            ),
+            "breakpoint_file": source,
+            "breakpoint_line": line,
+            "absolute_breakpoint": os.path.isabs(source),
+            "commands": command_path,
+            "raw_log": raw_path,
+            "raw_log_tail": tail_text(raw_path, limit=6000),
+        }
+    )
+    if parsed.get("displayed_path"):
+        parsed["displayed_path_scope"] = scope_of(
+            parsed["displayed_path"], ctx["wt1"], ctx["donor"]
+        )
+        parsed["displayed_is_recipient_file"] = bool(
+            os.path.basename(parsed["displayed_path"]) == os.path.basename(source)
+            and under(parsed["displayed_path"], ctx["wt1"])
+        )
+    return parsed
+
+
+# ---------------------------------------------------------------------------
+# Donor removal: exact registered wt-0 only, no generic tree delete/prune
+# ---------------------------------------------------------------------------
+
+
+def git_worktree_list(ctx):
+    try:
+        proc = subprocess.run(
+            ["git", "--git-dir=" + ctx["git_dir"], "worktree", "list",
+             "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return None, str(err)
+    return proc, None
+
+
+def donor_registered(proc, donor):
+    if proc is None or proc.returncode != 0:
+        return None
+    canonical = os.path.realpath(donor)
+    entries = [
+        line[len("worktree "):].strip()
+        for line in (proc.stdout or "").splitlines()
+        if line.startswith("worktree ")
+    ]
+    return [entry for entry in entries if os.path.realpath(entry) == canonical]
+
+
+def remove_donor(ctx):
+    donor = ctx["donor"]
+    mount = ctx.get("mount") or os.path.dirname(os.path.dirname(donor))
+    base = ctx.get("base") or os.path.dirname(mount)
+    canonical = os.path.realpath(donor)
+    info = {
+        "attempted": True,
+        "donor": donor,
+        "canonical_donor": canonical,
+        "mount": mount,
+        "base": base,
+        "method": "git-worktree-remove-only",
+        "git_remove_rc": None,
+        "before_list_rc": None,
+        "after_list_rc": None,
+        "before_registered": None,
+        "after_registered": None,
+        "removed": False,
+        "donor_gone": False,
+        "donor_exists_after": None,
+        "errors": [],
+        "log": os.path.join(ctx["prov_dir"], "donor-removal.log"),
+        "note": (
+            "Only `git worktree remove --force --force` on the exact registered "
+            "disposable wt-0 under the script-owned APFS mount.  No generic tree "
+            "delete and no `git worktree prune` fallback."
+        ),
+    }
+    ownership = {
+        "absolute": os.path.isabs(donor),
+        "canonical_no_symlink": bool(
+            canonical == os.path.normpath(donor) and not os.path.islink(donor)
+        ),
+        "exact_basename_wt_0": os.path.basename(canonical) == "wt-0",
+        "under_mount": under(canonical, mount),
+        "not_mount_root": canonical != os.path.realpath(mount),
+        "under_base": under(canonical, base),
+        "mount_is_mountpoint": os.path.ismount(mount),
+        "not_git_dir": canonical != os.path.realpath(ctx["git_dir"]),
+        "not_recipient": canonical != os.path.realpath(ctx["wt1"]),
+        "not_report_dir": not under(canonical, ctx["prov_dir"]),
+    }
+    info["ownership"] = ownership
+    info["ownership_ok"] = all(ownership.values())
+
+    before, before_err = git_worktree_list(ctx)
+    info["before_list_rc"] = before.returncode if before else None
+    info["before_list_stdout"] = before.stdout[-4000:] if before else None
+    info["before_list_stderr"] = (
+        before.stderr[-2000:] if before else before_err
+    )
+    info["before_registered"] = donor_registered(before, donor)
+    before_ok = bool(
+        info["ownership_ok"]
+        and before is not None
+        and before.returncode == 0
+        and info["before_registered"] is not None
+        and len(info["before_registered"]) == 1
+    )
+    if not before_ok:
+        info["errors"].append(
+            "before `git worktree list --porcelain`/ownership check failed; "
+            "donor removal was not attempted"
+        )
+        return info
+
+    if not os.path.lexists(donor):
+        after, after_err = git_worktree_list(ctx)
+        info["after_list_rc"] = after.returncode if after else None
+        info["after_list_stdout"] = after.stdout[-4000:] if after else None
+        info["after_list_stderr"] = (
+            after.stderr[-2000:] if after else after_err
+        )
+        info["after_registered"] = donor_registered(after, donor)
+        info["method"] = "already-absent-registered"
+        info["donor_exists_after"] = os.path.lexists(donor)
+        info["donor_gone"] = bool(
+            after is not None
+            and after.returncode == 0
+            and info["after_registered"] is not None
+            and len(info["after_registered"]) == 0
+            and not os.path.lexists(donor)
+        )
+        if not info["donor_gone"]:
+            info["errors"].append(
+                "registered-but-absent donor was not cleanly absent in the "
+                "after list; no fallback deletion/prune was attempted"
+            )
+        return info
+
+    remove_rc = None
+    try:
+        proc = subprocess.run(
+            ["git", "--git-dir=" + ctx["git_dir"], "worktree", "remove",
+             "--force", "--force", donor],
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+        remove_rc = proc.returncode
+        with open(info["log"], "w", encoding="utf-8") as log:
+            log.write(proc.stdout or "")
+            log.write(proc.stderr or "")
+    except (OSError, subprocess.TimeoutExpired) as err:
+        info["errors"].append(f"git worktree remove: {err}")
+        with open(info["log"], "w", encoding="utf-8") as log:
+            log.write(f"git worktree remove error: {err}\n")
+    info["git_remove_rc"] = remove_rc
+
+    after, after_err = git_worktree_list(ctx)
+    info["after_list_rc"] = after.returncode if after else None
+    info["after_list_stdout"] = after.stdout[-4000:] if after else None
+    info["after_list_stderr"] = (
+        after.stderr[-2000:] if after else after_err
+    )
+    info["after_registered"] = donor_registered(after, donor)
+    after_ok = bool(
+        after is not None
+        and after.returncode == 0
+        and info["after_registered"] is not None
+        and len(info["after_registered"]) == 0
+    )
+    info["removed"] = bool(remove_rc == 0)
+    info["donor_exists_after"] = os.path.lexists(donor)
+    info["donor_gone"] = bool(
+        remove_rc == 0
+        and after_ok
+        and not os.path.lexists(donor)
+    )
+    if not info["donor_gone"]:
+        info["errors"].append(
+            "`git worktree remove` and the after list did not prove the exact "
+            "wt-0 gone; no fallback deletion or prune was attempted"
+        )
+    return info
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+
+def main():
+    args = sys.argv[1:]
+    (
+        arm,
+        wt1,
+        donor,
+        git_dir,
+        stock_rustc,
+        prov_dir,
+        out_json,
+        build_json,
+        build_jsonl,
+        package_index,
+        dwarfdump_path,
+        lldb_path,
+        mount,
+        base,
+        final_df_kib,
+        leptos_commit,
+    ) = args
+    os.makedirs(prov_dir, exist_ok=True)
+    os.makedirs(os.path.join(prov_dir, "tmp"), exist_ok=True)
+    os.makedirs(os.path.join(prov_dir, "home"), exist_ok=True)
+
+    ctx = {
+        "arm": arm,
+        "wt1": wt1,
+        "donor": donor,
+        "git_dir": git_dir,
+        "stock_rustc": stock_rustc,
+        "prov_dir": prov_dir,
+        "out_json": out_json,
+        "build_json": build_json,
+        "build_jsonl": build_jsonl,
+        "package_index": package_index,
+        "dwarfdump_path": dwarfdump_path or None,
+        "lldb_path": lldb_path or None,
+        "mount": mount,
+        "base": base,
+        "leptos_commit": leptos_commit,
+        "final_df_kib": int(final_df_kib) if final_df_kib.isdigit() else None,
+        "started_ms": now_ms(),
+    }
+
+    result = {
+        "schema": SCHEMA,
+        "status": "running",
+        "reason": None,
+        "arm": arm,
+        "applies_to_arm": "ferun-members",
+        "phase": "after-final-df-and-all-measurement",
+        "final_df_recorded_before_diagnostics": True,
+        "final_df_used_kib": ctx["final_df_kib"],
+        "measured_context": {
+            "measured_mount": os.path.dirname(os.path.dirname(wt1)),
+            "recipient_worktree": wt1,
+            "donor_worktree": donor,
+            "diagnostics_dir": prov_dir,
+            "diagnostics_outside_recipient_worktree": not under(prov_dir, wt1),
+            "cargo_invocations": 0,
+            "selected_artifacts_rebuilt_or_rewritten": False,
+            "original_manifests_config_source_rewritten": False,
+        },
+        "leptos": {
+            "repo": LEPTOS_REPO,
+            "tag": LEPTOS_TAG,
+            "commit": leptos_commit,
+        },
+        "tools": {
+            "rustc": stock_rustc,
+            "dwarfdump": dwarfdump_path or None,
+            "lldb": lldb_path or None,
+        },
+        "selection": None,
+        "units": [],
+        "donor_removal": None,
+        "recipient_measurement": {},
+        "integrity_errors": [],
+        "no_guess_notes": [
+            "Every selected unit, fresh flag and rlib path comes from the actual "
+            "wt-1 build-1.json and raw build-1.jsonl compiler-artifact messages; "
+            "no artifact is inferred from a directory listing or a stale report.",
+            "A resolved breakpoint without an actual stop is recorded as "
+            "resolved_only, never as a hit.",
+            "A stop without displayable source is recorded as no_source; a "
+            "breakpoint that does not resolve or does not stop is recorded as "
+            "no_hit. Neither is turned into a pass.",
+            "The donor removal happens only after the benchmark final df was "
+            "recorded, inside the script's disposable hosted APFS.",
+        ],
+        "summary_path": os.path.join(prov_dir, "summary.md"),
+    }
+
+    try:
+        if arm != "ferun-members":
+            result["status"] = "not_applicable"
+            result["reason"] = (
+                "recipient debug provenance is scoped to the ferun-members cell; "
+                f"arm={arm}"
+            )
+            finish_result(ctx, result)
+            return 0
+
+        if not ctx["dwarfdump_path"] or not ctx["lldb_path"]:
+            result["status"] = "not_run"
+            result["reason"] = (
+                "dwarfdump and lldb are both required for the recipient debug "
+                "provenance diagnostic; one or both are unavailable on this runner"
+            )
+            finish_result(ctx, result)
+            return 0
+
+        if not os.path.isdir(wt1):
+            result["status"] = "not_run"
+            result["reason"] = f"recipient worktree is absent: {wt1}"
+            finish_result(ctx, result)
+            return 0
+
+        for label, path in (
+            ("build record", build_json),
+            ("raw compiler-artifact JSONL", build_jsonl),
+            ("locked package index", package_index),
+        ):
+            if not os.path.isfile(path):
+                result["status"] = "not_run"
+                result["reason"] = f"{label} is absent: {path}"
+                finish_result(ctx, result)
+                return 0
+
+        try:
+            selection = select_units(ctx)
+        except InsufficientSplit as err:
+            result["status"] = "no_fresh_rebuilt_split"
+            result["reason"] = str(err)
+            result["observed_unit_kinds"] = err.kinds
+            finish_result(ctx, result)
+            return 0
+        except SelectionError as err:
+            result["status"] = "selection_failed"
+            result["reason"] = str(err)
+            result["integrity_errors"].append(f"selection: {err}")
+            finish_result(ctx, result)
+            print(f"recipient debug provenance selection failed: {err}",
+                  file=sys.stderr)
+            return 3
+
+        public_selection = dict(selection)
+        public_selection["selected_units"] = [
+            {key: value for key, value in unit.items() if key != "main_rs"}
+            for unit in selection["selected_units"]
+        ]
+        write_json(os.path.join(prov_dir, "selection.json"), public_selection)
+        with open(os.path.join(prov_dir, "search-dirs.txt"), "w",
+                  encoding="utf-8") as stream:
+            stream.write("\n".join(ctx["search_dirs"]) + "\n")
+        result["selection"] = public_selection
+        result["tools"]["rustc_selected_units"] = stock_rustc
+        result["tools"]["dwarfdump_version"] = tool_version(
+            dwarfdump_path, ["--version"]
+        )
+        result["tools"]["lldb_version"] = tool_version(lldb_path, ["--version"])
+
+        result["recipient_measurement"]["du_before_kib"] = du_kib(
+            os.path.join(wt1, "target")
+        )
+
+        # 1) Compile both external callers, then phase 1 with the donor present.
+        for unit in ctx["units"]:
+            compiled = compile_unit(ctx, unit)
+            unit.pop("main_rs", None)
+            result["units"].append(unit)
+            if not compiled:
+                continue
+            exe = unit["compile"]["exe"]
+            cu = run_dwarfdump(ctx, unit, exe, "phase1")
+            unit["dwarfdump_phase1"] = cu
+            if not cu.get("belongs_to_selected_actual_json_unit"):
+                result["integrity_errors"].append(
+                    f"{unit['label']}: linked CU does not belong to the selected "
+                    f"actual JSON unit: {cu.get('assertion_error') or cu.get('reason')}"
+                )
+            selected_source = unit["source_abs_recipient"]
+            unit["phase1"] = {
+                "donor_present": os.path.isdir(donor),
+                "recipient_breakpoint": run_lldb(
+                    ctx,
+                    unit,
+                    exe,
+                    selected_source,
+                    unit["line"],
+                    unit["expected_line_text"],
+                    "phase1-recipient",
+                ),
+            }
+            recorded_source = cu.get("recorded_source_for_selected_file")
+            if recorded_source and real(recorded_source) != real(selected_source):
+                unit["phase1"]["recorded_path_breakpoint"] = run_lldb(
+                    ctx,
+                    unit,
+                    exe,
+                    recorded_source,
+                    unit["line"],
+                    unit["expected_line_text"],
+                    "phase1-recorded",
+                )
+            else:
+                unit["phase1"]["recorded_path_breakpoint"] = {
+                    "status": "skipped",
+                    "reason": (
+                        "DWARF-recorded path equals the absolute recipient "
+                        "file:line; the recipient breakpoint is the same probe"
+                    ),
+                    "breakpoint_file": recorded_source,
+                    "breakpoint_line": unit["line"],
+                }
+
+        phase1_tool_failure = any(
+            (unit.get("phase1", {}).get(key) or {}).get("status") == "tool_failure"
+            for unit in result["units"]
+            if unit.get("compile", {}).get("status") == "compiled"
+            for key in ("recipient_breakpoint", "recorded_path_breakpoint")
+        )
+        if phase1_tool_failure:
+            result["status"] = "tool_failure"
+            result["reason"] = (
+                "a phase-1 lldb probe failed to launch, crashed, timed out, or "
+                "produced no run/exit evidence; donor removal and phase 2 are "
+                "skipped rather than guessed"
+            )
+            result["donor_removal"] = {
+                "attempted": False,
+                "reason": "skipped because a phase-1 lldb probe was a tool failure",
+            }
+            finish_result(ctx, result)
+            return 6
+
+        if result["integrity_errors"]:
+            result["status"] = "cu_assertion_failed"
+            result["reason"] = result["integrity_errors"][0]
+            result["donor_removal"] = {
+                "attempted": False,
+                "reason": "skipped because the actual-JSON CU assertion failed",
+            }
+            finish_result(ctx, result)
+            return 3
+
+        # 2) Remove the donor only after phase 1 and after the final df.
+        result["donor_removal"] = remove_donor(ctx)
+        if not result["donor_removal"].get("donor_gone"):
+            result["status"] = "donor_removal_failed"
+            result["reason"] = (
+                "the exact registered disposable wt-0 was not verifiably removed "
+                "by `git worktree remove` with clean before/after lists; phase 2 "
+                "is skipped and no fallback deletion/prune is used"
+            )
+            finish_result(ctx, result)
+            return 6
+
+        # 3) Repeat the exact same diagnostics with the donor gone.
+        for unit in result["units"]:
+            if unit.get("compile", {}).get("status") != "compiled":
+                continue
+            exe = unit["compile"]["exe"]
+            unit["dwarfdump_phase2"] = run_dwarfdump(ctx, unit, exe, "phase2")
+            unit["phase2"] = {
+                "donor_present": os.path.isdir(donor),
+                "recipient_breakpoint": run_lldb(
+                    ctx,
+                    unit,
+                    exe,
+                    unit["source_abs_recipient"],
+                    unit["line"],
+                    unit["expected_line_text"],
+                    "phase2-recipient",
+                ),
+            }
+            recorded_source = (
+                unit.get("dwarfdump_phase1", {}).get(
+                    "recorded_source_for_selected_file"
+                )
+            )
+            if recorded_source and real(recorded_source) != real(
+                unit["source_abs_recipient"]
+            ):
+                unit["phase2"]["recorded_path_breakpoint"] = run_lldb(
+                    ctx,
+                    unit,
+                    exe,
+                    recorded_source,
+                    unit["line"],
+                    unit["expected_line_text"],
+                    "phase2-recorded",
+                )
+            else:
+                unit["phase2"]["recorded_path_breakpoint"] = {
+                    "status": "skipped",
+                    "reason": (
+                        "DWARF-recorded path equals the absolute recipient "
+                        "file:line; the recipient breakpoint is the same probe"
+                    ),
+                    "breakpoint_file": recorded_source,
+                    "breakpoint_line": unit["line"],
+                }
+
+        # 4) Prove the selected recipient artifacts were not mutated.
+        unchanged = True
+        for unit in result["units"]:
+            if not os.path.isfile(unit["rlib"]):
+                unit["rlib_sha256_after_donor_removal"] = None
+                unit["rlib_unchanged"] = False
+                unchanged = False
+                continue
+            after = sha256_file(unit["rlib"])
+            unit["rlib_sha256_after_donor_removal"] = after
+            unit["rlib_unchanged"] = after == unit["rlib_sha256_at_selection"]
+            unchanged = unchanged and unit["rlib_unchanged"]
+        result["recipient_measurement"].update(
+            {
+                "du_after_kib": du_kib(os.path.join(wt1, "target")),
+                "selected_rlib_hashes_unchanged": unchanged,
+                "selected_rlib_hashes": {
+                    unit["label"]: {
+                        "before": unit["rlib_sha256_at_selection"],
+                        "after": unit.get("rlib_sha256_after_donor_removal"),
+                        "unchanged": unit.get("rlib_unchanged"),
+                    }
+                    for unit in result["units"]
+                },
+                "cargo_invocations": 0,
+                "recipient_artifact_rewritten": False,
+                "recipient_measurement_mutated": not unchanged,
+            }
+        )
+        if not unchanged:
+            result["integrity_errors"].append(
+                "selected recipient rlib changed during the diagnostic; the "
+                "diagnostic must not rewrite measured artifacts"
+            )
+
+        compiled = [
+            unit for unit in result["units"]
+            if unit.get("compile", {}).get("status") == "compiled"
+        ]
+        phase2_tool_failure = any(
+            (unit.get("phase2", {}).get(key) or {}).get("status") == "tool_failure"
+            for unit in result["units"]
+            if unit.get("compile", {}).get("status") == "compiled"
+            for key in ("recipient_breakpoint", "recorded_path_breakpoint")
+        )
+        if result["integrity_errors"]:
+            result["status"] = "failed"
+            result["reason"] = result["integrity_errors"][0]
+            finish_result(ctx, result)
+            return 4
+        if phase2_tool_failure:
+            result["status"] = "tool_failure"
+            result["reason"] = (
+                "a phase-2 lldb probe failed to launch, crashed, timed out, or "
+                "produced no run/exit evidence; no provenance proof is claimed"
+            )
+            finish_result(ctx, result)
+            return 6
+        result["status"] = (
+            "ok" if len(compiled) == len(result["units"])
+            else ("partial" if compiled else "compile_failed")
+        )
+        finish_result(ctx, result)
+        return 0
+    except Exception:
+        result["status"] = "error"
+        result["reason"] = "unexpected diagnostic error"
+        result["traceback"] = traceback.format_exc()
+        try:
+            finish_result(ctx, result)
+        except Exception:
+            write_json(out_json, result)
+        print(traceback.format_exc(), file=sys.stderr)
+        return 5
+
+
+def tool_version(path, argv):
+    if not path:
+        return None
+    try:
+        proc = subprocess.run(
+            [path] + argv, capture_output=True, text=True, timeout=60, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return (proc.stdout or proc.stderr or "").splitlines()[0] if (
+        proc.stdout or proc.stderr
+    ) else None
+
+
+def finish_result(ctx, result):
+    result["finished_ms"] = now_ms()
+    result["elapsed_ms"] = result["finished_ms"] - ctx["started_ms"]
+    write_summary(ctx, result)
+    write_json(ctx["out_json"], result)
+
+
+def breakpoint_cell(probe):
+    if not probe or probe.get("status") == "skipped":
+        return "skipped"
+    if probe.get("status") == "not_run":
+        return "not-run"
+    if probe.get("stopped"):
+        return "stopped"
+    if probe.get("resolved_only"):
+        return "resolved-only"
+    if probe.get("resolved"):
+        return "resolved-no-stop"
+    return "no-hit"
+
+
+def write_summary(ctx, result):
+    path = result["summary_path"]
+    units = result.get("units") or []
+    donor = result.get("donor_removal") or {}
+    measurement = result.get("recipient_measurement") or {}
+    lines = [
+        "# Recipient debug provenance: scenario-one ferun-members (wt-1)",
+        "",
+        f"- Status: **{result.get('status')}**; phase `{result.get('phase')}`; "
+        f"final df recorded before diagnostics "
+        f"`{result.get('final_df_recorded_before_diagnostics')}`",
+        f"- Leptos `{LEPTOS_REPO}` tag `{LEPTOS_TAG}` commit "
+        f"`{result.get('leptos', {}).get('commit')}`",
+        f"- Tools: rustc `{result.get('tools', {}).get('rustc')}`; dwarfdump "
+        f"`{result.get('tools', {}).get('dwarfdump')}`; lldb "
+        f"`{result.get('tools', {}).get('lldb')}`",
+        "- Source of units: actual wt-1 `builds/build-1.json`, "
+        "`raw/logs/build-1.jsonl`, `builds/package-index-1.json` only.",
+        "- The diagnostic links external callers against the exact JSON-named "
+        "`.rlib`s with the pinned absolute rustc and actual artifact "
+        "directories; it never runs cargo and never rewrites a selected "
+        "artifact, manifest, config or source.",
+        "",
+    ]
+    if units:
+        lines.extend([
+            "| unit | kind | function | file:line (recipient) | rlib | CU comp_dir | "
+            "comp_dir scope | phase | recipient bp | recorded-path bp | "
+            "recipient stop | recorded stop | no source |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---:|",
+        ])
+        for unit in units:
+            cu = unit.get("dwarfdump_phase1") or {}
+            for phase, data in (("phase1 (donor present)", unit.get("phase1") or {}),
+                                ("phase2 (donor removed)", unit.get("phase2") or {})):
+                if not data:
+                    continue
+                rb = data.get("recipient_breakpoint") or {}
+                rec = data.get("recorded_path_breakpoint") or {}
+                lines.append(
+                    f"| {unit.get('label')} | {unit.get('kind')} | "
+                    f"`{unit.get('function')}` | "
+                    f"`{unit.get('source_rel')}:{unit.get('line')}` | "
+                    f"`{os.path.basename(unit.get('rlib') or '')}` | "
+                    f"`{cu.get('comp_dir')}` | {cu.get('comp_dir_scope')} | "
+                    f"{phase} | {breakpoint_cell(rb)} | {breakpoint_cell(rec)} | "
+                    f"recipient: `{rb.get('displayed_path') or 'none'}:{rb.get('displayed_line') or '?'}` "
+                    f"bp_moved={rb.get('bp_moved')} | "
+                    f"recorded: `{rec.get('displayed_path') or 'none'}:{rec.get('displayed_line') or '?'}` "
+                    f"bp_moved={rec.get('bp_moved')} | "
+                    f"no source: `{bool(rb.get('no_source') or rec.get('no_source'))}` |"
+                )
+        lines.append("")
+        for unit in units:
+            cu = unit.get("dwarfdump_phase1") or {}
+            p1 = unit.get("phase1") or {}
+            p2 = unit.get("phase2") or {}
+            r1 = p1.get("recipient_breakpoint") or {}
+            r2 = p2.get("recipient_breakpoint") or {}
+            c1 = p1.get("recorded_path_breakpoint") or {}
+            c2 = p2.get("recorded_path_breakpoint") or {}
+            lines.extend([
+                f"### {unit.get('label')} ({unit.get('kind')})",
+                f"- Actual JSON fresh `{unit.get('json_fresh')}`; exact rlib "
+                f"`{unit.get('rlib')}` sha256 `{unit.get('rlib_sha256_at_selection')}`; "
+                f"unchanged after donor removal `{unit.get('rlib_unchanged')}`",
+                f"- Selected `{unit.get('function')}` at "
+                f"`{unit.get('source_rel')}:{unit.get('line')}` "
+                f"(`{unit.get('expected_line_text')}`)",
+                f"- dwarfdump CU `{cu.get('cu_name')}`; comp_dir `{cu.get('comp_dir')}` "
+                f"(scope `{cu.get('comp_dir_scope')}`); producer `{cu.get('producer')}`; "
+                f"CU matches `{cu.get('matching_cu_dies')}`; belongs to selected actual "
+                f"JSON unit `{cu.get('belongs_to_selected_actual_json_unit')}`",
+                f"- Recorded source for the selected file "
+                f"`{cu.get('recorded_source_for_selected_file')}` "
+                f"(exists `{cu.get('recorded_source_exists')}`)",
+                f"- Recipient absolute breakpoint phase1: resolved `{r1.get('resolved')}` "
+                f"stopped `{r1.get('stopped')}` resolve-only `{r1.get('resolved_only')}` "
+                f"no-hit `{r1.get('no_hit')}` actual stop `{r1.get('actual_stop_path')}:{r1.get('actual_stop_line')}` "
+                f"requested `{r1.get('requested_file')}:{r1.get('requested_line')}` "
+                f"bp moved `{r1.get('bp_moved')}` exact requested line `{r1.get('stopped_at_requested_line')}` "
+                f"source rendered `{r1.get('source_available')}` "
+                f"expected line in excerpt `{r1.get('expected_line_in_rendered_excerpt')}` "
+                f"no-source `{r1.get('no_source')}`",
+                f"- Recipient absolute breakpoint phase2: resolved `{r2.get('resolved')}` "
+                f"stopped `{r2.get('stopped')}` resolve-only `{r2.get('resolved_only')}` "
+                f"no-hit `{r2.get('no_hit')}` actual stop `{r2.get('actual_stop_path')}:{r2.get('actual_stop_line')}` "
+                f"requested `{r2.get('requested_file')}:{r2.get('requested_line')}` "
+                f"bp moved `{r2.get('bp_moved')}` exact requested line `{r2.get('stopped_at_requested_line')}` "
+                f"source rendered `{r2.get('source_available')}` "
+                f"expected line in excerpt `{r2.get('expected_line_in_rendered_excerpt')}` "
+                f"no-source `{r2.get('no_source')}`",
+                f"- Recorded-path breakpoint phase1: file `{c1.get('breakpoint_file')}` "
+                f"requested line `{c1.get('breakpoint_line')}` resolved `{c1.get('resolved')}` "
+                f"stopped `{c1.get('stopped')}` displayed `{c1.get('displayed_path')}:{c1.get('displayed_line')}` "
+                f"actual stop `{c1.get('actual_stop_path')}:{c1.get('actual_stop_line')}` "
+                f"bp moved `{c1.get('bp_moved')}` exact requested line `{c1.get('stopped_at_requested_line')}` "
+                f"source rendered `{c1.get('source_available')}` "
+                f"expected line in excerpt `{c1.get('expected_line_in_rendered_excerpt')}` "
+                f"no-source `{c1.get('no_source')}`",
+                f"- Recorded-path breakpoint phase2: file `{c2.get('breakpoint_file')}` "
+                f"requested line `{c2.get('breakpoint_line')}` resolved `{c2.get('resolved')}` "
+                f"stopped `{c2.get('stopped')}` displayed `{c2.get('displayed_path')}:{c2.get('displayed_line')}` "
+                f"actual stop `{c2.get('actual_stop_path')}:{c2.get('actual_stop_line')}` "
+                f"bp moved `{c2.get('bp_moved')}` exact requested line `{c2.get('stopped_at_requested_line')}` "
+                f"source rendered `{c2.get('source_available')}` "
+                f"expected line in excerpt `{c2.get('expected_line_in_rendered_excerpt')}` "
+                f"no-source `{c2.get('no_source')}`",
+                f"- Compile `{(unit.get('compile') or {}).get('status')}` rc "
+                f"`{(unit.get('compile') or {}).get('rc')}`; log "
+                f"`{(unit.get('compile') or {}).get('log')}`",
+                "",
+            ])
+    lines.extend([
+        "## Donor removal and recipient integrity",
+        "",
+        f"- Donor `{ctx['donor']}`: attempted `{donor.get('attempted')}`, method "
+        f"`{donor.get('method')}`, removed `{donor.get('removed')}`, donor gone "
+        f"`{donor.get('donor_gone')}`, still registered in git worktrees "
+        f"`{donor.get('still_registered_in_git_worktrees')}`",
+        f"- Selected rlib hashes unchanged "
+        f"`{measurement.get('selected_rlib_hashes_unchanged')}`; Cargo invocations "
+        f"`0`; selected artifacts rebuilt/rewritten `False`; recipient measurement "
+        f"mutated `{measurement.get('recipient_measurement_mutated')}`",
+        "",
+    ])
+    if result.get("integrity_errors"):
+        lines.append("## Integrity errors")
+        lines.extend(f"- {item}" for item in result["integrity_errors"])
+        lines.append("")
+    with open(path, "w", encoding="utf-8") as stream:
+        stream.write("\n".join(lines) + "\n")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PY
+  local provenance_status="unknown"
+  if [ -f "$out_json" ]; then
+    provenance_status="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status","unknown"))' "$out_json" 2>/dev/null || echo unknown)"
+  fi
+  emit provenance "status=$provenance_status" "path=$out_json"
+  if [ "$provenance_status" = "donor_removal_failed" ]; then
+    note "recipient debug provenance: the exact registered disposable wt-0 was not verifiably removed by git worktree remove with clean before/after lists; no fallback deletion/prune is used (status=donor_removal_failed)."
+  fi
+  # A CU/selection assertion failure is diagnostic evidence, not a reason to
+  # rewrite the already-recorded benchmark outcome; report it explicitly.  A
+  # tool failure (launch/crash/timeout/missing LLDB metadata) or a selected-
+  # artifact mutation is a real harness failure and must not be hidden.
+  case "$rc" in
+    0) ;;
+    3)
+      note "recipient debug provenance recorded an explicit CU/selection assertion failure (status=$provenance_status); benchmark measurement is unchanged and no provenance proof is claimed."
+      ;;
+    4)
+      fail_arm "recipient debug provenance found selected rlib mutation (exit $rc); evidence retained under $prov_dir"
+      ;;
+    5)
+      fail_arm "recipient debug provenance crashed unexpectedly (exit $rc); evidence retained under $prov_dir"
+      ;;
+    6)
+      fail_arm "recipient debug provenance hit a tool failure (launch/crash/timeout/git failure or missing LLDB metadata) (exit $rc, status=$provenance_status); evidence retained under $prov_dir"
+      ;;
+    *)
+      fail_arm "recipient debug provenance exited $rc unexpectedly (status=$provenance_status); evidence retained under $prov_dir"
+      ;;
+  esac
+}
+
+run_recipient_debug_provenance
 
 STATUS="ok"
 REASON=""
