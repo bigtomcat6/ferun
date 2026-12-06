@@ -18,6 +18,93 @@ launchd_evidence_sha256() {
     shasum -a 256 "$1" | awk '{print $1}'
 }
 
+# Shared, read-only owner+permission predicate for private directories that
+# must be exactly owner-rwx 0700.  MODE is the permission field from Darwin
+# `stat -f '%Mp%Lp'` (four digits, e.g. 0700) or `stat -f '%Lp'` (three
+# digits, e.g. 700); both spellings describe the same numeric permission set.
+# Malformed/non-octal text, special mode bits (setuid/setgid/sticky) and every
+# mode other than exactly 0700 are rejected.  It only compares its arguments.
+private_dir_owner_mode_ok() {
+    local owner="$1" mode="$2" expected_owner="$3"
+    [ "$owner" = "$expected_owner" ] || return 1
+    case "$mode" in
+        700|0700) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Inert self-test helper: assert the predicate result against a literal case.
+# It only compares arguments and writes to stdout/stderr, never the filesystem.
+_private_dir_owner_mode_expect() {
+    local want="$1" owner="$2" mode="$3" expected_owner="$4" label="$5" got
+    if private_dir_owner_mode_ok "$owner" "$mode" "$expected_owner"; then
+        got=0
+    else
+        got=1
+    fi
+    if [ "$got" -ne "$want" ]; then
+        printf 'FAIL %s: owner=%s mode=%s rc=%s want=%s\n' \
+            "$label" "$owner" "$mode" "$got" "$want" >&2
+        return 1
+    fi
+    printf 'ok %s\n' "$label"
+    return 0
+}
+
+# Dedicated inert self-test.  It makes no files/temp files and runs no
+# launchctl/ferun command; it only compares literal stat values plus, when the
+# script exists, one read-only stat of this file itself.
+private_dir_owner_mode_self_test() {
+    local uid failures=0 path owner mode want
+    uid="$(id -u)"
+    _private_dir_owner_mode_expect 0 "$uid" 0700 "$uid" \
+        '0700 same owner accepted' || failures=$((failures + 1))
+    _private_dir_owner_mode_expect 0 "$uid" 700 "$uid" \
+        '700 same owner accepted' || failures=$((failures + 1))
+    _private_dir_owner_mode_expect 1 "$uid" 0755 "$uid" \
+        '0755 rejected' || failures=$((failures + 1))
+    _private_dir_owner_mode_expect 1 "$((uid + 1))" 0700 "$uid" \
+        'wrong owner rejected' || failures=$((failures + 1))
+    _private_dir_owner_mode_expect 1 "$uid" 1700 "$uid" \
+        'special bits rejected' || failures=$((failures + 1))
+    _private_dir_owner_mode_expect 1 "$uid" 07x0 "$uid" \
+        'malformed octal rejected' || failures=$((failures + 1))
+    _private_dir_owner_mode_expect 1 "$uid" 07000 "$uid" \
+        'overlong mode rejected' || failures=$((failures + 1))
+    path="${BASH_SOURCE[0]:-}"
+    if [ -e "$path" ]; then
+        owner="$(/usr/bin/stat -f '%u' "$path" 2>/dev/null || true)"
+        mode="$(/usr/bin/stat -f '%Mp%Lp' "$path" 2>/dev/null || true)"
+        if [ -n "$owner" ] && [ -n "$mode" ]; then
+            want=1
+            [ "$owner" = "$uid" ] || want=1
+            if [ "$owner" = "$uid" ] && { [ "$mode" = 0700 ] || [ "$mode" = 700 ]; }; then
+                want=0
+            fi
+            _private_dir_owner_mode_expect "$want" "$owner" "$mode" "$uid" \
+                'read-only stat of this file' || failures=$((failures + 1))
+        fi
+    fi
+    if [ "$failures" -ne 0 ]; then
+        printf 'self-test: %s case(s) failed\n' "$failures" >&2
+        return 1
+    fi
+    printf 'self-test: all cases passed\n'
+    return 0
+}
+
+# Guarded entrypoint: sourcing this file has no side effects; the self-test
+# runs only when this file is executed directly with --self-test.
+if [ "${BASH_SOURCE[0]:-}" = "$0" ]; then
+    case "${1:-}" in
+        --self-test) private_dir_owner_mode_self_test; exit $? ;;
+        *)
+            printf 'usage: %s --self-test\n' "$0" >&2
+            exit 2
+            ;;
+    esac
+fi
+
 # A caller may pin one private staging directory; otherwise a private temp
 # directory is created per call.  Raw files are mode 0600 and never uploaded.
 launchd_evidence_raw_dir() {

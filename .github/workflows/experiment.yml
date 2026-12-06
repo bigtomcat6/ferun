@@ -51,7 +51,8 @@
 
 # Safety: hosted runners only, read-only `contents`, pinned action SHAs, no
 # secrets, no `pull_request_target`, no self-hosted runners, and no push
-# trigger. Every job's first step prints runner/filesystem information, and
+# trigger outside the temporary exact public PR5 branch activation below.
+# Every job's first step prints runner/filesystem information, and
 # every shard's first harness step captures the full runner spec.
 
 name: experiment
@@ -97,6 +98,14 @@ on:
         type: string
         required: false
         default: ""
+  # TEMPORARY: exact public PR5 branch-only activation for scenario-one.  The
+  # permanent workflow_dispatch `scenario_one` opt-in stays available.  All
+  # pre-existing jobs remain dispatch/PR-only, so a push runs only the scenario
+  # preflight and its dependent formal matrix.  Remove this trigger together
+  # with the push-only gate/job conditions after the reviewed deployment.
+  push:
+    branches:
+      - feat/v0.1-experiment-harness
   pull_request:
     branches:
       - main
@@ -119,8 +128,10 @@ env:
   PYTHONHASHSEED: "0"
   CARGO_TERM_COLOR: never
   NO_COLOR: "1"
-  # Reviewed PR4 B product, including the launchd diagnostics opt-in.
-  SCENARIO_B_COMMIT_PIN: "469fcc0ae59427d4ac36605ff9e4e81d8fed9656"
+  # Reviewed public PR4 B product: f1f9c74 owns the disabled-volume reason.
+  # Supersedes the earlier 469fcc0ae59427d4ac36605ff9e4e81d8fed9656 pin
+  # still used by the focused launchd diagnostic route.
+  SCENARIO_B_COMMIT_PIN: "f1f9c74fd28184025665fdf00d88d615b71d560c"
 
 jobs:
   gate:
@@ -129,6 +140,7 @@ jobs:
     outputs:
       pr4_pin: ${{ steps.scenario_pin.outputs.pr4_pin }}
     if: >-
+      github.event_name == 'push' ||
       github.event_name == 'pull_request' ||
       inputs.mode != 'smoke' ||
       inputs.scenario_one == true
@@ -170,6 +182,7 @@ jobs:
       - name: Require validated PR4 pin when scenario-one is requested
         id: scenario_pin
         if: >-
+          github.event_name == 'push' ||
           (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true)
         shell: bash
         env:
@@ -198,6 +211,7 @@ jobs:
     needs: gate
     if: >-
       needs.gate.result == 'success' &&
+      github.event_name == 'push' ||
       (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true)
     uses: ./.github/workflows/static-script-checks.yml
     with:
@@ -622,7 +636,8 @@ jobs:
     needs: [gate, static-script-checks]
     if: >-
       needs.gate.result == 'success' &&
-      (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true)
+      ((github.event_name == 'push' && github.ref == 'refs/heads/feat/v0.1-experiment-harness') ||
+       (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true))
     runs-on: macos-26-intel
     # Hard bound: two JIT worktrees, tracked fixture, and one shared host
     # fixture Cargo target per cell.  A timeout fails the cell; it is not a pass.
@@ -721,7 +736,8 @@ jobs:
     if: >-
       needs.gate.result == 'success' &&
       needs.scenario_preflight.result == 'success' &&
-      (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true)
+      ((github.event_name == 'push' && github.ref == 'refs/heads/feat/v0.1-experiment-harness') ||
+       (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true))
     runs-on: macos-26-intel
     timeout-minutes: 360
     strategy:

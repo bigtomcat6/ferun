@@ -2724,13 +2724,11 @@ prepare_install_diagnostics() {
   mkdir -p "$LAUNCHD_EVIDENCE_RAW_DIR" 2>/dev/null ||
     block "cannot create private launchd staging dir $LAUNCHD_EVIDENCE_RAW_DIR"
   chmod 0700 "$LAUNCHD_EVIDENCE_RAW_DIR"
-  local diag_uid gid mode
+  local diag_uid mode
   diag_uid="$(stat -f '%u' "$INSTALL_DIAGNOSTICS_DIR" 2>/dev/null || true)"
-  gid="$(stat -f '%g' "$INSTALL_DIAGNOSTICS_DIR" 2>/dev/null || true)"
   mode="$(stat -f '%Mp%Lp' "$INSTALL_DIAGNOSTICS_DIR" 2>/dev/null || true)"
-  [ "$diag_uid" = "$(id -u)" ] ||
-    block "install diagnostics dir owner $(id -u) required; got $diag_uid"
-  [ "$mode" = "700" ] || block "install diagnostics dir mode 0700 required; got $mode"
+  private_dir_owner_mode_ok "$diag_uid" "$mode" "$(id -u)" ||
+    block "install diagnostics dir owner $(id -u) mode 0700 required; got owner=$diag_uid mode=$mode"
 }
 
 # Product PRE-rollback facts and the original definition path/ancestors/Owners

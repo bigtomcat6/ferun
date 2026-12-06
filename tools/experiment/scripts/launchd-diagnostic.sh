@@ -264,8 +264,11 @@ PY
 }
 
 private_dir() {
-    [ ! -L "$1" ] && [ -d "$1" ] &&
-        [ "$(/usr/bin/stat -f '%u:%Lp' "$1")" = "$(id -u):700" ]
+    local owner mode
+    [ ! -L "$1" ] && [ -d "$1" ] || return 1
+    owner="$(/usr/bin/stat -f '%u' "$1" 2>/dev/null)" || return 1
+    mode="$(/usr/bin/stat -f '%Mp%Lp' "$1" 2>/dev/null)" || return 1
+    private_dir_owner_mode_ok "$owner" "$mode" "$(id -u)"
 }
 
 write_control() {
