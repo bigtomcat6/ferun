@@ -338,7 +338,8 @@ class LaunchdWorkflowSafetyTests(unittest.TestCase):
             self.assertNotIn("self-hosted", code.lower())
             self.assertIn("permissions:\n  contents: read", code)
             if filename == "launchd-diagnostic.yml":
-                self.assertIn("push:\n    branches:\n      - feat/v0.1-experiment-harness\n", code)
+                self.assertNotRegex(code, r"(?m)^  push:")
+                self.assertIn("run-ferun-launchd-diagnostic", code)
             else:
                 self.assertNotRegex(code, r"(?m)^  push:")
 
@@ -434,6 +435,23 @@ class ScenarioHarnessWiringTests(unittest.TestCase):
             self.harness.index("capture_install_prestate"),
             self.harness.index("FERUN_LAUNCHD_DIAGNOSTICS_DIR=\"$INSTALL_DIAGNOSTICS_DIR\""),
         )
+
+    def test_measured_home_is_owner_private_on_the_system_volume(self) -> None:
+        self.assertIn('MEASURED_HOME="$BASE/measured-home"', self.harness)
+        self.assertIn('MEASURED_CARGO_HOME="$MOUNT/home/.cargo"', self.harness)
+        self.assertIn('MEASURED_TMP="$MOUNT/home/tmp"', self.harness)
+        self.assertNotIn('MEASURED_CARGO_HOME="$MEASURED_HOME/.cargo"', self.harness)
+        self.assertNotIn('MEASURED_TMP="$MEASURED_HOME/tmp"', self.harness)
+        self.assertIn('chmod 0700 "$MEASURED_HOME"', self.harness)
+        self.assertIn('MEASURED_HOME device equals image device', self.harness)
+        self.assertIn('FilesystemOwnersEnabled', self.harness)
+        self.assertNotIn('ln -s "$MEASURED_CARGO_HOME"', self.harness)
+        self.assertNotIn('ln -s "$MEASURED_TMP"', self.harness)
+        # Effective variables keep CARGO_HOME and TMP on the image while HOME
+        # is owner-private on the system volume.
+        self.assertIn('HOME="$MEASURED_HOME"', self.harness)
+        self.assertIn('CARGO_HOME="$MEASURED_CARGO_HOME"', self.harness)
+        self.assertIn('TMPDIR="$MEASURED_TMP"', self.harness)
 
     def test_experiment_routes_require_validated_pr4_pin(self) -> None:
         self.assertIn("pr4_pin:", self.experiment)

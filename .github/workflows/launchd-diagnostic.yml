@@ -2,9 +2,8 @@
 #
 # Diagnostic-only.  This workflow never starts the formal scenario-one matrix,
 # never depends on a preflight result, and never converts a bootstrap failure
-# into a pass.  It exists so a later, explicitly approved scoped Draft push can
-# collect one run of evidence on the exact feature-branch push; manual runs
-# (if registered on the default branch) also require a confirmation string.
+# into a pass.  Manual runs (if registered on the default branch) require a
+# confirmation string; there is no push trigger.
 #
 # It consumes the PR4 FERUN_LAUNCHD_DIAGNOSTICS_DIR opt-in inside the same
 # hosted job: one focused `ferun install`, exactly one fresh
@@ -29,9 +28,6 @@ on:
         description: "Type run-ferun-launchd-diagnostic to confirm this diagnostic-only run"
         required: true
         type: string
-  push:
-    branches:
-      - feat/v0.1-experiment-harness
 
 permissions:
   contents: read
@@ -45,10 +41,8 @@ jobs:
     name: static-script-checks
     if: >-
       github.repository == 'bigtomcat6/ferun' &&
-      (
-        (github.event_name == 'push' && github.ref == 'refs/heads/feat/v0.1-experiment-harness') ||
-        (github.event_name == 'workflow_dispatch' && inputs.confirm == 'run-ferun-launchd-diagnostic')
-      )
+      github.event_name == 'workflow_dispatch' &&
+      inputs.confirm == 'run-ferun-launchd-diagnostic'
     uses: ./.github/workflows/static-script-checks.yml
     with:
       pr4_pin: ${{ inputs.pr4_pin || '469fcc0ae59427d4ac36605ff9e4e81d8fed9656' }}
@@ -60,10 +54,8 @@ jobs:
     needs: static-script-checks
     if: >-
       github.repository == 'bigtomcat6/ferun' &&
-      (
-        (github.event_name == 'push' && github.ref == 'refs/heads/feat/v0.1-experiment-harness') ||
-        (github.event_name == 'workflow_dispatch' && inputs.confirm == 'run-ferun-launchd-diagnostic')
-      )
+      github.event_name == 'workflow_dispatch' &&
+      inputs.confirm == 'run-ferun-launchd-diagnostic'
     runs-on: macos-26-intel
     timeout-minutes: 45
     steps:

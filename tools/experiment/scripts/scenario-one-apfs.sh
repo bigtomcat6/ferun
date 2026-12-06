@@ -95,8 +95,9 @@
 # Workflow: .github/workflows/experiment.yml exposes scenario one through the
 # permanent `scenario_one` dispatch opt-in.  Preflight (2 worktrees, tracked
 # fixture) gates the formal A matrix (5 worktrees, pinned Leptos), and the
-# controller pins the public B maintain commit at launch.  No push trigger is
-# active.
+# controller pins the public B maintain commit at launch.  A temporary exact-
+# branch push trigger (feat/v0.1-experiment-harness) is active for the
+# reviewed PR5 deployment only.
 #
 # Usage: scenario-one-apfs.sh <stock|fork|ferun|ferun-members>
 #        scenario-one-apfs.sh --gc-evidence [--out FILE] AUDIT REPORT TARGET
@@ -2043,9 +2044,17 @@ IMAGE="$BASE/scenario-one-$ARM.sparseimage"
 REPORT_DIR="$BASE/report"
 RAW_DIR="$BASE/raw"
 LOGS="$REPORT_DIR/logs"
-MEASURED_HOME="$MOUNT/home"
-MEASURED_CARGO_HOME="$MEASURED_HOME/.cargo"
-MEASURED_TMP="$MEASURED_HOME/tmp"
+# Isolated measured HOME on the host system volume (not the image).  The hosted
+# launchd bootstrap refuses a HOME on a volume with Owners Disabled (diagnostic
+# run 47684144713: rc0 on the system volume Owners Enabled, rc5 on the image
+# Owners Disabled with the log literal `bad ownership`).  MEASURED_HOME is
+# created owner-private 0700.  The effective CARGO_HOME and TMP stay on the
+# image at their exact prior paths so the df identity and cached registry/git/
+# target directories are unchanged; explicit effective variables are used,
+# never .cargo/tmp symlinks.
+MEASURED_HOME="$BASE/measured-home"
+MEASURED_CARGO_HOME="$MOUNT/home/.cargo"
+MEASURED_TMP="$MOUNT/home/tmp"
 GIT_ROOT="$MOUNT/leptos"
 GIT_DIR="$GIT_ROOT/repo.git"
 HOST_BUILD="$BASE/host"
@@ -4979,6 +4988,24 @@ log "baseline pre-install/fetch df used KiB: $BASELINE_USED_KIB"
 
 mkdir -p "$MEASURED_HOME" "$MEASURED_CARGO_HOME" "$MEASURED_TMP" \
   "$GIT_ROOT" "$MOUNT/reports" "$HOST_BUILD"
+chmod 0700 "$MEASURED_HOME"
+# Validate canonical unique dirs and system device vs $MOUNT; record Owners.
+measured_home_canonical="$(cd "$MEASURED_HOME" && pwd -P)"
+mount_canonical="$(cd "$MOUNT" && pwd -P)"
+cargo_canonical="$(cd "$MEASURED_CARGO_HOME" && pwd -P)"
+tmp_canonical="$(cd "$MEASURED_TMP" && pwd -P)"
+[ "$measured_home_canonical" = "$MEASURED_HOME" ] || block "MEASURED_HOME is not canonical: $measured_home_canonical"
+[ "$cargo_canonical" = "$MEASURED_CARGO_HOME" ] || block "MEASURED_CARGO_HOME is not canonical: $cargo_canonical"
+[ "$tmp_canonical" = "$MEASURED_TMP" ] || block "MEASURED_TMP is not canonical: $tmp_canonical"
+[ "$measured_home_canonical" != "$cargo_canonical" ] && [ "$measured_home_canonical" != "$tmp_canonical" ] &&
+  [ "$cargo_canonical" != "$tmp_canonical" ] || block "MEASURED dirs are not unique: home=$measured_home_canonical cargo=$cargo_canonical tmp=$tmp_canonical"
+measured_home_device="$(stat -f '%d' "$measured_home_canonical")"
+mount_device="$(stat -f '%d' "$mount_canonical")"
+[ "$measured_home_device" != "$mount_device" ] || block "MEASURED_HOME device equals image device: $measured_home_device == $mount_device"
+# Record Owners via stat chain artifacts; the launchd evidence stat chains
+# capture $MEASURED_HOME ownership (owner-private 0700 on system volume)
+# and $MOUNT ownership (Owners Disabled on hosted image).
+log "MEASURED_HOME=$measured_home_canonical (dev=$measured_home_device, mode=$(stat -f '%Lp' "$measured_home_canonical")) MOUNT=$mount_canonical (dev=$mount_device, owners=$(diskutil info -plist "$MOUNT" 2>/dev/null | awk -F'<[^>]+>' '/FilesystemOwnersEnabled/ {print $3}' || echo unknown))"
 
 "$PYTHON" - "$REPORT_DIR/image.json" "$MOUNT" "$IMAGE_SIZE" "$FILESYSTEM" \
   "$CLONE_PROBE" "$HOST_FREE_MIB" "$MOUNT_FREE_MIB" "$BASELINE_USED_KIB" \
@@ -5442,7 +5469,10 @@ create_worktree() {
 # requested slim-debuginfo block only from the product install below; no
 # hand-written config exists in this harness.
 #
+# mkdir -p "$MEASURED_HOME" "$MEASURED_CARGO_HOME" "$MEASURED_TMP" \
+#   "$GIT_ROOT" "$MOUNT/reports" "$HOST_BUILD" (done once earlier with chmod)
 mkdir -p "$MEASURED_HOME" "$MEASURED_CARGO_HOME" "$MEASURED_TMP"
+chmod 0700 "$MEASURED_HOME"
 
 case "$ARM" in
   stock) MEASURED_CARGO="$STOCK_CARGO" ;;
