@@ -1,17 +1,16 @@
 # Explicit hosted validation for the real Ferun install lifecycle on Linux and
 # Windows.
 #
-# This workflow is manually dispatchable with explicit confirmation, runs from a
-# same-repository, non-draft pull request targeting main, and (temporarily) from
-# an exact-branch push to the public feature branch below, so both hosted cells
-# exercise the current product behavior without changing repository variables,
-# settings, or secrets; it references none.
+# This workflow is manually dispatchable with explicit confirmation and runs
+# from a same-repository, non-draft pull request targeting main, so both hosted
+# cells exercise the current product behavior without changing repository
+# variables, settings, or secrets; it references none.
 #
 # Fork pull requests and other branches are excluded by the same-repository
-# head-ref and exact-ref guards. No secrets are referenced. Actions are pinned
-# to full commit SHAs, job permissions are contents:read only, and both jobs
-# upload their result.json and logs with `if: always()` so a non-pass or failure
-# is as visible as a pass.
+# head-ref guards. No secrets are referenced. Actions are pinned to full commit
+# SHAs, job permissions are contents:read only, and both jobs upload their
+# result.json and logs with `if: always()` so a non-pass or failure is as
+# visible as a pass.
 #
 # The scripts are expected to report `non-pass` (exit 3) when the current
 # product intentionally leaves the native scheduler unregistered after the
@@ -45,13 +44,6 @@ on:
       - synchronize
       - reopened
       - ready_for_review
-  # Temporary, exact-branch push trigger for one scoped hosted validation run.
-  # It accepts only the public feature branch below (never main, never a
-  # wildcard) and is meant to be removed once both cells have run; the durable
-  # route remains manual workflow_dispatch.
-  push:
-    branches:
-      - feat/v0.1-compression-parity
 
 permissions:
   contents: read
@@ -71,8 +63,6 @@ jobs:
       (
         (github.event_name == 'workflow_dispatch' &&
          github.event.inputs.confirm == 'yes') ||
-        (github.event_name == 'push' &&
-         github.ref == 'refs/heads/feat/v0.1-compression-parity') ||
         (github.event_name == 'pull_request' &&
          github.event.pull_request.head.repo.full_name == github.repository &&
          github.event.pull_request.head.ref == 'feat/v0.1-compression-parity' &&
@@ -132,8 +122,6 @@ jobs:
       (
         (github.event_name == 'workflow_dispatch' &&
          github.event.inputs.confirm == 'yes') ||
-        (github.event_name == 'push' &&
-         github.ref == 'refs/heads/feat/v0.1-compression-parity') ||
         (github.event_name == 'pull_request' &&
          github.event.pull_request.head.repo.full_name == github.repository &&
          github.event.pull_request.head.ref == 'feat/v0.1-compression-parity' &&

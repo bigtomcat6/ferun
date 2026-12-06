@@ -5,7 +5,7 @@
 //! only child process it may start is the Linux script's `--check` mode, which
 //! is explicitly inert and writes a `check` result.
 //!
-//! These checks keep the new workflow from becoming an accidental broad push
+//! These checks keep the new workflow from becoming an accidental push
 //! activation, an unpinned action consumer, a secret/pull_request_target
 //! surface, or a direct `maintain` substitute.
 
@@ -156,25 +156,14 @@ fn assert_uses_are_sha_pinned(text: &str) {
 #[test]
 fn workflow_activates_only_manually_or_on_the_owned_pull_request() {
     let text = workflow();
-    // The temporary push trigger must be present, but scoped to exactly the
-    // public feature branch: never main, never a wildcard, never unbounded.
-    let push = text
-        .split("\n  push:")
-        .nth(1)
-        .expect("the temporary exact-branch push trigger must be present");
-    let push = push.split("\npermissions:").next().unwrap_or(push);
     assert!(
-        push.contains("branches:") && push.contains("- feat/v0.1-compression-parity"),
-        "the push trigger must be filtered to the exact feature branch: {push}"
-    );
-    assert!(
-        !push.contains("- main") && !push.contains('*'),
-        "the push trigger must not be persistent or broad: {push}"
+        !text.contains("\n  push:"),
+        "the temporary exact-branch push trigger must stay removed"
     );
     assert_eq!(
         text.matches("branches:").count(),
-        2,
-        "only the scoped push trigger and the pull_request filter may declare branches"
+        1,
+        "only the pull_request trigger may declare a branch filter"
     );
     assert!(!text.contains("pull_request_target"));
     assert!(!text.contains("secrets."));
@@ -189,17 +178,8 @@ fn workflow_activates_only_manually_or_on_the_owned_pull_request() {
 #[test]
 fn workflow_is_gated_to_the_owned_pull_request_and_uploads_both_outcomes() {
     let text = workflow();
-    assert_eq!(
-        text.matches("github.event_name == 'push'").count(),
-        2,
-        "both hosted cells must gate the temporary push trigger"
-    );
-    assert_eq!(
-        text.matches("github.ref == 'refs/heads/feat/v0.1-compression-parity'")
-            .count(),
-        2,
-        "the push route must require the exact public feature branch on both cells"
-    );
+    assert!(!text.contains("github.event_name == 'push'"));
+    assert!(!text.contains("refs/heads/feat/v0.1-compression-parity"));
     assert!(text.contains("github.repository == 'bigtomcat6/ferun'"));
     assert!(text.contains("github.event.inputs.confirm == 'yes'"));
     assert!(text.contains("github.event.pull_request.head.repo.full_name == github.repository"));
