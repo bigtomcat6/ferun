@@ -1,0 +1,280 @@
+//! Transactional install receipt.
+//!
+//! The receipt is written before external changes with `pending: true`, then
+//! rewritten only after every owned change succeeded. Uninstall refuses a
+//! pending receipt rather than guessing at a partially applied install. Every
+//! stored byte sequence is re-hashed before it can authorize a removal.
+
+use super::git_hook::ChainedHook;
+use super::scheduler::{Platform, SchedulerFile};
+use super::sha256;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Receipt schema version.
+pub const SCHEMA: &str = "ferun.install.receipt/v1";
+/// Receipt file name inside the Ferun state directory.
+pub const RECEIPT_FILE_NAME: &str = "install-receipt.json";
+
+/// Exact managed hook evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookReceipt {
+    pub hooks_dir: PathBuf,
+    pub hook_path: PathBuf,
+    pub contents: Vec<u8>,
+    pub sha256: String,
+    pub chained: Vec<ChainedKind>,
+    pub original: Option<OriginalHook>,
+    /// Repository-hook forwarders owned only when Ferun created the hooks dir.
+    pub forwarders: Vec<OwnedFile>,
+}
+
+/// One owned hook forwarder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnedFile {
+    pub path: PathBuf,
+    pub contents: Vec<u8>,
+    pub sha256: String,
+}
+
+/// Serialized form of [`ChainedHook`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChainedKind {
+    Path { path: PathBuf },
+    RepositoryDefault,
+}
+
+impl From<&ChainedHook> for ChainedKind {
+    fn from(value: &ChainedHook) -> Self {
+        match value {
+            ChainedHook::Path(path) => Self::Path { path: path.clone() },
+            ChainedHook::RepositoryDefault => Self::RepositoryDefault,
+        }
+    }
+}
+
+/// Backed-up original hook.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginalHook {
+    pub backup_path: PathBuf,
+    pub sha256: String,
+    pub len: u64,
+}
+
+/// Git configuration state owned by Ferun.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitReceipt {
+    pub effective_hooks_path: PathBuf,
+    /// True only when Ferun set the global value because it was absent.
+    pub set_global: bool,
+}
+
+/// Cargo profile state owned by Ferun.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileReceipt {
+    pub path: PathBuf,
+    pub inserted: Vec<u8>,
+    pub inserted_sha256: String,
+    pub original_was_absent: bool,
+}
+
+impl ProfileReceipt {
+    pub fn verify(&self) -> bool {
+        sha256::digest_hex(&self.inserted) == self.inserted_sha256
+    }
+}
+
+/// Scheduler state owned by Ferun.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchedulerReceipt {
+    pub platform: Platform,
+    pub definition_dir: PathBuf,
+    pub files: Vec<SchedulerFile>,
+    pub registered: bool,
+}
+
+/// Complete install receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallReceipt {
+    pub schema: String,
+    pub pending: bool,
+    pub version: String,
+    pub argv: Vec<String>,
+    pub inputs: PathBuf,
+    pub ferun_executable: PathBuf,
+    pub cargo: PathBuf,
+    pub no_local_reuse: bool,
+    pub platform: Platform,
+    pub hook: HookReceipt,
+    pub git: GitReceipt,
+    pub profile: Option<ProfileReceipt>,
+    pub scheduler: SchedulerReceipt,
+}
+
+impl InstallReceipt {
+    /// Re-hash every stored sequence and validate the fixed argv shape.
+    pub fn verify(&self) -> Result<(), ReceiptError> {
+        if self.schema != SCHEMA {
+            return Err(ReceiptError::Invalid("schema mismatch".to_owned()));
+        }
+        if self.argv.len() != 4
+            || self.argv[1] != "maintain"
+            || self.argv[2] != "--inputs"
+            || Path::new(&self.argv[0]) != self.ferun_executable
+            || Path::new(&self.argv[3]) != self.inputs
+        {
+            return Err(ReceiptError::Invalid(
+                "argv is not the fixed [ferun, maintain, --inputs, inputs] contract".to_owned(),
+            ));
+        }
+        if sha256::digest_hex(&self.hook.contents) != self.hook.sha256 {
+            return Err(ReceiptError::Invalid("hook digest mismatch".to_owned()));
+        }
+        if self.hook.hook_path != self.hook.hooks_dir.join(super::git_hook::HOOK_FILE_NAME) {
+            return Err(ReceiptError::Invalid(
+                "hook path is not under hooks_dir".to_owned(),
+            ));
+        }
+        if let Some(original) = &self.hook.original
+            && (!original.backup_path.is_absolute() || original.sha256.len() != 64)
+        {
+            return Err(ReceiptError::Invalid(
+                "original hook receipt is invalid".to_owned(),
+            ));
+        }
+        if let Some(profile) = &self.profile
+            && !profile.verify()
+        {
+            return Err(ReceiptError::Invalid("profile digest mismatch".to_owned()));
+        }
+        if self.scheduler.files.is_empty() || self.scheduler.files.iter().any(|file| !file.verify())
+        {
+            return Err(ReceiptError::Invalid(
+                "scheduler digest mismatch".to_owned(),
+            ));
+        }
+        if self.scheduler.platform != self.platform {
+            return Err(ReceiptError::Invalid(
+                "scheduler platform mismatch".to_owned(),
+            ));
+        }
+        let expected = super::scheduler::render_definitions(
+            self.platform,
+            &self.argv,
+            &self.scheduler.definition_dir,
+            self.scheduler.files[0].launchd_nonce(),
+        )
+        .map_err(|error| ReceiptError::Invalid(error.to_string()))?;
+        if self.scheduler.files != expected || (!self.pending && !self.scheduler.registered) {
+            return Err(ReceiptError::Invalid(
+                "scheduler definitions or registration state do not match the receipt".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Confirm the receipt still describes the same inputs paths and flags.
+    pub fn matches_request(&self, request: &ReceiptRequest<'_>) -> bool {
+        self.ferun_executable == request.ferun_executable
+            && self.inputs == request.inputs
+            && self.cargo == request.cargo
+            && self.no_local_reuse == request.no_local_reuse
+            && self.profile.is_some() == request.slim_debuginfo
+            && (!self.git.set_global || self.hook.hooks_dir == request.hook_root)
+            && self.platform == request.platform
+    }
+}
+
+/// Receipt loading or validation failure.
+#[derive(Debug)]
+pub enum ReceiptError {
+    Io { path: PathBuf, source: io::Error },
+    Parse { path: PathBuf, message: String },
+    Invalid(String),
+    Pending { path: PathBuf },
+}
+
+impl std::fmt::Display for ReceiptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io { path, source } => {
+                write!(f, "cannot read receipt {}: {source}", path.display())
+            }
+            Self::Parse { path, message } => {
+                write!(f, "invalid receipt {}: {message}", path.display())
+            }
+            Self::Invalid(message) => write!(f, "invalid receipt: {message}"),
+            Self::Pending { path } => write!(
+                f,
+                "install receipt {} is pending; a previous install did not complete, so                  refusing to guess",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ReceiptError {}
+
+/// Read a completed receipt if it exists. A pending receipt is refused.
+pub fn load(path: &Path) -> Result<Option<InstallReceipt>, ReceiptError> {
+    load_including_pending(path, false)
+}
+
+/// Read a receipt, optionally accepting a pending one so uninstall can roll a
+/// crashed transaction back with the same byte-exact checks.
+pub fn load_including_pending(
+    path: &Path,
+    allow_pending: bool,
+) -> Result<Option<InstallReceipt>, ReceiptError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(ReceiptError::Invalid(
+                    "receipt must not be a symlink".to_owned(),
+                ));
+            }
+            if !metadata.is_file() {
+                return Err(ReceiptError::Invalid(
+                    "receipt must be a regular file".to_owned(),
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(ReceiptError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    }
+    let bytes = fs::read(path).map_err(|source| ReceiptError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let receipt: InstallReceipt =
+        serde_json::from_slice(&bytes).map_err(|error| ReceiptError::Parse {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        })?;
+    receipt.verify()?;
+    if receipt.pending && !allow_pending {
+        return Err(ReceiptError::Pending {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(Some(receipt))
+}
+
+/// Borrowed request identity used for idempotence checks.
+pub struct ReceiptRequest<'a> {
+    pub ferun_executable: &'a Path,
+    pub inputs: &'a Path,
+    pub cargo: &'a Path,
+    pub no_local_reuse: bool,
+    pub slim_debuginfo: bool,
+    pub hook_root: &'a Path,
+    pub platform: Platform,
+}

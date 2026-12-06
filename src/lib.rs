@@ -16,6 +16,7 @@ pub mod dedupe;
 pub mod du;
 pub mod gc;
 pub mod hash;
+pub mod install;
 pub(crate) mod inventory;
 pub mod lock;
 mod loose_archiver;
