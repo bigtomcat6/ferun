@@ -1828,6 +1828,8 @@ esac
 
 PYTHON="${PYTHON:-python3}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# Hosted-only launchd evidence helpers; no writes until a capture is invoked.
+. "$SCRIPT_DIR/launchd-evidence.sh"
 LEPTOS_URL="https://github.com/leptos-rs/leptos.git"
 LEPTOS_TAG="v0.8.12"
 LEPTOS_COMMIT="7f4b5eb4d1f89ab8fadfa1adca6b2acb7557e66d"
@@ -2033,6 +2035,7 @@ MIN_FIXTURE_HOST_FREE_MIB="${SCENARIO_MIN_FIXTURE_HOST_FREE_MIB:-2048}"
 : "${HOME:?HOME must be set}"
 
 REAL_HOME="$HOME"
+DOMAIN="gui/$(id -u)"
 RUNNER_TEMP_REAL="$(cd "$RUNNER_TEMP" && pwd -P)"
 BASE="$RUNNER_TEMP_REAL/scenario-one/$ARM"
 MOUNT="$BASE/apfs"
@@ -2696,6 +2699,164 @@ PY
   mv -f "$tmp" "$MAINTENANCE_INPUTS"
 }
 
+# Hosted install diagnostics for an ordinary install failure (product PR4 opt-in).
+#
+# prepare_install_diagnostics creates the private pre-created owner-only
+# directory outside the measured HOME image.  capture_install_diagnostics reads
+# back exactly one fresh attempt child (exact private bytes, probes, plist
+# lint, stat/owners/diskutil) into REDACTED upload artifacts only; the private
+# bytes are never copied out of the runner.
+prepare_install_diagnostics() {
+  INSTALL_DIAGNOSTICS_DIR="$BASE/install-diagnostics"
+  LAUNCHD_EVIDENCE_RAW_DIR="$BASE/install-diagnostics-raw"
+  mkdir -p "$INSTALL_DIAGNOSTICS_DIR" 2>/dev/null ||
+    block "cannot create install diagnostics dir $INSTALL_DIAGNOSTICS_DIR"
+  chmod 0700 "$INSTALL_DIAGNOSTICS_DIR"
+  mkdir -p "$LAUNCHD_EVIDENCE_RAW_DIR" 2>/dev/null ||
+    block "cannot create private launchd staging dir $LAUNCHD_EVIDENCE_RAW_DIR"
+  chmod 0700 "$LAUNCHD_EVIDENCE_RAW_DIR"
+  local diag_uid gid mode
+  diag_uid="$(stat -f '%u' "$INSTALL_DIAGNOSTICS_DIR" 2>/dev/null || true)"
+  gid="$(stat -f '%g' "$INSTALL_DIAGNOSTICS_DIR" 2>/dev/null || true)"
+  mode="$(stat -f '%Mp%Lp' "$INSTALL_DIAGNOSTICS_DIR" 2>/dev/null || true)"
+  [ "$diag_uid" = "$(id -u)" ] ||
+    block "install diagnostics dir owner $(id -u) required; got $diag_uid"
+  [ "$mode" = "700" ] || block "install diagnostics dir mode 0700 required; got $mode"
+}
+
+# Product PRE-rollback facts and the original definition path/ancestors/Owners
+# are recorded before install mutation.  Only sanitized probe facts are
+# published; raw launchctl output stays in the private staging directory.
+capture_install_prestate() {
+  local out="$RAW_DIR/logs/install-prestate"
+  mkdir -p "$out/probes" "$out/stat" "$out/diskutil"
+  launchd_evidence_probes "$DOMAIN" "" "$out/probes" 2>/dev/null || true
+  launchd_evidence_label_scan "$DOMAIN" "$out" "io.github.ferun.maintenance." 2>/dev/null || true
+  launchd_evidence_stat_chain "$INSTALL_DEFINITION" "$out/stat/definition.json" 2>/dev/null || true
+  launchd_evidence_stat_chain "$MEASURED_HOME/Library/LaunchAgents" "$out/stat/launchagents.json" 2>/dev/null || true
+  launchd_evidence_stat_chain "$MEASURED_HOME/Library" "$out/stat/library.json" 2>/dev/null || true
+  launchd_evidence_stat_chain "$MEASURED_HOME" "$out/stat/home.json" 2>/dev/null || true
+  launchd_evidence_stat_chain "$MOUNT" "$out/stat/mount.json" 2>/dev/null || true
+  launchd_evidence_diskutil "$MOUNT" "$out/diskutil"
+  "$PYTHON" - "$out/prestate.json" "$INSTALL_DEFINITION" \
+    "$MEASURED_HOME/Library/LaunchAgents" "$MEASURED_HOME" "$MOUNT" \
+    "$out/diskutil/owners.txt" "$out/label-scan.json" <<'PY'
+import json
+import sys
+import time
+
+(out, definition, launchagents, home, mount, owners_path, labels_path) = sys.argv[1:8]
+def read(path):
+    try:
+        return open(path, encoding="utf-8").read().strip()
+    except OSError:
+        return None
+try:
+    labels = json.loads(labels_path) if labels_path else None
+except (OSError, ValueError):
+    labels = None
+payload = {
+    "schema": "ferun.launchd-prestate/v1",
+    "captured_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    "definition_path": definition,
+    "launchagents_path": launchagents,
+    "home": home,
+    "mount": mount,
+    "owners": read(owners_path),
+    "preexisting_ferun_labels": labels,
+    "mutated": False,
+}
+with open(out, "w", encoding="utf-8") as stream:
+    json.dump(payload, stream, indent=2, sort_keys=True)
+    stream.write("\n")
+PY
+}
+
+# Capture redacted launchd diagnostics for an ordinary install failure.
+# No private bytes are copied; only digest/metadata and the non-secret probes
+# are preserved as upload artifacts.
+capture_install_diagnostics() {
+  local install_rc="$1" diag_out="$RAW_DIR/logs/install-diagnostics" failed_label
+  mkdir -p "$diag_out"
+  mkdir -p "$diag_out/probes" "$diag_out/stat" "$diag_out/diskutil" "$diag_out/log"
+  if ! LAUNCHD_EVIDENCE_MOUNT="$MOUNT" launchd_evidence_copy_inputs "$INSTALL_DIAGNOSTICS_DIR" "$diag_out/input" 2>/dev/null; then
+    mkdir -p "$diag_out/input"
+    printf '{"schema":"ferun.launchd-diagnostics-inputs/v1","files":[],"reason":"no fresh attempt-<nonce> child"}\n' \
+      >"$diag_out/input/input-files.json"
+  fi
+  # The receipt label may never have been set: use the product's pre-bootstrap target.
+  failed_label="$("$PYTHON" - "$diag_out/input/bootstrap-before.json" "$DOMAIN" <<'PY'
+import json, re, sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as stream:
+        target = json.load(stream)["fields"]["service_target"]
+    match = re.fullmatch(re.escape(sys.argv[2]) + r"/(io\.github\.ferun\.maintenance\.[0-9a-f]{32})", target)
+    if match:
+        print(match.group(1))
+except (OSError, ValueError, KeyError, TypeError):
+    pass
+PY
+  )"
+  LAUNCHD_EVIDENCE_MOUNT="$MOUNT" launchd_evidence_log_show "$failed_label" "$diag_out/log" || true
+  # Same GUI domain/label probes as the focused cell; rc preserved, never fatal.
+  LAUNCHD_EVIDENCE_MOUNT="$MOUNT" launchd_evidence_probes "$DOMAIN" "$failed_label" "$diag_out/probes" 2>/dev/null || true
+  launchd_evidence_stat_chain "$INSTALL_DEFINITION" "$diag_out/stat/definition.json" 2>/dev/null || true
+  launchd_evidence_stat_chain "$MEASURED_HOME/Library/LaunchAgents" "$diag_out/stat/launchagents.json" 2>/dev/null || true
+  launchd_evidence_stat_chain "$MEASURED_HOME/Library" "$diag_out/stat/library.json" 2>/dev/null || true
+  launchd_evidence_stat_chain "$MEASURED_HOME" "$diag_out/stat/home.json" 2>/dev/null || true
+  launchd_evidence_stat_chain "$MOUNT" "$diag_out/stat/mount.json" 2>/dev/null || true
+  launchd_evidence_diskutil "$MOUNT" "$diag_out/diskutil"
+  printf 'install rc=%s\n' "$install_rc" >"$diag_out/install-rc.txt"
+  echo "$install_rc" >"$diag_out/install-rc.rc"
+  "$PYTHON" - "$diag_out" "$REPORT_DIR/install-diagnostics.json" "$install_rc" \
+    "$MOUNT" "$MEASURED_HOME" "$diag_out/input/bootstrap-before.json" \
+    "$diag_out/input/bootstrap-result.json" "$RAW_DIR/logs/install-prestate/prestate.json" <<'PY'
+import json
+import os
+import sys
+import time
+
+diag_out, report_out, install_rc, mount, home, before_path, result_path, prestate_path = sys.argv[1:9]
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as stream:
+            return json.load(stream)
+    except (OSError, ValueError):
+        return None
+def text(path):
+    try:
+        return open(path, encoding="utf-8").read().strip() or None
+    except OSError:
+        return None
+files = read(os.path.join(diag_out, "input", "input-files.json"))
+payload = {
+    "schema": "ferun.launchd-diagnostics-capture/v1",
+    "diagnostic_only": True,
+    "root_cause_inferred": False,
+    "install_rc": int(install_rc),
+    "captured_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    "mount": mount,
+    "measured_home": home,
+    "owners": text(os.path.join(diag_out, "diskutil", "owners.txt")),
+    "private_bytes_uploaded": False,
+    "input_files": files,
+    "pre_rollback": read(before_path),
+    "product_result": read(result_path),
+    "prestate": read(prestate_path),
+    "failure_time_launchd_log": {
+        "window": text(os.path.join(diag_out, "log", "launchd-log-window.txt")),
+        "exit_code": text(os.path.join(diag_out, "log", "launchd-log.rc")),
+        "evidence": "log/launchd-log.txt",
+    },
+    "artifact_dir": diag_out,
+}
+with open(report_out, "w", encoding="utf-8") as stream:
+    json.dump(payload, stream, indent=2, sort_keys=True)
+    stream.write("\n")
+PY
+}
+
 # Git used after install must see only the measured HOME's global config and
 # the installed hooksPath.  No repository-local, system, or ambient config is
 # read for worktree adds or maintenance bookkeeping.
@@ -2723,6 +2884,18 @@ ferun_install() {
   INSTALL_PROFILE_PATH="$MEASURED_CARGO_HOME/config.toml"
   INSTALL_RECEIPT="$state_dir/install-receipt.json"
   INSTALL_DEFINITION="$MEASURED_HOME/Library/LaunchAgents/io.github.ferun.maintenance.plist"
+  # Product PR4 opt-in: a private, pre-created owner-only directory outside
+  # the measured HOME image captures one fresh attempt child with the exact
+  # private bytes, the pre-bootstrap domain/label probes and the structured
+  # launchd result for an ordinary install failure.  It is read back only on
+  # failure here; it never changes the measured HOME image before evidence.
+  INSTALL_DIAGNOSTICS_DIR="$BASE/install-diagnostics"
+  prepare_install_diagnostics
+
+  # Record product PRE-rollback label/domain facts and the original
+  # definition path/ancestors/Owners before any install mutation.  This avoids
+  # duplicate unsafe logging: only sanitized facts are published.
+  capture_install_prestate
 
   # Product install requires a non-empty valid inputs document.  The donor
   # target may not exist yet; the hook cannot select it until CACHEDIR.TAG and
@@ -2737,13 +2910,14 @@ ferun_install() {
     install_args+=(--no-local-reuse)
   fi
   set +e
-  ( cd "$MOUNT" && "${measured_env[@]}" "$FERUN_BIN" "${install_args[@]}" ) \
+  ( cd "$MOUNT" && "${measured_env[@]}" FERUN_LAUNCHD_DIAGNOSTICS_DIR="$INSTALL_DIAGNOSTICS_DIR" "$FERUN_BIN" "${install_args[@]}" ) \
     > "$install_stdout" 2> "$install_stderr"
   rc=$?
   set -e
   if [ "$rc" -ne 0 ]; then
     tail -n 120 "$install_stderr" 2>/dev/null || true
-    block "ferun install failed (exit $rc); the harness has no install fallback"
+    capture_install_diagnostics "$rc"
+    block "ferun install failed (exit $rc); diagnostics preserved under $RAW_DIR/logs/install-diagnostics"
   fi
   set +e
   "$PYTHON" -c "$INSTALL_REPORT_PY" \

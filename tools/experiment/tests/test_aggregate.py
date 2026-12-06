@@ -892,6 +892,10 @@ class WorkflowSafetyTests(unittest.TestCase):
         self.assertTrue(uses)
         for value in uses:
             with self.subTest(uses=value):
+                if value.startswith("./"):
+                    # Local reusable workflows are part of this commit, not
+                    # third-party actions, so a SHA pin does not apply.
+                    continue
                 self.assertRegex(value, r"^[^@\s]+@[0-9a-f]{40}$")
 
     def test_every_job_has_runner_info_first(self):
@@ -902,6 +906,10 @@ class WorkflowSafetyTests(unittest.TestCase):
             start = match.end()
             end = matches[index + 1].start() if index + 1 < len(matches) else len(jobs_text)
             job_text = jobs_text[start:end]
+            if re.search(r"(?m)^    uses:\s*\./", job_text) and "\n    steps:\n" not in job_text:
+                # A reusable-workflow call has no steps of its own; its called
+                # workflow owns the runner-info convention.
+                continue
             marker = "\n    steps:\n"
             self.assertIn(marker, job_text, f"job {match.group(1)} has no steps")
             after = job_text.split(marker, 1)[1].lstrip("\n")

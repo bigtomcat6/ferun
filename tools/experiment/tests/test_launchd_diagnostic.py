@@ -1,0 +1,444 @@
+"""Inert regressions for the focused launchd diagnostic and static gates.
+
+No network, launchctl, mount, ferun binary, scheduler or product install is
+used.  The tests exercise only the script's inert seams, the evidence
+allowlist, and the workflow contracts.
+"""
+from __future__ import annotations
+
+import json
+import os
+import plistlib
+import re
+import shlex
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+EXPERIMENT = ROOT / "tools" / "experiment"
+SCRIPT = EXPERIMENT / "scripts" / "launchd-diagnostic.sh"
+EVIDENCE = EXPERIMENT / "scripts" / "launchd-evidence.sh"
+BASH = os.environ.get("BASH", "bash")
+
+
+def run_script(*args: str, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [BASH, str(SCRIPT), *args],
+        input=stdin,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def write_plist(path: Path, document: dict) -> None:
+    with path.open("wb") as stream:
+        plistlib.dump(document, stream, fmt=plistlib.FMT_XML, sort_keys=True)
+
+
+class LaunchdDiagnosticInertTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def test_check_is_inert_and_prints_the_plan(self) -> None:
+        result = run_script("--check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("formal_experiment=never", result.stdout)
+        self.assertIn("actual  real", result.stdout)
+        self.assertIn("control isolated", result.stdout)
+        self.assertIn("definition.plist.bytes", result.stdout)
+
+    def test_cleanup_rejects_local_call_before_any_state_lookup(self) -> None:
+        env = os.environ.copy()
+        env.pop("GITHUB_ACTIONS", None)
+        env.pop("RUNNER_ENVIRONMENT", None)
+        result = subprocess.run(
+            [BASH, str(SCRIPT), "cleanup", "--out", str(self.root / "missing")],
+            env=env, text=True, capture_output=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("GITHUB_ACTIONS=true is required", result.stderr)
+
+    def run_with_inert_launchctl(self, mode: str) -> tuple[Path, subprocess.CompletedProcess[str]]:
+        self.root = self.root.resolve()
+        home = self.root / "runner-home"
+        (home / "Library").mkdir(parents=True)
+        out = self.root / "evidence"
+        attempt = self.root / "diagnostics" / "attempt-fixture"
+        attempt.mkdir(parents=True)
+        definition = attempt / "definition.plist.bytes"
+        write_plist(definition, {
+            "Label": "io.github.ferun.maintenance." + "a" * 32,
+            "ProgramArguments": ["/usr/bin/true", "PRIVATE_SENTINEL"],
+            "StartInterval": 3600,
+        })
+        definition.chmod(0o600)
+        fake = self.root / "fake-launchctl.py"
+        fake.write_text('''import hashlib, json, os, plistlib, sys
+from pathlib import Path
+root, out = Path(os.environ["RUNNER_TEMP"]), Path(os.environ["OUT_FIXTURE"])
+mode = os.environ["MODE_FIXTURE"]
+state = root / "state-fixture.json"
+command, target, *args = sys.argv[1:]
+if command == "bootstrap":
+    dest = Path(args[0])
+    cell = dest.stem.removeprefix("ferun-launchd-diagnostic-")
+    for probe in ("pre-label", "absent-after"):
+        assert (out / "cells" / cell / probe).stat().st_mode & 0o777 == 0o700
+    data = dest.read_bytes()
+    label = plistlib.loads(data)["Label"]
+    with (root / "attempts").open("a") as stream:
+        print(cell, hashlib.sha256(data).hexdigest(), file=stream)
+    print("PRIVATE_SENTINEL", file=sys.stderr)
+    if mode == "interrupted":
+        sys.exit(143)
+    if "control" in cell:
+        print("Bootstrap failed: 5: Input/output error", file=sys.stderr)
+        sys.exit(5)
+    state.write_text(json.dumps([target + "/" + label, str(dest)]))
+elif command == "print":
+    if state.exists():
+        expected, dest = json.loads(state.read_text())
+        if target == expected:
+            reference = "gui/999/other" if mode == "wrong-reference" else target
+            print(reference + " = {\\n\\tpath = " + dest + "\\n\\ttype = LaunchAgent"
+                  + "\\n\\trun interval = 3600 seconds\\n\\tPRIVATE_SENTINEL\\n}")
+            sys.exit(0)
+    _, uid, label = target.split("/", 2)
+    print(f'Bad request.\\nCould not find service "{label}" in domain for user gui: {uid}', file=sys.stderr)
+    sys.exit(113)
+elif command == "bootout":
+    assert json.loads(state.read_text())[0] == target
+    (root / "bootout-called").touch()
+    state.unlink()
+else:
+    sys.exit(127)
+''', encoding="utf-8")
+        script = SCRIPT.read_text(encoding="utf-8").rsplit('\ncommand="${1:-}"', 1)[0]
+        script = script.replace('. "$SCRIPT_DIR/launchd-evidence.sh"', f'. {shlex.quote(str(EVIDENCE))}')
+        script = script.replace('LC_ALL=C /bin/launchctl', 'LC_ALL=C fixture_launchctl')
+        script = script.replace('/bin/launchctl print "$DOMAIN/$label"', 'fixture_launchctl print "$DOMAIN/$label"')
+        script += r'''
+fixture_launchctl() { python3 "$RUNNER_TEMP/fake-launchctl.py" "$@"; }
+require_hosted() { :; }
+check_commands() { :; }
+mount() { :; }
+launchd_evidence_probes() { :; }
+launchd_evidence_plist() { :; }
+launchd_evidence_log_show() { :; }
+launchd_evidence_diskutil() { :; }
+create_isolated_mount() {
+    ISO_MOUNT="$WORK/apfs"
+    ISO_HOME="$ISO_MOUNT/home"
+    mkdir -p "$ISO_HOME/Library"
+}
+run_rc=0
+( mode_run --out "$OUT_FIXTURE" --diagnostics "$RUNNER_TEMP/diagnostics" ) || run_rc=$?
+if [ "$MODE_FIXTURE" = wrong-reference ]; then
+    set_run_paths "$OUT_FIXTURE"
+    # First prove a mismatched state domain is rejected before launchctl is queried.
+    sed 's/"domain": "gui\/[0-9]*"/"domain": "gui\/999999"/' "$WORK/active.json" >"$WORK/bad.json"
+    cp "$WORK/active.json" "$WORK/good.json"
+    cat "$WORK/bad.json" >"$WORK/active.json"
+    if ( mode_cleanup --out "$OUT_FIXTURE" ); then exit 99; fi
+    cat "$WORK/good.json" >"$WORK/active.json"
+    # Recovery should refuse the wrong live reference; then safely recover an exact one.
+    if ( mode_cleanup --out "$OUT_FIXTURE" ); then exit 98; fi
+    MODE_FIXTURE=cleanup mode_cleanup --out "$OUT_FIXTURE"
+fi
+exit "$run_rc"
+'''
+        fixture = self.root / "diagnostic-fixture.sh"
+        fixture.write_text(script, encoding="utf-8")
+        env = dict(os.environ, RUNNER_TEMP=str(self.root), HOME=str(home), OUT_FIXTURE=str(out), MODE_FIXTURE=mode)
+        return out, subprocess.run([BASH, str(fixture)], env=env, text=True, capture_output=True)
+
+    def test_inert_matrix_records_four_attempts_with_exact_bytes_and_no_raw_upload(self) -> None:
+        out, result = self.run_with_inert_launchctl("success")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads((out / "result.json").read_text())
+        self.assertTrue(summary["evidence_complete"])
+        self.assertEqual(summary["recorded_bootstraps"], 4)
+        self.assertEqual([cell["bootstrap_exit_code"] for cell in summary["cells"]], [0, 5, 0, 5])
+        attempts = [line.split() for line in (self.root / "attempts").read_text().splitlines()]
+        self.assertEqual(len(attempts), 4)
+        self.assertEqual(attempts[0][1], attempts[2][1])
+        self.assertEqual(attempts[1][1], attempts[3][1])
+        for path in out.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(b"PRIVATE_SENTINEL", path.read_bytes(), path)
+                self.assertNotIn(path.suffix, {".plist", ".bytes", ".stderr"}, path)
+
+    def test_inert_interrupted_bootstrap_is_not_a_recorded_attempt(self) -> None:
+        out, result = self.run_with_inert_launchctl("interrupted")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        summary = json.loads((out / "result.json").read_text())
+        self.assertFalse(summary["evidence_complete"])
+        self.assertEqual(summary["recorded_bootstraps"], 0)
+        self.assertFalse(list(out.glob("cells/*/bootstrap.rc")))
+
+    def test_inert_recovery_refuses_wrong_domain_and_reference_then_cleans_exact_match(self) -> None:
+        out, result = self.run_with_inert_launchctl("wrong-reference")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("invalid recovery record", result.stderr)
+        self.assertIn("exact live reference/path/digest or verified absence missing", result.stderr)
+        self.assertIn("cleanup verified", result.stdout)
+        self.assertFalse((self.root / "state-fixture.json").exists())
+        self.assertFalse(list((self.root / "runner-home").rglob("*.plist")))
+        self.assertEqual(json.loads((out / "result.json").read_text())["recorded_bootstraps"], 1)
+
+    def test_plist_check_accepts_timer_only(self) -> None:
+        path = self.root / "safe.plist"
+        write_plist(path, {
+            "Label": "io.github.ferun.maintenance." + "a" * 32,
+            "ProgramArguments": ["/usr/bin/true"],
+            "StartInterval": 3600,
+        })
+        result = run_script("--plist-check", str(path))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        payload = json.loads(result.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["timer_only"])
+
+    def test_plist_check_rejects_run_at_load(self) -> None:
+        path = self.root / "unsafe.plist"
+        write_plist(path, {
+            "Label": "io.github.ferun.maintenance." + "a" * 32,
+            "ProgramArguments": ["/usr/bin/true"],
+            "StartInterval": 3600,
+            "RunAtLoad": True,
+        })
+        result = run_script("--plist-check", str(path))
+        self.assertEqual(result.returncode, 3)
+        payload = json.loads(result.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIn("RunAtLoad", payload["forbidden_keys"])
+
+    def test_plist_check_rejects_missing_timer(self) -> None:
+        path = self.root / "notimer.plist"
+        write_plist(path, {
+            "Label": "io.github.ferun.maintenance." + "b" * 32,
+            "ProgramArguments": ["/usr/bin/true"],
+        })
+        result = run_script("--plist-check", str(path))
+        self.assertEqual(result.returncode, 3)
+        self.assertFalse(json.loads(result.stdout)["ok"])
+
+    def test_plist_check_rejects_non_hourly_and_calendar_timers(self) -> None:
+        for name, document in (
+            ("minute.plist", {
+                "Label": "io.github.ferun.maintenance." + "c" * 32,
+                "ProgramArguments": ["/usr/bin/true"],
+                "StartInterval": 60,
+            }),
+            ("calendar.plist", {
+                "Label": "io.github.ferun.maintenance." + "d" * 32,
+                "ProgramArguments": ["/usr/bin/true"],
+                "StartCalendarInterval": {"Hour": 3},
+            }),
+        ):
+            path = self.root / name
+            write_plist(path, document)
+            result = run_script("--plist-check", str(path))
+            self.assertEqual(result.returncode, 3, result.stdout)
+            self.assertFalse(json.loads(result.stdout)["ok"])
+
+    def test_redact_replaces_only_roots_and_usernames(self) -> None:
+        result = run_script(
+            "--redact", "/Users/example", "/Volumes/Ferun",
+            stdin="/Users/example/secret /Volumes/Ferun/x /Users/other/y\n",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.strip(),
+            "<HOME>/secret <MOUNT>/x /Users/<redacted>/y",
+        )
+
+    def test_attempt_enumeration_refuses_stale_siblings(self) -> None:
+        parent = self.root / "diagnostics"
+        (parent / "attempt-aaa").mkdir(parents=True)
+        (parent / "attempt-bbb").mkdir()
+        result = subprocess.run(
+            [
+                BASH, "-c",
+                'source "$1"; launchd_evidence_attempt_dir "$2"',
+                "_", str(EVIDENCE), str(parent),
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), "")
+
+    def test_copy_inputs_never_copies_exact_bytes(self) -> None:
+        parent = self.root / "diagnostics"
+        attempt = parent / ("attempt-" + "c" * 32)
+        attempt.mkdir(parents=True)
+        write_plist(attempt / "definition.plist.bytes", {
+            "Label": "io.github.ferun.maintenance." + "c" * 32,
+            "ProgramArguments": ["/usr/bin/true"],
+            "StartInterval": 3600,
+        })
+        (attempt / "bootstrap-before.txt").write_text("schema=before\n", encoding="utf-8")
+        (attempt / "bootstrap-result.json").write_text('{"outcome":"failure"}\n', encoding="utf-8")
+        out = self.root / "evidence"
+        result = subprocess.run(
+            [
+                BASH, "-c",
+                'source "$1"; launchd_evidence_copy_inputs "$2" "$3"',
+                "_", str(EVIDENCE), str(parent), str(out / "input"),
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((out / "input" / "definition.plist.bytes").exists())
+        self.assertTrue((out / "input" / "bootstrap-before.json").is_file())
+        self.assertTrue((out / "input" / "bootstrap-result.json").is_file())
+        files = json.loads((out / "input" / "input-files.json").read_text(encoding="utf-8"))
+        rows = {row["name"]: row for row in files["files"]}
+        self.assertEqual(rows["definition.plist.bytes"]["reason"], "private-not-uploaded")
+        self.assertIn("sha256", rows["definition.plist.bytes"])
+        self.assertEqual(rows["bootstrap-before.json"]["reason"], "sanitized")
+        self.assertEqual(rows["bootstrap-result.json"]["reason"], "sanitized")
+
+
+class LaunchdWorkflowSafetyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.static = (ROOT / ".github" / "workflows" / "static-script-checks.yml").read_text(
+            encoding="utf-8"
+        )
+        self.diagnostic = (ROOT / ".github" / "workflows" / "launchd-diagnostic.yml").read_text(
+            encoding="utf-8"
+        )
+        self.experiment = (ROOT / ".github" / "workflows" / "experiment.yml").read_text(
+            encoding="utf-8"
+        )
+
+    def _code(self, text: str) -> str:
+        return "\n".join(
+            line for line in text.splitlines() if not line.lstrip().startswith("#")
+        )
+
+    def test_no_forbidden_triggers_or_secrets(self) -> None:
+        cases = ((self.static, "static-script-checks.yml"),
+                 (self.diagnostic, "launchd-diagnostic.yml"))
+        for text, filename in cases:
+            code = self._code(text)
+            self.assertNotIn("pull_request_target", code)
+            self.assertNotIn("secrets.", code)
+            self.assertNotIn("self-hosted", code.lower())
+            self.assertIn("permissions:\n  contents: read", code)
+            if filename == "launchd-diagnostic.yml":
+                self.assertIn("push:\n    branches:\n      - feat/v0.1-experiment-harness\n", code)
+            else:
+                self.assertNotRegex(code, r"(?m)^  push:")
+
+    def test_actions_are_sha_pinned_or_local(self) -> None:
+        uses = re.findall(r"^\s*uses:\s*(\S+)", self._code(self.diagnostic), flags=re.MULTILINE)
+        self.assertTrue(uses)
+        for value in uses:
+            if value.startswith("./"):
+                continue
+            self.assertRegex(value, r"^[^@\s]+@[0-9a-f]{40}$")
+
+    def test_static_is_earliest_dependency_of_both_routes(self) -> None:
+        self.assertIn("uses: ./.github/workflows/static-script-checks.yml", self.diagnostic)
+        self.assertRegex(self.diagnostic, r"needs: static-script-checks")
+        self.assertRegex(
+            self.experiment,
+            r"scenario_preflight:\n(?:.*\n)*?    needs: \[gate, static-script-checks\]",
+        )
+        self.assertIn("pr4_pin: ${{ needs.gate.outputs.pr4_pin }}", self.experiment)
+        self.assertEqual(self.experiment.count("FERUN_B_COMMIT: ${{ needs.gate.outputs.pr4_pin }}"), 2)
+        for workflow in (self.experiment, self.diagnostic):
+            self.assertIn("469fcc0ae59427d4ac36605ff9e4e81d8fed9656", workflow)
+
+    def test_diagnostic_route_never_references_formal(self) -> None:
+        code = self._code(self.diagnostic)
+        self.assertNotIn("scenario_formal", code)
+        self.assertNotIn("scenario_preflight", code)
+        self.assertNotIn("run-ferun-formal-experiment", code)
+        self.assertIn("run-ferun-launchd-diagnostic", code)
+        self.assertIn("never private bytes", code)
+
+    def test_shellcheck_gate_is_errors_only_on_benchmark_bash(self) -> None:
+        self.assertIn("shellcheck --severity=error", self.static)
+        self.assertIn("tools/experiment/scripts/*.sh", self.static)
+        self.assertNotIn("shellcheck --severity=warning", self.static)
+
+    def test_pssa_gate_is_pinned_and_narrow(self) -> None:
+        self.assertIn('PSSA_VERSION: "1.25.0"', self.static)
+        self.assertIn("PSAvoidAssignmentToAutomaticVariable", self.static)
+        self.assertIn("$_.Severity -eq 'Error'", self.static)
+        self.assertIn("2e78b97ff4fd88013eabd08bb1d6658b4f8dec5e", self.static)
+        self.assertIn("fc9c8991fe7c26cf11d80cf0c07f9a24ed58d4aa0f6fc62a7bb4b094a0c52c99", self.static)
+        self.assertIn("Invoke-ScriptAnalyzer", self.static)
+        # Blobs are captured binary-safe; no transcoding pipeline.
+        self.assertIn("write_bytes", self.static)
+        self.assertNotIn("Set-Content -Encoding utf8", self.static)
+        self.assertIn('"${env:NEGATIVE_CONTROL_COMMIT}:.github/scripts/hosted-install-windows.ps1"', self.static)
+        self.assertIn(r"\$home\s*=", self.static)
+        # The negative control must yield an actual diagnostic for home.
+        self.assertIn("negative control missing PSAvoidAssignmentToAutomaticVariable diagnostic for home", self.static)
+        # The negative control is parsed only; never invoked or started.
+        self.assertNotRegex(self.static, r"&\s*\$(control|current)\b")
+        self.assertNotIn("Start-Process", self.static)
+
+
+class ScenarioHarnessWiringTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.harness = (EXPERIMENT / "scripts" / "scenario-one-apfs.sh").read_text(
+            encoding="utf-8"
+        )
+        self.experiment = (ROOT / ".github" / "workflows" / "experiment.yml").read_text(
+            encoding="utf-8"
+        )
+
+    def test_install_failure_capture_is_wired(self) -> None:
+        self.assertIn("prepare_install_diagnostics", self.harness)
+        self.assertIn("capture_install_diagnostics", self.harness)
+        self.assertIn("FERUN_LAUNCHD_DIAGNOSTICS_DIR", self.harness)
+        self.assertIn("capture_install_diagnostics \"$rc\"", self.harness)
+        # Capture must precede the block that exits the arm.
+        self.assertLess(
+            self.harness.index("capture_install_diagnostics \"$rc\""),
+            self.harness.index('block "ferun install failed (exit $rc)'),
+        )
+
+    def test_capture_never_uploads_exact_bytes(self) -> None:
+        # The ordinary harness only copies redacted allowlist artifacts; the
+        # exact private bytes are recorded by digest/metadata by the shared
+        # helper.
+        self.assertIn("launchd_evidence_copy_inputs", self.harness)
+        self.assertIn("private-not-uploaded", EVIDENCE.read_text(encoding="utf-8"))
+        self.assertIn("definition.plist.bytes", EVIDENCE.read_text(encoding="utf-8"))
+        self.assertNotIn("cp -p \"$INSTALL_DIAGNOSTICS_DIR", self.harness)
+
+    def test_prestate_and_pre_rollback_facts_are_captured(self) -> None:
+        self.assertIn("capture_install_prestate", self.harness)
+        self.assertIn("pre_rollback", self.harness)
+        self.assertIn("preexisting_ferun_labels", self.harness)
+        self.assertIn("launchd_evidence_label_scan", self.harness)
+        self.assertIn('launchd_evidence_log_show "$failed_label" "$diag_out/log"', self.harness)
+        # Prestate is recorded before the install invocation.
+        self.assertLess(
+            self.harness.index("capture_install_prestate"),
+            self.harness.index("FERUN_LAUNCHD_DIAGNOSTICS_DIR=\"$INSTALL_DIAGNOSTICS_DIR\""),
+        )
+
+    def test_experiment_routes_require_validated_pr4_pin(self) -> None:
+        self.assertIn("pr4_pin:", self.experiment)
+        self.assertIn("Require validated PR4 pin", self.experiment)
+
+
+if __name__ == "__main__":
+    unittest.main()

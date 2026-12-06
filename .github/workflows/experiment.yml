@@ -92,6 +92,11 @@ on:
         type: string
         required: false
         default: ""
+      pr4_pin:
+        description: "Optional alias for scenario_b_commit; the same validated product commit is used for builds and script checks"
+        type: string
+        required: false
+        default: ""
   pull_request:
     branches:
       - main
@@ -114,15 +119,15 @@ env:
   PYTHONHASHSEED: "0"
   CARGO_TERM_COLOR: never
   NO_COLOR: "1"
-  # ONE literal protected B pin to replace after PR4 publishes the reviewed
-  # public B maintain commit.  The all-zero placeholder is read-only/refusing:
-  # the gate rejects it before any scenario cell starts.
-  SCENARIO_B_COMMIT_PIN: "cd1fe92905bc89271ff1c3fa73ddf4ad0c3386f6"
+  # Reviewed PR4 B product, including the launchd diagnostics opt-in.
+  SCENARIO_B_COMMIT_PIN: "469fcc0ae59427d4ac36605ff9e4e81d8fed9656"
 
 jobs:
   gate:
     name: gate
     runs-on: ubuntu-latest
+    outputs:
+      pr4_pin: ${{ steps.scenario_pin.outputs.pr4_pin }}
     if: >-
       github.event_name == 'pull_request' ||
       inputs.mode != 'smoke' ||
@@ -162,23 +167,43 @@ jobs:
             exit 1
           fi
           echo "gate confirmed"
-      - name: Require scenario-one B pin
+      - name: Require validated PR4 pin when scenario-one is requested
+        id: scenario_pin
         if: github.event_name == 'workflow_dispatch' && inputs.scenario_one == true
         shell: bash
         env:
-          SCENARIO_B_COMMIT: ${{ inputs.scenario_b_commit || env.SCENARIO_B_COMMIT_PIN }}
+          PR4_OVERRIDE: ${{ inputs.pr4_pin }}
+          B_OVERRIDE: ${{ inputs.scenario_b_commit }}
         run: |
-          if [[ ! "$SCENARIO_B_COMMIT" =~ ^[0-9a-f]{40}$ ]] ||
-             [[ "$SCENARIO_B_COMMIT" == "0000000000000000000000000000000000000000" ]]; then
-            echo "::error::scenario_one requires the single reviewed 40-hex public B maintain commit; the all-zero placeholder refuses to run"
+          if [[ -n "$PR4_OVERRIDE" && -n "$B_OVERRIDE" && "$PR4_OVERRIDE" != "$B_OVERRIDE" ]]; then
+            echo "::error::pr4_pin and scenario_b_commit must select the same reviewed product"
             exit 1
           fi
-          echo "scenario B pin accepted: $SCENARIO_B_COMMIT"
+          PR4_PIN="${PR4_OVERRIDE:-${B_OVERRIDE:-$SCENARIO_B_COMMIT_PIN}}"
+          if [[ ! "$PR4_PIN" =~ ^[0-9a-f]{40}$ ]] ||
+             [[ "$PR4_PIN" == "0000000000000000000000000000000000000000" ]]; then
+            echo "::error::scenario_one requires the frozen 40-hex PR4 diagnostics commit; the all-zero placeholder refuses to run"
+            exit 1
+          fi
+          printf 'pr4_pin=%s\n' "$PR4_PIN" >>"$GITHUB_OUTPUT"
       - name: PR short regression needs no manual gate
         if: github.event_name == 'pull_request'
         shell: bash
         run: |
           echo "pull_request short platform regression: no confirmation string required"
+
+  static-script-checks:
+    name: static-script-checks
+    needs: gate
+    if: >-
+      needs.gate.result == 'success' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.scenario_one == true
+    uses: ./.github/workflows/static-script-checks.yml
+    with:
+      pr4_pin: ${{ needs.gate.outputs.pr4_pin }}
+    permissions:
+      contents: read
 
   plan:
     name: plan-matrix
@@ -594,7 +619,7 @@ jobs:
 
   scenario_preflight:
     name: scenario-one-preflight-${{ matrix.mode }}-${{ matrix.arm }}
-    needs: gate
+    needs: [gate, static-script-checks]
     if: >-
       needs.gate.result == 'success' &&
       github.event_name == 'workflow_dispatch' &&
@@ -650,7 +675,7 @@ jobs:
         env:
           ARM: ${{ matrix.arm }}
           SCENARIO_MODE: ${{ matrix.mode }}
-          FERUN_B_COMMIT: ${{ inputs.scenario_b_commit || env.SCENARIO_B_COMMIT_PIN }}
+          FERUN_B_COMMIT: ${{ needs.gate.outputs.pr4_pin }}
           SCENARIO_FIXTURE_TARGET_DIR: ${{ runner.temp }}/scenario-one/shared-fixture-target
         run: |
           set +e
@@ -744,7 +769,7 @@ jobs:
         env:
           ARM: ${{ matrix.arm }}
           SCENARIO_MODE: ${{ matrix.mode }}
-          FERUN_B_COMMIT: ${{ inputs.scenario_b_commit || env.SCENARIO_B_COMMIT_PIN }}
+          FERUN_B_COMMIT: ${{ needs.gate.outputs.pr4_pin }}
         run: |
           set +e
           start="$(date +%s)"
