@@ -324,10 +324,13 @@ claim.
   targets are recognized and reported. Ordinary GC refuses modern mutation
   because reliable active build/target co-location is unproven. The explicit
   `--worktree`/`--cargo` binding may reclaim complete aged incremental
-  directories for its one bound modern profile; scattered artifacts and healthy
-  unit hashes remain report-only. Legacy targets whose only lock evidence is
-  the legacy-only `.cargo-lock` may also have their complete, aged incremental
-  cache directories reclaimed.
+  directories for its one bound modern profile, and may prune a loose
+  `.rcgu.o` only when that profile is a plain lib unit whose single rlib
+  embeds the unique identical member, the object is a regular single-link
+  Apple Mach-O object, and no managed loadable resolves it by direct N_OSO
+  path. Scattered artifacts and healthy unit hashes remain report-only.
+  Legacy targets whose only lock evidence is the legacy-only `.cargo-lock`
+  may also have their complete, aged incremental cache directories reclaimed.
 * A split build directory (`CARGO_BUILD_BUILD_DIR`/`build-dir` with only
   `.cargo-build-lock`) is recognized but report-only. Cargo 1.91 and 1.100 use
   disjoint lock files in that directory, and Cargo 1.99 can leave all three

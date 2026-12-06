@@ -13,10 +13,15 @@
 //! cargo test --locked --test hosted_gc_modern -- --ignored --nocapture
 //! ```
 //!
-//! A disposable workspace under that volume is built by the supplied Cargo.
-//! The resulting target must carry Cargo's complete three-lock protocol and a
-//! real complete incremental session directory. The regression then invokes
-//! the just-built production CLI verbatim:
+//! A disposable workspace under that volume is built by the supplied Cargo
+//! with `CARGO_INCREMENTAL=1` explicitly forced: GitHub-hosted runs inherit
+//! `CI=1`, and Cargo 1.100.1 suppresses `-C incremental` on CI, so the
+//! fixture producer must opt back in to yield a real complete session. The
+//! project is bin-only so no rlib can be evicted alongside the cache, and its
+//! ordinary executable is run before GC. The resulting target must carry
+//! Cargo's complete three-lock protocol and exactly one real complete
+//! incremental session directory. The regression then invokes the just-built
+//! production CLI verbatim:
 //!
 //! ```text
 //! ferun gc TARGET --worktree WORKSPACE --cargo CARGO --apply \
@@ -26,9 +31,14 @@
 //! The disposable config sets `idle_days = 0`; the project/repository config
 //! is never consulted. The test asserts that the complete incremental
 //! directory named by the positive `evict-incremental` audit record is gone,
-//! that all three Cargo lock files keep their inode identity, and that Cargo
-//! can still build and test the workspace. Only after every assertion does it
-//! print:
+//! that all three Cargo lock files keep their inode identity, and that APFS
+//! `df -kP` free space grows by approximately the candidate's exclusively
+//! owned native `st_blocks` allocation (bounded 50%..150% rationale tolerance
+//! on the dedicated fixture volume; hard links retained outside the candidate
+//! contribute zero). It then appends a source comment and reruns the same
+//! Cargo build, requiring a non-`Fresh` rebuild of the same executable unit
+//! whose stdout matches the pre-GC run and the known expected value. Only
+//! after every assertion does it print:
 //!
 //! ```text
 //! FERUN_HOSTED_GC_EVIDENCE action=evict-incremental status=evicted audit_rows=<N>
@@ -37,6 +47,7 @@
 #![cfg(target_os = "macos")]
 
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs;
 use std::io;
@@ -50,6 +61,14 @@ const VOLUME_ENV: &str = "FERUN_HOSTED_TEST_VOLUME";
 const CARGO_ENV: &str = "FERUN_TEST_CARGO";
 const KEEP_ENV: &str = "FERUN_HOSTED_TEST_KEEP";
 const CARGO_VERSION: &str = "1.100.1";
+
+/// Real generated functions in the disposable binary. Enough compiled work
+/// keeps the incremental session large enough for a meaningful APFS reclaim
+/// measurement without any synthetic padding.
+const GENERATED_FUNCTIONS: usize = 1200;
+
+/// Below this expected reclaim the `df -kP` delta is too coarse to judge.
+const MIN_DF_BASELINE_KIB: u64 = 64;
 
 const LOCK_NAMES: [&str; 3] = [".cargo-build-lock", ".cargo-lock", ".cargo-artifact-lock"];
 
@@ -66,8 +85,10 @@ const FORBIDDEN_MOUNTS: &[&str] = &[
 
 /// Inherited Cargo/toolchain state that could redirect the fixture build or
 /// make the observed default invocation non-default. `CARGO_INCREMENTAL` is
-/// cleared rather than forced, because the fixture needs Cargo's default
-/// incremental cache.
+/// stripped here so the fixture environment can re-assert it explicitly; CI
+/// hosts inherit `CI=1` which makes Cargo 1.100.1 suppress `-C incremental`,
+/// so the disposable producer must opt back in to guarantee a real complete
+/// session directory.
 const UNTRUSTED_CARGO_ENV: &[&str] = &[
     "CARGO_TARGET_DIR",
     "CARGO_BUILD_BUILD_DIR",
@@ -146,13 +167,18 @@ fn ordinary_cli_gc_apply_evicts_real_cargo_100_incremental() {
 
     let workspace = root.path().join("workspace");
     write_workspace(&workspace);
-    environment
-        .command(&cargo)
-        .current_dir(&workspace)
-        .args(["build", "--offline"])
-        .output()
-        .map(|output| assert_success(&output, "fixture Cargo build"))
-        .unwrap_or_else(|error| panic!("run fixture Cargo build: {error}"));
+    let binary = build_fixture_binary(
+        &environment,
+        &cargo,
+        &workspace,
+        "fixture Cargo build before GC",
+    );
+    let expected_stdout = expected_fixture_stdout();
+    let before_stdout = run_fixture_binary(&binary, "fixture binary before GC");
+    assert_eq!(
+        before_stdout, expected_stdout,
+        "the built fixture binary must print the known expected value before GC"
+    );
 
     let target = workspace.join("target");
     let profile = target.join("debug");
@@ -167,7 +193,12 @@ fn ordinary_cli_gc_apply_evicts_real_cargo_100_incremental() {
             lock_identity(&path)
         })
         .collect();
-    let candidate = complete_incremental_dir(&profile);
+    let (candidate, session) = complete_incremental_dir(&profile);
+    eprintln!(
+        "hosted_gc_modern: complete incremental session {} under {}",
+        session.display(),
+        candidate.display()
+    );
 
     let config = root.path().join("gc-config.toml");
     fs::write(
@@ -179,6 +210,36 @@ fn ordinary_cli_gc_apply_evicts_real_cargo_100_incremental() {
     )
     .unwrap_or_else(|error| panic!("write {}: {error}", config.display()));
     let audit = root.path().join("gc-audit.jsonl");
+
+    // Approximate reclaimed size of the complete incremental session before
+    // eviction. Each regular-file inode is counted once, and only when every
+    // physical link to it is inside the candidate: a hard link retained in
+    // `deps` or split debug output keeps the inode alive and reclaims nothing.
+    let allocation = candidate_allocation(&candidate);
+    let before_df = df_free_kib(&volume);
+    assert!(
+        allocation.expected_blocks > 0,
+        "candidate incremental session has no exclusively owned file inodes, so its \
+         reclaim baseline cannot be positive: {} ({allocation:?})",
+        candidate.display()
+    );
+    let candidate_kib = allocation.expected_blocks.div_ceil(1024);
+    assert!(
+        candidate_kib >= MIN_DF_BASELINE_KIB,
+        "fixture reclaim baseline too small for a meaningful APFS df check: {candidate_kib} KiB \
+         expected from exclusively owned candidate inodes (minimum {MIN_DF_BASELINE_KIB} KiB); \
+         increase the real generated Rust work ({allocation:?})"
+    );
+    eprintln!(
+        "hosted_gc_modern: candidate {} expected {} bytes ({} KiB) in {} exclusively owned \
+         inodes; {} external-linked inodes / {} bytes excluded",
+        candidate.display(),
+        allocation.expected_blocks,
+        candidate_kib,
+        allocation.expected_inodes,
+        allocation.external_linked_inodes,
+        allocation.external_linked_blocks
+    );
 
     let output = environment
         .command(&ferun)
@@ -198,6 +259,7 @@ fn ordinary_cli_gc_apply_evicts_real_cargo_100_incremental() {
         .output()
         .unwrap_or_else(|error| panic!("run {} gc --apply: {error}", ferun.display()));
     assert_success(&output, "ferun gc --apply --json");
+    let after_df = df_free_kib(&volume);
 
     let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
         panic!(
@@ -232,6 +294,36 @@ fn ordinary_cli_gc_apply_evicts_real_cargo_100_incremental() {
         !candidate.exists(),
         "the complete incremental directory must be fully removed: {}",
         candidate.display()
+    );
+    assert!(
+        !session.exists(),
+        "the complete incremental session must be fully removed: {}",
+        session.display()
+    );
+
+    // APFS free-space must move by approximately the exclusively owned
+    // candidate bytes. The tolerance is bounded: the dedicated fixture volume
+    // is only touched by this test, but APFS may account metadata, the audit
+    // log, and delayed block release differently, so accept 50%..150% of the
+    // hard-link-aware st_blocks total rather than an exact byte match.
+    let reclaimed_kib = after_df.saturating_sub(before_df);
+    let df_direction = if after_df > before_df {
+        "up"
+    } else if after_df < before_df {
+        "down"
+    } else {
+        "flat"
+    };
+    eprintln!(
+        "hosted_gc_modern: df direction={df_direction} before={before_df} KiB after={after_df} \
+         KiB reclaimed={reclaimed_kib} KiB candidate={candidate_kib} KiB"
+    );
+    assert!(
+        reclaimed_kib >= candidate_kib / 2 && reclaimed_kib <= candidate_kib * 3 / 2,
+        "APFS df reclaim {reclaimed_kib} KiB must approximate the evicted candidate's \
+         {candidate_kib} KiB exclusively owned allocation (50%..150% rationale tolerance); \
+         direction={df_direction} before={before_df} KiB after={after_df} KiB; hard links \
+         retained outside the candidate are intentionally excluded"
     );
 
     for (index, name) in LOCK_NAMES.iter().enumerate() {
@@ -272,18 +364,71 @@ fn ordinary_cli_gc_apply_evicts_real_cargo_100_incremental() {
     );
     assert_eq!(row["unit"]["layout"], "incremental", "{row:#?}");
 
-    // The workspace is still buildable and testable after the cache eviction.
-    environment
-        .command(&cargo)
-        .current_dir(&workspace)
-        .args(["test", "--offline"])
-        .output()
-        .map(|output| assert_success(&output, "Cargo test after GC"))
-        .unwrap_or_else(|error| panic!("run Cargo test after GC: {error}"));
+    // After the path-absence and df checkpoints, append a fixture-owned source
+    // comment and rerun the same Cargo build. The same executable unit must be
+    // reported as non-Fresh, proving the post-GC run verified a real rebuild
+    // rather than a reused test cache.
+    let source_path = workspace.join("src/main.rs");
+    let mut source = fs::read_to_string(&source_path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", source_path.display()));
+    let before_append = source.clone();
+    source.push_str("\n// post-GC rebuild probe: force the same bin unit to recompile.\n");
+    assert_ne!(
+        source, before_append,
+        "fixture source append must change bytes"
+    );
+    fs::write(&source_path, source)
+        .unwrap_or_else(|error| panic!("append {}: {error}", source_path.display()));
+
+    let rebuilt_binary = build_fixture_binary(
+        &environment,
+        &cargo,
+        &workspace,
+        "fixture Cargo rebuild after GC",
+    );
+    assert_eq!(
+        rebuilt_binary, binary,
+        "the post-GC build must rebuild the same ordinary binary unit"
+    );
+    let after_stdout = run_fixture_binary(&rebuilt_binary, "fixture binary after GC rebuild");
+    assert_eq!(
+        after_stdout, before_stdout,
+        "the rebuilt fixture binary must print the same stdout as before GC"
+    );
+    assert_eq!(
+        after_stdout, expected_stdout,
+        "the rebuilt fixture binary must print the known expected value"
+    );
+    eprintln!(
+        "hosted_gc_modern: fixture stdout before={before_stdout:?} after={after_stdout:?} \
+         matches_expected=true"
+    );
+
+    let rebuilt = incremental_sessions(&profile);
+    assert!(
+        !rebuilt.is_empty(),
+        "Cargo with CARGO_INCREMENTAL=1 must recreate a real complete session after eviction: \
+         {rebuilt:#?}"
+    );
+    eprintln!(
+        "hosted_gc_modern: post-GC rebuild recreated {} complete incremental session(s): {rebuilt:#?}",
+        rebuilt.len()
+    );
 
     println!(
         "FERUN_HOSTED_GC_EVIDENCE action=evict-incremental status=evicted audit_rows={}",
         rows.len()
+    );
+    println!(
+        "FERUN_HOSTED_GC_EVIDENCE df_direction={} df_before={} df_after={} reclaimed_kib={} \
+         expected_kib={} expected_inodes={} external_linked_inodes={}",
+        df_direction,
+        before_df,
+        after_df,
+        after_df.saturating_sub(before_df),
+        candidate_kib,
+        allocation.expected_inodes,
+        allocation.external_linked_inodes
     );
 }
 
@@ -301,6 +446,11 @@ impl FixtureEnvironment<'_> {
         }
         command
             .env("CARGO_HOME", self.cargo_home)
+            // CARGO_INCREMENTAL is cleared then re-forced to "1" for this
+            // disposable fixture producer and its normal GC proof/postbuild,
+            // overriding any inherited CI=1 that would otherwise suppress
+            // Cargo's incremental session creation.
+            .env("CARGO_INCREMENTAL", "1")
             // Cargo metadata must not rewrite target state outside the
             // observed build; the proof is read-only on the target.
             .env("CARGO_CACHE_RUSTC_INFO", "0")
@@ -323,12 +473,103 @@ fn write_workspace(workspace: &Path) {
         "[package]\nname = \"gc-modern-probe\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
     )
     .unwrap();
-    fs::write(
-        workspace.join("src/lib.rs"),
-        "pub fn add(a: u32, b: u32) -> u32 {\n    a + b\n}\n\n\
-         #[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() {\n        assert_eq!(super::add(2, 2), 4);\n    }\n}\n",
-    )
-    .unwrap();
+    // A bin-only target avoids producing an rlib whose later deletion could
+    // be mistaken for this fixture's incremental-cache reclaim. The generated
+    // functions are genuine compiled Rust work, not synthetic padding, and
+    // the executable prints a known value checked from both builds.
+    let mut source =
+        String::from("// Generated real Rust work for a nonvacuous incremental cache.\n");
+    source.push_str("pub fn entry(x: u64) -> u64 {\n    let mut acc = x;\n");
+    for index in 0..GENERATED_FUNCTIONS {
+        source.push_str(&format!("    acc = step_{index}(acc);\n"));
+    }
+    source.push_str("    acc\n}\n");
+    for index in 0..GENERATED_FUNCTIONS {
+        source.push_str(&format!(
+            "fn step_{index}(x: u64) -> u64 {{\n    x.wrapping_mul({}).wrapping_add({})\n}}\n",
+            (index * 37 + 1) % 1_000_003,
+            index
+        ));
+    }
+    source.push_str("fn main() { println!(\"{}\", entry(42)); }\n");
+    fs::write(workspace.join("src/main.rs"), source).unwrap();
+}
+
+/// Build the fixture's ordinary binary with the same command both times and
+/// return the executable path. The JSON artifact must report this exact bin
+/// unit as non-Fresh, so a cached/Fresh build cannot satisfy the regression.
+fn build_fixture_binary(
+    environment: &FixtureEnvironment<'_>,
+    cargo: &Path,
+    workspace: &Path,
+    what: &str,
+) -> PathBuf {
+    let output = environment
+        .command(cargo)
+        .current_dir(workspace)
+        .args(["build", "--offline", "--message-format=json"])
+        .output()
+        .unwrap_or_else(|error| panic!("run {what}: {error}"));
+    assert_success(&output, what);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut executables = Vec::new();
+    for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
+        let message: Value = serde_json::from_str(line)
+            .unwrap_or_else(|error| panic!("{what}: parse Cargo JSON {line:?}: {error}"));
+        if message["reason"] != "compiler-artifact"
+            || message["target"]["name"] != "gc-modern-probe"
+            || !message["target"]["kind"]
+                .as_array()
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "bin"))
+        {
+            continue;
+        }
+        assert_eq!(
+            message["fresh"].as_bool(),
+            Some(false),
+            "{what}: the ordinary bin unit must rebuild, not be Fresh: {message:#?}"
+        );
+        let executable = message["executable"].as_str().unwrap_or_else(|| {
+            panic!("{what}: bin artifact must name an executable: {message:#?}")
+        });
+        executables.push(PathBuf::from(executable));
+    }
+    assert_eq!(
+        executables.len(),
+        1,
+        "{what}: expected exactly one ordinary bin artifact, got {executables:#?}"
+    );
+    let executable = executables.pop().expect("one executable");
+    assert!(
+        executable.is_absolute() && executable.is_file(),
+        "{what}: built executable must be an absolute real file, got {}",
+        executable.display()
+    );
+    eprintln!(
+        "{what}: rebuilt non-Fresh executable {}",
+        executable.display()
+    );
+    executable
+}
+
+fn run_fixture_binary(binary: &Path, what: &str) -> String {
+    let output = Command::new(binary)
+        .output()
+        .unwrap_or_else(|error| panic!("run {what} ({}): {error}", binary.display()));
+    assert_success(&output, what);
+    String::from_utf8(output.stdout)
+        .unwrap_or_else(|error| panic!("{what}: stdout is not UTF-8: {error}"))
+}
+
+/// Mirror `entry(42)` through the generated `step_*` constants exactly.
+fn expected_fixture_stdout() -> String {
+    let mut value: u64 = 42;
+    for index in 0..GENERATED_FUNCTIONS as u64 {
+        value = value
+            .wrapping_mul((index * 37 + 1) % 1_000_003)
+            .wrapping_add(index);
+    }
+    format!("{value}\n")
 }
 
 fn assert_cargo_version(cargo: &Path) {
@@ -354,8 +595,19 @@ fn lock_identity(path: &Path) -> (u64, u64) {
     (meta.dev(), meta.ino())
 }
 
-fn complete_incremental_dir(profile: &Path) -> PathBuf {
-    let mut candidates: Vec<PathBuf> = fs::read_dir(profile.join("incremental"))
+fn complete_incremental_dir(profile: &Path) -> (PathBuf, PathBuf) {
+    let mut sessions = incremental_sessions(profile);
+    assert_eq!(
+        sessions.len(),
+        1,
+        "expected exactly one real complete incremental session: {sessions:#?}"
+    );
+    sessions.pop().expect("one session")
+}
+
+fn incremental_sessions(profile: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut sessions: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for crate_entry in fs::read_dir(profile.join("incremental"))
         .unwrap_or_else(|error| {
             panic!(
                 "Cargo {CARGO_VERSION} must create {}/incremental: {error}",
@@ -363,27 +615,24 @@ fn complete_incremental_dir(profile: &Path) -> PathBuf {
             )
         })
         .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_dir()
-                && fs::read_dir(path).is_ok_and(|children| {
-                    children.flatten().any(|child| {
-                        child
-                            .file_name()
-                            .to_str()
-                            .is_some_and(|name| name.starts_with("s-"))
-                            && child.path().join("dep-graph.bin").is_file()
-                    })
-                })
-        })
-        .collect();
-    candidates.sort();
-    assert_eq!(
-        candidates.len(),
-        1,
-        "expected exactly one real complete incremental directory: {candidates:#?}"
-    );
-    candidates.pop().expect("one candidate")
+    {
+        let crate_dir = crate_entry.path();
+        if !crate_dir.is_dir() {
+            continue;
+        }
+        for session_entry in fs::read_dir(&crate_dir).into_iter().flatten().flatten() {
+            let session = session_entry.path();
+            let is_session = session
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.starts_with("s-"));
+            if is_session && session.is_dir() && session.join("dep-graph.bin").is_file() {
+                sessions.push((crate_dir.clone(), session));
+            }
+        }
+    }
+    sessions.sort();
+    sessions
 }
 
 fn audit_rows(path: &Path) -> Vec<Value> {
@@ -395,6 +644,132 @@ fn audit_rows(path: &Path) -> Vec<Value> {
                 .unwrap_or_else(|error| panic!("parse audit row {line:?}: {error}"))
         })
         .collect()
+}
+
+/// Hard-link-aware snapshot of what evicting the complete candidate can
+/// actually free. Regular-file `st_blocks` are counted once per `(dev, ino)`
+/// and only when every physical link to that inode was observed inside the
+/// candidate. An inode also linked from retained artifacts such as `deps` or
+/// split debug output survives the candidate deletion and reclaims nothing.
+#[derive(Debug, Default)]
+struct CandidateAllocation {
+    expected_blocks: u64,
+    expected_inodes: u64,
+    external_linked_blocks: u64,
+    external_linked_inodes: u64,
+}
+
+#[derive(Debug)]
+struct InodeUse {
+    nlink: u64,
+    blocks: u64,
+    observed_links: u64,
+}
+
+fn candidate_allocation(dir: &Path) -> CandidateAllocation {
+    let mut inodes: BTreeMap<(u64, u64), InodeUse> = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let entries = fs::read_dir(&current).unwrap_or_else(|error| {
+            panic!(
+                "read candidate directory {} during allocation scan: {error}",
+                current.display()
+            )
+        });
+        for entry in entries {
+            let entry = entry.unwrap_or_else(|error| {
+                panic!(
+                    "read candidate entry under {} during allocation scan: {error}",
+                    current.display()
+                )
+            });
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).unwrap_or_else(|error| {
+                panic!(
+                    "inspect candidate path {} during allocation scan: {error}",
+                    path.display()
+                )
+            });
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            assert!(
+                meta.is_file(),
+                "candidate contains non-regular path {} during allocation scan",
+                path.display()
+            );
+            let key = (meta.dev(), meta.ino());
+            let blocks = meta.blocks() * 512;
+            let nlink = meta.nlink();
+            let inode = inodes.entry(key).or_insert(InodeUse {
+                nlink,
+                blocks,
+                observed_links: 0,
+            });
+            assert_eq!(
+                inode.nlink,
+                nlink,
+                "inode {key:?} link count changed during allocation scan at {}",
+                path.display()
+            );
+            assert_eq!(
+                inode.blocks,
+                blocks,
+                "inode {key:?} allocated blocks changed during allocation scan at {}",
+                path.display()
+            );
+            inode.observed_links += 1;
+        }
+    }
+
+    let mut allocation = CandidateAllocation::default();
+    for (key, inode) in inodes {
+        assert!(
+            inode.observed_links <= inode.nlink,
+            "inode {key:?} has {} internal links but nlink {}",
+            inode.observed_links,
+            inode.nlink
+        );
+        if inode.observed_links == inode.nlink {
+            allocation.expected_blocks += inode.blocks;
+            allocation.expected_inodes += 1;
+        } else {
+            allocation.external_linked_blocks += inode.blocks;
+            allocation.external_linked_inodes += 1;
+        }
+    }
+    allocation
+}
+
+/// `df -kP <volume>` free KiB, parsed from the `Avail` column of the last
+/// line. Run separately before and after the GC invocation on the same
+/// fixture volume; the raw `df` line is retained on stderr as evidence.
+fn df_free_kib(volume: &Path) -> u64 {
+    let output = Command::new("/bin/df")
+        .args(["-kP", &volume.to_string_lossy()])
+        .output()
+        .expect("run /bin/df -kP on the fixture volume");
+    let text = String::from_utf8_lossy(&output.stdout);
+    eprintln!(
+        "hosted_gc_modern: /bin/df -kP {} => {}",
+        volume.display(),
+        text.trim()
+    );
+    let mut avail = None;
+    for line in text.lines().rev() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() >= 6
+            && let Ok(value) = fields[3].parse::<u64>()
+        {
+            avail = Some(value);
+            break;
+        }
+    }
+    avail.expect("parse /bin/df -kP free column")
 }
 
 fn toml_string(value: &str) -> String {

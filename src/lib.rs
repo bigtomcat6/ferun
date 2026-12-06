@@ -18,6 +18,8 @@ pub mod gc;
 pub mod hash;
 pub(crate) mod inventory;
 pub mod lock;
+mod loose_archiver;
+mod loose_macho;
 pub mod report;
 pub mod roots;
 #[cfg(target_os = "macos")]

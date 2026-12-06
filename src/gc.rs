@@ -71,6 +71,8 @@ use crate::inventory::{self, Entry, LayoutKind, Profile, Target};
 use crate::lock::{
     LockError, LockEvidence, ProfileLock, lock_profiles_with, revalidate_held_set_before_write,
 };
+use crate::loose_archiver::parse_archive;
+use crate::loose_macho::{self, MachoKind, OsoForm};
 use crate::report::{
     Command, CommandReport, ConfigSummary, ItemReport, LayoutReport, Mode, ReclaimBasis, RunStatus,
     UnitReport, UnresolvedReport,
@@ -1029,6 +1031,7 @@ fn run_impl_with_inventory(
                 now,
                 stale,
                 scoped.as_ref(),
+                scope.held().is_some(),
             );
         }
     }
@@ -1730,6 +1733,19 @@ struct LooseSnapshot {
     path: PathBuf,
     stamp: FileStamp,
     sibling: PathBuf,
+    /// Present only for a modern lib-unit object admitted for deletion.
+    archive: Option<ArchiveProof>,
+}
+
+/// Exact archive evidence for one modern loose object.
+struct ArchiveProof {
+    unit_dir: PathBuf,
+    archive: PathBuf,
+    archive_stamp: FileKey,
+    member: Vec<u8>,
+    object_digest: blake3::Hash,
+    object_len: u64,
+    loadable_stamps: Vec<(PathBuf, FileKey)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1799,11 +1815,17 @@ fn plan_profile(
     now: SystemTime,
     stale: bool,
     scoped: Option<&ScopeProfileEvidence>,
+    trusted_held: bool,
 ) {
     plan_quarantine_cleanup(plan, report, target, profile, now, config, stale);
     plan_incremental(plan, report, target, profile, config, now, stale, scoped);
     match profile.layout {
-        LayoutKind::Modern => plan_modern_units(plan, report, target, profile, config, now, stale),
+        LayoutKind::Modern => {
+            plan_modern_units(plan, report, target, profile, config, now, stale);
+            if trusted_held && scoped.is_some() {
+                plan_modern_loose_objects(plan, report, target, profile, config, now, stale);
+            }
+        }
         LayoutKind::Legacy => {
             plan_loose_objects(plan, report, target, profile, config, now, stale);
             plan_legacy_report_only(report, target, profile, config, now, stale);
@@ -2474,6 +2496,439 @@ fn loose_object_shape(path: &Path) -> Option<LooseShape> {
         hash: hash.to_owned(),
         sibling,
     })
+}
+
+/// Modern Cargo unit directories can also leave loose `.rcgu.o` files in
+/// `build/<package>/<unit-hash>/out/`. A file is pruned only under the exact
+/// trusted, scoped three-lock path and only when every one of these holds:
+///
+/// * no configured exclusion can hide required unit or loadable evidence;
+/// * the unit carries exactly one `lib-<crate>` fingerprint (never
+///   bin/test/proc-macro/cdylib units) and owns exactly one rlib,
+///   `lib<crate>-<hash>.rlib`, with no dylib/staticlib/executable output;
+/// * the rlib embeds exactly one member with the loose object's exact
+///   basename, and its bytes are identical to the loose file;
+/// * the loose file is a regular, single-link Apple Mach-O object;
+/// * no managed loadable in the profile resolves the loose path directly
+///   through an N_OSO stab (an rlib(member) resolution is the safe form).
+fn plan_modern_loose_objects(
+    plan: &mut Vec<PlanItem>,
+    report: &mut CommandReport,
+    target: &Target,
+    profile: &Profile,
+    config: &Config,
+    _now: SystemTime,
+    stale: bool,
+) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let mut by_unit: BTreeMap<PathBuf, Vec<&Entry>> = BTreeMap::new();
+    for entry in &profile.entries {
+        let Some(unit_dir) = modern_unit_out_dir(&entry.path) else {
+            continue;
+        };
+        let Some(name) = entry.path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".rcgu.o") {
+            continue;
+        }
+        by_unit.entry(unit_dir).or_default().push(entry);
+    }
+    if by_unit.is_empty() {
+        return;
+    }
+    if let Err(reason) = check_modern_loose_excludes(config) {
+        report.unresolved.push(UnresolvedReport {
+            path: profile.path.clone(),
+            reason,
+            bytes: None,
+        });
+        return;
+    }
+    let loadables = match managed_loadables(&profile.path) {
+        Ok(loadables) => loadables,
+        Err(reason) => {
+            report.unresolved.push(UnresolvedReport {
+                path: profile.path.clone(),
+                reason: format!(
+                    "managed loadable inventory or resolution is incomplete; modern loose \
+                     objects stay report-only: {reason}"
+                ),
+                bytes: None,
+            });
+            return;
+        }
+    };
+
+    for (unit_dir, entries) in by_unit {
+        let unit = match inspect_modern_lib_unit(&unit_dir) {
+            Ok(Some(unit)) => unit,
+            Ok(None) => continue,
+            Err(reason) => {
+                report.unresolved.push(UnresolvedReport {
+                    path: profile.path.clone(),
+                    reason: format!(
+                        "full unit safety inventory could not be completed; modern loose \
+                         objects stay report-only: {reason}"
+                    ),
+                    bytes: None,
+                });
+                return;
+            }
+        };
+        for entry in entries {
+            let Some(shape) = loose_object_shape(&entry.path) else {
+                continue;
+            };
+            if shape.hash != unit.hash || shape.crate_name != unit.crate_name {
+                continue;
+            }
+            if shape.sibling != unit.rlib {
+                continue;
+            }
+            let Some(proof) = prove_modern_loose(entry, &shape, &unit, &loadables) else {
+                continue;
+            };
+            let unit_ref = UnitRef {
+                stable_id: format!(
+                    "loose:{}:{}:{}",
+                    shape.crate_name,
+                    shape.hash,
+                    entry
+                        .path
+                        .file_name()
+                        .map(|name| name.to_string_lossy())
+                        .unwrap_or_default()
+                ),
+                package: Some(unit.package.clone()),
+                crate_name: Some(shape.crate_name.clone()),
+                layout: UnitLayout::LooseObject,
+                layout_hash: Some(shape.hash.clone()),
+                artifact_paths: vec![entry.path.clone(), shape.sibling.clone()],
+            };
+            let reason = if stale {
+                format!(
+                    "stale target older than {}d; modern loose object is report-only",
+                    config.stale_days
+                )
+            } else {
+                format!(
+                    "modern lib unit {} is the exclusive owner of {}; the rlib embeds the unique \
+                     identical member {} and no managed loadable references the loose path \
+                     directly",
+                    unit_dir.display(),
+                    shape.sibling.display(),
+                    entry.path.file_name().unwrap_or_default().to_string_lossy()
+                )
+            };
+            plan_item(
+                plan,
+                report,
+                ActionKind::LooseObject,
+                &profile.path,
+                entry.path.clone(),
+                entry.size,
+                entry.size,
+                ReclaimBasis::Logical,
+                reason,
+                Some(unit_ref),
+                Some(target.root.clone()),
+                None,
+                Some(proof),
+                if stale { "report-only" } else { "planned" },
+            );
+        }
+    }
+}
+
+fn check_modern_loose_excludes(config: &Config) -> Result<(), String> {
+    // ponytail: A profile prefix check misses aliases and N_OSO paths outside
+    // the profile; refuse until non-overlap can be proven without inspecting exclusions.
+    if !config.excludes.is_empty() {
+        return Err(
+            "configured exclusions may hide required unit or loadable evidence; \
+                    modern loose-object deletion withheld"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn modern_unit_out_dir(path: &Path) -> Option<PathBuf> {
+    let out = path.parent()?;
+    if out.file_name()? != "out" {
+        return None;
+    }
+    Some(out.parent()?.to_path_buf())
+}
+
+struct ModernLibUnit {
+    package: String,
+    crate_name: String,
+    hash: String,
+    rlib: PathBuf,
+}
+
+/// Walk a directory recursively without following symlinks.
+///
+/// Any symlink, reparse point, special file, or unreadable directory makes the
+/// safety inventory incomplete and is reported as an error. The modern loose
+/// proof gates this complete walk on an empty exclusion list.
+fn scan_regular_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    fn walk(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+        let entries =
+            fs::read_dir(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("read {}: {error}", path.display()))?;
+            let child = entry.path();
+            let meta = fs::symlink_metadata(&child)
+                .map_err(|error| format!("inspect {}: {error}", child.display()))?;
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                walk(&child, out)?;
+            } else if meta.is_file() && !meta.file_type().is_symlink() {
+                out.push(child);
+            } else {
+                return Err(format!(
+                    "safety inventory cannot resolve non-regular path {}",
+                    child.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(root, &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
+/// Read one directory and return only its direct regular children.
+fn read_regular_dir(dir: &Path) -> Result<Vec<(std::ffi::OsString, PathBuf)>, String> {
+    let entries = fs::read_dir(dir).map_err(|error| format!("read {}: {error}", dir.display()))?;
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("read {}: {error}", dir.display()))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|error| format!("inspect {}: {error}", path.display()))?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Err(format!(
+                "safety inventory cannot resolve non-regular unit path {}",
+                path.display()
+            ));
+        }
+        children.push((entry.file_name(), path));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(children)
+}
+
+/// Inspect one modern unit directory and return it only when it is an
+/// exclusive plain library unit.
+///
+/// The exclusion gate must succeed before reading the real unit: a partial
+/// inventory could hide a mixed dylib, a second rlib, or another fingerprint class.
+fn inspect_modern_lib_unit(unit_dir: &Path) -> Result<Option<ModernLibUnit>, String> {
+    let Some(file_name) = unit_dir.file_name().and_then(|name| name.to_str()) else {
+        return Ok(None);
+    };
+    if file_name.len() != 16 || !file_name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    let Some(package_name) = unit_dir.parent().and_then(Path::file_name) else {
+        return Ok(None);
+    };
+    let Some(package) = package_name.to_str() else {
+        return Ok(None);
+    };
+    let Some(build) = unit_dir.parent().and_then(Path::parent) else {
+        return Ok(None);
+    };
+    if build.file_name() != Some(OsStr::new("build")) {
+        return Ok(None);
+    }
+    let hash = file_name.to_owned();
+    let package = package.to_owned();
+    let expected_crate = package.replace('-', "_");
+
+    let fingerprint = unit_dir.join("fingerprint");
+    let mut classes = Vec::new();
+    for (name, path) in read_regular_dir(&fingerprint)? {
+        let Some(name) = name.to_str() else {
+            return Err(format!("non-UTF-8 fingerprint name {}", path.display()));
+        };
+        if name.ends_with(".json")
+            || name.ends_with(".timestamp")
+            || name.starts_with("dep-")
+            || name.starts_with("output-")
+        {
+            continue;
+        }
+        classes.push(name.to_owned());
+    }
+    if classes.len() != 1 {
+        return Ok(None);
+    }
+    let expected_class = format!("lib-{expected_crate}");
+    if classes[0] != expected_class {
+        return Ok(None);
+    }
+
+    // Full unit scan: nothing under this unit may be a loadable, a dylib,
+    // static library, PE/ELF artifact, or debug-map bundle. A lib unit owns
+    // exactly one rlib, directly in `out/`.
+    let out = unit_dir.join("out");
+    let expected_rlib = out.join(format!("lib{expected_crate}-{hash}.rlib"));
+    let mut rlibs = Vec::new();
+    for path in scan_regular_files(unit_dir)? {
+        if path
+            .components()
+            .any(|component| component.as_os_str().to_string_lossy().ends_with(".dSYM"))
+        {
+            return Ok(None);
+        }
+        if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+            if name.ends_with(".rlib") {
+                rlibs.push(path.clone());
+            }
+            if name.ends_with(".dylib")
+                || name.ends_with(".so")
+                || name.ends_with(".a")
+                || name.ends_with(".dll")
+                || name.ends_with(".exe")
+            {
+                return Ok(None);
+            }
+        }
+        match loose_macho::probe_macho(&path) {
+            Ok(Some(MachoKind::Loadable)) => return Ok(None),
+            Ok(_) => {}
+            Err(error) => {
+                return Err(format!(
+                    "safety inventory cannot resolve unit artifact {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    if rlibs.len() != 1 || rlibs[0] != expected_rlib {
+        return Ok(None);
+    }
+    Ok(Some(ModernLibUnit {
+        package,
+        crate_name: expected_crate,
+        hash,
+        rlib: expected_rlib,
+    }))
+}
+
+fn prove_modern_loose(
+    entry: &Entry,
+    shape: &LooseShape,
+    unit: &ModernLibUnit,
+    loadables: &[LoadableEvidence],
+) -> Option<LooseSnapshot> {
+    let stamp = crate::hash::stamp(&entry.path).ok()?;
+    if !stamp.regular() || stamp.hard_links != 1 {
+        return None;
+    }
+    let path_bytes = entry.path.as_os_str().as_encoded_bytes().to_vec();
+    let canonical = fs::canonicalize(&entry.path).ok()?;
+    let canonical_bytes = canonical.as_os_str().as_encoded_bytes().to_vec();
+    for loadable in loadables {
+        for oso in &loadable.osos {
+            if oso_references_path(oso, &path_bytes, &canonical_bytes, &canonical) {
+                return None;
+            }
+        }
+    }
+
+    let archive_bytes = fs::read(&unit.rlib).ok()?;
+    let archive_stamp = crate::hash::stamp(&unit.rlib).ok()?;
+    if !archive_stamp.regular() {
+        return None;
+    }
+    let members = parse_archive(&archive_bytes).ok()?;
+    let file_name = entry.path.file_name()?.as_encoded_bytes();
+    let mut matches: Vec<_> = members
+        .iter()
+        .filter(|member| member.basename() == file_name)
+        .collect();
+    if matches.len() != 1 {
+        return None;
+    }
+    let member = matches.pop()?;
+    let member_bytes = archive_bytes.get(
+        member.payload_offset as usize..(member.payload_offset + member.payload_len) as usize,
+    )?;
+    let object_bytes = fs::read(&entry.path).ok()?;
+    if member_bytes != object_bytes.as_slice() {
+        return None;
+    }
+    let object = loose_macho::parse_macho(&object_bytes).ok()?;
+    if object.kind != MachoKind::Object || !object.apple64 {
+        return None;
+    }
+
+    // Bound the proof to the exact loadables observed now. The full list is
+    // compared and each loadable is re-read immediately before unlink.
+    let loadable_stamps = loadables
+        .iter()
+        .map(|loadable| (loadable.path.clone(), loadable.stamp.key))
+        .collect();
+    Some(LooseSnapshot {
+        path: entry.path.clone(),
+        stamp,
+        sibling: shape.sibling.clone(),
+        archive: Some(ArchiveProof {
+            unit_dir: unit.rlib.parent()?.parent()?.to_path_buf(),
+            archive: unit.rlib.clone(),
+            archive_stamp: archive_stamp.key,
+            member: file_name.to_vec(),
+            object_digest: blake3::hash(&object_bytes),
+            object_len: object_bytes.len() as u64,
+            loadable_stamps,
+        }),
+    })
+}
+
+struct LoadableEvidence {
+    path: PathBuf,
+    stamp: FileStamp,
+    osos: Vec<OsoForm>,
+}
+
+/// Scan every managed loadable in one profile.
+///
+/// The walk is over the real profile tree, not the exclude-filtered inventory,
+/// and never follows symlinks. Any symlink, special file, unreadable path, or
+/// Mach-O file this reader cannot fully understand is an error so the caller
+/// refuses modern loose-object mutation for the profile.
+fn managed_loadables(profile: &Path) -> Result<Vec<LoadableEvidence>, String> {
+    let mut loadables = Vec::new();
+    for path in scan_regular_files(profile)? {
+        let kind = loose_macho::probe_macho(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        if kind != Some(MachoKind::Loadable) {
+            continue;
+        }
+        let evidence = loose_macho::read_macho(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        if evidence.kind != MachoKind::Loadable {
+            return Err(format!("{} changed kind while scanning", path.display()));
+        }
+        let stamp =
+            crate::hash::stamp(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        loadables.push(LoadableEvidence {
+            path,
+            stamp,
+            osos: evidence.osos,
+        });
+    }
+    loadables.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(loadables)
 }
 
 fn plan_legacy_report_only(
@@ -3711,6 +4166,9 @@ fn revalidate_item(item: &PlanItem, config: &Config) -> Result<(), String> {
             let Some(loose) = &item.loose else {
                 return Err("loose-object snapshot missing".to_owned());
             };
+            if loose.archive.is_some() {
+                check_modern_loose_excludes(config)?;
+            }
             let shape = loose_object_shape(&loose.path)
                 .ok_or_else(|| "loose object no longer matches the verified shape".to_owned())?;
             if shape.sibling != loose.sibling {
@@ -3720,6 +4178,9 @@ fn revalidate_item(item: &PlanItem, config: &Config) -> Result<(), String> {
                 .map_err(|error| format!("loose object disappeared: {error}"))?;
             if stamp.key != loose.stamp.key || stamp.hard_links != 1 || !stamp.regular() {
                 return Err("loose object identity changed before mutation".to_owned());
+            }
+            if loose.archive.is_some() {
+                validate_modern_loose_archive(loose, &item.profile)?;
             }
             Ok(())
         }
@@ -3766,6 +4227,114 @@ fn revalidate_mutation_boundary(
         }
     }
     revalidate_held_set_before_write(locks).map_err(|error| error.to_string())
+}
+
+/// Revalidate the complete modern archive/loadable proof immediately before
+/// unlink. This repeats the loose object's file identity, the exact rlib
+/// identity and unique identical member, and the N_OSO evidence of every
+/// loadable observed at planning. Any change refuses the item.
+fn validate_modern_loose_archive(loose: &LooseSnapshot, profile: &Path) -> Result<(), String> {
+    let Some(proof) = &loose.archive else {
+        return Ok(());
+    };
+    let shape = loose_object_shape(&loose.path)
+        .ok_or_else(|| "loose object no longer matches the verified shape".to_owned())?;
+    let unit = inspect_modern_lib_unit(&proof.unit_dir)?
+        .ok_or_else(|| "loose object unit is no longer an exclusive lib unit".to_owned())?;
+    if unit.crate_name != shape.crate_name || unit.hash != shape.hash || unit.rlib != proof.archive
+    {
+        return Err("loose object unit ownership changed before mutation".to_owned());
+    }
+    let archive_stamp = crate::hash::stamp(&proof.archive)
+        .map_err(|error| format!("loose object rlib disappeared: {error}"))?;
+    if archive_stamp.key != proof.archive_stamp || !archive_stamp.regular() {
+        return Err("loose object rlib identity changed before mutation".to_owned());
+    }
+    let archive_bytes =
+        fs::read(&proof.archive).map_err(|error| format!("read loose object rlib: {error}"))?;
+    let members = parse_archive(&archive_bytes)
+        .map_err(|error| format!("loose object rlib is no longer a complete archive: {error}"))?;
+    let mut matches: Vec<_> = members
+        .iter()
+        .filter(|member| member.basename() == proof.member.as_slice())
+        .collect();
+    if matches.len() != 1 {
+        return Err("loose object archive member is no longer unique".to_owned());
+    }
+    let member = matches.pop().expect("one archive member");
+    if member.payload_len != proof.object_len {
+        return Err("loose object archive member length changed".to_owned());
+    }
+    let start = member.payload_offset as usize;
+    let end = start
+        .checked_add(proof.object_len as usize)
+        .ok_or_else(|| "loose object archive member range overflow".to_owned())?;
+    let member_bytes = archive_bytes
+        .get(start..end)
+        .ok_or_else(|| "loose object archive member range is outside the rlib".to_owned())?;
+    if blake3::hash(member_bytes) != proof.object_digest {
+        return Err("loose object archive member bytes changed".to_owned());
+    }
+    let object_bytes =
+        fs::read(&loose.path).map_err(|error| format!("read loose object: {error}"))?;
+    if object_bytes.len() as u64 != proof.object_len
+        || blake3::hash(&object_bytes) != proof.object_digest
+    {
+        return Err("loose object bytes no longer match the embedded member".to_owned());
+    }
+    let object = loose_macho::parse_macho(&object_bytes)
+        .map_err(|error| format!("loose object is no longer a complete Mach-O object: {error}"))?;
+    if object.kind != MachoKind::Object || !object.apple64 {
+        return Err("loose object is no longer a supported Apple Mach-O object".to_owned());
+    }
+    let path_bytes = loose.path.as_os_str().as_encoded_bytes().to_vec();
+    let canonical = fs::canonicalize(&loose.path)
+        .map_err(|error| format!("canonicalize loose object: {error}"))?;
+    let canonical_bytes = canonical.as_os_str().as_encoded_bytes().to_vec();
+    let fresh = managed_loadables(profile)?;
+    let fresh_stamps: Vec<(PathBuf, FileKey)> = fresh
+        .iter()
+        .map(|loadable| (loadable.path.clone(), loadable.stamp.key))
+        .collect();
+    if fresh_stamps != proof.loadable_stamps {
+        return Err("managed loadable inventory changed before mutation".to_owned());
+    }
+    for loadable in &fresh {
+        if !loadable.stamp.regular() {
+            return Err(format!(
+                "managed loadable is no longer regular: {}",
+                loadable.path.display()
+            ));
+        }
+        for oso in &loadable.osos {
+            if oso_references_path(oso, &path_bytes, &canonical_bytes, &canonical) {
+                return Err(format!(
+                    "managed loadable now directly references the loose object: {}",
+                    loadable.path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn oso_references_path(
+    oso: &OsoForm,
+    path_bytes: &[u8],
+    canonical_bytes: &[u8],
+    canonical: &Path,
+) -> bool {
+    let OsoForm::AbsolutePath(reference) = oso else {
+        return false;
+    };
+    if reference == path_bytes || reference == canonical_bytes {
+        return true;
+    }
+    std::str::from_utf8(reference)
+        .ok()
+        .map(PathBuf::from)
+        .and_then(|path| fs::canonicalize(path).ok())
+        .is_some_and(|resolved| resolved == canonical)
 }
 
 fn remove_loose(item: &PlanItem) -> io::Result<()> {
@@ -4781,6 +5350,222 @@ mod tests {
 
     const TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
+    #[cfg(target_os = "macos")]
+    fn synthetic_apple_object() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0xfeedfacfu32.to_le_bytes());
+        bytes.extend_from_slice(&0x0100_000cu32.to_le_bytes()); // arm64
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // MH_OBJECT
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // ncmds
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // sizeofcmds
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // flags
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        assert_eq!(bytes.len(), 32);
+        bytes
+    }
+
+    #[cfg(target_os = "macos")]
+    fn synthetic_apple_loadable(oso: &[u8]) -> Vec<u8> {
+        let strsize = oso.len() as u32 + 1;
+        let symoff = 56u32;
+        let stroff = symoff + 16;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0xfeedfacfu32.to_le_bytes());
+        bytes.extend_from_slice(&0x0100_000cu32.to_le_bytes()); // arm64
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // ncmds
+        bytes.extend_from_slice(&24u32.to_le_bytes()); // sizeofcmds
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        // LC_SYMTAB
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&24u32.to_le_bytes());
+        bytes.extend_from_slice(&symoff.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // nsyms
+        bytes.extend_from_slice(&stroff.to_le_bytes());
+        bytes.extend_from_slice(&strsize.to_le_bytes());
+        // nlist_64
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // strx
+        bytes.push(0x66); // N_OSO
+        bytes.push(0);
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(oso);
+        bytes.push(0);
+        assert_eq!(bytes.len(), stroff as usize + strsize as usize);
+        bytes
+    }
+
+    #[cfg(target_os = "macos")]
+    fn synthetic_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut bytes = b"!<arch>\n".to_vec();
+        for (name, payload) in members {
+            let mut header = [b' '; 60];
+            let field = format!("#1/{}", name.len());
+            header[..field.len()].copy_from_slice(field.as_bytes());
+            let size = payload.len() + name.len();
+            let size_text = format!("{size}");
+            header[48..48 + size_text.len()].copy_from_slice(size_text.as_bytes());
+            header[58..60].copy_from_slice(&[0x60, 0x0a]);
+            bytes.extend_from_slice(&header);
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.extend_from_slice(payload);
+            if size & 1 == 1 {
+                bytes.push(b'\n');
+            }
+        }
+        bytes
+    }
+
+    #[cfg(target_os = "macos")]
+    fn collect_profile_entries_excluding(root: &Path, excludes: &[PathBuf]) -> Vec<Entry> {
+        fn walk(root: &Path, path: &Path, excludes: &[PathBuf], out: &mut Vec<Entry>) {
+            for entry in fs::read_dir(path).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if excludes.iter().any(|exclude| path.starts_with(exclude)) {
+                    continue;
+                }
+                let meta = fs::symlink_metadata(&path).unwrap();
+                if meta.is_dir() {
+                    walk(root, &path, excludes, out);
+                    continue;
+                }
+                if !meta.is_file() || meta.file_type().is_symlink() {
+                    continue;
+                }
+                out.push(Entry {
+                    relative_path: path.strip_prefix(root).unwrap().to_path_buf(),
+                    path: path.clone(),
+                    category: crate::inventory::Category::Other,
+                    size: meta.len(),
+                    modified: meta.modified().ok(),
+                    identity: None,
+                });
+            }
+        }
+        let mut entries = Vec::new();
+        walk(root, root, excludes, &mut entries);
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        entries
+    }
+
+    #[cfg(target_os = "macos")]
+    fn synthetic_profile_excluding(target: &Path, excludes: &[PathBuf]) -> Profile {
+        let path = target.join("debug");
+        Profile {
+            name: "debug".to_owned(),
+            target_triple: None,
+            entries: collect_profile_entries_excluding(&path, excludes),
+            path,
+            layout: LayoutKind::Modern,
+            last_build: None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn synthetic_target(root: &Path) -> Target {
+        Target {
+            root: root.to_path_buf(),
+            project: crate::inventory::Project::Unknown,
+            cache_tag: crate::inventory::CacheTag::Cargo,
+            layout: LayoutKind::Modern,
+            known_layout: true,
+            evidence: Vec::new(),
+            profiles: Vec::new(),
+            root_entries: Vec::new(),
+            last_build: None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn synthetic_report(target: &Path, config: &Config) -> CommandReport {
+        report_shell(
+            &ResolvedRoots {
+                targets: vec![target.to_path_buf()],
+                unresolved: Vec::new(),
+            },
+            config,
+            &GcOptions {
+                apply: true,
+                audit: None,
+            },
+            vec![target.to_path_buf()],
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    struct ModernLooseFixture {
+        dir: TempDir,
+        target: PathBuf,
+        unit: PathBuf,
+        object: PathBuf,
+        rlib: PathBuf,
+    }
+
+    #[cfg(target_os = "macos")]
+    fn modern_loose_fixture() -> ModernLooseFixture {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("target");
+        let unit = target.join("debug/build/sample/0123456789abcdef");
+        let out = unit.join("out");
+        let fingerprint = unit.join("fingerprint");
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(&fingerprint).unwrap();
+        fs::write(target.join("CACHEDIR.TAG"), TAG).unwrap();
+        fs::write(fingerprint.join("lib-sample"), b"0123456789abcdef").unwrap();
+        fs::write(fingerprint.join("lib-sample.json"), br#"{"deps":[]}"#).unwrap();
+        let object_name = "sample-0123456789abcdef.sample.fedcba9876543210-cgu.0.rcgu.o";
+        let object = out.join(object_name);
+        let bytes = synthetic_apple_object();
+        fs::write(&object, &bytes).unwrap();
+        let rlib = out.join("libsample-0123456789abcdef.rlib");
+        fs::write(&rlib, synthetic_archive(&[(object_name, &bytes)])).unwrap();
+        ModernLooseFixture {
+            dir,
+            target,
+            unit,
+            object,
+            rlib,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn plan_loose(fixture: &ModernLooseFixture, idle_days: u64) -> (Vec<PlanItem>, CommandReport) {
+        plan_loose_excluding(fixture, idle_days, &[])
+    }
+
+    #[cfg(target_os = "macos")]
+    fn plan_loose_excluding(
+        fixture: &ModernLooseFixture,
+        idle_days: u64,
+        excludes: &[PathBuf],
+    ) -> (Vec<PlanItem>, CommandReport) {
+        let profile = synthetic_profile_excluding(&fixture.target, excludes);
+        let target = synthetic_target(&fixture.target);
+        let config = Config {
+            roots: vec![fixture.dir.path().to_path_buf()],
+            idle_days,
+            stale_days: 30,
+            excludes: excludes.to_vec(),
+            ..Config::default()
+        };
+        let mut report = synthetic_report(&fixture.target, &config);
+        let mut plan = Vec::new();
+        plan_modern_loose_objects(
+            &mut plan,
+            &mut report,
+            &target,
+            &profile,
+            &config,
+            SystemTime::now(),
+            false,
+        );
+        (plan, report)
+    }
+
     fn legacy_fixture(idle_days: u64) -> (TempDir, PathBuf, Config) {
         let dir = TempDir::new().unwrap();
         let target = dir.path().join("target");
@@ -5092,6 +5877,7 @@ mod tests {
             SystemTime::now(),
             false,
             Some(&scope),
+            false,
         );
         assert!(
             plan.iter().any(|item| item.report.status == "planned"),
@@ -5263,6 +6049,7 @@ mod tests {
             SystemTime::now(),
             false,
             None,
+            false,
         );
         assert!(plan.iter().any(|i| i.report.status == "planned"));
         let evidence = crate::lock::inspect(&profile).unwrap();
@@ -5324,6 +6111,7 @@ mod tests {
             SystemTime::now(),
             false,
             None,
+            false,
         );
         assert!(plan.iter().any(|i| i.report.status == "planned"));
         let planned_evidence = BTreeMap::from([(
@@ -5442,6 +6230,279 @@ mod tests {
         assert!(!audit.exists());
         drop(lock);
         assert!(lock_path.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn modern_loose_object_is_planned_only_with_exact_lib_archive_evidence() {
+        let fixture = modern_loose_fixture();
+        // A fresh default-config apply is admitted: only the byte-proven
+        // duplicate gate remains, not the seven-day idle age.
+        let (plan, report) = plan_loose(&fixture, 7);
+        assert!(report.unresolved.is_empty(), "{report:#?}");
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].report.action, "remove-loose-object");
+        assert_eq!(plan[0].report.status, "planned");
+        assert_eq!(plan[0].report.path, fixture.object);
+        assert!(plan[0].loose.as_ref().unwrap().archive.is_some());
+        assert_eq!(
+            plan[0].report.reclaimable_bytes,
+            fs::metadata(&fixture.object).unwrap().len()
+        );
+        revalidate_item(&plan[0], &Config::default()).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn modern_loose_object_rejects_path_hash_and_unit_class_mismatches() {
+        // Unit hash mismatch: the loose object and rlib name a different hash
+        // even though a matching rlib exists, so the unit-dir hash must win.
+        let fixture = modern_loose_fixture();
+        let out = fixture.unit.join("out");
+        let wrong_hash = "fedcba9876543210";
+        let name = format!("sample-{wrong_hash}.sample.fedcba9876543210-cgu.0.rcgu.o");
+        let bytes = synthetic_apple_object();
+        fs::write(out.join(&name), &bytes).unwrap();
+        fs::write(
+            out.join(format!("libsample-{wrong_hash}.rlib")),
+            synthetic_archive(&[(&name, &bytes)]),
+        )
+        .unwrap();
+        let (plan, _) = plan_loose(&fixture, 0);
+        assert!(
+            plan.iter().all(|item| item.report.path != out.join(&name)),
+            "hash mismatch must not be planned"
+        );
+
+        // A non-lib fingerprint class (bin/test) disqualifies the unit.
+        let fixture = modern_loose_fixture();
+        fs::remove_file(fixture.unit.join("fingerprint/lib-sample")).unwrap();
+        fs::write(
+            fixture.unit.join("fingerprint/bin-sample"),
+            b"0123456789abcdef",
+        )
+        .unwrap();
+        let (plan, _) = plan_loose(&fixture, 0);
+        assert!(plan.is_empty(), "bin unit object must not be planned");
+
+        // A second rlib means the unit is not exclusively one rlib.
+        let fixture = modern_loose_fixture();
+        fs::write(
+            fixture.unit.join("out/libsample-deadbeefdeadbeef.rlib"),
+            b"other",
+        )
+        .unwrap();
+        let (plan, _) = plan_loose(&fixture, 0);
+        assert!(plan.is_empty(), "extra rlib must refuse");
+
+        // A dylib in the unit out means a proc-macro/cdylib-style output.
+        let fixture = modern_loose_fixture();
+        fs::write(
+            fixture.unit.join("out/libsample-0123456789abcdef.dylib"),
+            b"dylib",
+        )
+        .unwrap();
+        let (plan, _) = plan_loose(&fixture, 0);
+        assert!(plan.is_empty(), "dylib output must refuse");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn modern_loose_object_withholds_proof_without_reading_exclusions() {
+        for exclude_directory in [false, true] {
+            let fixture = modern_loose_fixture();
+            let (previous_plan, _) = plan_loose(&fixture, 7);
+            assert_eq!(previous_plan.len(), 1);
+
+            // Both full scans would surface this malformed Mach-O if they
+            // opened the excluded file or walked into its excluded parent.
+            let excluded_tree = fixture.unit.join("out/excluded-tree");
+            fs::create_dir(&excluded_tree).unwrap();
+            let sentinel = excluded_tree.join("sentinel");
+            fs::write(&sentinel, 0xfeedfaceu32.to_be_bytes()).unwrap();
+            let excludes = vec![if exclude_directory {
+                excluded_tree
+            } else {
+                sentinel
+            }];
+            let (plan, report) = plan_loose_excluding(&fixture, 7, &excludes);
+            assert!(plan.is_empty());
+            assert_eq!(report.unresolved.len(), 1, "{report:#?}");
+            let reason = &report.unresolved[0].reason;
+            assert!(reason.contains("configured exclusions"), "{reason}");
+            assert!(!reason.contains("sentinel"), "{reason}");
+
+            let config = Config {
+                excludes,
+                ..Config::default()
+            };
+            let reason = revalidate_item(&previous_plan[0], &config).unwrap_err();
+            assert!(reason.contains("configured exclusions"), "{reason}");
+            assert!(!reason.contains("sentinel"), "{reason}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn modern_loose_object_fails_closed_when_safety_inventory_cannot_complete() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = modern_loose_fixture();
+        symlink(
+            fixture.object.clone(),
+            fixture.unit.join("out/safety-alias.rcgu.o"),
+        )
+        .unwrap();
+        let (plan, report) = plan_loose(&fixture, 7);
+        assert!(
+            plan.is_empty(),
+            "a symlink in the unit must refuse deletion"
+        );
+        assert_eq!(report.unresolved.len(), 1, "{report:#?}");
+        assert!(
+            report.unresolved[0].reason.contains("safety inventory"),
+            "{report:#?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn modern_loose_object_rejects_bin_test_proc_macro_and_cdylib_modes() {
+        for class in [
+            "bin-sample",
+            "test-lib-sample",
+            "test-integration-test-sample",
+        ] {
+            let fixture = modern_loose_fixture();
+            fs::remove_file(fixture.unit.join("fingerprint/lib-sample")).unwrap();
+            fs::write(
+                fixture.unit.join("fingerprint").join(class),
+                b"0123456789abcdef",
+            )
+            .unwrap();
+            let (plan, _) = plan_loose(&fixture, 7);
+            assert!(plan.is_empty(), "class {class} must not be planned");
+        }
+
+        // Proc-macro/dylib output under the plain lib class still refuses.
+        let fixture = modern_loose_fixture();
+        fs::remove_file(fixture.unit.join("out/libsample-0123456789abcdef.rlib")).unwrap();
+        fs::write(
+            fixture.unit.join("out/libsample-0123456789abcdef.dylib"),
+            synthetic_apple_loadable(fixture.object.as_os_str().as_encoded_bytes()),
+        )
+        .unwrap();
+        let (plan, _) = plan_loose(&fixture, 7);
+        assert!(plan.is_empty(), "dylib-only lib unit must not be planned");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn modern_loose_object_rejects_nlink_archive_pair_and_duplicate_member() {
+        let fixture = modern_loose_fixture();
+        let link = fixture.object.with_extension("hardlink");
+        fs::hard_link(&fixture.object, &link).unwrap();
+        let (plan, _) = plan_loose(&fixture, 0);
+        assert!(plan.is_empty(), "nlink>1 must refuse");
+        fs::remove_file(link).unwrap();
+
+        let fixture = modern_loose_fixture();
+        let object_name = fixture.object.file_name().unwrap().to_str().unwrap();
+        fs::write(
+            &fixture.rlib,
+            synthetic_archive(&[(object_name, b"not-the-object"), (object_name, b"also-not")]),
+        )
+        .unwrap();
+        let (plan, _) = plan_loose(&fixture, 0);
+        assert!(plan.is_empty(), "duplicate member must refuse");
+
+        let fixture = modern_loose_fixture();
+        fs::write(
+            &fixture.rlib,
+            synthetic_archive(&[(object_name, b"different-bytes")]),
+        )
+        .unwrap();
+        let (plan, _) = plan_loose(&fixture, 0);
+        assert!(plan.is_empty(), "non-identical member must refuse");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn modern_loose_object_rejects_direct_loadable_oso_and_unknown_macho() {
+        let fixture = modern_loose_fixture();
+        let loadable = fixture.target.join("debug/sample");
+        fs::write(
+            &loadable,
+            synthetic_apple_loadable(fixture.object.as_os_str().as_encoded_bytes()),
+        )
+        .unwrap();
+        let (plan, report) = plan_loose(&fixture, 0);
+        assert!(plan.is_empty(), "direct N_OSO must refuse");
+        assert!(report.unresolved.is_empty(), "{report:#?}");
+
+        // A Mach-O magic the reader rejects must make all candidates unknown.
+        let fixture = modern_loose_fixture();
+        let unknown = fixture.target.join("debug/unknown-loadable");
+        fs::write(&unknown, 0xfeedfaceu32.to_be_bytes()).unwrap();
+        let (plan, report) = plan_loose(&fixture, 0);
+        assert!(plan.is_empty());
+        assert_eq!(report.unresolved.len(), 1, "{report:#?}");
+        assert!(
+            report.unresolved[0]
+                .reason
+                .contains("managed loadable inventory or resolution is incomplete"),
+            "{report:#?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn modern_loose_object_revalidation_refuses_overwritten_bytes_and_archive() {
+        let fixture = modern_loose_fixture();
+        let (plan, _) = plan_loose(&fixture, 0);
+        assert_eq!(plan.len(), 1);
+        let config = Config::default();
+        revalidate_item(&plan[0], &config).unwrap();
+
+        // Overwrite the loose bytes. The identity check catches the changed
+        // stamp; a same-stamp tamper is covered by the archive/object digest.
+        fs::write(&fixture.object, b"tampered-object").unwrap();
+        assert!(revalidate_item(&plan[0], &config).is_err());
+
+        let fixture = modern_loose_fixture();
+        let (plan, _) = plan_loose(&fixture, 0);
+        // Change the archive member payload without changing the rlib length.
+        let archive = fs::read(&fixture.rlib).unwrap();
+        let position = archive
+            .windows(4)
+            .position(|window| window == [0xcf, 0xfa, 0xed, 0xfe])
+            .unwrap_or(60);
+        let mut tampered = archive.clone();
+        tampered[position] ^= 0xff;
+        fs::write(&fixture.rlib, &tampered).unwrap();
+        assert!(revalidate_item(&plan[0], &config).is_err());
+
+        // A loadable that appears after planning invalidates the bound safety
+        // inventory even when it has no N_OSO entry.
+        let fixture = modern_loose_fixture();
+        let (plan, _) = plan_loose(&fixture, 0);
+        fs::write(
+            fixture.target.join("debug/new-loadable"),
+            synthetic_apple_loadable(b"/unrelated/object.o"),
+        )
+        .unwrap();
+        assert!(revalidate_item(&plan[0], &config).is_err());
+
+        // A forbidden artifact that appears in the unit after planning
+        // invalidates unit ownership.
+        let fixture = modern_loose_fixture();
+        let (plan, _) = plan_loose(&fixture, 0);
+        fs::write(
+            fixture.unit.join("out/libsample-0123456789abcdef.dylib"),
+            b"late",
+        )
+        .unwrap();
+        assert!(revalidate_item(&plan[0], &config).is_err());
     }
 
     #[test]
