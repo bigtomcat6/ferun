@@ -51,7 +51,8 @@
 
 # Safety: hosted runners only, read-only `contents`, pinned action SHAs, no
 # secrets, no `pull_request_target`, no self-hosted runners, and no push
-# trigger. Every job's first step prints runner/filesystem information, and
+# trigger outside the temporary exact public PR5 branch activation below.
+# Every job's first step prints runner/filesystem information, and
 # every shard's first harness step captures the full runner spec.
 
 name: experiment
@@ -92,6 +93,14 @@ on:
         type: string
         required: false
         default: ""
+  # TEMPORARY: exact public PR5 branch-only activation for scenario-one.  The
+  # permanent workflow_dispatch `scenario_one` opt-in stays available.  All
+  # pre-existing jobs remain dispatch/PR-only, so a push runs only the scenario
+  # preflight and its dependent formal matrix.  Remove this trigger together
+  # with the push-only gate/job conditions after the reviewed deployment.
+  push:
+    branches:
+      - feat/v0.1-experiment-harness
   pull_request:
     branches:
       - main
@@ -117,13 +126,14 @@ env:
   # ONE literal protected B pin to replace after PR4 publishes the reviewed
   # public B maintain commit.  The all-zero placeholder is read-only/refusing:
   # the gate rejects it before any scenario cell starts.
-  SCENARIO_B_COMMIT_PIN: "67a5e6b13c56ef87acffab190af621f524352a3b"
+  SCENARIO_B_COMMIT_PIN: "cd1fe92905bc89271ff1c3fa73ddf4ad0c3386f6"
 
 jobs:
   gate:
     name: gate
     runs-on: ubuntu-latest
     if: >-
+      github.event_name == 'push' ||
       github.event_name == 'pull_request' ||
       inputs.mode != 'smoke' ||
       inputs.scenario_one == true
@@ -163,7 +173,9 @@ jobs:
           fi
           echo "gate confirmed"
       - name: Require scenario-one B pin
-        if: github.event_name == 'workflow_dispatch' && inputs.scenario_one == true
+        if: >-
+          github.event_name == 'push' ||
+          (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true)
         shell: bash
         env:
           SCENARIO_B_COMMIT: ${{ inputs.scenario_b_commit || env.SCENARIO_B_COMMIT_PIN }}
@@ -597,8 +609,8 @@ jobs:
     needs: gate
     if: >-
       needs.gate.result == 'success' &&
-      github.event_name == 'workflow_dispatch' &&
-      inputs.scenario_one == true
+      ((github.event_name == 'push' && github.ref == 'refs/heads/feat/v0.1-experiment-harness') ||
+       (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true))
     runs-on: macos-26-intel
     # Hard bound: two JIT worktrees, tracked fixture, and one shared host
     # fixture Cargo target per cell.  A timeout fails the cell; it is not a pass.
@@ -616,16 +628,23 @@ jobs:
       SCENARIO_WORKSPACE_SOURCE: fixture
       SCENARIO_WORKTREES: "2"
       SCENARIO_PREFLIGHT: "1"
+      SCENARIO_PREFLIGHT_BUDGET_SECONDS: "600" # match timeout-minutes above
+      SCENARIO_PREFLIGHT_RESERVE_SECONDS: "90" # uninstall, detach, report/upload
       SCENARIO_IMAGE_SIZE: 4g
       SCENARIO_MIN_HOST_FREE_MIB: "3072"
       SCENARIO_MIN_MOUNT_FREE_MIB: "1024"
       SCENARIO_FIXTURE_IMAGE_SIZE: 2g
       SCENARIO_MIN_FIXTURE_HOST_FREE_MIB: "1536"
+      # The product install owns the slim block, Git hook and launchd job;
+      # the harness verifies these exact contract values, never a local copy.
+      SCENARIO_INSTALL_PROFILE_SHA256: "cb4bf3a38bf1eb7bb19d5a72ea171f2a56ed04652653ff4fe82fa372fa2c1d24"
+      SCENARIO_LAUNCHD_WAIT_SECONDS: "600"
     steps:
       - name: Runner info (first step)
         shell: bash
         run: |
           set -euo pipefail
+          echo "SCENARIO_JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
           echo "runner=${RUNNER_NAME:-unknown} os=${RUNNER_OS:-unknown} arch=${RUNNER_ARCH:-unknown} image=${ImageOS:-unknown}"
           uname -a
           sw_vers || true
@@ -690,8 +709,8 @@ jobs:
     if: >-
       needs.gate.result == 'success' &&
       needs.scenario_preflight.result == 'success' &&
-      github.event_name == 'workflow_dispatch' &&
-      inputs.scenario_one == true
+      ((github.event_name == 'push' && github.ref == 'refs/heads/feat/v0.1-experiment-harness') ||
+       (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true))
     runs-on: macos-26-intel
     timeout-minutes: 360
     strategy:
@@ -712,6 +731,9 @@ jobs:
       SCENARIO_MIN_MOUNT_FREE_MIB: "1536"
       SCENARIO_FIXTURE_IMAGE_SIZE: 4g
       SCENARIO_MIN_FIXTURE_HOST_FREE_MIB: "2048"
+      # Same product-install contract and bounded receipt-job wait as preflight.
+      SCENARIO_INSTALL_PROFILE_SHA256: "cb4bf3a38bf1eb7bb19d5a72ea171f2a56ed04652653ff4fe82fa372fa2c1d24"
+      SCENARIO_LAUNCHD_WAIT_SECONDS: "600"
     steps:
       - name: Runner info (first step)
         shell: bash

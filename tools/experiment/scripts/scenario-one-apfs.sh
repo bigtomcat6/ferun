@@ -13,16 +13,17 @@
 #   stock  Rust 1.100.1 stock Cargo, independent cold builds.
 #   fork   the pinned official huacnlee/cargo Intel release installed as the
 #          runner's actual ~/.cargo/bin/cargo, same cold builds.
-#   ferun  stock Cargo plus the normal Ferun seed/gc CLI.  Worktree zero is
-#          built once as the donor; later worktrees are created
-#          just-in-time, seeded from it with `--no-local-reuse`, and rebuilt
-#          cold.  Slim debuginfo is requested only inside this arm's isolated
-#          CARGO_HOME.
+#   ferun  stock Cargo plus the normal Ferun install/hook/gc CLI.  The product
+#          install (not a hand-written config) owns the slim block, Git hook
+#          and hourly launchd job inside the isolated HOME/CARGO_HOME.  Worktree
+#          zero is built once as the donor; later worktrees are created
+#          just-in-time, the installed hook seeds each from that donor with
+#          `--no-local-reuse`, and each is rebuilt cold.
 #   ferun-members
 #          identical to `ferun` (same B commit, image size, Leptos pin,
-#          packages, Rust 1.100.1, slim config, GC schedule) except every
-#          seeded recipient omits `--no-local-reuse`, so local reuse stays on
-#          by default.
+#          packages, Rust 1.100.1, installed slim block, GC schedule) except
+#          every hook-seeded recipient omits `--no-local-reuse`, so local reuse
+#          stays on by default.
 #
 # Bootstrap/-Z policy: the harness only forbids *adding* RUSTC_BOOTSTRAP or -Z
 # for stock/Ferun.  The factory fork may inject its own bootstrap/-Z into its
@@ -35,12 +36,16 @@
 # $HOME/.cargo/targets), temporary files, and the Ferun trial root.  Toolchains
 # and the Ferun binary build live outside the image on the runner disk.
 #
-# Contract supplied by A (arguments are used verbatim):
+# Contract supplied by A/B (arguments are used verbatim):
+#   ferun install --inputs <absolute ferun.maintenance.inputs/v1 file> \
+#     --hook-root <absolute Git root> --cargo <absolute real stock Cargo> \
+#     [--no-local-reuse] --json
+#   Local reuse is on by default; only the basic `ferun` arm passes
+#   `--no-local-reuse` to install, and `ferun-members` omits it.  The installed
+#   post-checkout hook performs the per-recipient seed:
 #   ferun seed <absolute destination worktree> \
 #     --donor <absolute donor worktree> --cargo <absolute real stock Cargo> \
-#     [--no-local-reuse]
-#   Local reuse is on by default; only the basic `ferun` arm passes
-#   `--no-local-reuse`, and `ferun-members` omits it.
+#     [--no-local-reuse] --json
 #   ferun gc <absolute workspace/target> --worktree <absolute workspace> \
 #     --cargo <absolute real stock Cargo> --apply \
 #     --audit <outside-target measured root file> --json
@@ -49,11 +54,12 @@
 #   job: {"schema":"ferun.maintenance.inputs/v1","targets":[{"worktree":abs,
 #   "target":abs,"cargo":abs,"audit":abs}]} in and
 #   {"schema":"ferun.maintenance/v1","targets":[{"worktree":abs,"target":abs,
-#   "gc":<ferun.report/v1>,"dedupe":<report>}]} out.  Exactly one newly
-#   completed tuple is supplied per invocation.  Every official and preflight
-#   Ferun run uses this exact `ABS_FERUN maintain --inputs` form; the B binary
-#   is pinned at workflow launch and is consumed without install.  A missing
-#   `maintain --inputs` surface fails early, never with a gc fallback.
+#   "gc":<ferun.report/v1>,"dedupe":<report>,"outcomes":[...]}]} out.  Exactly
+#   one newly completed tuple is supplied per invocation, and the only
+#   scheduler mutation is `launchctl kickstart` of the receipt-owned job.  Every
+#   official and preflight Ferun run installs the pinned B binary; there is no
+#   manual seed, direct maintain or gc fallback.  A missing install/hook or
+#   `maintain --inputs` surface fails early.
 #   A clean zero plan is not treatment; evictions need matching audit rows and
 #   absent paths.  All named A `29935c1` actions are recognized: stdout
 #   `evict-modern-unit`, `evict-incremental`, `remove-loose-object`,
@@ -62,14 +68,21 @@
 #   `evict-incremental` and `remove-loose-object` may count as actual scoped
 #   mutations; modern-unit/evict-unit, cleanup-quarantine and legacy-unit must
 #   stay report-only, and an `evicted`/`ok` claim is denied with the literal
-#   action name.  Unknown actions are rejected with their literal name.
+#   action name.  Unknown actions are rejected with their literal name.  Each
+#   target's additive `outcomes[]` is verified separately: `refused-no-change`
+#   is never executed, and the measured modern dedupe is accepted only as a
+#   proven `report-only-modern-layout` BLAKE3-equal zero change.
 #
 # Disk headline: raw APFS `final - post-fetch` is reported alongside a
 # build-only headline that subtracts the signed just-in-time worktree-add
-# deltas measured after the post-fetch checkpoint.  Both reconcile per
-# worktree: raw bucket totals to raw final-minus-post-fetch, and build-only
-# totals to raw less those post-fetch worktree adds.  Every worktree also reports
-# its signed add, seed, build and GC phases and the bucket-minus-phases residual.
+# deltas measured after the post-fetch checkpoint.  Since the installed hook
+# seeds inside `git worktree add`, the checkout boundary is
+# `hook used_before - before_git`, the seed phase is
+# `used_after - used_before`, and any small `after_git - used_after` overhead is
+# attributed separately.  Only the checkout boundary is subtracted; seed is a
+# separate phase, exactly as before.  Both reconcile per worktree: raw bucket
+# totals to raw final-minus-post-fetch, and build-only totals to raw less those
+# post-fetch worktree adds.
 # Common dependency downloads and the git object store/donor worktree
 # materialization happen before the post-fetch checkpoint and are reported only
 # as excluded context.
@@ -87,6 +100,7 @@
 #
 # Usage: scenario-one-apfs.sh <stock|fork|ferun|ferun-members>
 #        scenario-one-apfs.sh --gc-evidence [--out FILE] AUDIT REPORT TARGET
+#        scenario-one-apfs.sh --fork-asset-verify URL SHA256 ARCHIVE
 #
 # Optional environment:
 #   SCENARIO_WORKTREES=2|5       linked worktrees (preflight 2, formal 5)
@@ -102,6 +116,7 @@
 # the evidence JSON with literal unknown action names.
 set -euo pipefail
 
+JOB_START_EPOCH="${SCENARIO_JOB_START_EPOCH:-$(date +%s)}"
 PYTHON="${PYTHON:-python3}"
 GC_EVIDENCE_PY="$(cat <<'PY'
 import json
@@ -712,6 +727,1041 @@ print(json.dumps(payload, sort_keys=True))
 PY
 }
 
+# Exact product-managed slim-debuginfo block and its pinned digest.  The
+# installer, not this harness, writes the block; verification recomputes the
+# bytes from the installed CARGO_HOME config.
+INSTALL_PROFILE_SHA256_PIN="cb4bf3a38bf1eb7bb19d5a72ea171f2a56ed04652653ff4fe82fa372fa2c1d24"
+INSTALL_PROFILE_SHA256="${SCENARIO_INSTALL_PROFILE_SHA256:-$INSTALL_PROFILE_SHA256_PIN}"
+case "$INSTALL_PROFILE_SHA256" in
+  *[!0-9a-f]*|'') echo "SCENARIO_INSTALL_PROFILE_SHA256 must be 64 lowercase hex" >&2; exit 2 ;;
+esac
+[ "${#INSTALL_PROFILE_SHA256}" -eq 64 ] ||
+  { echo "SCENARIO_INSTALL_PROFILE_SHA256 must be 64 lowercase hex" >&2; exit 2; }
+[ "$INSTALL_PROFILE_SHA256" = "$INSTALL_PROFILE_SHA256_PIN" ] ||
+  { echo "SCENARIO_INSTALL_PROFILE_SHA256 does not match the pinned product block" >&2; exit 2; }
+LAUNCHD_WAIT_SECONDS="${SCENARIO_LAUNCHD_WAIT_SECONDS:-180}"
+case "$LAUNCHD_WAIT_SECONDS" in
+  ''|*[!0-9]*) echo "SCENARIO_LAUNCHD_WAIT_SECONDS must be a positive integer" >&2; exit 2 ;;
+esac
+[ "$LAUNCHD_WAIT_SECONDS" -ge 1 ] ||
+  { echo "SCENARIO_LAUNCHD_WAIT_SECONDS must be a positive integer" >&2; exit 2; }
+PREFLIGHT_BUDGET_SECONDS="${SCENARIO_PREFLIGHT_BUDGET_SECONDS:-600}"
+case "$PREFLIGHT_BUDGET_SECONDS" in
+  ''|*[!0-9]*) echo "SCENARIO_PREFLIGHT_BUDGET_SECONDS must be a non-negative integer" >&2; exit 2 ;;
+esac
+PREFLIGHT_RESERVE_SECONDS="${SCENARIO_PREFLIGHT_RESERVE_SECONDS:-90}"
+case "$PREFLIGHT_RESERVE_SECONDS" in
+  ''|*[!0-9]*) echo "SCENARIO_PREFLIGHT_RESERVE_SECONDS must be a non-negative integer" >&2; exit 2 ;;
+esac
+
+LAUNCHD_RUN_PY="$(cat <<'PY'
+import json, os, re, stat, subprocess, sys, time
+from pathlib import Path
+
+
+def deadline(now, wait, start, budget, reserve):
+    end = min(now + wait, start + budget - reserve) if budget else now + wait
+    if end <= now:
+        raise ValueError("whole preflight budget exhausted (cleanup/upload reserve protected)")
+    return end
+
+
+def state(path, service):
+    lines = path.read_text(encoding="utf-8").strip().splitlines()
+    if not lines or lines[0] != f"{service} = {{" or lines[-1] != "}":
+        raise ValueError("launchctl print did not identify the receipt-owned service")
+    indent = re.match(r"[ \t]+", lines[1]) if len(lines) > 2 else None
+    fields = {}
+    for line in lines[1:-1]:
+        match = re.fullmatch(re.escape(indent[0]) + r"(state|runs|active count|pid|last exit code) = (.+)", line) if indent else None
+        if match:
+            key, value = match.groups()
+            if key in fields:
+                raise ValueError(f"duplicate launchctl field: {key}")
+            fields[key] = value
+    for key in ("runs", "active count", "pid", "last exit code"):
+        value = fields.get(key)
+        if value is not None and re.fullmatch(r"[0-9]+", value):
+            fields[key] = int(value)
+        elif key in ("runs", "active count", "pid") and (key != "pid" or value is not None):
+            raise ValueError(f"unknown launchctl {key}: {value!r}")
+    return fields
+
+
+def idle(fields):
+    return (fields.get("state") == "not running" and fields["active count"] == 0
+            and fields.get("pid", 0) == 0)
+
+
+def baseline(fields):
+    exit_code = fields.get("last exit code")
+    if not idle(fields) or not (type(exit_code) is int or
+                               (fields["runs"] == 0 and exit_code == "(never exited)")):
+        raise ValueError(f"launchd baseline is not known idle: {fields}")
+
+
+def completed(before, after):
+    advanced = after["runs"] - before["runs"]
+    if advanced not in (0, 1):
+        raise ValueError(f"launchd run count changed by {advanced}, expected exactly one")
+    if advanced == 1 and idle(after):
+        if after.get("last exit code") != 0:
+            raise ValueError(f"completed launchd run did not exit zero: {after}")
+        return True
+    return False
+
+
+def log_snapshot(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None, b""
+    with os.fdopen(fd, "rb") as stream:
+        meta = os.fstat(stream.fileno())
+        if not stat.S_ISREG(meta.st_mode):
+            raise ValueError(f"owned scheduler log is not a regular file: {path}")
+        data = stream.read(meta.st_size)
+        if len(data) != meta.st_size:
+            raise ValueError(f"owned scheduler log was truncated while reading: {path}")
+        return (meta.st_dev, meta.st_ino), data
+
+
+def run(service, index, directory, stdout, stderr, wait, start, budget, reserve):
+    now = time.time()
+    end = deadline(now, wait, start, budget, reserve)
+    monotonic_end = time.monotonic() + (end - now)
+
+    def remaining():
+        left = min(end - time.time(), monotonic_end - time.monotonic())
+        if left <= 0:
+            raise ValueError("launchd deadline reached without verified completion")
+        return left
+
+    def launch(command, out, err):
+        with out.open("wb") as out_stream, err.open("wb") as err_stream:
+            rc = subprocess.run(["/bin/launchctl", command, service], stdout=out_stream,
+                                stderr=err_stream, timeout=remaining()).returncode
+        if rc != 0:
+            raise ValueError(f"launchctl {command} exited {rc}; see {err}")
+        remaining()
+
+    before_path = directory / f"launchd-{index}-before.txt"
+    after_path = directory / f"launchd-{index}-after.txt"
+    launch("print", before_path, before_path.with_suffix(".stderr"))
+    before = state(before_path, service)
+    baseline(before)
+    identity, prefix = log_snapshot(stdout)
+    try:
+        launch("kickstart", directory / f"kickstart-{index}.stdout",
+               directory / f"kickstart-{index}.stderr")
+        while True:
+            launch("print", after_path, after_path.with_suffix(".stderr"))
+            after = state(after_path, service)
+            if completed(before, after):
+                break
+            time.sleep(min(1, remaining()))
+        after_identity, data = log_snapshot(stdout)
+        if (identity is not None and after_identity != identity) or not data.startswith(prefix):
+            raise ValueError("owned launchd stdout rotated or was truncated/rewritten")
+        fresh = data[len(prefix):]
+        if not fresh:
+            raise ValueError("completed launchd run has no fresh stdout")
+        (directory / f"maintenance-{index}.appended.json").write_bytes(fresh)
+        remaining()
+    finally:
+        # Capture the receipt log even when kickstart or completion validation fails.
+        (directory / f"maintenance-{index}.stderr").write_bytes(log_snapshot(stderr)[1])
+    print(before["runs"], after["runs"], before.get("pid", -1), after.get("pid", -1),
+          len(prefix), len(data))
+
+
+try:
+    mode, service, *args = sys.argv[1:]
+    if mode == "run":
+        index, directory, stdout, stderr, *limits = args
+        run(service, index, Path(directory), stdout, stderr, *map(int, limits))
+    else:
+        before_path, after_path, *limits = args
+        end = deadline(*map(int, limits))
+        before = state(Path(before_path), service)
+        baseline(before)
+        if not completed(before, state(Path(after_path), service)):
+            raise ValueError("launchd did not complete exactly one new run")
+        print(json.dumps({"deadline": end}))
+except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+    raise SystemExit(str(error))
+PY
+)"
+
+# Inert, preflight-safe parser for the product install report.  It reads only
+# the supplied JSON plus the already-installed config/hook bytes; it never
+# calls launchctl, ferun, or a scheduler.
+INSTALL_REPORT_PY="$(cat <<'PY'
+import hashlib
+import json
+import os
+import re
+import sys
+
+SCHEMA = "ferun.install/v1"
+MANAGED_BLOCK = (
+    b"# >>> ferun-managed slim-debuginfo v1 begin >>>\n"
+    b"[profile.dev]\n"
+    b"debug = \"line-tables-only\"\n"
+    b"\n"
+    b"[profile.dev.package.\"*\"]\n"
+    b"debug = false\n"
+    b"# <<< ferun-managed slim-debuginfo v1 end <<<\n"
+)
+LABEL_RE = re.compile(
+    r"^io\.github\.ferun\.maintenance\.([0-9a-f]{32})\.(stdout|stderr)\.log$"
+)
+
+
+def options(argv):
+    values = {}
+    index = 0
+    while index < len(argv):
+        key = argv[index]
+        if not key.startswith("--") or index + 1 >= len(argv):
+            raise SystemExit(f"invalid argument: {key}")
+        values[key[2:]] = argv[index + 1]
+        index += 2
+    required = (
+        "report", "pin", "ferun", "hook-root", "inputs", "cargo",
+        "cargo-home", "home", "state-dir", "mode", "inputs-worktree",
+        "inputs-target", "inputs-audit",
+    )
+    for key in required:
+        if key not in values:
+            raise SystemExit(f"missing --{key}")
+    return values
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def main(argv):
+    values = options(argv)
+    errors = []
+    payload = {
+        "schema": "ferun.scenario-one.install-contract/v1",
+        "ok": False,
+        "errors": errors,
+    }
+    try:
+        with open(values["report"], encoding="utf-8") as stream:
+            report = json.load(stream)
+    except Exception as err:
+        errors.append(f"install report unreadable: {err}")
+        report = {}
+    if not isinstance(report, dict):
+        errors.append("install report is not an object")
+        report = {}
+
+    def absolute(key, value):
+        if not isinstance(value, str) or not os.path.isabs(value):
+            errors.append(f"{key} is not an absolute path: {value!r}")
+            return None
+        return value
+
+    pin = values["pin"]
+    ferun = absolute("ferun", values["ferun"])
+    hook_root = absolute("hook-root", values["hook-root"])
+    inputs = absolute("inputs", values["inputs"])
+    cargo = absolute("cargo", values["cargo"])
+    cargo_home = absolute("cargo-home", values["cargo-home"])
+    home = absolute("home", values["home"])
+    state_dir = absolute("state-dir", values["state-dir"])
+    mode = values["mode"]
+    if mode not in ("basic", "members"):
+        errors.append(f"mode must be basic or members, got {mode!r}")
+
+    if report.get("schema") != SCHEMA:
+        errors.append(f"schema {report.get('schema')!r} != {SCHEMA!r}")
+    if report.get("action") != "install":
+        errors.append(f"action {report.get('action')!r} != 'install'")
+    argv_contract = report.get("argv")
+    if (not isinstance(argv_contract, list) or len(argv_contract) != 4
+            or argv_contract[1:] != ["maintain", "--inputs", inputs]
+            or argv_contract[0] != ferun):
+        errors.append(
+            "argv is not the fixed [ferun, maintain, --inputs, inputs] contract: "
+            f"{argv_contract!r}"
+        )
+    if report.get("inputs") != inputs:
+        errors.append(f"report inputs {report.get('inputs')!r} != {inputs!r}")
+    if report.get("maintenance_apply_supported") is not True:
+        errors.append("maintenance_apply_supported is not true on this host")
+
+    hook = report.get("hook") if isinstance(report.get("hook"), dict) else {}
+    expected_hook = os.path.join(hook_root, "post-checkout")
+    hook_path = absolute("hook.hook_path", hook.get("hook_path"))
+    if hook_path != expected_hook:
+        errors.append(f"hook_path {hook_path!r} != {expected_hook!r}")
+    if hook.get("hooks_dir") != hook_root:
+        errors.append(f"hooks_dir {hook.get('hooks_dir')!r} != {hook_root!r}")
+    if hook.get("set_global_hooks_path") is not True:
+        errors.append("the install did not set the isolated global core.hooksPath")
+    if hook_path and os.path.isfile(hook_path):
+        observed = sha256(hook_path)
+        if observed != hook.get("sha256"):
+            errors.append(
+                f"hook sha256 {observed} != reported {hook.get('sha256')!r}"
+            )
+        try:
+            text = open(hook_path, encoding="utf-8").read()
+        except Exception as err:
+            errors.append(f"hook unreadable: {err}")
+            text = ""
+        expected_flag = (
+            "local_reuse_flag='--no-local-reuse'" if mode == "basic"
+            else "local_reuse_flag=''"
+        )
+        for marker in (
+            expected_flag,
+            f"ferun_executable='{ferun}'",
+            f"maintenance_inputs='{inputs}'",
+            f"pinned_cargo='{cargo}'",
+        ):
+            if marker not in text:
+                errors.append(f"hook is missing {marker!r}")
+    else:
+        errors.append(f"owned hook is absent: {hook_path!r}")
+
+    profile = report.get("profile") if isinstance(report.get("profile"), dict) else {}
+    profile_path = os.path.join(cargo_home, "config.toml")
+    if profile.get("path") != profile_path:
+        errors.append(f"profile.path {profile.get('path')!r} != {profile_path!r}")
+    if profile.get("sha256") != pin:
+        errors.append(
+            f"profile pin {profile.get('sha256')!r} != {pin!r}"
+        )
+    if profile.get("installed") is not True:
+        errors.append("profile.installed is not true")
+    if os.path.isfile(profile_path):
+        actual = open(profile_path, "rb").read()
+        if actual != MANAGED_BLOCK:
+            errors.append(
+                "installed CARGO_HOME config is not exactly the managed block"
+            )
+        if hashlib.sha256(MANAGED_BLOCK).hexdigest() != pin:
+            errors.append("the harness's managed block does not hash to the pin")
+    else:
+        errors.append(f"installed config is absent: {profile_path!r}")
+
+    inputs_doc = {}
+    try:
+        with open(inputs, encoding="utf-8") as stream:
+            inputs_doc = json.load(stream)
+    except Exception as err:
+        errors.append(f"inputs manifest unreadable: {err}")
+    if inputs_doc.get("schema") != "ferun.maintenance.inputs/v1":
+        errors.append("inputs schema is not ferun.maintenance.inputs/v1")
+    targets = inputs_doc.get("targets")
+    if not isinstance(targets, list) or len(targets) != 1:
+        errors.append("inputs must name exactly one donor tuple at install")
+    else:
+        target = targets[0] if isinstance(targets[0], dict) else {}
+        for key, expected in (
+            ("worktree", values["inputs-worktree"]),
+            ("target", values["inputs-target"]),
+            ("cargo", values["cargo"]),
+            ("audit", values["inputs-audit"]),
+        ):
+            if target.get(key) != expected:
+                errors.append(
+                    f"inputs.{key} {target.get(key)!r} != {expected!r}"
+                )
+
+    scheduler = (
+        report.get("scheduler")
+        if isinstance(report.get("scheduler"), dict) else {}
+    )
+    if scheduler.get("platform") != "launchd":
+        errors.append(f"scheduler.platform {scheduler.get('platform')!r} != 'launchd'")
+    if scheduler.get("registered") is not True:
+        errors.append("scheduler.registered is not true")
+    stdout_path = absolute("scheduler.stdout_path", scheduler.get("stdout_path"))
+    stderr_path = absolute("scheduler.stderr_path", scheduler.get("stderr_path"))
+    service_target = scheduler.get("service_target")
+    label = None
+    uid = None
+    if stdout_path:
+        match = LABEL_RE.match(os.path.basename(stdout_path))
+        if not match:
+            errors.append(f"stdout_path is not a receipt-owned log: {stdout_path!r}")
+        else:
+            label = f"io.github.ferun.maintenance.{match.group(1)}"
+            if match.group(2) != "stdout":
+                errors.append("scheduler stdout_path is not the stdout artifact")
+    if stderr_path:
+        match = LABEL_RE.match(os.path.basename(stderr_path))
+        if not match:
+            errors.append(f"stderr_path is not a receipt-owned log: {stderr_path!r}")
+        elif label and f"io.github.ferun.maintenance.{match.group(1)}" != label:
+            errors.append("stdout/stderr nonces differ")
+    if stdout_path and state_dir and os.path.dirname(stdout_path) != state_dir:
+        errors.append("stdout_path is not anchored in the receipt state directory")
+    if stderr_path and state_dir and os.path.dirname(stderr_path) != state_dir:
+        errors.append("stderr_path is not anchored in the receipt state directory")
+    if stdout_path and stderr_path and stdout_path == stderr_path:
+        errors.append("stdout_path and stderr_path are identical")
+    if isinstance(service_target, str):
+        match = re.match(r"^gui/([0-9]+)/(.+)$", service_target)
+        if not match:
+            errors.append(f"service_target is not gui/<uid>/<label>: {service_target!r}")
+        else:
+            uid = match.group(1)
+            if label and match.group(2) != label:
+                errors.append("service_target label differs from the log label")
+    else:
+        errors.append("service_target is absent from the receipt JSON")
+    files = scheduler.get("files")
+    if not isinstance(files, list) or len(files) != 1:
+        errors.append("scheduler.files must contain exactly one owned definition")
+    else:
+        definition = files[0]
+        expected_dir = os.path.join(home or "", "Library", "LaunchAgents")
+        if not isinstance(definition, str) or not definition.startswith(expected_dir + os.sep):
+            errors.append(f"scheduler definition is not under {expected_dir!r}")
+        if isinstance(definition, str) and os.path.basename(definition) != (
+            "io.github.ferun.maintenance.plist"
+        ):
+            errors.append("scheduler definition has the wrong fixed name")
+    receipt = absolute("receipt", report.get("receipt"))
+    if receipt and state_dir and os.path.dirname(receipt) != state_dir:
+        errors.append("receipt is not under the state directory")
+
+    # The receipt is the durable authority for the launchd definition.  The
+    # public report must not be believed if the receipt disagrees.
+    receipt_doc = {}
+    try:
+        with open(receipt, encoding="utf-8") as stream:
+            receipt_doc = json.load(stream)
+    except Exception as err:
+        errors.append(f"install receipt unreadable: {err}")
+    if isinstance(receipt_doc, dict):
+        if receipt_doc.get("schema") != "ferun.install.receipt/v1":
+            errors.append("receipt schema is not ferun.install.receipt/v1")
+        if receipt_doc.get("pending") is not False:
+            errors.append("receipt is not complete (pending is not false)")
+        if receipt_doc.get("argv") != argv_contract:
+            errors.append("receipt argv differs from the public report argv")
+        if receipt_doc.get("inputs") != inputs:
+            errors.append("receipt inputs differ from the installed inputs")
+        if receipt_doc.get("ferun_executable") != ferun:
+            errors.append("receipt ferun_executable differs")
+        if receipt_doc.get("cargo") != cargo:
+            errors.append("receipt cargo differs")
+        if bool(receipt_doc.get("no_local_reuse")) != (mode == "basic"):
+            errors.append("receipt no_local_reuse differs from the arm mode")
+        receipt_hook = receipt_doc.get("hook")
+        if not isinstance(receipt_hook, dict):
+            errors.append("receipt has no hook record")
+        else:
+            contents = receipt_hook.get("contents")
+            if (not isinstance(contents, list)
+                    or not all(type(byte) is int and 0 <= byte <= 255
+                               for byte in contents)):
+                errors.append("receipt hook contents is not a byte array")
+            elif hashlib.sha256(bytes(contents)).hexdigest() != receipt_hook.get("sha256"):
+                errors.append("receipt hook contents do not hash to its stored sha256")
+        receipt_profile = receipt_doc.get("profile")
+        if not isinstance(receipt_profile, dict):
+            errors.append("receipt has no profile record")
+        else:
+            if receipt_profile.get("inserted_sha256") != pin:
+                errors.append("receipt profile inserted_sha256 differs from the pin")
+            inserted = receipt_profile.get("inserted")
+            if (not isinstance(inserted, list)
+                    or not all(type(byte) is int and 0 <= byte <= 255
+                               for byte in inserted)):
+                errors.append("receipt profile inserted is not a byte array")
+            elif bytes(inserted) != MANAGED_BLOCK:
+                errors.append("receipt profile inserted bytes are not the managed block")
+        receipt_scheduler = receipt_doc.get("scheduler")
+        if not isinstance(receipt_scheduler, dict):
+            errors.append("receipt has no scheduler record")
+        else:
+            receipt_files = receipt_scheduler.get("files")
+            if not isinstance(receipt_files, list) or len(receipt_files) != 1:
+                errors.append("receipt scheduler.files is not exactly one definition")
+            else:
+                evidence = receipt_files[0].get("launchd_evidence")
+                if not isinstance(evidence, dict):
+                    errors.append("receipt scheduler.files[0].launchd_evidence is absent")
+                else:
+                    for key in ("service_target", "stdout_path", "stderr_path"):
+                        if evidence.get(key) != scheduler.get(key):
+                            errors.append(
+                                f"receipt launchd_evidence.{key} "
+                                f"{evidence.get(key)!r} != report {scheduler.get(key)!r}"
+                            )
+
+    payload.update({
+        "ok": not errors,
+        "service_target": service_target,
+        "receipt_label": label,
+        "uid": uid,
+        "stdout_path": stdout_path,
+        "stderr_path": stderr_path,
+        "hook_path": hook_path,
+        "hook_sha256": hook.get("sha256"),
+        "profile_path": profile_path,
+        "profile_sha256": profile.get("sha256"),
+        "receipt": receipt,
+        "state_dir": state_dir,
+        "argv": argv_contract,
+    })
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    if values.get("out"):
+        with open(values["out"], "w", encoding="utf-8") as stream:
+            stream.write(text)
+    sys.stdout.write(text)
+    if errors:
+        for error in errors:
+            print(error, file=sys.stderr)
+        return 3
+    return 0
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
+PY
+)"
+
+# Inert parser for the exact post-Git hook seed evidence line.  It reconciles
+# the Git boundary with the hook's own df observations and refuses a silent
+# best-effort failure (missing line, nonzero seed, wrong recipient/donor).
+HOOK_EVIDENCE_PY="$(cat <<'PY'
+import hashlib
+import json
+import os
+import stat as stat_module
+import sys
+
+PREFIX = "FERUN_HOOK_SEED_EVIDENCE "
+SCHEMA = "ferun.hook.seed-evidence/v1"
+SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
+
+
+def real(path):
+    return os.path.realpath(path) if isinstance(path, str) and path else None
+
+
+def options(argv):
+    values = {}
+    index = 0
+    while index < len(argv):
+        key = argv[index]
+        if not key.startswith("--") or index + 1 >= len(argv):
+            raise SystemExit(f"invalid argument: {key}")
+        values[key[2:]] = argv[index + 1]
+        index += 2
+    for key in (
+        "stderr", "recipient", "donor", "before-git", "after-git",
+        "mode", "index", "profile-pin",
+    ):
+        if key not in values:
+            raise SystemExit(f"missing --{key}")
+    return values
+
+
+def regular_bytes(path):
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        return None, f"{path}: {error}"
+    if not stat_module.S_ISREG(info.st_mode):
+        return None, f"{path}: not a regular file"
+    with open(path, "rb") as stream:
+        return stream.read(), None
+
+
+def main(argv):
+    values = options(argv)
+    errors = []
+    evidence = None
+    diagnostics = []
+    try:
+        with open(values["stderr"], encoding="utf-8", errors="replace") as stream:
+            all_lines = list(stream)
+        lines = [line for line in all_lines if line.startswith(PREFIX)]
+        diagnostics = [
+            line.strip() for line in all_lines
+            if line.startswith(PREFIX.strip() + "_DIAGNOSTIC ")
+        ]
+    except OSError as error:
+        lines = []
+        errors.append(f"hook stderr unreadable: {error}")
+    if len(lines) != 1:
+        errors.append(
+            f"expected exactly one {PREFIX.strip()} line, found {len(lines)}"
+        )
+        for diagnostic in diagnostics[:4]:
+            errors.append(f"hook diagnostic: {diagnostic}")
+    if lines:
+        try:
+            evidence = json.loads(lines[0][len(PREFIX):])
+        except Exception as error:
+            errors.append(f"hook evidence is not JSON: {error}")
+    if not isinstance(evidence, dict):
+        evidence = {}
+
+    recipient = os.path.realpath(values["recipient"])
+    donor = os.path.realpath(values["donor"])
+    target = os.path.join(recipient, "target")
+    donor_target = os.path.join(donor, "target")
+    before_git = int(values["before-git"])
+    after_git = int(values["after-git"])
+    mode = values["mode"]
+    index = int(values["index"])
+    profile_pin = values["profile-pin"]
+
+    if evidence.get("schema") != SCHEMA:
+        errors.append(f"schema {evidence.get('schema')!r} != {SCHEMA!r}")
+    reported_worktree = evidence.get("worktree")
+    reported_donor = evidence.get("donor")
+    if not isinstance(reported_worktree, str) or (
+        os.path.realpath(reported_worktree) != recipient
+    ):
+        errors.append(f"evidence worktree {reported_worktree!r} != {recipient!r}")
+    if not isinstance(reported_donor, str) or (
+        os.path.realpath(reported_donor) != donor
+    ):
+        errors.append(f"evidence donor {reported_donor!r} != {donor!r}")
+    used_before = evidence.get("used_before_kib")
+    used_after = evidence.get("used_after_kib")
+    if type(used_before) is not int or used_before < 0:
+        errors.append("used_before_kib is not a non-negative integer")
+    if type(used_after) is not int or used_after < 0:
+        errors.append("used_after_kib is not a non-negative integer")
+    seed_exit = evidence.get("seed_exit_code")
+    if seed_exit != 0:
+        errors.append(f"seed_exit_code {seed_exit!r} != 0")
+
+    seed = evidence.get("seed")
+    if not isinstance(seed, dict):
+        errors.append("evidence seed is not the actual seed JSON object")
+        seed = {}
+    if not isinstance(seed.get("schema"), str) or not seed["schema"].startswith(
+        "ferun.seed/"
+    ):
+        errors.append(f"seed schema is not a ferun.seed/* report: {seed.get('schema')!r}")
+    if real(seed.get("destination_worktree")) != recipient:
+        errors.append(
+            f"seed destination_worktree {seed.get('destination_worktree')!r} "
+            f"!= {recipient!r}"
+        )
+    if real(seed.get("donor_worktree")) != donor:
+        errors.append(
+            f"seed donor_worktree {seed.get('donor_worktree')!r} != {donor!r}"
+        )
+    expected_mode = "basic" if mode == "basic" else "members"
+    if seed.get("mode") != expected_mode:
+        errors.append(
+            f"seed mode {seed.get('mode')!r} != expected {expected_mode!r}"
+        )
+    if seed.get("complete") is not True:
+        errors.append("seed complete is not true")
+    published = seed.get("published_target")
+    if not isinstance(published, str) or os.path.realpath(published) != target:
+        errors.append(f"seed published_target {published!r} != {target!r}")
+    if seed.get("whole_target_clone") is not True:
+        errors.append("seed whole_target_clone is not true")
+    admitted = seed.get("admitted")
+    excluded = seed.get("excluded")
+    reasons = seed.get("reasons")
+    if type(admitted) is not int or admitted < 0:
+        errors.append("seed admitted is not a non-negative integer")
+        admitted = 0
+    if type(excluded) is not int or excluded < 0:
+        errors.append("seed excluded is not a non-negative integer")
+        excluded = 0
+    if not isinstance(reasons, dict) or any(
+        not isinstance(key, str) or type(value) is not int or value < 0
+        for key, value in (reasons or {}).items()
+    ):
+        errors.append("seed reasons is not a string->non-negative-int object")
+        reasons = {}
+    if sum((reasons or {}).values()) != excluded:
+        errors.append("seed reasons total does not equal excluded")
+    structured_zero = bool(
+        admitted == 0 and excluded > 0 and reasons
+    )
+    if mode == "members" and admitted <= 0:
+        errors.append(
+            f"members seed admitted {admitted} (excluded {excluded}); this is "
+            "a no-op, not member reuse"
+        )
+
+    tag_path = os.path.join(target, "CACHEDIR.TAG")
+    donor_tag_path = os.path.join(donor_target, "CACHEDIR.TAG")
+    tag_bytes, tag_error = regular_bytes(tag_path)
+    donor_bytes, donor_error = regular_bytes(donor_tag_path)
+    if tag_error:
+        errors.append(f"recipient tag: {tag_error}")
+    if donor_error:
+        errors.append(f"donor tag: {donor_error}")
+    tag_signature_ok = (
+        tag_bytes is not None and tag_bytes.split(b"\n", 1)[0] == SIGNATURE
+    )
+    donor_signature_ok = (
+        donor_bytes is not None and donor_bytes.split(b"\n", 1)[0] == SIGNATURE
+    )
+    if tag_bytes is not None and not tag_signature_ok:
+        errors.append("recipient CACHEDIR.TAG signature is not authentic")
+    if donor_bytes is not None and not donor_signature_ok:
+        errors.append("donor CACHEDIR.TAG signature is not authentic")
+    if tag_bytes is not None and donor_bytes is not None and tag_bytes != donor_bytes:
+        errors.append("recipient CACHEDIR.TAG bytes differ from the donor tag")
+    regular_files = 0
+    regular_bytes_total = 0
+    if os.path.isdir(target):
+        for root, dirs, names in os.walk(target):
+            dirs.sort()
+            for name in sorted(names):
+                path = os.path.join(root, name)
+                try:
+                    info = os.lstat(path)
+                except OSError:
+                    continue
+                if stat_module.S_ISREG(info.st_mode):
+                    regular_files += 1
+                    regular_bytes_total += info.st_size
+    else:
+        errors.append(f"seed target is absent: {target!r}")
+    if regular_files == 0:
+        errors.append("seed target has no regular files (no-op is not a pass)")
+
+    if type(used_before) is int and type(used_after) is int:
+        worktree_delta = used_before - before_git
+        seed_delta = used_after - used_before
+        git_delta = after_git - before_git
+        overhead = after_git - used_after
+        if git_delta != worktree_delta + seed_delta + overhead:
+            errors.append("outer Git delta does not reconcile with the hook phases")
+    else:
+        worktree_delta = seed_delta = git_delta = overhead = None
+
+    payload = {
+        "schema": "ferun.scenario-one.hook-accounting/v1",
+        "ok": not errors,
+        "errors": errors,
+        "index": index,
+        "mode": mode,
+        "recipient": recipient,
+        "donor": donor,
+        "hook_evidence_schema": evidence.get("schema"),
+        "hook_evidence_prefix": PREFIX.strip(),
+        "used_before_kib": used_before,
+        "used_after_kib": used_after,
+        "before_git_kib": before_git,
+        "after_git_kib": after_git,
+        "worktree_delta_kib": worktree_delta,
+        "seed_delta_kib": seed_delta,
+        "git_delta_kib": git_delta,
+        "overhead_kib": overhead,
+        "overhead_note": (
+            "after_git_kib - used_after_kib; attributed separately, never "
+            "folded into the worktree or seed phase"
+        ),
+        "seed_exit_code": seed_exit,
+        "seed": seed,
+        "structured_no_candidate": structured_zero,
+        "target": target,
+        "target_exists": os.path.isdir(target),
+        "seeded_regular_files": regular_files,
+        "seeded_target_bytes": regular_bytes_total,
+        "published_tree_cachedir_tag_path": tag_path,
+        "published_tree_cachedir_tag_sha256": (
+            hashlib.sha256(tag_bytes).hexdigest() if tag_bytes is not None else None
+        ),
+        "published_tree_cachedir_tag_signature_ok": tag_signature_ok,
+        "donor_cachedir_tag_path": donor_tag_path,
+        "donor_cachedir_tag_sha256": (
+            hashlib.sha256(donor_bytes).hexdigest()
+            if donor_bytes is not None else None
+        ),
+        "donor_cachedir_tag_signature_ok": donor_signature_ok,
+        "tag_bytes_identical": (
+            tag_bytes is not None and donor_bytes is not None
+            and tag_bytes == donor_bytes
+        ),
+        "tag_verified": bool(
+            tag_signature_ok and donor_signature_ok
+            and tag_bytes is not None and donor_bytes is not None
+            and tag_bytes == donor_bytes
+        ),
+        "install_profile_sha256": profile_pin,
+        "raw_stderr_path": os.path.abspath(values["stderr"]),
+        "no_manual_seed": True,
+        "source": "git-post-checkout-hook",
+    }
+    if values.get("seed-out"):
+        seed_record = {
+            "schema": "ferun.scenario-one.seed/v1",
+            "index": index,
+            "arm": "ferun" if mode == "basic" else "ferun-members",
+            "source": "git-post-checkout-hook",
+            "destination": recipient,
+            "donor": donor,
+            "argv": [
+                "git", "worktree", "add", "...", "post-checkout hook",
+                "ferun", "seed", "--json",
+            ] + (["--no-local-reuse"] if mode == "basic" else []),
+            "no_local_reuse": mode == "basic",
+            "reuse_members": mode == "members",
+            "ferun_hosted_trial_env": False,
+            "exit_code": 0 if seed_exit == 0 else seed_exit,
+            "used_kib_before": used_before,
+            "used_kib_after": used_after,
+            "growth_kib": seed_delta,
+            "worktree_delta_kib": worktree_delta,
+            "git_delta_kib": git_delta,
+            "overhead_kib": overhead,
+            "dot_d_found": None,
+            "dot_d_clone_evidence": None,
+            "freshness_withheld_cold_rebuild_expected": True,
+            "seed_stdout_json_valid": bool(seed),
+            "admitted": admitted,
+            "excluded": excluded,
+            "reasons": reasons,
+            "counts_disjoint": True,
+            "counts_scope": "local path packages, including nonmembers",
+            "structured_no_candidate": structured_zero,
+            "a_mode": seed.get("mode"),
+            "a_complete": seed.get("complete"),
+            "a_status": seed.get("status"),
+            "a_reason_code": seed.get("reason"),
+            "published_target": published,
+            "published_target_exists": os.path.isdir(target),
+            "expected_published_target": target,
+            "published_target_matches_expected": (
+                isinstance(published, str)
+                and os.path.realpath(published) == target
+            ),
+            "expected_seed_mode": expected_mode,
+            "whole_target_clone": seed.get("whole_target_clone"),
+            "whole_target_clone_present": seed.get("whole_target_clone") is not None,
+            "whole_target_clone_source": "hook-evidence-seed-json",
+            "whole_target_clone_required": True,
+            "a_reported_tag": seed.get("tag"),
+            "a_reported_tag_used_as_proof": False,
+            "published_tree_cachedir_tag_path": tag_path,
+            "published_tree_cachedir_tag_exists": tag_bytes is not None,
+            "published_tree_cachedir_tag_signature_ok": tag_signature_ok,
+            "published_tree_cachedir_tag_sha256": (
+                hashlib.sha256(tag_bytes).hexdigest()
+                if tag_bytes is not None else None
+            ),
+            "donor_cachedir_tag_path": donor_tag_path,
+            "donor_cachedir_tag_exists": donor_bytes is not None,
+            "donor_cachedir_tag_signature_ok": donor_signature_ok,
+            "donor_cachedir_tag_sha256": (
+                hashlib.sha256(donor_bytes).hexdigest()
+                if donor_bytes is not None else None
+            ),
+            "tag_bytes_identical": payload["tag_bytes_identical"],
+            "tag_verified": payload["tag_verified"],
+            "tag_errors": errors,
+            "seeded_regular_files": regular_files,
+            "seeded_target_kib": (
+                (regular_bytes_total + 1023) // 1024
+            ),
+            "no_op_seed": regular_files == 0,
+            "install_profile_sha256": profile_pin,
+            "raw_stderr_path": os.path.abspath(values["stderr"]),
+            "raw_stdout_path": None,
+            "raw_stdout_preserved": False,
+            "raw_stderr_preserved": os.path.isfile(values["stderr"]),
+            "hook_evidence": evidence,
+        }
+        with open(values["seed-out"], "w", encoding="utf-8") as stream:
+            json.dump(seed_record, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    if values.get("out"):
+        with open(values["out"], "w", encoding="utf-8") as stream:
+            stream.write(text)
+    sys.stdout.write(text)
+    if errors:
+        for error in errors:
+            print(error, file=sys.stderr)
+        return 3
+    return 0
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
+PY
+)"
+
+# Inert verifier for Task1's additive per-target outcomes.  A refusal is never
+# an execution; the measured modern dedupe is accepted only as the proven
+# report-only-modern-layout zero change with equal BLAKE3 before/after state.
+OUTCOMES_VERIFY_PY="$(cat <<'PY'
+import json
+import os
+import re
+import sys
+
+BLAKE3_HEX = re.compile(r"^[0-9a-f]{64}$")
+
+
+def options(argv):
+    values = {}
+    index = 0
+    while index < len(argv):
+        key = argv[index]
+        if not key.startswith("--") or index + 1 >= len(argv):
+            raise SystemExit(f"invalid argument: {key}")
+        values[key[2:]] = argv[index + 1]
+        index += 2
+    for key in ("outcomes", "target"):
+        if key not in values:
+            raise SystemExit(f"missing --{key}")
+    return values
+
+
+def real(path):
+    return os.path.realpath(path) if isinstance(path, str) and path else None
+
+
+def hash_state(value, label):
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} is not an object")
+    if value.get("algorithm") != "blake3":
+        raise ValueError(f"{label}.algorithm is not blake3")
+    digest = value.get("digest")
+    if not isinstance(digest, str) or not BLAKE3_HEX.match(digest):
+        raise ValueError(f"{label}.digest is not 64 lowercase hex")
+    for key in ("entries", "files", "directories", "links", "bytes", "locks"):
+        count = value.get(key)
+        if type(count) is not int or count < 0:
+            raise ValueError(f"{label}.{key} is not a non-negative integer")
+    return value
+
+
+def main(argv):
+    values = options(argv)
+    target = values["target"]
+    errors = []
+    outcomes = None
+    try:
+        with open(values["outcomes"], encoding="utf-8") as stream:
+            outcomes = json.load(stream)
+    except Exception as error:
+        errors.append(f"outcomes unreadable: {error}")
+    if not isinstance(outcomes, list) or not outcomes:
+        errors.append("outcomes is not a non-empty list")
+        outcomes = []
+    if [row.get("operation") for row in outcomes if isinstance(row, dict)] != ["gc", "dedupe"]:
+        errors.append("expected exactly the gc and dedupe outcomes in product order")
+    executed = 0
+    refused = 0
+    for outcome in outcomes:
+        if not isinstance(outcome, dict):
+            errors.append("outcome is not an object")
+            continue
+        operation = outcome.get("operation")
+        kind = outcome.get("outcome")
+        if not isinstance(operation, str) or not operation:
+            errors.append("outcome.operation is not a non-empty string")
+            continue
+        if kind not in ("executed", "refused-no-change"):
+            errors.append(f"outcome {operation!r} has unknown outcome {kind!r}")
+            continue
+        refusal = outcome.get("refusal")
+        zero_change = outcome.get("zero_change")
+        is_dedupe = operation == "dedupe"
+        if kind == "refused-no-change":
+            refused += 1
+            if not is_dedupe:
+                errors.append("measured GC must be executed")
+            evidence_path = outcome.get("evidence_path")
+            if not isinstance(evidence_path, str) or not os.path.isabs(evidence_path):
+                errors.append("refused outcome has no absolute evidence_path")
+            if not isinstance(refusal, dict):
+                errors.append(f"refused outcome {operation!r} has no refusal object")
+            else:
+                if refusal.get("operation") != operation:
+                    errors.append(f"refusal.operation differs for {operation!r}")
+                if real(refusal.get("target")) != real(target):
+                    errors.append(f"refusal.target differs for {operation!r}")
+                for key in ("reason", "detail"):
+                    if not isinstance(refusal.get(key), str) or not refusal[key]:
+                        errors.append(
+                            f"refusal.{key} is not a non-empty string for {operation!r}"
+                        )
+                if is_dedupe and refusal.get("reason") != (
+                    "report-only-modern-layout"
+                ):
+                    errors.append(
+                        "dedupe refused for an unaccepted reason: "
+                        f"{refusal.get('reason')!r}"
+                    )
+        else:
+            executed += 1
+            if refusal is not None or zero_change is not None or "evidence_path" in outcome:
+                errors.append(f"executed outcome {operation!r} also carries refusal evidence")
+            if is_dedupe:
+                errors.append(
+                    "dedupe was reported executed; the measured modern path "
+                    "only accepts proven report-only-modern-layout zero change"
+                )
+        if zero_change is not None:
+            try:
+                if not isinstance(zero_change, dict):
+                    raise ValueError("zero_change is not an object")
+                if zero_change.get("operation") != operation:
+                    raise ValueError("zero_change.operation differs from the outcome")
+                if real(zero_change.get("target")) != real(target):
+                    raise ValueError("zero_change.target differs from the measured target")
+                if zero_change.get("scope") != [real(target)]:
+                    raise ValueError("zero_change.scope is not the canonical measured root array")
+                if zero_change.get("includes_roots_and_locks") is not True:
+                    raise ValueError("zero_change.includes_roots_and_locks is not true")
+                before = hash_state(zero_change.get("before"), "zero_change.before")
+                after = hash_state(zero_change.get("after"), "zero_change.after")
+                if zero_change.get("equal") is not True:
+                    raise ValueError("zero_change.equal is not true")
+                if before != after:
+                    raise ValueError(
+                        "zero_change before/after hashes differ despite equal=true"
+                    )
+            except ValueError as error:
+                errors.append(f"{operation}: {error}")
+        if is_dedupe and zero_change is None:
+            errors.append("dedupe outcome has no proven zero_change block")
+    payload = {
+        "schema": "ferun.scenario-one.outcomes-verification/v1",
+        "ok": not errors,
+        "errors": errors,
+        "target": target,
+        "outcomes": outcomes,
+        "outcome_count": len(outcomes),
+        "executed_count": executed,
+        "refused_count": refused,
+        "refused_is_executed": False,
+        "dedupe_executed_accepted": False,
+    }
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    if values.get("out"):
+        with open(values["out"], "w", encoding="utf-8") as stream:
+            stream.write(text)
+    sys.stdout.write(text)
+    for error in errors:
+        print(error, file=sys.stderr)
+    return 0 if not errors else 3
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
+PY
+)"
+
 # Shared prompt: a B binary must advertise both the maintain subcommand and
 # its --inputs flag.  A's global `--help` shortcut can exit 0 for any leading
 # token, so exit status alone is not evidence.
@@ -747,10 +1797,29 @@ if [ "${1:-}" = "--gc-evidence" ]; then
   shift
   exec "$PYTHON" -c "$GC_EVIDENCE_PY" "$@"
 fi
+if [ "${1:-}" = "--install-report-verify" ]; then
+  shift
+  exec "$PYTHON" -c "$INSTALL_REPORT_PY" "$@"
+fi
+if [ "${1:-}" = "--hook-evidence-verify" ]; then
+  shift
+  exec "$PYTHON" -c "$HOOK_EVIDENCE_PY" "$@"
+fi
+if [ "${1:-}" = "--maintenance-outcomes-verify" ]; then
+  shift
+  exec "$PYTHON" -c "$OUTCOMES_VERIFY_PY" "$@"
+fi
+if [ "${1:-}" = "--launchd-evidence-verify" ]; then
+  shift
+  exec "$PYTHON" -c "$LAUNCHD_RUN_PY" verify "$@"
+fi
 
 ARM="${1:-}"
 case "$ARM" in
   stock|fork|ferun|ferun-members) ;;
+  # Inert test seam handled after the fork helpers are defined; it never
+  # mounts, installs, or touches the runner state.
+  --fork-asset-verify) ;;
   *)
     echo "usage: $0 <stock|fork|ferun|ferun-members>" >&2
     exit 2
@@ -807,6 +1876,152 @@ FORK_REPO="huacnlee/cargo"
 FORK_TAG="v0.103.0-2"
 FORK_ASSET="cargo-0.103.0-2-x86_64-apple-darwin.tar.gz"
 FORK_SHA256="7d1574659a66ebf179808ff371d89bc3be8ba67734b598029deeb7b3d01bfc8a"
+# Exact factory-pinned public release asset.  Fork setup must not consult the
+# GitHub API (unauthenticated API calls from fork jobs can return HTTP 403);
+# this URL plus the archive digest are the only fork-asset source of truth.
+FORK_ASSET_URL="https://github.com/$FORK_REPO/releases/download/$FORK_TAG/$FORK_ASSET"
+FORK_FETCH_ATTEMPTS="${SCENARIO_FORK_FETCH_ATTEMPTS:-5}"
+FORK_FETCH_DELAY="${SCENARIO_FORK_FETCH_DELAY:-2}"
+case "$FORK_FETCH_ATTEMPTS" in
+  ''|*[!0-9]*) echo "SCENARIO_FORK_FETCH_ATTEMPTS must be a positive integer" >&2; exit 2 ;;
+esac
+[ "$FORK_FETCH_ATTEMPTS" -ge 1 ] ||
+  { echo "SCENARIO_FORK_FETCH_ATTEMPTS must be a positive integer" >&2; exit 2; }
+case "$FORK_FETCH_DELAY" in
+  ''|*[!0-9]*) echo "SCENARIO_FORK_FETCH_DELAY must be a non-negative integer" >&2; exit 2 ;;
+esac
+
+sha256_file() { shasum -a 256 "$1" | awk '{print $1}'; }
+
+# Download the exact pinned asset, retrying only HTTP 403/429/5xx and bounded
+# transport failures.  The final effective URL and HTTP status are printed on
+# failure so a hosted log names the literal response rather than just an exit
+# code.  Nothing is installed here; callers validate the digest and archive
+# before extraction, and the fork arm installs only after fork_asset_prepare.
+fork_asset_download() {
+  local url="$1" dest="$2" attempt=1 delay="$FORK_FETCH_DELAY"
+  local raw_status curl_rc http_code effective retryable
+  local final_url="$url" final_status="000"
+  local part="$dest.part.$$" err="$dest.err.$$"
+  mkdir -p "$(dirname "$dest")" || return 1
+  rm -f "$dest"
+  while [ "$attempt" -le "$FORK_FETCH_ATTEMPTS" ]; do
+    rm -f "$part" "$err"
+    if raw_status="$(curl -sS -L --proto '=https' \
+      --connect-timeout 20 --max-time 300 \
+      -o "$part" -w '%{http_code}\n%{url_effective}' "$url" 2>"$err")"; then
+      curl_rc=0
+    else
+      curl_rc=$?
+    fi
+    http_code="${raw_status%%$'\n'*}"
+    effective="${raw_status#*$'\n'}"
+    [ "$effective" != "$raw_status" ] || effective=""
+    http_code="${http_code:-000}"
+    effective="${effective:-$url}"
+    final_url="$effective"
+    final_status="$http_code"
+    if [ "$curl_rc" -eq 0 ]; then
+      case "$http_code" in
+        2??)
+          mv -f "$part" "$dest" || return 1
+          rm -f "$err"
+          return 0
+          ;;
+      esac
+    fi
+    retryable=0
+    if [ "$curl_rc" -ne 0 ]; then
+      case "$curl_rc" in
+        6|7|16|18|28|35|52|55|56) retryable=1 ;;
+      esac
+    else
+      case "$http_code" in
+        000|403|429|5??) retryable=1 ;;
+      esac
+    fi
+    if [ "$retryable" -eq 1 ] && [ "$attempt" -lt "$FORK_FETCH_ATTEMPTS" ]; then
+      sleep "$delay"
+      delay=$((delay * 2))
+      [ "$delay" -le 30 ] || delay=30
+      attempt=$((attempt + 1))
+      continue
+    fi
+    break
+  done
+  rm -f "$part"
+  printf 'fork asset download failed after %s attempt(s): url=%s status=%s\n' \
+    "$attempt" "$final_url" "$final_status" >&2
+  [ ! -s "$err" ] || sed 's/^/curl: /' "$err" >&2
+  rm -f "$err"
+  return 1
+}
+
+# An archive is safe only when it has exactly one member, plain file `cargo`.
+# That rejects absolute paths, `..`, directories, links, and extra payloads
+# before tar writes anything.
+fork_asset_validate_archive() {
+  local archive="$1" members listing
+  members="$(tar -tzf "$archive")" || {
+    printf 'fork asset archive is not readable: %s\n' "$archive" >&2
+    return 1
+  }
+  if [ "$members" != "cargo" ]; then
+    printf 'fork asset archive is unsafe: expected exactly one cargo member, got: %s\n' \
+      "$members" >&2
+    return 1
+  fi
+  listing="$(tar -tvzf "$archive")" || return 1
+  case "$listing" in
+    -*) ;;
+    *)
+      printf 'fork asset archive cargo member is not a regular file: %s\n' "$listing" >&2
+      return 1
+      ;;
+  esac
+  return 0
+}
+
+fork_asset_prepare() {
+  local url="$1" expected="$2" archive="$3" extract="$4"
+  local observed payload
+  fork_asset_download "$url" "$archive" || return $?
+  observed="$(sha256_file "$archive")" || return 1
+  if [ "$observed" != "$expected" ]; then
+    printf 'fork asset SHA-256 mismatch: %s != %s\n' "$observed" "$expected" >&2
+    return 1
+  fi
+  fork_asset_validate_archive "$archive" || return 1
+  rm -rf "$extract"
+  mkdir -p "$extract" || return 1
+  tar -xzf "$archive" -C "$extract" cargo || return 1
+  payload="$extract/cargo"
+  if [ ! -f "$payload" ] || [ -L "$payload" ] || [ ! -x "$payload" ]; then
+    printf 'fork asset cargo payload is not an executable regular file: %s\n' \
+      "$payload" >&2
+    return 1
+  fi
+  return 0
+}
+
+# Subshell-local failure: print the reason without writing the report twice.
+# The outer fork block turns the nonzero status into the single blocked event.
+fork_block() {
+  printf 'BLOCKED: %s\n' "$*" >&2
+  exit 1
+}
+
+if [ "${1:-}" = "--fork-asset-verify" ]; then
+  shift
+  [ "$#" -eq 3 ] || {
+    echo "usage: $0 --fork-asset-verify URL SHA256 ARCHIVE" >&2
+    exit 2
+  }
+  fork_asset_prepare "$1" "$2" "$3" "$3.extract" || exit $?
+  printf 'observed_sha256=%s\npayload_sha256=%s\n' \
+    "$(sha256_file "$3")" "$(sha256_file "$3.extract/cargo")"
+  exit 0
+fi
 
 IMAGE_SIZE="${SCENARIO_IMAGE_SIZE:-12g}"
 MIN_HOST_FREE_MIB="${SCENARIO_MIN_HOST_FREE_MIB:-4096}"
@@ -838,13 +2053,27 @@ FERUN_A_COMMIT="${FERUN_A_COMMIT:-}"
 # contract; it never installs, seeds or applies a local B build.
 FERUN_B_COMMIT="${FERUN_B_COMMIT:-}"
 
-CONTRACT_SEED='ferun seed <absolute destination worktree> --donor <absolute donor worktree> --cargo <absolute real stock Cargo> [--no-local-reuse] (local reuse on by default)'
+CONTRACT_INSTALL='ferun install --inputs <absolute ferun.maintenance.inputs/v1 file> --hook-root <absolute Git root> --cargo <absolute real stock Cargo> [--no-local-reuse] --json'
+CONTRACT_SEED='installed Git post-checkout hook runs ferun seed <absolute destination worktree> --donor <absolute donor worktree> --cargo <absolute real stock Cargo> [--no-local-reuse] (local reuse on by default)'
 CONTRACT_GC='ferun gc <absolute workspace/target> --worktree <absolute workspace> --cargo <absolute real stock Cargo> --apply --audit <outside-target measured root file> --json'
 CONTRACT_MAINTAIN='ABS_FERUN maintain --inputs <absolute owner-controlled ferun.maintenance.inputs/v1 file>'
 MAINTAIN_SUPPORTED=""
 
 STATUS="running"
 REASON=""
+INSTALL_ATTEMPTED=0
+INSTALL_ACTIVE=0
+INSTALL_DEFINITION=""
+INSTALL_SERVICE_TARGET=""
+INSTALL_RECEIPT_LABEL=""
+INSTALL_STDOUT_PATH=""
+INSTALL_STDERR_PATH=""
+INSTALL_RECEIPT=""
+INSTALL_HOOK_PATH=""
+INSTALL_PROFILE_PATH=""
+MAINTENANCE_INPUTS="$BASE/maintenance/inputs.json"
+WORKTREE_SEED_KIB=()
+ferun_arm=0
 FERUN_BIN=""
 FORK_CARGO=""
 STOCK_CARGO=""
@@ -862,6 +2091,11 @@ MANIFEST_HELPER="$BASE/manifest-delta.py"
 FIXTURE_EXPECTED_IGNORED_CASES=4
 HOSTED_GC_MODERN_TEST="hosted_gc_modern"
 HOSTED_GC_LOOSE_TEST="hosted_gc_loose"
+HOSTED_MAINTENANCE_TEST="hosted_maintenance"
+HOSTED_MAINTENANCE_CASE="maintain_reports_positive_gc_and_proved_dedupe_refusal"
+# The real test emits this exact literal and returns early when the caller did
+# not set GITHUB_ACTIONS=true.  Seeing it is an environment skip, never a pass.
+HOSTED_MAINTENANCE_SKIP="skipping: set GITHUB_ACTIONS=true to run the hosted maintenance regression"
 # Exact assertion marker the delivered A hosted regression emits only after all
 # of its evict-incremental assertions pass, followed by `audit_rows=<positive
 # count>`.  A missing marker (including an environment skip), audit_rows=0, or
@@ -1413,7 +2647,6 @@ if __name__ == "__main__":
     sys.exit(main())
 PY
 chmod 0644 "$MANIFEST_HELPER"
-sha256_file() { shasum -a 256 "$1" | awk '{print $1}'; }
 stat_size() { stat -f '%z' "$1"; }
 free_mib() { df -kP "$1" | awk 'NR==2 {printf "%d", $4 / 1024}'; }
 used_kib() { df -kP "$1" | awk 'NR==2 {print $3}'; }
@@ -1431,6 +2664,275 @@ for item in sys.argv[2:]:
     extra[key] = value
 print(json.dumps({"ts_unix": time.time(), "event": sys.argv[1], **extra}, sort_keys=True))
 PY
+}
+
+# The installed hook runner selects its donor from this single
+# owner-controlled tuple.  Replace the whole document atomically so an hourly
+# scheduler run can never observe a partial manifest.
+write_maintenance_inputs() {
+  local worktree="$1" target="$2" audit="$3"
+  local tmp="$MAINTENANCE_INPUTS.tmp.$$"
+  mkdir -p "$(dirname "$audit")" "$(dirname "$MAINTENANCE_INPUTS")"
+  "$PYTHON" - "$tmp" "$worktree" "$target" "$STOCK_CARGO" "$audit" <<'PY'
+import json, os, sys
+out, worktree, target, cargo, audit = sys.argv[1:6]
+for value in (worktree, target, cargo, audit):
+    if not os.path.isabs(value):
+        raise SystemExit(f"maintenance input is not absolute: {value!r}")
+payload = {
+    "schema": "ferun.maintenance.inputs/v1",
+    "targets": [{
+        "worktree": worktree,
+        "target": target,
+        "cargo": cargo,
+        "audit": audit,
+    }],
+}
+with open(out, "w", encoding="utf-8") as stream:
+    json.dump(payload, stream, indent=2, sort_keys=True)
+    stream.write("\n")
+PY
+  chmod 0600 "$tmp"
+  mv -f "$tmp" "$MAINTENANCE_INPUTS"
+}
+
+# Git used after install must see only the measured HOME's global config and
+# the installed hooksPath.  No repository-local, system, or ambient config is
+# read for worktree adds or maintenance bookkeeping.
+git_measured() {
+  env HOME="$MEASURED_HOME" XDG_CONFIG_HOME="$MEASURED_HOME/.config" \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$MEASURED_HOME/.gitconfig" \
+    GIT_TERMINAL_PROMPT=0 PATH="$MEASURED_PATH" /usr/bin/git "$@"
+}
+
+# The only Ferun install path in this harness.  It runs the pinned product in
+# the measured env, validates the returned report/receipt against the exact
+# contract, and writes the managed slim block through the product itself.
+ferun_install() {
+  local mode="basic"
+  [ "$ARM" = "ferun-members" ] && mode="members"
+  local donor="$GIT_ROOT/wt-0"
+  local audit="$BASE/maintenance/audit-donor.json"
+  local state_dir="$MEASURED_HOME/Library/Application Support/ferun"
+  local install_stdout="$RAW_DIR/logs/install.stdout.json"
+  local install_stderr="$RAW_DIR/logs/install.stderr.log"
+  local verify_stdout="$RAW_DIR/logs/install-verify.stdout.json"
+  local verify_rc=0 rc=0
+  INSTALL_ATTEMPTED=1
+  INSTALL_HOOK_PATH="$GIT_ROOT/post-checkout"
+  INSTALL_PROFILE_PATH="$MEASURED_CARGO_HOME/config.toml"
+  INSTALL_RECEIPT="$state_dir/install-receipt.json"
+  INSTALL_DEFINITION="$MEASURED_HOME/Library/LaunchAgents/io.github.ferun.maintenance.plist"
+
+  # Product install requires a non-empty valid inputs document.  The donor
+  # target may not exist yet; the hook cannot select it until CACHEDIR.TAG and
+  # the post-build tuple exist, which is enforced before every real add.
+  write_maintenance_inputs "$donor" "$donor/target" "$audit"
+
+  local install_args=(
+    install --inputs "$MAINTENANCE_INPUTS" --hook-root "$GIT_ROOT"
+    --cargo "$STOCK_CARGO" --json
+  )
+  if [ "$mode" = "basic" ]; then
+    install_args+=(--no-local-reuse)
+  fi
+  set +e
+  ( cd "$MOUNT" && "${measured_env[@]}" "$FERUN_BIN" "${install_args[@]}" ) \
+    > "$install_stdout" 2> "$install_stderr"
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ]; then
+    tail -n 120 "$install_stderr" 2>/dev/null || true
+    block "ferun install failed (exit $rc); the harness has no install fallback"
+  fi
+  set +e
+  "$PYTHON" -c "$INSTALL_REPORT_PY" \
+    --report "$install_stdout" --pin "$INSTALL_PROFILE_SHA256" \
+    --ferun "$FERUN_BIN" --hook-root "$GIT_ROOT" \
+    --inputs "$MAINTENANCE_INPUTS" --cargo "$STOCK_CARGO" \
+    --cargo-home "$MEASURED_CARGO_HOME" --home "$MEASURED_HOME" \
+    --state-dir "$state_dir" --mode "$mode" \
+    --inputs-worktree "$donor" --inputs-target "$donor/target" \
+    --inputs-audit "$audit" --out "$REPORT_DIR/install.json" \
+    > "$verify_stdout" 2> "$RAW_DIR/logs/install-verify.log"
+  verify_rc=$?
+  set -e
+  if [ "$verify_rc" -ne 0 ]; then
+    tail -n 160 "$RAW_DIR/logs/install-verify.log" 2>/dev/null || true
+    cat "$install_stdout" 2>/dev/null || true
+    block "ferun install report/receipt does not match the pinned product contract (exit $verify_rc); exact mismatch above"
+  fi
+  INSTALL_SERVICE_TARGET="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["service_target"])' "$REPORT_DIR/install.json")"
+  INSTALL_RECEIPT_LABEL="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["receipt_label"])' "$REPORT_DIR/install.json")"
+  INSTALL_STDOUT_PATH="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["stdout_path"])' "$REPORT_DIR/install.json")"
+  INSTALL_STDERR_PATH="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["stderr_path"])' "$REPORT_DIR/install.json")"
+  INSTALL_RECEIPT="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["receipt"])' "$REPORT_DIR/install.json")"
+  INSTALL_HOOK_PATH="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["hook_path"])' "$REPORT_DIR/install.json")"
+  INSTALL_PROFILE_PATH="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["profile_path"])' "$REPORT_DIR/install.json")"
+  INSTALL_ACTIVE=1
+
+  # The job must belong to this GUI user and be live before any build.
+  local target_uid="${INSTALL_SERVICE_TARGET#gui/}"
+  target_uid="${target_uid%%/*}"
+  [ "$target_uid" = "$(id -u)" ] ||
+    block "installed launchd service target $INSTALL_SERVICE_TARGET is not this GUI user $(id -u)"
+  /bin/launchctl print "$INSTALL_SERVICE_TARGET" \
+    > "$RAW_DIR/logs/launchd-install-print.txt" 2>&1 ||
+    block "installed launchd job is not live: $INSTALL_SERVICE_TARGET"
+
+  local slim_file_sha
+  slim_file_sha="$(sha256_file "$MEASURED_CARGO_HOME/config.toml")"
+  [ "$slim_file_sha" = "$INSTALL_PROFILE_SHA256" ] ||
+    block "installed slim config file $slim_file_sha != pinned block $INSTALL_PROFILE_SHA256"
+  "$PYTHON" - "$REPORT_DIR/slim-config.json" "$MEASURED_CARGO_HOME/config.toml" \
+    "$INSTALL_PROFILE_SHA256" "$MEASURED_CARGO_HOME" <<'PY'
+import json, sys
+out, path, sha, cargo_home = sys.argv[1:5]
+open(out, "w", encoding="utf-8").write(json.dumps({
+    "schema": "ferun.scenario-one.slim-config/v1",
+    "path": path,
+    "sha256": sha,
+    "installed_by": "ferun install",
+    "pinned_managed_block_sha256": sha,
+    "isolated_cargo_home": cargo_home,
+    "only_in_cargo_home": True,
+    "hand_written_by_harness": False,
+}, indent=2, sort_keys=True) + "\n")
+PY
+  emit install "action=install" "mode=$mode" \
+    "service_target=$INSTALL_SERVICE_TARGET" "receipt_label=$INSTALL_RECEIPT_LABEL" \
+    "hook=$INSTALL_HOOK_PATH" "profile_sha256=$INSTALL_PROFILE_SHA256"
+  log "ferun install verified: hook $INSTALL_HOOK_PATH, pinned profile $INSTALL_PROFILE_SHA256, job $INSTALL_SERVICE_TARGET"
+}
+
+# EXIT cleanup: uninstall only the receipt-owned artifacts in the measured
+# HOME/CARGO_HOME, then verify the job, hook, global config, and slim block are
+# gone.  A partial install is recovered by the product's pending receipt.
+# shellcheck disable=SC2329  # invoked from the EXIT trap
+ferun_uninstall() {
+  [ "${INSTALL_ATTEMPTED:-0}" = "1" ] || return 0
+  local stdout="$RAW_DIR/logs/uninstall.stdout.json"
+  local stderr="$RAW_DIR/logs/uninstall.stderr.log"
+  local verify="$REPORT_DIR/uninstall.json"
+  local rc=0
+  local expected_hook="${INSTALL_HOOK_PATH:-$GIT_ROOT/post-checkout}"
+  local expected_profile="${INSTALL_PROFILE_PATH:-$MEASURED_CARGO_HOME/config.toml}"
+  local expected_receipt="${INSTALL_RECEIPT:-$MEASURED_HOME/Library/Application Support/ferun/install-receipt.json}"
+  set +e
+  ( cd "$MOUNT" && "${measured_env[@]}" "$FERUN_BIN" uninstall --json ) \
+    > "$stdout" 2> "$stderr"
+  rc=$?
+  "$PYTHON" - "$verify" "$stdout" "$stderr" "$rc" \
+    "$expected_hook" "$expected_profile" "$expected_receipt" \
+    "${INSTALL_DEFINITION:-}" "${INSTALL_SERVICE_TARGET:-}" \
+    "${INSTALL_STDOUT_PATH:-}" "${INSTALL_STDERR_PATH:-}" \
+    "$MEASURED_HOME" "$MEASURED_CARGO_HOME" <<'PY'
+import json, os, re, subprocess, sys
+(out, stdout_path, stderr_path, rc, hook_path, profile_path, receipt_path,
+ definition_path, service_target, owned_stdout, owned_stderr, home,
+ cargo_home) = sys.argv[1:14]
+errors = []
+try:
+    report = json.load(open(stdout_path, encoding="utf-8"))
+except Exception as err:
+    report = {"read_error": str(err)}
+    errors.append(f"uninstall report unreadable: {err}")
+if report.get("schema") != "ferun.uninstall/v1":
+    errors.append(f"uninstall schema {report.get('schema')!r} != 'ferun.uninstall/v1'")
+if int(rc) != 0:
+    errors.append(f"ferun uninstall exited {rc}")
+try:
+    stderr_text = open(stderr_path, encoding="utf-8", errors="replace").read()
+except OSError:
+    stderr_text = ""
+if os.path.lexists(hook_path):
+    errors.append(f"owned hook still present: {hook_path}")
+if os.path.lexists(receipt_path):
+    errors.append(f"owned receipt still present: {receipt_path}")
+if definition_path and os.path.lexists(definition_path):
+    errors.append(f"owned scheduler task definition still present: {definition_path}")
+slim_block_present = False
+if os.path.lexists(profile_path):
+    try:
+        contents = open(profile_path, "rb").read()
+    except OSError as err:
+        errors.append(f"cargo config unreadable after uninstall: {err}")
+        contents = b""
+        slim_block_present = True
+    if b"ferun-managed slim-debuginfo" in contents:
+        slim_block_present = True
+        errors.append("slim-debuginfo marked block remains in the Cargo config")
+for path in (owned_stdout, owned_stderr):
+    if path and os.path.lexists(path):
+        errors.append(f"owned launchd log still present: {path}")
+env = dict(os.environ)
+env.update({
+    "HOME": home,
+    "XDG_CONFIG_HOME": os.path.join(home, ".config"),
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": os.path.join(home, ".gitconfig"),
+})
+try:
+    global_hooks = subprocess.run(
+        ["/usr/bin/git", "config", "--global", "--get", "core.hooksPath"],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    value = global_hooks.stdout.strip()
+    if global_hooks.returncode == 0 and value:
+        errors.append(f"global core.hooksPath remains: {value}")
+except OSError as err:
+    errors.append(f"cannot inspect global core.hooksPath: {err}")
+if service_target:
+    printed = subprocess.run(
+        ["/bin/launchctl", "print", service_target],
+        capture_output=True, text=True, check=False,
+    )
+    if printed.returncode == 0:
+        errors.append(f"owned launchd job is still registered: {service_target}")
+payload = {
+    "schema": "ferun.scenario-one.uninstall/v1",
+    "ok": not errors,
+    "errors": errors,
+    "exit_code": int(rc),
+    "removed": report.get("removed"),
+    "recovered_pending": report.get("recovered_pending"),
+    "report": report,
+    "stderr": stderr_text[-4096:],
+    "verified_absent": {
+        "hook": not os.path.lexists(hook_path),
+        "receipt": not os.path.lexists(receipt_path),
+        "slim_block": not slim_block_present,
+        "task_definition": not (
+            definition_path and os.path.lexists(definition_path)
+        ),
+        "owned_stdout": not (owned_stdout and os.path.lexists(owned_stdout)),
+        "owned_stderr": not (owned_stderr and os.path.lexists(owned_stderr)),
+        "launchd_job": not (service_target and printed.returncode == 0)
+        if service_target else True,
+    },
+}
+with open(out, "w", encoding="utf-8") as stream:
+    json.dump(payload, stream, indent=2, sort_keys=True)
+    stream.write("\n")
+for error in errors:
+    print(error, file=sys.stderr)
+raise SystemExit(0 if not errors else 3)
+PY
+  local verify_rc=$?
+  if [ "$verify_rc" -ne 0 ]; then
+    tail -n 120 "$stderr" 2>/dev/null || true
+    cat "$verify" 2>/dev/null || true
+    if [ "$STATUS" = "running" ] || [ "$STATUS" = "ok" ]; then
+      note "uninstall verification failed after success; owned artifacts may remain (see $verify)."
+    else
+      note "uninstall verification failed after status=$STATUS (see $verify); the original failure is retained, not hidden."
+    fi
+  fi
+  emit uninstall "exit_code=$rc" "verification_rc=$verify_rc" "status=$STATUS"
+  if [ "$verify_rc" -ne 0 ]; then
+    return 1
+  fi
+  return 0
 }
 
 manifest_enabled() {
@@ -2282,12 +3784,14 @@ PY
 }
 
 block() {
+  local reason="$1" rc="${2:-1}"
+  [ "$rc" -ne 0 ] || rc=1
   STATUS="blocked"
-  REASON="$*"
-  log "BLOCKED: $*"
-  note "blocked: $*"
-  emit block "reason=$*"
-  exit 1
+  REASON="$reason"
+  log "BLOCKED: $reason"
+  note "blocked: $reason"
+  emit block "reason=$reason"
+  exit "$rc"
 }
 
 fail_arm() {
@@ -2729,6 +4233,10 @@ payload = {
     "reason": reason or None,
     "exit_code": rc,
     "contract": {
+        "install": (
+            "ferun install --inputs ABS_JSON --hook-root ABS_GIT_ROOT "
+            "--cargo ABS [--no-local-reuse] --json"
+        ),
         "seed": seed_contract,
         "gc": gc_contract,
         "maintain": "ABS_FERUN maintain --inputs ABS_FILE (ferun.maintenance.inputs/v1 -> ferun.maintenance/v1)",
@@ -2744,6 +4252,12 @@ payload = {
     "final_output_identity": load("final-output-identity.json"),
     "measured_state": load("measured-state.json"),
     "slim_config": load("slim-config.json"),
+    "install": load("install.json"),
+    "uninstall": load("uninstall.json"),
+    "scheduled_maintenance": [
+        load(f"maintenance-{index}.json") for index in range(worktree_count)
+        if (report_dir / f"maintenance-{index}.json").is_file()
+    ],
     "recipient_debug_provenance": load("recipient-debug-provenance.json"),
     "image": load("image.json"),
     "df_summary": df_summary,
@@ -2751,6 +4265,11 @@ payload = {
     "worktrees": load("worktrees.json"),
     "builds": builds,
     "seed": seeds,
+    "hook_accounting": [
+        load(f"seed/hook-evidence-{index}.json")
+        for index in range(worktree_count)
+        if (report_dir / f"seed/hook-evidence-{index}.json").is_file()
+    ],
     "gc": gcs,
     "manifests": manifest_deltas,
     "timeline": timeline,
@@ -2910,7 +4429,7 @@ if fork:
         "",
         "## Official fork payload",
         f"- Tag: `{fork.get('tag')}`",
-        f"- Asset: `{fork.get('asset_name')}` id `{fork.get('asset_id')}`",
+        f"- Asset: `{fork.get('asset_name')}` from `{fork.get('asset_url')}`",
         f"- Pinned/observed archive SHA-256: `{fork.get('expected_sha256')}` / `{fork.get('observed_sha256')}`",
         f"- Extracted/installed cargo payload SHA-256: `{fork.get('payload_sha256')}`",
         f"- Version/arch: `{fork.get('version')}` / `{fork.get('arch')}`",
@@ -3140,6 +4659,15 @@ finish() {
   if [ "$STATUS" = "running" ]; then
     if [ "$rc" -eq 0 ]; then STATUS="ok"; else STATUS="failed"; fi
   fi
+  # Actual uninstall of the measured install, before the image is detached.
+  # A cleanup verification failure never masks an earlier arm result.
+  if ! ferun_uninstall; then
+    if [ "$STATUS" = "running" ] || [ "$STATUS" = "ok" ]; then
+      rc=1
+      STATUS="failed"
+      REASON="uninstall verification failed after the arm completed; owned hook/config/task/job may remain (see $REPORT_DIR/uninstall.json)"
+    fi
+  fi
   write_report "$rc"
   fixture_cleanup
   cleanup_image
@@ -3178,11 +4706,12 @@ fi
 "$PYTHON" - "$REPORT_DIR/meta.json" "$ARM" "$LEPTOS_URL" "$LEPTOS_TAG" \
   "$LEPTOS_COMMIT" "$WORKTREES" "$RUST_VERSION" "$FERUN_A_REPO" \
   "$FERUN_A_COMMIT" "$IMAGE_SIZE" "$HOST_FREE_MIB" "$REAL_HOME" \
-  "$CONTRACT_SEED" "$CONTRACT_GC" "$INCREMENTAL_MODE" "$FERUN_B_COMMIT" <<'PY'
+  "$CONTRACT_INSTALL" "$CONTRACT_SEED" "$CONTRACT_GC" \
+  "$INCREMENTAL_MODE" "$FERUN_B_COMMIT" <<'PY'
 import json, os, platform, subprocess, sys
 (out, arm, leptos_url, leptos_tag, leptos_commit, worktrees, rust_version,
- a_repo, a_commit, image_size, host_free, real_home, seed_contract,
- gc_contract, incremental_mode, b_commit) = sys.argv[1:17]
+ a_repo, a_commit, image_size, host_free, real_home, install_contract,
+ seed_contract, gc_contract, incremental_mode, b_commit) = sys.argv[1:18]
 def run(argv):
     try:
         return subprocess.run(argv, capture_output=True, text=True, check=False).stdout.strip()
@@ -3220,13 +4749,16 @@ payload = {
     "ferun_b": {
         "commit": b_commit or None,
         "pinned_at_workflow_launch": bool(b_commit),
-        "built_once_for_seed_maintain_and_hosted_tests": True,
-        "adds_only_installer_cli": True,
+        "built_once_for_install_seed_maintain_and_hosted_tests": True,
+        "adds_installer_hook_and_maintenance_cli": True,
+        "adds_only_installer_cli": False,
         "gc_or_reuse_change": False,
-        "contract": "ABS_FERUN maintain --inputs ABS_FILE",
+        "contract": "ABS_FERUN install --inputs ABS_FILE --hook-root ABS_GIT_ROOT --cargo ABS --json; installed hook then seeds; ABS_FERUN maintain --inputs ABS_FILE",
         "gc_fallback_present": False,
+        "manual_seed_fallback_present": False,
     },
     "contract": {
+        "install": install_contract,
         "seed": seed_contract,
         "gc": gc_contract,
         "maintain": "ABS_FERUN maintain --inputs ABS_FILE (ferun.maintenance.inputs/v1 -> ferun.maintenance/v1)",
@@ -3347,75 +4879,26 @@ PY
 # Positive arm: pinned official huacnlee/cargo v0.103.0-2 Intel payload.
 #
 if [ "$ARM" = "fork" ]; then
-  META="$BASE/fork-release.json"
-  URL_FILE="$BASE/fork-asset.url"
   FORK_CARGO="$REAL_HOME/.cargo/bin/cargo"
-  if ! (
+  ARCHIVE="$BASE/$FORK_ASSET"
+  EXTRACT="$BASE/fork-extract"
+  FORK_PAYLOAD="$EXTRACT/cargo"
+  if (
     set -e
     echo "official_repo=$FORK_REPO tag=$FORK_TAG asset=$FORK_ASSET"
+    echo "asset_url=$FORK_ASSET_URL"
     echo "expected_sha256=$FORK_SHA256"
-    curl -fsSL --retry 3 --retry-delay 2 \
-      -H 'Accept: application/vnd.github+json' \
-      "https://api.github.com/repos/$FORK_REPO/releases/tags/$FORK_TAG" \
-      -o "$META"
-    "$PYTHON" - "$META" "$FORK_ASSET" "$FORK_SHA256" "$URL_FILE" \
-      "$REPORT_DIR/fork-metadata.json" <<'PY'
-import json, sys
-meta_path, expected_name, expected_sha, url_path, out_path = sys.argv[1:6]
-data = json.load(open(meta_path, encoding="utf-8"))
-if data.get("tag_name") != "v0.103.0-2":
-    raise SystemExit("official metadata tag mismatch: %r" % data.get("tag_name"))
-if data.get("draft") is not False or data.get("prerelease") is not False:
-    raise SystemExit("official release is draft/prerelease")
-assets = [a for a in data.get("assets") or [] if a.get("name") == expected_name]
-if len(assets) != 1:
-    raise SystemExit("expected exactly one %s asset, found %d" % (expected_name, len(assets)))
-asset = assets[0]
-if asset.get("state") != "uploaded":
-    raise SystemExit("asset state is not uploaded: %r" % asset.get("state"))
-if not isinstance(asset.get("id"), int) or not isinstance(asset.get("size"), int) or asset["size"] <= 0:
-    raise SystemExit("asset id/size are not positive integers")
-digest = str(asset.get("digest") or "").lower()
-if digest != "sha256:" + expected_sha:
-    raise SystemExit("official metadata digest mismatch: %r" % digest)
-url = str(asset.get("browser_download_url") or "")
-if not url.startswith("https://github.com/") or "/releases/download/" not in url:
-    raise SystemExit("unexpected official asset URL: %r" % url)
-open(url_path, "w", encoding="utf-8").write(url + "\n")
-payload = {
-    "schema": "ferun.scenario-one.fork-metadata/v1",
-    "tag": data["tag_name"],
-    "release_id": data.get("id"),
-    "asset_id": asset["id"],
-    "asset_name": expected_name,
-    "asset_size": asset["size"],
-    "asset_digest": digest,
-    "asset_url": url,
-}
-open(out_path, "w", encoding="utf-8").write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-PY
-    ARCHIVE="$BASE/$FORK_ASSET"
-    curl -fsSL --retry 3 --retry-delay 2 "$(cat "$URL_FILE")" -o "$ARCHIVE"
+    fork_asset_prepare "$FORK_ASSET_URL" "$FORK_SHA256" "$ARCHIVE" "$EXTRACT"
     observed_sha="$(sha256_file "$ARCHIVE")"
-    [ "$observed_sha" = "$FORK_SHA256" ] ||
-      block "official fork asset SHA-256 mismatch: $observed_sha != $FORK_SHA256"
     asset_size="$(stat_size "$ARCHIVE")"
-    tar -tzf "$ARCHIVE" | grep -qx 'cargo' ||
-      block "official fork archive does not contain exactly the cargo payload"
-    EXTRACT="$BASE/fork-extract"
-    mkdir -p "$EXTRACT"
-    tar -xzf "$ARCHIVE" -C "$EXTRACT" cargo
-    FORK_PAYLOAD="$EXTRACT/cargo"
-    [ -f "$FORK_PAYLOAD" ] && [ ! -L "$FORK_PAYLOAD" ] && [ -x "$FORK_PAYLOAD" ] ||
-      block "official fork cargo payload is not an executable regular file"
-    # The pinned digest is the release asset (.tar.gz) digest, confirmed by
-    # the official metadata above.  The extracted payload has its own digest;
-    # it is recorded, not compared to the archive digest.
+    # The pinned digest is the release asset (.tar.gz) digest.  The extracted
+    # payload has its own digest; it is recorded, not compared to the archive
+    # digest.  Extraction already happened only after both checks passed.
     payload_sha="$(sha256_file "$FORK_PAYLOAD")"
     FORK_ARCH="$(lipo -archs "$FORK_PAYLOAD" 2>/dev/null || file "$FORK_PAYLOAD")"
-    case "$FORK_ARCH" in *x86_64*) ;; *) block "official fork cargo is not Intel: $FORK_ARCH" ;; esac
+    case "$FORK_ARCH" in *x86_64*) ;; *) fork_block "official fork cargo is not Intel: $FORK_ARCH" ;; esac
     FORK_VERSION="$(CARGO_FORK_AUTO_UPDATE=0 "$FORK_PAYLOAD" --version 2>&1)"
-    case "$FORK_VERSION" in *"cargo 0.103.0"*) ;; *) block "official fork cargo version mismatch: $FORK_VERSION" ;; esac
+    case "$FORK_VERSION" in *"cargo 0.103.0"*) ;; *) fork_block "official fork cargo version mismatch: $FORK_VERSION" ;; esac
 
     REAL_CARGO_BIN="$REAL_HOME/.cargo/bin"
     mkdir -p "$REAL_CARGO_BIN"
@@ -3428,14 +4911,14 @@ PY
     ls -li "$REAL_CARGO_BIN" > "$RAW_DIR/logs/rustup-proxies-after.txt" 2>&1 || true
     rustup_proxy_sha_after="$(sha256_file "$REAL_CARGO_BIN/rustc" 2>/dev/null || true)"
     [ "$rustup_proxy_sha_before" = "$rustup_proxy_sha_after" ] ||
-      block "installing the fork cargo damaged the hardlinked rustup rustc proxy"
+      fork_block "installing the fork cargo damaged the hardlinked rustup rustc proxy"
     installed_sha="$(sha256_file "$FORK_CARGO")"
     [ "$installed_sha" = "$payload_sha" ] ||
-      block "installed fork cargo payload SHA-256 mismatch"
+      fork_block "installed fork cargo payload SHA-256 mismatch"
     rustc_after="$(CARGO_FORK_AUTO_UPDATE=0 "$REAL_CARGO_BIN/rustc" --version 2>&1 || true)"
     case "$rustc_after" in
       rustc\ *) ;;
-      *) block "rustup rustc proxy stopped working after cargo replacement: $rustc_after" ;;
+      *) fork_block "rustup rustc proxy stopped working after cargo replacement: $rustc_after" ;;
     esac
     {
       echo "fork_version=$FORK_VERSION"
@@ -3446,18 +4929,19 @@ PY
       echo "rustup_proxy_sha_before=$rustup_proxy_sha_before"
       echo "rustup_proxy_sha_after=$rustup_proxy_sha_after"
     } >> "$RAW_DIR/logs/fork.log" 2>&1
-    "$PYTHON" - "$REPORT_DIR/fork.json" "$FORK_TAG" "$FORK_ASSET" "$FORK_SHA256" \
+    "$PYTHON" - "$REPORT_DIR/fork.json" "$FORK_TAG" "$FORK_ASSET" \
+      "$FORK_ASSET_URL" "$FORK_SHA256" \
       "$observed_sha" "$payload_sha" "$FORK_VERSION" "$FORK_ARCH" \
       "$FORK_CARGO" "$rustup_proxy_sha_before" "$rustup_proxy_sha_after" \
-      "$asset_size" "$REPORT_DIR/fork-metadata.json" <<'PY'
+      "$asset_size" <<'PY'
 import json, sys
-out, tag, name, expected, observed, payload_sha, version, arch, installed, before, after, size, meta_path = sys.argv[1:14]
-meta = json.load(open(meta_path, encoding="utf-8"))
+out, tag, name, url, expected, observed, payload_sha, version, arch, installed, before, after, size = sys.argv[1:14]
 payload = {
     "schema": "ferun.scenario-one.fork/v1",
     "tag": tag,
     "asset_name": name,
-    "asset_id": meta.get("asset_id"),
+    "asset_url": url,
+    "asset_source": "exact pinned public release asset; no GitHub API lookup",
     "expected_sha256": expected,
     "observed_sha256": observed,
     "payload_sha256": payload_sha,
@@ -3469,7 +4953,6 @@ payload = {
     "rustup_proxy_sha_before": before,
     "rustup_proxy_sha_after": after,
     "rustup_proxy_unchanged": before == after,
-    "official_metadata": meta,
     "anti_auto_update": "CARGO_FORK_AUTO_UPDATE=0",
     "uninstall_performed": False,
     "measured_env": {
@@ -3483,12 +4966,11 @@ payload = {
 open(out, "w", encoding="utf-8").write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
 PY
   ) >> "$RAW_DIR/logs/fork.log" 2>&1; then
+    :
+  else
     rc=$?
-    if [ "$STATUS" != "blocked" ]; then
-      tail -n 80 "$RAW_DIR/logs/fork.log" || true
-      block "official fork arm setup failed (exit $rc)"
-    fi
-    exit 1
+    tail -n 80 "$RAW_DIR/logs/fork.log" || true
+    block "official fork arm setup failed (exit $rc)" "$rc"
   fi
   log "fork cargo verified and installed at $FORK_CARGO"
 fi
@@ -3496,9 +4978,9 @@ fi
 #
 # Ferun binary from the one immutable public B commit, built outside the
 # measured image with its own CARGO_HOME and target directory.  B descends the
-# public A commit and only adds the installer/CLI (`maintain`); the GC/reuse
+# public A commit and adds the installer/hook/maintenance CLI; the GC/reuse
 # implementation and hosted regression tests are the A code.  Building B once
-# is the single Ferun build for both seed/maintain and hosted fixtures.
+# is the single Ferun build for install/hook-seed/maintain and hosted fixtures.
 #
 case "$ARM" in ferun|ferun-members)
   case "$FERUN_A_COMMIT" in
@@ -3585,6 +5067,16 @@ case "$ARM" in ferun|ferun-members)
     block "pinned Ferun binary $FERUN_BIN does not expose maintain --inputs; official/preflight Ferun runs require the B contract pinned at workflow launch (no gc fallback)"
   fi
   MAINTAIN_SUPPORTED=1
+  # The PR4 install/hook surface is now mandatory.  Probe it before any
+  # measured step so a pin without it fails with the literal missing surface.
+  INSTALL_HELP="$("$FERUN_BIN" install --help 2>&1 || true)"
+  echo "$INSTALL_HELP" > "$RAW_DIR/logs/install-help.txt"
+  for required in --inputs --hook-root --cargo --json; do
+    printf '%s\n' "$INSTALL_HELP" | grep -q -- "$required" || {
+      tail -n 80 "$RAW_DIR/logs/install-help.txt" || true
+      block "pinned Ferun binary $FERUN_BIN install --help does not advertise $required; the PR4 install/hook contract is required (no manual seed fallback)"
+    }
+  done
   {
     echo "b_src=$A_SRC"
     echo "b_head=$A_HEAD"
@@ -3632,13 +5124,26 @@ payload = {
     "harness_added_rustc_bootstrap_or_z_flags": False,
     "factory_fork_may_inject_bootstrap": False,
     "ferun_b_pinned_at_workflow_launch": True,
-    "b_adds_only_installer_cli": True,
+    "b_adds_only_installer_cli": False,
+    "b_adds_installer_hook_and_maintenance_cli": True,
     "b_gc_or_reuse_change": False,
+    "install_contract": (
+        "ferun install --inputs ABS_JSON --hook-root ABS_GIT_ROOT "
+        "--cargo ABS [--no-local-reuse] --json; the installed hook seeds "
+        "each new linked worktree from the owner-controlled donor tuple"
+    ),
+    "manual_seed_fallback_present": False,
     "maintain_contract": (
         "ABS_FERUN maintain --inputs ABS_FILE "
         "(ferun.maintenance.inputs/v1 -> ferun.maintenance/v1)"
     ),
     "maintain_capability_verified": True,
+    "install_capability_verified": True,
+    "install_contract": (
+        "ferun install --inputs ABS_JSON --hook-root ABS_GIT_ROOT "
+        "--cargo ABS [--no-local-reuse] --json"
+    ),
+    "manual_seed_fallback_present": False,
     "maintain_help_sha256": __import__("hashlib").sha256(
         maintain_help.encode("utf-8")
     ).hexdigest(),
@@ -3675,18 +5180,73 @@ PY
 
 # Add a linked worktree immediately before it is used.  A post-fetch add is
 # measured as its own signed df phase for the build-only headline; the donor
-# add happens before the post-fetch checkpoint and is setup context only.
+# add happens before the post-fetch checkpoint and is setup context only.  In
+# the Ferun arms the installed post-checkout hook performs the seed inside the
+# add; the Git boundary (materialization) and the hook's own seed delta are
+# recorded separately, and only the Git boundary is subtracted from the
+# build-only headline.
 create_worktree() {
   local index="$1" measure="$2"
   local wt="$GIT_ROOT/wt-$index" before after
+  local hook_mode="basic"
+  [ "$ARM" = "ferun-members" ] && hook_mode="members"
+  local hook_stderr="$RAW_DIR/logs/worktree-add-$index.stderr"
+  local hook_stdout="$RAW_DIR/logs/worktree-add-$index.stdout"
+  local hook_evidence_out="$REPORT_DIR/seed/hook-evidence-$index.json"
+  local hook_seed_out="$REPORT_DIR/seed/seed-$index.json"
+  local evidence_rc=0
   if [ -d "$wt" ]; then
+    return 0
+  fi
+  if [ "$measure" = "post-fetch" ] && [ "$ferun_arm" -eq 1 ]; then
+    [ "$INSTALL_ACTIVE" = "1" ] ||
+      fail_arm "linked worktree wt-$index would be added before the product install was verified"
+    # Expose exactly the last completed wt-0 donor tuple, atomically, so the
+    # hook runner can prove a same-repository donor with a CACHEDIR.TAG.
+    write_maintenance_inputs "$GIT_ROOT/wt-0" "$GIT_ROOT/wt-0/target" \
+      "$BASE/maintenance/audit-donor.json"
+    before="$(used_kib "$MOUNT")"
+    df -kP "$MOUNT" > "$REPORT_DIR/df/worktree-add-$index-before.txt"
+    : > "$hook_stderr"
+    : > "$hook_stdout"
+    if ! FERUN_HOOK_SEED_EVIDENCE=1 git_measured --git-dir="$GIT_DIR" \
+      worktree add --quiet --detach "$wt" "$LEPTOS_COMMIT" \
+      >> "$RAW_DIR/logs/fetch.log" 2>> "$hook_stderr"; then
+      cat "$hook_stderr" 2>/dev/null || true
+      fail_arm "could not add linked worktree wt-$index just-in-time"
+    fi
+    [ -d "$wt" ] || fail_arm "linked worktree wt-$index was not created"
+    after="$(used_kib "$MOUNT")"
+    df -kP "$MOUNT" > "$REPORT_DIR/df/worktree-add-$index-after.txt"
+    "$PYTHON" -c "$HOOK_EVIDENCE_PY" \
+      --stderr "$hook_stderr" --recipient "$wt" --donor "$GIT_ROOT/wt-0" \
+      --before-git "$before" --after-git "$after" --mode "$hook_mode" \
+      --index "$index" --profile-pin "$INSTALL_PROFILE_SHA256" \
+      --out "$hook_evidence_out" --seed-out "$hook_seed_out" \
+      > "$hook_stdout" 2> "$RAW_DIR/logs/worktree-add-$index.evidence.log" ||
+      evidence_rc=$?
+    if [ "$evidence_rc" -ne 0 ]; then
+      cat "$hook_stderr" 2>/dev/null || true
+      tail -n 120 "$RAW_DIR/logs/worktree-add-$index.evidence.log" 2>/dev/null || true
+      block "post-checkout hook seed evidence in wt-$index is missing or invalid (exit $evidence_rc); a best-effort silent failure is not a pass"
+    fi
+    WORKTREE_ADD_KIB[index]="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["worktree_delta_kib"])' "$hook_evidence_out")"
+    WORKTREE_SEED_KIB[index]="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["seed_delta_kib"])' "$hook_evidence_out")"
+    emit worktree_add "index=$index" \
+      "used_kib_before=$before" "used_kib_after=$after" \
+      "git_delta_kib=$((after - before))" \
+      "worktree_delta_kib=${WORKTREE_ADD_KIB[index]}" \
+      "seed_delta_kib=${WORKTREE_SEED_KIB[index]}" \
+      "overhead_kib=$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["overhead_kib"])' "$hook_evidence_out")"
+    emit hook_seed "index=$index" "recipient=$wt" "donor=$GIT_ROOT/wt-0" \
+      "seed_exit_code=0" "source=git-post-checkout-hook"
     return 0
   fi
   if [ "$measure" = "post-fetch" ]; then
     before="$(used_kib "$MOUNT")"
     df -kP "$MOUNT" > "$REPORT_DIR/df/worktree-add-$index-before.txt"
   fi
-  if ! git --git-dir="$GIT_DIR" worktree add --quiet --detach \
+  if ! git_measured --git-dir="$GIT_DIR" worktree add --quiet --detach \
     "$wt" "$LEPTOS_COMMIT" >> "$RAW_DIR/logs/fetch.log" 2>&1; then
     fail_arm "could not add linked worktree wt-$index just-in-time"
   fi
@@ -3703,37 +5263,12 @@ create_worktree() {
   fi
 }
 
-create_worktree 0 pre-post-fetch
-
 #
-# Same isolated HOME/CARGO_HOME layout in every arm.  The Ferun arm alone adds
-# the requested slim-debuginfo block to its CARGO_HOME config.
+# Same isolated HOME/CARGO_HOME layout in every arm.  The Ferun arms obtain the
+# requested slim-debuginfo block only from the product install below; no
+# hand-written config exists in this harness.
 #
 mkdir -p "$MEASURED_HOME" "$MEASURED_CARGO_HOME" "$MEASURED_TMP"
-case "$ARM" in ferun|ferun-members)
-  cat > "$MEASURED_CARGO_HOME/config.toml" <<'EOF'
-# >>> ferun-managed slim-debuginfo v1 begin >>>
-[profile.dev]
-debug = "line-tables-only"
-
-[profile.dev.package."*"]
-debug = false
-# <<< ferun-managed slim-debuginfo v1 end <<<
-EOF
-  slim_sha="$(sha256_file "$MEASURED_CARGO_HOME/config.toml")"
-  "$PYTHON" - "$REPORT_DIR/slim-config.json" "$MEASURED_CARGO_HOME/config.toml" \
-    "$slim_sha" "$MEASURED_CARGO_HOME" <<'PY'
-import json, sys
-out, path, sha, cargo_home = sys.argv[1:5]
-open(out, "w", encoding="utf-8").write(json.dumps({
-    "schema": "ferun.scenario-one.slim-config/v1",
-    "path": path,
-    "sha256": sha,
-    "isolated_cargo_home": cargo_home,
-    "only_in_cargo_home": True,
-}, indent=2, sort_keys=True) + "\n")
-PY
-;; esac
 
 case "$ARM" in
   stock) MEASURED_CARGO="$STOCK_CARGO" ;;
@@ -3779,6 +5314,18 @@ if [ "$INCREMENTAL_MODE" = "on" ]; then
   measured_env+=(CARGO_INCREMENTAL=1)
 fi
 
+case "$ARM" in ferun|ferun-members) ferun_arm=1 ;; *) ferun_arm=0 ;; esac
+
+# The donor worktree must exist before install names it in the owner-controlled
+# inputs document.  Its target is still absent; the product only validates the
+# manifest shape at install, and the hook re-reads it before every add.
+create_worktree 0 pre-post-fetch
+
+# Both Ferun arms install the pinned product (and only the product) into the
+# measured HOME/CARGO_HOME.  Basic disables local reuse at install time; member
+# leaves the default.  The installed hook owns all later recipient seeds.
+case "$ARM" in ferun|ferun-members) ferun_install ;; esac
+
 {
   echo "arm=$ARM"
   echo "measured_cargo=$MEASURED_CARGO"
@@ -3809,11 +5356,11 @@ fi
 } > "$RAW_DIR/logs/measured-env.log" 2>&1
 cat "$RAW_DIR/logs/measured-env.log"
 
-# Capture the setup checkpoint after the git object store, the donor worktree
-# and the arm-local Cargo config, but before the shared dependency download.
-# The donor add is excluded from the measured window; worktrees one through
-# N-1 are added just-in-time after post-fetch and subtracted into the
-# build-only headline.
+# Capture the setup checkpoint after the git object store, the donor worktree,
+# the product install (or stock/fork setup), but before the shared dependency
+# download.  The donor add is excluded from the measured window; worktrees one
+# through N-1 are added just-in-time after post-fetch and only their commit
+# boundary is subtracted into the build-only headline.
 df -kP "$MOUNT" > "$REPORT_DIR/df/post-setup-pre-fetch.txt"
 POST_SETUP_PRE_FETCH_USED_KIB="$(used_kib "$MOUNT")"
 emit post_setup_pre_fetch_df "used_kib=$POST_SETUP_PRE_FETCH_USED_KIB" "mount=$MOUNT"
@@ -3821,7 +5368,7 @@ log "post-setup pre-fetch df used KiB: $POST_SETUP_PRE_FETCH_USED_KIB"
 
 # One dependency fetch, on the measured image, before the initial df.  The
 # same warm cache treatment applies to all four arms; builds do not carry
-# a target from anywhere except the explicit Ferun seed.
+# a target from anywhere except the installed hook's Ferun seed.
 if ! ( cd "$GIT_ROOT/wt-0" && "${measured_env[@]}" "$MEASURED_CARGO" fetch --locked ) \
   > "$RAW_DIR/logs/prefetch.log" 2>&1; then
   tail -n 100 "$RAW_DIR/logs/prefetch.log" || true
@@ -4103,70 +5650,6 @@ open(out, "w", encoding="utf-8").write(json.dumps(payload, indent=2, sort_keys=T
 PY
 }
 
-inspect_dot_d() {
-  local donor="$1" dest="$2" out="$3" index="$4"
-  "$PYTHON" - "$donor/target" "$dest/target" "$out" "$index" <<'PY'
-import hashlib, json, os, sys, time
-donor_root, dest_root, out, index = sys.argv[1:5]
-
-def find_dot_d(root):
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames.sort()
-        for name in sorted(filenames):
-            if name.endswith(".d"):
-                return os.path.join(dirpath, name)
-    return None
-
-def sha256(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-dest_file = find_dot_d(dest_root)
-payload = {
-    "schema": "ferun.scenario-one.dot-d/v1",
-    "index": int(index),
-    "dot_d_found": dest_file is not None,
-    "dot_d_clone_evidence": False,
-    "captured_unix": time.time(),
-}
-if dest_file:
-    rel = os.path.relpath(dest_file, dest_root)
-    donor_file = os.path.join(donor_root, rel)
-    dest_stat = os.stat(dest_file)
-    payload.update({
-        "relative_path": rel,
-        "destination_path": dest_file,
-        "destination_inode": dest_stat.st_ino,
-        "destination_size": dest_stat.st_size,
-        "destination_mtime_ns": dest_stat.st_mtime_ns,
-        "destination_sha256": sha256(dest_file),
-        "donor_path": donor_file,
-        "donor_exists": os.path.isfile(donor_file),
-    })
-    if os.path.isfile(donor_file):
-        donor_stat = os.stat(donor_file)
-        payload.update({
-            "donor_inode": donor_stat.st_ino,
-            "donor_size": donor_stat.st_size,
-            "donor_mtime_ns": donor_stat.st_mtime_ns,
-            "donor_sha256": sha256(donor_file),
-            "distinct_inode": dest_stat.st_ino != donor_stat.st_ino,
-            "same_content": payload["destination_sha256"] == sha256(donor_file),
-            "same_size": dest_stat.st_size == donor_stat.st_size,
-            "same_mtime_ns": dest_stat.st_mtime_ns == donor_stat.st_mtime_ns,
-        })
-        payload["dot_d_clone_evidence"] = bool(
-            payload["distinct_inode"]
-            and payload["same_content"]
-            and payload["same_size"]
-        )
-open(out, "w", encoding="utf-8").write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-PY
-}
-
 record_gc_evidence() {
   local audit="$1" gc_stdout="$2" target="$3" index="$4" worktree="$5"
   local rc="$6" used_before="$7" used_after="$8" delta="$9" impl="${10}"
@@ -4326,74 +5809,85 @@ PY
   fi
 }
 
+# The only scheduler mutation is the product receipt's own
+# `launchctl kickstart gui/<uid>/<label>`.  No direct maintain call, no
+# alternate job, and no fallback exist.
 run_maintenance() {
   local target="$1" audit="$2" worktree="$3" index="$4"
   emit maintenance_contract "argv=$CONTRACT_MAINTAIN" "index=$index"
   [ "$MAINTAIN_SUPPORTED" = "1" ] ||
     block "maintenance requested before the B maintain --inputs capability was verified; refusing a gc fallback"
-  local inputs="$BASE/maintenance/maintenance-$index.inputs.json"
-  local stdout="$RAW_DIR/logs/maintenance-$index.stdout.json"
-  local log="$RAW_DIR/logs/maintenance-$index.log"
+  [ "$INSTALL_ACTIVE" = "1" ] ||
+    block "scheduled maintenance requested before the product install was verified; no direct maintain fallback"
+  local stdout_path="$INSTALL_STDOUT_PATH" stderr_path="$INSTALL_STDERR_PATH"
+  [ -n "$stdout_path" ] && [ -n "$stderr_path" ] ||
+    block "install receipt did not publish scheduler stdout_path/stderr_path; cannot verify a completed run"
   local gc_report="$REPORT_DIR/gc/gc-$index.stdout.json"
-  local rc used_before used_after delta validation_rc=0
-  [ ! -e "$audit" ] && [ ! -L "$audit" ] ||
-    block "maintenance audit already exists: $audit"
-  [ ! -e "$inputs" ] && [ ! -L "$inputs" ] ||
-    block "maintenance inputs file already exists: $inputs"
-  "$PYTHON" - "$inputs" "$worktree" "$target" "$STOCK_CARGO" "$audit" <<'PY'
-import json, sys
-out, worktree, target, cargo, audit = sys.argv[1:6]
-payload = {
-    "schema": "ferun.maintenance.inputs/v1",
-    "targets": [{
-        "worktree": worktree,
-        "target": target,
-        "cargo": cargo,
-        "audit": audit,
-    }],
-}
-with open(out, "w", encoding="utf-8") as stream:
-    json.dump(payload, stream, indent=2, sort_keys=True)
-    stream.write("\n")
-PY
+  local before_state="$RAW_DIR/logs/launchd-$index-before.txt"
+  local after_state="$RAW_DIR/logs/launchd-$index-after.txt"
+  local slice="$RAW_DIR/logs/maintenance-$index.appended.json"
+  local sidecar="$audit.maintenance.jsonl"
+  local outcomes_out="$REPORT_DIR/maintenance-outcomes-$index.json"
+  local log="$RAW_DIR/logs/maintenance-$index.log"
+  local used_before used_after delta validation_rc=0 budget=0 observed
+  local before_size after_size before_runs after_runs before_pid after_pid
+  if [ "$PREFLIGHT" = "1" ]; then
+    budget="$PREFLIGHT_BUDGET_SECONDS"
+    [ "$budget" -gt 0 ] || block "preflight requires a positive whole-job budget"
+  fi
+  [ ! -e "$audit" ] && [ ! -L "$audit" ] && [ ! -e "$sidecar" ] && [ ! -L "$sidecar" ] ||
+    block "maintenance audit or proof sidecar already exists: $audit"
+  # The same owner-controlled document feeds the installed hook and the
+  # hourly job.  Point it at this completed tuple immediately before the run.
+  write_maintenance_inputs "$worktree" "$target" "$audit"
+
   used_before="$(used_kib "$MOUNT")"
   df -kP "$MOUNT" > "$REPORT_DIR/df/gc-$index-before.txt"
-  set +e
-  ( cd "$MOUNT" && "${measured_env[@]}" \
-      "$FERUN_BIN" maintain --inputs "$inputs" ) \
-    > "$stdout" 2> "$log"
-  rc=$?
-  set -e
+
+  if ! observed="$("$PYTHON" -c "$LAUNCHD_RUN_PY" run "$INSTALL_SERVICE_TARGET" "$index" \
+    "$RAW_DIR/logs" "$stdout_path" "$stderr_path" "$LAUNCHD_WAIT_SECONDS" \
+    "$JOB_START_EPOCH" "$budget" "$PREFLIGHT_RESERVE_SECONDS" 2> "$log")"; then
+    cat "$log" >&2
+    block "launchd maintenance in wt-$index did not prove a new idle zero-exit run; no direct maintain fallback"
+  fi
+  read -r before_runs after_runs before_pid after_pid before_size after_size <<< "$observed"
   used_after="$(used_kib "$MOUNT")"
   delta=$((used_after - used_before))
   df -kP "$MOUNT" > "$REPORT_DIR/df/gc-$index-after.txt"
+
   [ -f "$audit" ] && cp "$audit" "$REPORT_DIR/gc/audit-$index.json" 2>/dev/null || true
-  [ -f "$stdout" ] && cp "$stdout" "$REPORT_DIR/gc/maintenance-$index.stdout.json" 2>/dev/null || true
-  # Validate the maintenance envelope and extract the unchanged gc report.  The
-  # gc/audit rows themselves are validated by the one shared validator below.
-  "$PYTHON" - "$stdout" "$inputs" "$gc_report" "$audit" "$worktree" "$target" <<'PY' || validation_rc=$?
+  [ -f "$sidecar" ] && cp "$sidecar" "$REPORT_DIR/gc/audit-$index.maintenance.jsonl" 2>/dev/null || true
+  [ -f "$slice" ] && cp "$slice" "$REPORT_DIR/gc/maintenance-$index.stdout.json" 2>/dev/null || true
+  # Validate the appended maintenance envelope and extract the unchanged gc
+  # report.  The gc/audit rows themselves are validated by the shared validator.
+  "$PYTHON" - "$slice" "$MAINTENANCE_INPUTS" "$gc_report" "$audit" "$worktree" "$target" "$outcomes_out" "$sidecar" 2>> "$log" <<'PY' || validation_rc=$?
 import json, os, sys
-stdout_path, inputs_path, gc_out, audit_path, worktree, target = sys.argv[1:7]
+(stdout_path, inputs_path, gc_out, audit_path, worktree, target,
+ outcomes_out, sidecar_path) = sys.argv[1:]
 
 def load(path):
     with open(path, encoding="utf-8") as stream:
         return json.load(stream)
 
 def real(path):
-    return os.path.realpath(path) if isinstance(path, str) and path else None
+    return os.path.realpath(path) if isinstance(path, str) and os.path.isabs(path) else None
 
-errors = []
 try:
-    inputs = load(inputs_path)
     output = load(stdout_path)
 except (OSError, ValueError) as err:
-    raise SystemExit(f"maintenance envelope unreadable: {err}")
+    raise SystemExit(f"expected exactly one complete maintenance JSON object: {err}")
+try:
+    inputs = load(inputs_path)
+except (OSError, ValueError) as err:
+    raise SystemExit(f"maintenance inputs unreadable: {err}")
 if (not isinstance(inputs, dict)
         or inputs.get("schema") != "ferun.maintenance.inputs/v1"
         or not isinstance(inputs.get("targets"), list)
         or len(inputs["targets"]) != 1):
     raise SystemExit("maintenance inputs is not exactly one ferun.maintenance.inputs/v1 tuple")
 in_tuple = inputs["targets"][0]
+if not isinstance(in_tuple, dict):
+    raise SystemExit("maintenance inputs target is not an object")
 for key in ("worktree", "target", "cargo", "audit"):
     if not isinstance(in_tuple.get(key), str) or not os.path.isabs(in_tuple[key]):
         raise SystemExit(f"maintenance inputs.{key} is not absolute")
@@ -4401,11 +5895,9 @@ if real(in_tuple["worktree"]) != real(worktree) or real(in_tuple["target"]) != r
     raise SystemExit("maintenance inputs worktree/target does not match this invocation")
 if real(in_tuple["audit"]) != real(audit_path):
     raise SystemExit("maintenance inputs audit does not match this invocation")
-if (not isinstance(output, dict)
-        or output.get("schema") != "ferun.maintenance/v1"
-        or not isinstance(output.get("targets"), list)
-        or len(output["targets"]) != 1):
-    raise SystemExit("maintenance output is not exactly one ferun.maintenance/v1 target")
+if (not isinstance(output, dict) or output.get("schema") != "ferun.maintenance/v1"
+        or not isinstance(output.get("targets"), list) or len(output["targets"]) != 1):
+    raise SystemExit("appended stdout is not one ferun.maintenance/v1 target envelope")
 out_tuple = output["targets"][0]
 if (not isinstance(out_tuple, dict)
         or real(out_tuple.get("worktree")) != real(worktree)
@@ -4413,29 +5905,106 @@ if (not isinstance(out_tuple, dict)
     raise SystemExit("maintenance output worktree/target does not match the completed tuple")
 gc = out_tuple.get("gc")
 dedupe = out_tuple.get("dedupe")
-if not isinstance(gc, dict) or gc.get("schema") != "ferun.report/v1":
-    raise SystemExit("maintenance output gc is not an unchanged ferun.report/v1")
-if not isinstance(dedupe, dict) or not isinstance(dedupe.get("schema"), str):
-    raise SystemExit("maintenance output dedupe is not an unchanged report object")
+for report, command, status, complete in ((gc, "gc", "applied", True),
+                                          (dedupe, "dedupe", "refused", False)):
+    if (not isinstance(report, dict) or report.get("schema") != "ferun.report/v1"
+            or report.get("schema_version") != 1 or report.get("command") != command
+            or report.get("mode") != "apply" or report.get("status") != status
+            or report.get("complete") is not complete or report.get("roots") != [real(target)]):
+        raise SystemExit(f"maintenance output {command} is not the expected {status} report")
+if (real(gc.get("audit_path")) != real(audit_path) or not os.path.isfile(audit_path)
+        or os.path.islink(audit_path)):
+    raise SystemExit("maintenance GC report does not match an actual audit")
+
+# Persist the raw per-target outcomes; the shared inert verifier below owns
+# the exact executed/refused/no-change semantics.
+outcomes = out_tuple.get("outcomes")
+if not isinstance(outcomes, list) or len(outcomes) != 2 or not isinstance(outcomes[1], dict):
+    raise SystemExit("maintenance report does not contain the two pinned outcomes")
+refused = outcomes[1]
+if (real(refused.get("evidence_path")) != real(sidecar_path)
+        or not os.path.isfile(sidecar_path) or os.path.islink(sidecar_path)
+        or refused.get("refusal") != dedupe.get("refusal")):
+    raise SystemExit("maintenance dedupe report/outcome does not match the actual proof sidecar")
+expected = {
+    "schema": "ferun.maintenance.evidence/v1", "schema_version": 1,
+    "kind": "refused-no-change", "operation": "dedupe",
+    "worktree": out_tuple["worktree"], "target": out_tuple["target"],
+    "refusal": refused.get("refusal"), "zero_change": refused.get("zero_change"),
+}
+with open(sidecar_path, encoding="utf-8") as stream:
+    row = stream.readline()
+    if not row.endswith("\n") or stream.read(1) or json.loads(row) != expected:
+        raise SystemExit("maintenance proof sidecar is not exactly one matching refusal row")
+with open(outcomes_out, "w", encoding="utf-8") as stream:
+    json.dump(outcomes, stream, indent=2, sort_keys=True)
+    stream.write("\n")
 with open(gc_out, "w", encoding="utf-8") as stream:
     json.dump(gc, stream, indent=2, sort_keys=True)
     stream.write("\n")
 PY
-  if [ "$rc" -ne 0 ]; then
-    tail -n 120 "$log" || true
-    block "Ferun maintain --inputs failed or refused in wt-$index (exit $rc); evidence retained"
+  # The additive Task1 outcomes are validated by the same inert verifier the
+  # regression test exercises; a refused/no-change row is never executed proof.
+  if [ "$validation_rc" -eq 0 ]; then
+    "$PYTHON" -c "$OUTCOMES_VERIFY_PY" \
+      --outcomes "$outcomes_out" --target "$target" \
+      --out "$REPORT_DIR/outcomes-$index.json" \
+      > "$RAW_DIR/logs/outcomes-$index.stdout.json" \
+      2>> "$log" || validation_rc=$?
   fi
+  "$PYTHON" - "$REPORT_DIR/maintenance-$index.json" "$index" "$worktree" \
+    "$INSTALL_SERVICE_TARGET" "$before_runs" "$after_runs" "$before_pid" \
+    "$after_pid" "$before_size" "$after_size" "$validation_rc" \
+    "$before_state" "$after_state" "$outcomes_out" "$sidecar" <<'PY'
+import json, sys
+(out, index, worktree, target, before_runs, after_runs, before_pid,
+ after_pid, before_size, after_size, validation_rc, before_state,
+ after_state, outcomes_path, sidecar_path) = sys.argv[1:]
+try:
+    outcomes = json.load(open(outcomes_path, encoding="utf-8"))
+except Exception:
+    outcomes = None
+payload = {
+    "schema": "ferun.scenario-one.scheduled-maintenance/v1",
+    "index": int(index),
+    "worktree": worktree,
+    "service_target": target,
+    "launchctl_argv": ["launchctl", "kickstart", target],
+    "direct_maintain_invocation": False,
+    "run_count_before": int(before_runs),
+    "run_count_after": int(after_runs),
+    "run_count_advanced": int(after_runs) == int(before_runs) + 1,
+    "pid_before": None if int(before_pid) < 0 else int(before_pid),
+    "pid_after": None if int(after_pid) < 0 else int(after_pid),
+    "stdout_size_before": int(before_size),
+    "stdout_size_after": int(after_size),
+    "owned_stdout_fresh_bytes": int(after_size) - int(before_size),
+    "kickstart_exit_code": 0,
+    "last_exit_code": 0,
+    "envelope_validation_rc": int(validation_rc),
+    "outcomes": outcomes,
+    "outcomes_path": outcomes_path,
+    "proof_sidecar_path": sidecar_path,
+    "refused_is_not_executed": True,
+    "dedupe_executed_accepted": False,
+    "launchctl_state_before_path": before_state,
+    "launchctl_state_after_path": after_state,
+}
+with open(out, "w", encoding="utf-8") as stream:
+    json.dump(payload, stream, indent=2, sort_keys=True)
+    stream.write("\n")
+PY
   if [ "$validation_rc" -ne 0 ]; then
-    tail -n 120 "$log" || true
-    block "Ferun maintenance envelope in wt-$index did not match the shared contract; evidence retained"
+    tail -n 120 "$log" 2>/dev/null || true
+    cat "$REPORT_DIR/gc/gc-$index.json" 2>/dev/null || true
+    block "scheduled maintenance stdout in wt-$index did not match the shared contract; evidence retained"
   fi
   record_gc_evidence "$audit" "$gc_report" "$target" "$index" "$worktree" \
-    "$rc" "$used_before" "$used_after" "$delta" "maintain" \
-    maintain --inputs "$inputs"
+    "0" "$used_before" "$used_after" "$delta" "launchd-kickstart" \
+    launchctl kickstart "$INSTALL_SERVICE_TARGET"
 }
 
-ferun_arm=0
-case "$ARM" in ferun|ferun-members) ferun_arm=1 ;; esac
+case "$ARM" in ferun|ferun-members) ferun_arm=1 ;; *) ferun_arm=0 ;; esac
 for ((i = 0; i < WORKTREES; i++)); do
   WT="$GIT_ROOT/wt-$i"
   # Just in time: wt-0 was added before the shared fetch; wt-1..N-1 are added
@@ -4451,362 +6020,24 @@ for ((i = 0; i < WORKTREES; i++)); do
     else
       seed_mode="seeded-cold-expected"
     fi
-    seed_used_before="$(used_kib "$MOUNT")"
-    df -kP "$MOUNT" > "$REPORT_DIR/df/seed-$i-before.txt"
-    # Local reuse is on by default; only the basic `ferun` arm disables it.
-    seed_args=(seed "$WT" --donor "$GIT_ROOT/wt-0" --cargo "$STOCK_CARGO")
-    if [ "$ARM" = "ferun" ]; then
-      seed_args+=(--no-local-reuse)
-    fi
-    seed_rc=0
-    set +e
-    ( cd "$MOUNT" && "${measured_env[@]}" \
-        "$FERUN_BIN" "${seed_args[@]}" ) \
-      > "$RAW_DIR/logs/seed-$i.stdout.json" 2> "$RAW_DIR/logs/seed-$i.log"
-    seed_rc=$?
-    set -e
-    seed_used_after="$(used_kib "$MOUNT")"
-    df -kP "$MOUNT" > "$REPORT_DIR/df/seed-$i-after.txt"
-    # Preserve the refusal/success raw evidence before any inspection that
-    # could fail (a refused seed may not create target at all).
-    cp "$RAW_DIR/logs/seed-$i.stdout.json" \
-      "$REPORT_DIR/seed/seed-$i.stdout.raw.json" 2>/dev/null || true
-    cp "$RAW_DIR/logs/seed-$i.log" \
-      "$REPORT_DIR/seed/seed-$i.stderr.raw.log" 2>/dev/null || true
-    # `find` on a missing target must not abort under `set -e`/pipefail; a
-    # structured refusal is recorded as zero files and blocked afterwards.
-    seeded_regular_files="$( { find "$WT/target" -type f 2>/dev/null || true; } | wc -l | tr -d ' ')"
-    seed_du_target="$(du_kib "$WT/target")"
-    seed_du_debug="$(du_kib "$WT/target/debug")"
-    seed_du_incremental="$(du_kib "$WT/target/debug/incremental")"
-    seed_du_output=$((seed_du_debug - seed_du_incremental))
-    if [ "$seed_du_output" -lt 0 ]; then seed_du_output=0; fi
-    seed_stdout_valid="$("$PYTHON" - "$RAW_DIR/logs/seed-$i.stdout.json" \
-      "$REPORT_DIR/seed/seed-json-$i.json" <<'PY'
-import json, sys
-stdout_path, out_path = sys.argv[1:3]
-raw = open(stdout_path, encoding="utf-8", errors="replace").read()
-valid = False
-admitted = None
-excluded = None
-reasons = None
-error = None
-document = None
-try:
-    document = json.loads(raw)
-    if not isinstance(document, dict):
-        raise ValueError("stdout JSON is not an object")
-    if "admitted" not in document or "excluded" not in document or "reasons" not in document:
-        raise ValueError("stdout JSON is missing admitted/excluded/reasons")
-    admitted = document["admitted"]
-    excluded = document["excluded"]
-    reasons = document["reasons"]
-    if not isinstance(admitted, int) or isinstance(admitted, bool) or admitted < 0:
-        raise ValueError("admitted is not a non-negative integer")
-    if not isinstance(excluded, int) or isinstance(excluded, bool) or excluded < 0:
-        raise ValueError("excluded is not a non-negative integer")
-    if not isinstance(reasons, dict):
-        raise ValueError("reasons is not an object")
-    total_reasons = 0
-    for key, value in reasons.items():
-        if not isinstance(key, str) or not isinstance(value, int) or isinstance(value, bool) or value < 0:
-            raise ValueError("reasons must map strings to non-negative integers")
-        total_reasons += value
-    if total_reasons != excluded:
-        raise ValueError("reasons total does not equal excluded")
-    valid = True
-except Exception as err:
-    error = str(err)
-structured_zero = bool(
-    valid and admitted == 0 and excluded > 0 and reasons
-)
-whole_target_clone = None
-published_target = None
-mode = None
-complete = None
-status = None
-reason_code = None
-tag = None
-copied_source_kinds = {}
-copied_source_kinds_available = False
-if isinstance(document, dict):
-    whole_target_clone = document.get("whole_target_clone")
-    if not isinstance(whole_target_clone, bool):
-        whole_target_clone = None
-    published_target = document.get("published_target")
-    if not isinstance(published_target, str):
-        published_target = None
-    mode = document.get("mode")
-    complete = document.get("complete")
-    status = document.get("status")
-    reason_code = document.get("reason")
-    tag = document.get("tag")
-    if not isinstance(tag, str):
-        tag = None
-    member = document.get("member")
-    if isinstance(member, dict):
-        member_report = member.get("report")
-        if isinstance(member_report, dict) and isinstance(member_report.get("admitted"), list):
-            copied_source_kinds_available = True
-            for item in member_report["admitted"]:
-                origin = item.get("origin") if isinstance(item, dict) else None
-                if isinstance(origin, str):
-                    copied_source_kinds[origin] = copied_source_kinds.get(origin, 0) + 1
-open(out_path, "w", encoding="utf-8").write(json.dumps({
-    "schema": "ferun.scenario-one.seed-stdout/v1",
-    "stdout": raw,
-    "stdout_json_only": valid,
-    "admitted": admitted,
-    "excluded": excluded,
-    "reasons": reasons,
-    "counts_disjoint": valid,
-    "counts_scope": "local path packages, including nonmembers",
-    "structured_no_candidate": structured_zero,
-    "whole_target_clone": whole_target_clone,
-    "whole_target_clone_present": whole_target_clone is not None,
-    "published_target": published_target,
-    "mode": mode,
-    "complete": complete,
-    "status": status,
-    "reason_code": reason_code,
-    "tag": tag,
-    "tag_present": tag is not None,
-    "copied_source_kinds": copied_source_kinds,
-    "copied_source_kinds_available": copied_source_kinds_available,
-    "error": error,
-}, indent=2, sort_keys=True) + "\n")
-print("true" if valid else "false")
-PY
-)"
-    inspect_dot_d "$GIT_ROOT/wt-0" "$WT" "$REPORT_DIR/seed/dot-d-$i.json" "$i" || true
-    dot_d_found="$("$PYTHON" -c 'import json,sys; print(str(json.load(open(sys.argv[1])).get("dot_d_found")).lower())' "$REPORT_DIR/seed/dot-d-$i.json" 2>/dev/null || echo unknown)"
-    dot_d_evidence="$("$PYTHON" -c 'import json,sys; print(str(json.load(open(sys.argv[1])).get("dot_d_clone_evidence")).lower())' "$REPORT_DIR/seed/dot-d-$i.json" 2>/dev/null || echo unknown)"
-    "$PYTHON" - "$REPORT_DIR/seed/seed-$i.json" "$i" "$WT" "$GIT_ROOT/wt-0" \
-      "$seed_rc" "$seed_used_before" "$seed_used_after" "$dot_d_found" \
-      "$dot_d_evidence" "$seed_stdout_valid" "$ARM" \
-      "$REPORT_DIR/seed/seed-json-$i.json" "$seed_du_target" \
-      "$seed_du_incremental" "$seed_du_output" "$seeded_regular_files" \
-      "$REPORT_DIR/seed/seed-$i.stdout.raw.json" \
-      "$REPORT_DIR/seed/seed-$i.stderr.raw.log" <<'PY'
-import hashlib, json, os, stat as stat_module, sys
-(out, index, dest, donor, rc, before, after, found, evidence,
- stdout_valid, arm, stdout_path, du_target, du_incremental,
- du_output, regular_files, raw_stdout, raw_stderr) = sys.argv[1:20]
-try:
-    seed_stdout = json.load(open(stdout_path, encoding="utf-8"))
-except Exception:
-    seed_stdout = None
-seed_stdout = seed_stdout if isinstance(seed_stdout, dict) else {}
-published_target = seed_stdout.get("published_target")
-if not isinstance(published_target, str):
-    published_target = None
-whole_target_clone = seed_stdout.get("whole_target_clone")
-if not isinstance(whole_target_clone, bool):
-    whole_target_clone = None
-reported_tag = seed_stdout.get("tag")
-if not isinstance(reported_tag, str):
-    reported_tag = None
-signature = b"Signature: 8a477f597d28d172789f06886806bc55"
-expected_published_target = os.path.join(dest, "target")
-expected_mode = "members" if arm == "ferun-members" else "basic"
-published_target_matches_expected = (
-    isinstance(published_target, str)
-    and os.path.realpath(published_target) == os.path.realpath(expected_published_target)
-)
-recipient_tag_path = os.path.join(expected_published_target, "CACHEDIR.TAG")
-donor_tag_path = os.path.join(donor, "target", "CACHEDIR.TAG")
-
-def read_regular(path):
-    try:
-        info = os.lstat(path)
-    except OSError as error:
-        return None, None, f"{path}: {error}"
-    if not stat_module.S_ISREG(info.st_mode):
-        return None, None, f"{path}: not a regular file (mode {oct(info.st_mode)})"
-    try:
-        with open(path, "rb") as stream:
-            data = stream.read()
-    except OSError as error:
-        return None, info, f"{path}: {error}"
-    return data, info, None
-
-recipient_bytes, recipient_stat, recipient_error = read_regular(recipient_tag_path)
-donor_bytes, donor_stat, donor_error = read_regular(donor_tag_path)
-
-def first_line(data):
-    return data.split(b"\n", 1)[0] if data is not None else None
-
-recipient_signature_ok = first_line(recipient_bytes) == signature
-donor_signature_ok = first_line(donor_bytes) == signature
-tag_bytes_identical = (
-    recipient_bytes is not None and donor_bytes is not None
-    and recipient_bytes == donor_bytes
-)
-tag_errors = []
-if seed_stdout.get("complete") is not True:
-    tag_errors.append("A seed JSON complete is not true")
-if seed_stdout.get("mode") != expected_mode:
-    tag_errors.append(
-        f"A seed mode {seed_stdout.get('mode')!r} != expected {expected_mode!r}"
-    )
-if not published_target_matches_expected:
-    tag_errors.append(
-        "A published_target does not equal the expected published target "
-        f"{expected_published_target!r}: {published_target!r}"
-    )
-if whole_target_clone is not True:
-    tag_errors.append(
-        f"A whole_target_clone is {whole_target_clone!r}, not true"
-    )
-if recipient_error:
-    tag_errors.append(f"recipient tag: {recipient_error}")
-if donor_error:
-    tag_errors.append(f"donor tag: {donor_error}")
-if recipient_bytes is not None and not recipient_signature_ok:
-    tag_errors.append("recipient CACHEDIR.TAG signature is not authentic")
-if donor_bytes is not None and not donor_signature_ok:
-    tag_errors.append("donor CACHEDIR.TAG signature is not authentic")
-if recipient_bytes is not None and donor_bytes is not None and not tag_bytes_identical:
-    tag_errors.append("recipient CACHEDIR.TAG bytes differ from the donor tag")
-tag_verified = not tag_errors
-tag_value = (
-    first_line(recipient_bytes).decode("utf-8", "replace")
-    if recipient_bytes is not None else None
-)
-tag_source = "published-tree-cachedir-tag" if recipient_bytes is not None else "absent"
-payload = {
-    "schema": "ferun.scenario-one.seed/v1",
-    "index": int(index),
-    "arm": arm,
-    "destination": dest,
-    "donor": donor,
-    "argv": ["seed", dest, "--donor", donor, "--cargo", "<stock-cargo>"]
-            + (["--no-local-reuse"] if arm == "ferun" else []),
-    "no_local_reuse": arm == "ferun",
-    "reuse_members": arm == "ferun-members",
-    "ferun_hosted_trial_env": False,
-    "exit_code": int(rc),
-    "used_kib_before": int(before),
-    "used_kib_after": int(after),
-    "growth_kib": int(after) - int(before),
-    "dot_d_found": found == "true",
-    "dot_d_clone_evidence": evidence == "true",
-    "freshness_withheld_cold_rebuild_expected": True,
-    "seed_stdout_json_valid": stdout_valid == "true",
-    "admitted": seed_stdout.get("admitted"),
-    "excluded": seed_stdout.get("excluded"),
-    "reasons": seed_stdout.get("reasons"),
-    "counts_disjoint": seed_stdout.get("counts_disjoint"),
-    "counts_scope": "local path packages, including nonmembers",
-    "structured_no_candidate": seed_stdout.get("structured_no_candidate"),
-    "a_mode": seed_stdout.get("mode"),
-    "a_complete": seed_stdout.get("complete"),
-    "a_status": seed_stdout.get("status"),
-    "a_reason_code": seed_stdout.get("reason"),
-    "published_target": published_target,
-    "published_target_exists": (
-        isinstance(published_target, str) and os.path.isdir(published_target)
-    ),
-    "expected_published_target": expected_published_target,
-    "published_target_matches_expected": published_target_matches_expected,
-    "expected_seed_mode": expected_mode,
-    "whole_target_clone": whole_target_clone,
-    "whole_target_clone_present": whole_target_clone is not None,
-    "whole_target_clone_source": (
-        "a-json" if whole_target_clone is not None else "a-json-absent"
-    ),
-    "whole_target_clone_required": True,
-    "a_reported_tag": reported_tag,
-    "a_reported_tag_used_as_proof": False,
-    "published_tree_tag": tag_value,
-    "tag_source": tag_source,
-    "tag_verified": tag_verified,
-    "tag_errors": tag_errors,
-    "published_tree_cachedir_tag_path": recipient_tag_path,
-    "published_tree_cachedir_tag_exists": recipient_bytes is not None,
-    "published_tree_cachedir_tag_regular_file": recipient_stat is not None,
-    "published_tree_cachedir_tag_size": (
-        recipient_stat.st_size if recipient_stat is not None else None
-    ),
-    "published_tree_cachedir_tag_sha256": (
-        hashlib.sha256(recipient_bytes).hexdigest()
-        if recipient_bytes is not None else None
-    ),
-    "published_tree_cachedir_tag_signature_ok": recipient_signature_ok,
-    "donor_cachedir_tag_path": donor_tag_path,
-    "donor_cachedir_tag_exists": donor_bytes is not None,
-    "donor_cachedir_tag_regular_file": donor_stat is not None,
-    "donor_cachedir_tag_size": donor_stat.st_size if donor_stat is not None else None,
-    "donor_cachedir_tag_sha256": (
-        hashlib.sha256(donor_bytes).hexdigest() if donor_bytes is not None else None
-    ),
-    "donor_cachedir_tag_signature_ok": donor_signature_ok,
-    "tag_bytes_identical": tag_bytes_identical,
-    "copied_source_kinds": seed_stdout.get("copied_source_kinds"),
-    "copied_source_kinds_available": seed_stdout.get("copied_source_kinds_available"),
-    "copied_source_kinds_scope": "local path packages, including nonmembers",
-    "clone_metadata_note": (
-        "The completed whole-target clone must publish the actual regular "
-        "CACHEDIR.TAG with the authentic signature and bytes identical to the "
-        "regular donor tag; a JSON tag is recorded but never used as proof."
-    ),
-    "raw_stdout_path": raw_stdout,
-    "raw_stderr_path": raw_stderr,
-    "raw_stdout_preserved": os.path.isfile(raw_stdout),
-    "raw_stderr_preserved": os.path.isfile(raw_stderr),
-    "seeded_regular_files": int(regular_files),
-    "seeded_target_kib": int(du_target),
-    "no_op_seed": int(regular_files) == 0,
-    "du_target_kib": int(du_target),
-    "du_incremental_kib": int(du_incremental),
-    "du_output_kib": int(du_output),
-    "du_note": "logical per-directory estimates; not physical APFS reclaim",
-}
-open(out, "w", encoding="utf-8").write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-PY
-    emit seed "index=$i" "destination=$WT" "donor=$GIT_ROOT/wt-0" \
-      "exit_code=$seed_rc" "stdout_json_valid=$seed_stdout_valid" \
-      "dot_d_found=$dot_d_found" "dot_d_clone_evidence=$dot_d_evidence"
-    if [ "$seed_rc" -ne 0 ]; then
-      tail -n 120 "$RAW_DIR/logs/seed-$i.log" || true
-      block "Ferun seed refused in wt-$i (exit $seed_rc); no substitute is used"
-    fi
-    if [ "$seed_stdout_valid" != "true" ]; then
-      cat "$RAW_DIR/logs/seed-$i.stdout.json" || true
-      block "Ferun seed stdout in wt-$i was empty or not the expected JSON (admitted/excluded/reasons); not a pass"
-    fi
-    [ -d "$WT/target" ] || block "Ferun seed did not produce a target directory in wt-$i"
-    [ "$seeded_regular_files" -gt 0 ] && [ "$seed_du_target" -gt 0 ] ||
-      block "Ferun seed produced no measurable regular files under $WT/target (files=$seeded_regular_files, du=$seed_du_target KiB); an empty/no-op target is not a pass"
-    seed_tag_verified="$("$PYTHON" -c 'import json,sys; print(str(json.load(open(sys.argv[1])).get("tag_verified")).lower())' "$REPORT_DIR/seed/seed-$i.json" 2>/dev/null || echo false)"
-    if [ "$seed_tag_verified" != "true" ]; then
-      "$PYTHON" - "$REPORT_DIR/seed/seed-$i.json" <<'PY' || true
-import json, sys
-record = json.load(open(sys.argv[1], encoding="utf-8"))
-print("tag verification failed:")
-for error in record.get("tag_errors") or ["unknown"]:
-    print(f"- {error}")
-for key in ("published_tree_cachedir_tag_path", "donor_cachedir_tag_path",
-            "published_tree_cachedir_tag_sha256", "donor_cachedir_tag_sha256",
-            "published_tree_cachedir_tag_size", "donor_cachedir_tag_size",
-            "whole_target_clone", "a_complete", "a_mode",
-            "published_target", "expected_published_target"):
-    print(f"- {key}: {record.get(key)!r}")
-PY
-      block "Ferun seed wt-$i completed without a verified whole-target CACHEDIR.TAG (whole_target_clone true, authentic signature, donor-identical regular files); raw and structured evidence retained"
-    fi
+    # The seed already ran inside the just-in-time Git add.  Refuse any
+    # missing/invalid evidence; the hook is best-effort only in Git terms, not
+    # in this benchmark's proof.
+    [ -f "$REPORT_DIR/seed/seed-$i.json" ] ||
+      block "wt-$i has no hook seed record; the installed hook did not prove a seed"
+    [ -f "$REPORT_DIR/seed/hook-evidence-$i.json" ] ||
+      block "wt-$i has no hook evidence record"
+    seed_ok="$("$PYTHON" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(str(d.get("tag_verified") is True and d.get("exit_code")==0 and d.get("source")=="git-post-checkout-hook" and not d.get("no_op_seed")).lower())' "$REPORT_DIR/seed/seed-$i.json")"
+    [ "$seed_ok" = "true" ] ||
+      block "hook seed in wt-$i is not a verified non-empty whole-target clone; evidence retained"
     if [ "$ARM" = "ferun-members" ]; then
-      seed_admitted="$("$PYTHON" -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("admitted") or 0))' "$REPORT_DIR/seed/seed-json-$i.json" 2>/dev/null || echo 0)"
-      seed_excluded="$("$PYTHON" -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("excluded") or 0))' "$REPORT_DIR/seed/seed-json-$i.json" 2>/dev/null || echo 0)"
-      seed_structured_zero="$("$PYTHON" -c 'import json,sys; print(str(bool(json.load(open(sys.argv[1])).get("structured_no_candidate"))).lower())' "$REPORT_DIR/seed/seed-json-$i.json" 2>/dev/null || echo false)"
-      if [ "$seed_admitted" -le 0 ]; then
-        if [ "$seed_structured_zero" = "true" ]; then
-          block "ferun-members seed wt-$i reported a structured no-candidate/zero admission (excluded=$seed_excluded); retained as blocked with reasons, not a no-op pass"
-        else
-          block "ferun-members seed wt-$i admitted zero members without a structured no-candidate reason; indistinguishable from a no-op"
-        fi
-      fi
+      seed_admitted="$("$PYTHON" -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("admitted") or 0))' "$REPORT_DIR/seed/seed-$i.json")"
+      [ "$seed_admitted" -gt 0 ] ||
+        block "ferun-members hook seed wt-$i admitted zero members; structured no-candidate is not a reuse pass"
     fi
+    emit seed "index=$i" "destination=$WT" "donor=$GIT_ROOT/wt-0" \
+      "source=git-post-checkout-hook" "worktree_delta_kib=${WORKTREE_ADD_KIB[$i]:-unset}" \
+      "seed_delta_kib=${WORKTREE_SEED_KIB[$i]:-unset}"
   fi
 
   run_metadata "$WT" "$i"
@@ -4968,13 +6199,13 @@ PY
   # donor used for seeding.  Nothing is deferred and no extra cleanup runs;
   # stock/fork keep their factory-native target behavior untouched.
   if [ "$ferun_arm" -eq 1 ]; then
-    run_maintenance "$WT/target" "$MOUNT/reports/gc-$i.json" "$WT" "$i"
+    run_maintenance "$WT/target" "$BASE/maintenance/audit-$i.json" "$WT" "$i"
   fi
 done
 
 if [ "$ferun_arm" -eq 1 ]; then
   note "per-build Ferun maintenance completed immediately after wt-0..wt-$((WORKTREES - 1)); no donor GC was deferred and no extra cleanup was run."
-  note "both Ferun cells (ferun, ferun-members) use the single public B commit $FERUN_B_COMMIT, which descends A $FERUN_A_COMMIT; B adds only installer/CLI."
+  note "both Ferun cells (ferun, ferun-members) use the single public B commit $FERUN_B_COMMIT, which descends A $FERUN_A_COMMIT; B adds the installer, post-checkout hook and maintenance CLI, not a GC/reuse change."
 fi
 
 # All five worktrees exist now (JIT adds are complete); record their immutable
@@ -5235,6 +6466,183 @@ PY
   if [ "$FIXTURE_GC_LOOSE_STATUS" = "failed" ] || [ "$FIXTURE_GC_LOOSE_STATUS" = "not_run" ]; then
     tail -n 160 "$REPORT_DIR/fixture-gc-loose.stderr.log" || true
     fail_arm "${HOSTED_GC_LOOSE_TEST} fixture ${FIXTURE_GC_LOOSE_STATUS}: ${FIXTURE_GC_LOOSE_REASON}; benchmark evidence retained"
+  fi
+}
+
+# Hosted maintenance regression from the checked-out B commit.  This is the
+# real `tests/hosted_maintenance.rs` case, not a harness-invented marker.  It
+# runs outside the measured APFS volume on the shared fixture volume with the
+# host CARGO_HOME/target and disposable HOME/TMPDIR, exactly as the other
+# Ferun-members fixtures do.  The caller must opt in by observing
+# GITHUB_ACTIONS=true; the harness sets it explicitly.  Success requires one
+# exact `test <case> ... ok` line, exactly one `1 passed; 0 failed` summary,
+# no environment-skip literal, and zero error lines.
+run_hosted_maintenance_fixture() {
+  local status="not_run"
+  local reason=""
+  local rc=""
+  local elapsed_ms=""
+  local result_word="none"
+  local passed="0"
+  local failed="0"
+  local ok_lines="0"
+  local summary_lines="0"
+  local skip_lines="0"
+  local error_lines="0"
+  local test_path="$A_SRC/tests/${HOSTED_MAINTENANCE_TEST}.rs"
+  if [ ! -f "$test_path" ]; then
+    reason="tests/${HOSTED_MAINTENANCE_TEST}.rs is absent from the checked-out B commit $(git -C "$A_SRC" rev-parse HEAD 2>/dev/null || true); hosted maintenance regression not run"
+  elif [ -z "$FIXTURE_MOUNT" ] || ! mount | grep -F " on $FIXTURE_MOUNT " >/dev/null 2>&1; then
+    reason="fixture APFS mount unavailable for the hosted maintenance regression"
+  else
+    local home="$FIXTURE_MOUNT/hosted-maintenance-home"
+    local cargo_home="$REAL_HOME/.cargo"
+    local target="${SCENARIO_FIXTURE_TARGET_DIR:-$HOST_BUILD/fixture-test-target}/$HOSTED_MAINTENANCE_TEST"
+    local tmp="$home/tmp"
+    local stdout="$REPORT_DIR/fixture-maintenance.stdout.log"
+    local stderr="$REPORT_DIR/fixture-maintenance.stderr.log"
+    local start_ms end_ms summary
+    mkdir -p "$home" "$cargo_home" "$target" "$tmp"
+    start_ms="$(now_ms)"
+    set +e
+    (
+      cd "$A_SRC" || exit 1
+      "${measured_env[@]}" \
+        GITHUB_ACTIONS=true \
+        FERUN_TEST_CARGO="$STOCK_CARGO" \
+        HOME="$home" CARGO_HOME="$cargo_home" \
+        TMPDIR="$tmp" TMP="$tmp" TEMP="$tmp" \
+        CARGO_TARGET_DIR="$target" \
+        "$STOCK_CARGO" test --locked --test "$HOSTED_MAINTENANCE_TEST" \
+          -- "$HOSTED_MAINTENANCE_CASE" --ignored --nocapture
+    ) > "$stdout" 2> "$stderr"
+    rc=$?
+    set -e
+    end_ms="$(now_ms)"
+    elapsed_ms=$((end_ms - start_ms))
+    summary="$("$PYTHON" - "$stdout" "$stderr" "$HOSTED_MAINTENANCE_CASE" \
+      "$HOSTED_MAINTENANCE_SKIP" <<'PY'
+import re, sys
+stdout_path, stderr_path, case, skip_text = sys.argv[1:5]
+raw = ""
+for path in (stdout_path, stderr_path):
+    try:
+        raw += open(path, encoding="utf-8", errors="replace").read() + "\n"
+    except OSError:
+        pass
+lines = raw.splitlines()
+ok_lines = sum(
+    1 for line in lines
+    if re.fullmatch(r"test " + re.escape(case) + r" \.\.\. ok", line)
+)
+summaries = [
+    {"result": match.group(1).lower(), "passed": int(match.group(2)),
+     "failed": int(match.group(3))}
+    for match in (
+        re.match(
+            r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed"
+            r"(?:; (\d+) ignored)?",
+            line,
+        )
+        for line in lines
+    )
+    if match is not None
+]
+skip_lines = raw.count(skip_text) if skip_text else 0
+error_lines = sum(
+    1 for line in lines if re.match(r"^\s*error(\[|:)", line)
+)
+summary = summaries[-1] if summaries else {
+    "result": "none", "passed": 0, "failed": 0,
+}
+print(f"{summary['result']} {summary['passed']} {summary['failed']} "
+      f"{ok_lines} {len(summaries)} {skip_lines} {error_lines}")
+PY
+)"
+    read -r result_word passed failed ok_lines summary_lines skip_lines \
+      error_lines <<< "$summary"
+    if [ "$rc" -ne 0 ]; then
+      status="failed"
+      reason="${HOSTED_MAINTENANCE_TEST} exited ${rc}; proof unsupported, raw output retained"
+      note "${HOSTED_MAINTENANCE_TEST} hosted regression failed with exit ${rc}; raw stdout/stderr retained, no proof claimed."
+    elif [ "$result_word" = "ok" ] \
+      && [ "$passed" -eq 1 ] 2>/dev/null \
+      && [ "$failed" -eq 0 ] 2>/dev/null \
+      && [ "$ok_lines" -eq 1 ] 2>/dev/null \
+      && [ "$summary_lines" -eq 1 ] 2>/dev/null \
+      && [ "$skip_lines" -eq 0 ] 2>/dev/null \
+      && [ "$error_lines" -eq 0 ] 2>/dev/null; then
+      status="passed"
+      note "${HOSTED_MAINTENANCE_TEST} hosted regression passed in ${elapsed_ms} ms (exact ok lines=${ok_lines}, passed=${passed}, failed=${failed}, GITHUB_ACTIONS skip lines=${skip_lines}, error lines=${error_lines}); real typed-outcome proof recorded."
+    else
+      status="not_run"
+      reason="${HOSTED_MAINTENANCE_TEST} did not produce exactly one passing case (result=${result_word}, passed=${passed}, failed=${failed}, ok_lines=${ok_lines}, summaries=${summary_lines}, GITHUB_ACTIONS skip lines=${skip_lines}, error lines=${error_lines}); proof unsupported"
+      note "${HOSTED_MAINTENANCE_TEST} did not meet the exact one-case success contract; raw output retained, no proof claimed."
+    fi
+  fi
+
+  "$PYTHON" - "$REPORT_DIR/fixture-maintenance.json" "$status" "$reason" \
+    "$rc" "$elapsed_ms" "$HOSTED_MAINTENANCE_TEST" "$HOSTED_MAINTENANCE_CASE" \
+    "$result_word" "$passed" "$failed" "$ok_lines" "$summary_lines" \
+    "$skip_lines" "$error_lines" "$REPORT_DIR/fixture-maintenance.stdout.log" \
+    "$REPORT_DIR/fixture-maintenance.stderr.log" "$A_SRC" \
+    "$(git -C "$A_SRC" rev-parse HEAD 2>/dev/null || true)" "$STOCK_CARGO" \
+    "$HOSTED_MAINTENANCE_SKIP" <<'PY'
+import json, os, sys
+(out, status, reason, rc, elapsed, test_name, case, result_word, passed,
+ failed, ok_lines, summary_lines, skip_lines, error_lines, stdout_path,
+ stderr_path, a_src, a_head, cargo, skip_text) = sys.argv[1:]
+payload = {
+    "schema": "ferun.scenario-one.hosted-maintenance/v1",
+    "status": status,
+    "reason": reason or None,
+    "proof_supported": status == "passed",
+    "test_name": test_name,
+    "test_case": case,
+    "result": result_word,
+    "exit_code": int(rc) if str(rc).lstrip("-").isdigit() else None,
+    "elapsed_ms": int(elapsed) if str(elapsed).isdigit() else None,
+    "tests_passed": int(passed) if str(passed).isdigit() else 0,
+    "tests_failed": int(failed) if str(failed).isdigit() else 0,
+    "exact_ok_lines": int(ok_lines) if str(ok_lines).isdigit() else 0,
+    "result_summary_lines": (
+        int(summary_lines) if str(summary_lines).isdigit() else 0
+    ),
+    "github_actions_skip_lines": (
+        int(skip_lines) if str(skip_lines).isdigit() else 0
+    ),
+    "error_lines": int(error_lines) if str(error_lines).isdigit() else 0,
+    "github_actions_skip_literal": skip_text,
+    "command": [
+        "cargo", "test", "--locked", "--test", test_name,
+        "--", case, "--ignored", "--nocapture",
+    ],
+    "environment_additions": [
+        "GITHUB_ACTIONS", "FERUN_TEST_CARGO",
+    ],
+    "github_actions": True,
+    "a_source_dir": a_src if a_src else None,
+    "checked_out_head": a_head or None,
+    "toolchain": {"cargo": cargo},
+    "stdout_path": stdout_path,
+    "stderr_path": stderr_path,
+    "stdout_exists": os.path.isfile(stdout_path),
+    "stderr_exists": os.path.isfile(stderr_path),
+    "note": (
+        "Real tests/hosted_maintenance.rs case from the checked-out B commit. "
+        "Runs outside the measured volume on the shared fixture APFS volume "
+        "after the benchmark final df with the host CARGO_HOME/target and "
+        "disposable HOME/TMPDIR. Proof is supported only by exactly one "
+        "`test <case> ... ok` line and one `1 passed; 0 failed` summary, with "
+        "no GITHUB_ACTIONS environment-skip literal and zero error lines."
+    ),
+}
+with open(out, "w", encoding="utf-8") as stream:
+    stream.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+PY
+  if [ "$status" = "failed" ] || [ "$status" = "not_run" ]; then
+    tail -n 160 "$REPORT_DIR/fixture-maintenance.stderr.log" 2>/dev/null || true
+    fail_arm "${HOSTED_MAINTENANCE_TEST} fixture ${status}: ${reason}; benchmark evidence retained"
   fi
 }
 
@@ -5936,15 +7344,17 @@ PY
 
 }
 
-# Formal ferun-members keeps all three exact hosted regressions: the four
-# seed/Fresh/LLDB-backtrace cases, the real incremental eviction, and the
-# loose-object eviction.  Preflight splits the same three across its members
-# CI/on cells so fixture mismatches fail before the formal matrix.
+# Formal ferun-members keeps all four exact hosted regressions: the four
+# seed/Fresh/LLDB-backtrace cases, the real incremental eviction, the
+# loose-object eviction, and the real typed-outcome maintenance case.
+# Preflight splits the same hosted fixtures across its members CI/on cells so
+# fixture mismatches fail before the formal matrix.
 if [ "$ARM" = "ferun-members" ]; then
   fixture_measured_apfs_before="$(used_kib "$MOUNT")"
   run_hosted_seed_env_fixture
   run_hosted_gc_modern_fixture
   run_hosted_gc_loose_fixture
+  run_hosted_maintenance_fixture
   fixture_measured_apfs_after="$(used_kib "$MOUNT")"
   [ "$fixture_measured_apfs_before" = "$fixture_measured_apfs_after" ] ||
     fail_arm "formal hosted fixtures changed the measured APFS by $((fixture_measured_apfs_after - fixture_measured_apfs_before)) KiB after final df; fixtures must stay outside the measured volume"
@@ -6005,6 +7415,13 @@ if [ "$PREFLIGHT" = "1" ]; then
     if [ "$modern_status" != "passed" ]; then
       tail -n 160 "$REPORT_DIR/fixture-gc-modern.stderr.log" || true
       fail_arm "${HOSTED_GC_MODERN_TEST} preflight fixture evidence not passed (status=$modern_status); no skip is a pass"
+    fi
+    rm -f "$REPORT_DIR/fixture-maintenance.json"
+    run_hosted_maintenance_fixture
+    maintenance_status="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status") or "missing")' "$REPORT_DIR/fixture-maintenance.json" 2>/dev/null || echo missing)"
+    if [ "$maintenance_status" != "passed" ]; then
+      tail -n 160 "$REPORT_DIR/fixture-maintenance.stderr.log" || true
+      fail_arm "${HOSTED_MAINTENANCE_TEST} preflight fixture evidence not passed (status=$maintenance_status); no skip is a pass"
     fi
   fi
   if [ "$preflight_fixtures_required" = "true" ]; then
