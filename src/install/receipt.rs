@@ -1,9 +1,8 @@
 //! Transactional install receipt.
 //!
 //! The receipt is written before external changes with `pending: true`, then
-//! rewritten only after every owned change succeeded. Uninstall refuses a
-//! pending receipt rather than guessing at a partially applied install. Every
-//! stored byte sequence is re-hashed before it can authorize a removal.
+//! rewritten after every owned change succeeds. Recovery re-hashes stored
+//! bytes and verifies ownership before undoing any pending changes.
 
 use super::git_hook::ChainedHook;
 use super::scheduler::{Platform, SchedulerFile};
@@ -101,6 +100,9 @@ pub struct SchedulerReceipt {
 pub struct InstallReceipt {
     pub schema: String,
     pub pending: bool,
+    /// The launchd job was stopped before removing receipt-owned log names.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub launchd_cleanup_started: bool,
     pub version: String,
     pub argv: Vec<String>,
     pub inputs: PathBuf,
@@ -161,11 +163,22 @@ impl InstallReceipt {
                 "scheduler platform mismatch".to_owned(),
             ));
         }
+        let launchd = self.scheduler.files[0].launchd_evidence();
+        if (self.launchd_cleanup_started && launchd.is_none())
+            || launchd.is_some_and(|evidence| {
+                evidence.stdout_log.is_none() || evidence.stderr_log.is_none()
+            })
+        {
+            return Err(ReceiptError::Invalid(
+                "launchd cleanup requires both receipt-bound log identities".to_owned(),
+            ));
+        }
         let expected = super::scheduler::render_definitions(
             self.platform,
             &self.argv,
             &self.scheduler.definition_dir,
             self.scheduler.files[0].launchd_nonce(),
+            launchd,
         )
         .map_err(|error| ReceiptError::Invalid(error.to_string()))?;
         if self.scheduler.files != expected || (!self.pending && !self.scheduler.registered) {

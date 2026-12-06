@@ -69,6 +69,56 @@ impl Platform {
     }
 }
 
+/// One allowlisted environment entry captured at install for launchd.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LaunchdEnvVar {
+    pub name: String,
+    pub value: String,
+}
+
+/// Launchd-only evidence stored with the receipt and rendered into the plist.
+///
+/// Only the fixed allowlist is ever accepted; the receipt cannot be edited to
+/// add a wrapper, `RUSTFLAGS`, or a secret-bearing variable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LaunchdEvidence {
+    pub service_target: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environment: Vec<LaunchdEnvVar>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_path: Option<PathBuf>,
+    /// Exact created-file identities, bound before a receipt is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_log: Option<LaunchdLog>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_log: Option<LaunchdLog>,
+}
+
+/// Receipt-bound identity for one append-only launchd stream artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LaunchdLog {
+    pub path: PathBuf,
+    pub device: u64,
+    pub inode: u64,
+    pub mode: u32,
+}
+
+/// Environment names the install flow may capture for a launchd job.
+pub(crate) const LAUNCHD_ENV_ALLOWLIST: &[&str] = &[
+    "HOME",
+    "CARGO_HOME",
+    "TMPDIR",
+    "CI",
+    "CARGO_INCREMENTAL",
+    "PATH",
+    "CARGO_CACHE_RUSTC_INFO",
+    "CARGO_NET_OFFLINE",
+    "RUSTC",
+    "RUSTDOC",
+];
+
 /// One rendered definition file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchedulerFile {
@@ -80,6 +130,8 @@ pub struct SchedulerFile {
     launchd_nonce: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     launchd_argv: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launchd_evidence: Option<LaunchdEvidence>,
 }
 
 impl SchedulerFile {
@@ -91,7 +143,22 @@ impl SchedulerFile {
             contents,
             launchd_nonce: String::new(),
             launchd_argv: Vec::new(),
+            launchd_evidence: None,
         }
+    }
+
+    fn new_launchd(
+        path: PathBuf,
+        contents: Vec<u8>,
+        nonce: &str,
+        argv: &[String],
+        evidence: LaunchdEvidence,
+    ) -> Self {
+        let mut file = Self::new(path, contents);
+        file.launchd_nonce = nonce.to_owned();
+        file.launchd_argv = argv.to_vec();
+        file.launchd_evidence = Some(evidence);
+        file
     }
 
     pub fn verify(&self) -> bool {
@@ -100,6 +167,35 @@ impl SchedulerFile {
 
     pub(super) fn launchd_nonce(&self) -> &str {
         &self.launchd_nonce
+    }
+
+    pub(super) fn launchd_evidence(&self) -> Option<&LaunchdEvidence> {
+        self.launchd_evidence.as_ref()
+    }
+
+    /// Bind the exact created log identity and re-render the final plist.
+    pub(super) fn bind_launchd_logs(
+        &mut self,
+        stdout: LaunchdLog,
+        stderr: LaunchdLog,
+    ) -> Result<(), SchedulerError> {
+        let Some(evidence) = self.launchd_evidence.as_mut() else {
+            return Err(SchedulerError(
+                "launchd log identity requires launchd evidence".to_owned(),
+            ));
+        };
+        if evidence.stdout_path.as_deref() != Some(stdout.path.as_path())
+            || evidence.stderr_path.as_deref() != Some(stderr.path.as_path())
+        {
+            return Err(SchedulerError(
+                "launchd log identity path differs from the receipt path".to_owned(),
+            ));
+        }
+        evidence.stdout_log = Some(stdout);
+        evidence.stderr_log = Some(stderr);
+        self.contents = render_launchd(&self.launchd_argv, &self.launchd_nonce, evidence);
+        self.sha256 = sha256::digest_hex(&self.contents);
+        Ok(())
     }
 }
 
@@ -146,6 +242,11 @@ pub trait Scheduler {
         files: &[SchedulerFile],
     ) -> Result<(), SchedulerError>;
 
+    /// Reconfirm exact absence when retrying launchd cleanup, without bootout.
+    fn verify_launchd_absent(&mut self, _files: &[SchedulerFile]) -> Result<(), SchedulerError> {
+        Err(SchedulerError("cannot verify launchd absence".into()))
+    }
+
     /// Reload native definitions after files were removed.
     fn reload(&mut self, _platform: Platform) -> Result<(), SchedulerError> {
         Ok(())
@@ -153,11 +254,15 @@ pub trait Scheduler {
 }
 
 /// Render the exact definition set for `platform`.
+///
+/// `launchd` is required exactly on launchd and forbidden elsewhere, so a
+/// non-macOS definition can never silently acquire a launchd environment.
 pub fn render_definitions(
     platform: Platform,
     argv: &[String],
     definition_dir: &Path,
     nonce: &str,
+    launchd: Option<&LaunchdEvidence>,
 ) -> Result<Vec<SchedulerFile>, SchedulerError> {
     validate_argv(platform, argv)?;
     let definition_dir = definition_dir
@@ -166,15 +271,27 @@ pub fn render_definitions(
 
     match platform {
         Platform::Launchd if valid_nonce(nonce) => {
-            let mut file = SchedulerFile::new(
-                join_posix(definition_dir, LAUNCHD_FILE_NAME),
-                render_launchd(argv, nonce),
-            );
-            file.launchd_nonce = nonce.to_owned();
-            file.launchd_argv = argv.to_vec();
-            Ok(vec![file])
+            let path = join_posix(definition_dir, LAUNCHD_FILE_NAME);
+            if let Some(evidence) = launchd {
+                validate_launchd_evidence(evidence, nonce)?;
+                let file = SchedulerFile::new_launchd(
+                    path,
+                    render_launchd(argv, nonce, evidence),
+                    nonce,
+                    argv,
+                    evidence.clone(),
+                );
+                Ok(vec![file])
+            } else {
+                // Exact support for a receipt written before launchd evidence
+                // existed: reproduce its bytes and never claim new evidence.
+                let mut file = SchedulerFile::new(path, render_launchd_legacy(argv, nonce));
+                file.launchd_nonce = nonce.to_owned();
+                file.launchd_argv = argv.to_vec();
+                Ok(vec![file])
+            }
         }
-        Platform::SystemdUser if nonce.is_empty() => Ok(vec![
+        Platform::SystemdUser if nonce.is_empty() && launchd.is_none() => Ok(vec![
             SchedulerFile::new(
                 join_posix(definition_dir, SYSTEMD_SERVICE_FILE_NAME),
                 render_systemd_service(argv),
@@ -184,13 +301,126 @@ pub fn render_definitions(
                 render_systemd_timer(),
             ),
         ]),
-        Platform::WindowsTaskScheduler if nonce.is_empty() => Ok(vec![SchedulerFile::new(
-            join_windows(definition_dir, WINDOWS_TASK_FILE_NAME),
-            render_windows_task(argv),
-        )]),
+        Platform::WindowsTaskScheduler if nonce.is_empty() && launchd.is_none() => {
+            Ok(vec![SchedulerFile::new(
+                join_windows(definition_dir, WINDOWS_TASK_FILE_NAME),
+                render_windows_task(argv),
+            )])
+        }
         _ => Err(SchedulerError(
             "invalid scheduler registration nonce".to_owned(),
         )),
+    }
+}
+
+fn validate_launchd_evidence(
+    evidence: &LaunchdEvidence,
+    nonce: &str,
+) -> Result<(), SchedulerError> {
+    let suffix = format!("/{LAUNCHD_LABEL}.{nonce}");
+    if !evidence.service_target.starts_with("gui/") || !evidence.service_target.ends_with(&suffix) {
+        return Err(SchedulerError(
+            "launchd service target is not gui/<uid>/<receipt label>".to_owned(),
+        ));
+    }
+    let stdout = evidence
+        .stdout_path
+        .as_ref()
+        .ok_or_else(|| SchedulerError("launchd stdout path is missing".to_owned()))?;
+    let stderr = evidence
+        .stderr_path
+        .as_ref()
+        .ok_or_else(|| SchedulerError("launchd stderr path is missing".to_owned()))?;
+    for path in [stdout, stderr] {
+        if !path.is_absolute()
+            || path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            })
+        {
+            return Err(SchedulerError(
+                "launchd log paths must be absolute and lexically normalized".to_owned(),
+            ));
+        }
+    }
+    if stdout == stderr {
+        return Err(SchedulerError(
+            "launchd stdout and stderr paths must differ".to_owned(),
+        ));
+    }
+    if evidence.stdout_log.is_some() != evidence.stderr_log.is_some() {
+        return Err(SchedulerError(
+            "launchd stdout and stderr identities must be recorded together".to_owned(),
+        ));
+    }
+    for (path, log) in [
+        (stdout, &evidence.stdout_log),
+        (stderr, &evidence.stderr_log),
+    ] {
+        if let Some(log) = log
+            && (&log.path != path || log.mode & 0o077 != 0)
+        {
+            return Err(SchedulerError(
+                "launchd log identity must match its path and stay private".to_owned(),
+            ));
+        }
+    }
+    let mut previous: Option<&str> = None;
+    let mut home = false;
+    let mut cargo_home = false;
+    for var in &evidence.environment {
+        if !LAUNCHD_ENV_ALLOWLIST.contains(&var.name.as_str()) {
+            return Err(SchedulerError(format!(
+                "launchd environment variable {} is not allowlisted",
+                var.name
+            )));
+        }
+        if var.name.is_empty()
+            || var.name.contains(['\0', '\n', '\r'])
+            || var.value.contains(['\0', '\n', '\r'])
+        {
+            return Err(SchedulerError(
+                "launchd environment names and values must be non-empty and control-free"
+                    .to_owned(),
+            ));
+        }
+        if previous.is_some_and(|previous| previous >= var.name.as_str()) {
+            return Err(SchedulerError(
+                "launchd environment must be sorted by unique name".to_owned(),
+            ));
+        }
+        previous = Some(&var.name);
+        home |= var.name == "HOME";
+        cargo_home |= var.name == "CARGO_HOME";
+    }
+    if !home || !cargo_home {
+        return Err(SchedulerError(
+            "launchd environment must capture HOME and CARGO_HOME".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Stable `gui/<uid>/<unique_label>` service target for the receipt.
+pub fn launchd_service_target(nonce: &str) -> Result<String, SchedulerError> {
+    #[cfg(target_os = "macos")]
+    {
+        let uid = unsafe { libc::geteuid() };
+        if uid == 0 || uid != unsafe { libc::getuid() } {
+            return Err(SchedulerError(
+                "launchd requires a non-elevated GUI user".to_owned(),
+            ));
+        }
+        Ok(format!("gui/{uid}/{LAUNCHD_LABEL}.{nonce}"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = nonce;
+        Err(SchedulerError(
+            "a launchd service target is only available on macOS".to_owned(),
+        ))
     }
 }
 
@@ -272,7 +502,56 @@ fn join_windows(directory: &str, name: &str) -> PathBuf {
     PathBuf::from(format!(r"{}\{}", directory.trim_end_matches('\\'), name))
 }
 
-fn render_launchd(argv: &[String], nonce: &str) -> Vec<u8> {
+fn render_launchd(argv: &[String], nonce: &str, evidence: &LaunchdEvidence) -> Vec<u8> {
+    use std::fmt::Write as _;
+    let mut definition = String::new();
+    definition.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    definition.push_str(
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+    );
+    definition.push_str("<plist version=\"1.0\">\n<dict>\n");
+    definition.push_str("  <key>Label</key>\n");
+    let _ = writeln!(definition, "  <string>{LAUNCHD_LABEL}.{nonce}</string>");
+    definition.push_str("  <key>ProgramArguments</key>\n  <array>\n");
+    for value in argv {
+        let _ = writeln!(definition, "    <string>{}</string>", escape_xml(value));
+    }
+    definition.push_str("  </array>\n");
+    definition.push_str("  <key>EnvironmentVariables</key>\n  <dict>\n");
+    for var in &evidence.environment {
+        let _ = writeln!(definition, "    <key>{}</key>", escape_xml(&var.name));
+        let _ = writeln!(
+            definition,
+            "    <string>{}</string>",
+            escape_xml(&var.value)
+        );
+    }
+    definition.push_str("  </dict>\n");
+    if let Some(path) = &evidence.stdout_path {
+        definition.push_str("  <key>StandardOutPath</key>\n");
+        let _ = writeln!(
+            definition,
+            "  <string>{}</string>",
+            escape_xml(&path.to_string_lossy())
+        );
+    }
+    if let Some(path) = &evidence.stderr_path {
+        definition.push_str("  <key>StandardErrorPath</key>\n");
+        let _ = writeln!(
+            definition,
+            "  <string>{}</string>",
+            escape_xml(&path.to_string_lossy())
+        );
+    }
+    definition.push_str("  <key>StartInterval</key>\n");
+    let _ = writeln!(definition, "  <integer>{LAUNCHD_HOURLY_SECONDS}</integer>");
+    definition.push_str("</dict>\n</plist>\n");
+    definition.into_bytes()
+}
+
+/// Exact pre-evidence launchd bytes for receipt compatibility.
+fn render_launchd_legacy(argv: &[String], nonce: &str) -> Vec<u8> {
     use std::fmt::Write as _;
     let mut definition = String::new();
     definition.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -523,6 +802,11 @@ impl Scheduler for SystemScheduler {
             unreachable!()
         }
     }
+
+    #[cfg(target_os = "macos")]
+    fn verify_launchd_absent(&mut self, files: &[SchedulerFile]) -> Result<(), SchedulerError> {
+        launchd::verify_absent(files)
+    }
 }
 
 #[cfg(test)]
@@ -538,13 +822,39 @@ mod tests {
         ]
     }
 
+    fn evidence() -> LaunchdEvidence {
+        LaunchdEvidence {
+            service_target: format!("gui/501/{LAUNCHD_LABEL}.12345678123456781234567812345678"),
+            environment: vec![
+                LaunchdEnvVar {
+                    name: "CARGO_HOME".to_owned(),
+                    value: "/home/me/.cargo".to_owned(),
+                },
+                LaunchdEnvVar {
+                    name: "HOME".to_owned(),
+                    value: "/home/me".to_owned(),
+                },
+                LaunchdEnvVar {
+                    name: "TMPDIR".to_owned(),
+                    value: "/tmp/".to_owned(),
+                },
+            ],
+            stdout_path: Some(PathBuf::from("/state/job.stdout.log")),
+            stderr_path: Some(PathBuf::from("/state/job.stderr.log")),
+            stdout_log: None,
+            stderr_log: None,
+        }
+    }
+
     #[test]
     fn launchd_has_exact_program_arguments_and_hourly_interval() {
+        let evidence = evidence();
         let files = render_definitions(
             Platform::Launchd,
             &argv(),
             Path::new("/home/me/Library/LaunchAgents"),
             "12345678123456781234567812345678",
+            Some(&evidence),
         )
         .unwrap();
         assert_eq!(files.len(), 1);
@@ -557,7 +867,60 @@ mod tests {
         assert!(text.contains("<string>--inputs</string>"));
         assert!(text.contains("&amp;"));
         assert!(text.contains("<integer>3600</integer>"));
+        assert!(text.contains("<key>EnvironmentVariables</key>"));
+        assert!(text.contains("<key>HOME</key>\n    <string>/home/me</string>"));
+        assert!(text.contains("<key>StandardOutPath</key>"));
+        assert!(text.contains("/state/job.stdout.log"));
+        assert!(text.contains("<key>StandardErrorPath</key>"));
+        assert!(text.contains("/state/job.stderr.log"));
+        assert_eq!(files[0].launchd_evidence(), Some(&evidence));
         assert!(files[0].verify());
+    }
+
+    #[test]
+    fn launchd_rejects_non_allowlisted_or_unsorted_environment() {
+        let nonce = "12345678123456781234567812345678";
+        let mut evidence = evidence();
+        evidence.environment.push(LaunchdEnvVar {
+            name: "RUSTFLAGS".to_owned(),
+            value: "-C target-cpu=native".to_owned(),
+        });
+        assert!(
+            render_definitions(
+                Platform::Launchd,
+                &argv(),
+                Path::new("/home/me/Library/LaunchAgents"),
+                nonce,
+                Some(&evidence),
+            )
+            .is_err()
+        );
+        let mut evidence = self::evidence();
+        evidence.environment.reverse();
+        assert!(
+            render_definitions(
+                Platform::Launchd,
+                &argv(),
+                Path::new("/home/me/Library/LaunchAgents"),
+                nonce,
+                Some(&evidence),
+            )
+            .is_err()
+        );
+        let legacy = render_definitions(
+            Platform::Launchd,
+            &argv(),
+            Path::new("/home/me/Library/LaunchAgents"),
+            nonce,
+            None,
+        )
+        .unwrap();
+        assert!(legacy[0].launchd_evidence().is_none());
+        assert!(
+            !String::from_utf8(legacy[0].contents.clone())
+                .unwrap()
+                .contains("EnvironmentVariables")
+        );
     }
 
     #[test]
@@ -567,6 +930,7 @@ mod tests {
             &argv(),
             Path::new("/home/me/.config/systemd/user"),
             "",
+            None,
         )
         .unwrap();
         assert_eq!(files.len(), 2);
@@ -586,6 +950,7 @@ mod tests {
             &argv(),
             Path::new(r"C:\Users\me\AppData\Local\ferun\scheduler"),
             "",
+            None,
         )
         .unwrap();
         assert_eq!(files.len(), 1);

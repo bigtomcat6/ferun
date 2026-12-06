@@ -33,9 +33,11 @@ use receipt::{
     ChainedKind, GitReceipt, HookReceipt, InstallReceipt, OriginalHook, ProfileReceipt,
     SchedulerReceipt,
 };
-use scheduler::SystemScheduler;
+use scheduler::{LaunchdEnvVar, LaunchdEvidence, LaunchdLog, SystemScheduler};
 use serde::Serialize;
 use sha256 as sha;
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -142,6 +144,15 @@ pub struct SchedulerEvidence {
     pub definition_dir: PathBuf,
     pub files: Vec<PathBuf>,
     pub registered: bool,
+    /// `gui/<uid>/<unique_label>` for the receipt-owned launchd job.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_target: Option<String>,
+    /// Private append-only stdout artifact owned by this install.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stdout_path: Option<PathBuf>,
+    /// Private append-only stderr artifact owned by this install.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stderr_path: Option<PathBuf>,
 }
 
 /// Public profile evidence.
@@ -198,24 +209,71 @@ pub struct UninstallReport {
     pub profile_path: Option<PathBuf>,
 }
 
+/// Isolated process environment observed at install time.
+///
+/// Only the launchd evidence allowlist is persisted to disk.
+#[derive(Debug, Clone, Default)]
+pub struct InstallEnvironment {
+    vars: BTreeMap<OsString, OsString>,
+}
+
+impl InstallEnvironment {
+    /// Capture the current process environment.
+    #[must_use]
+    pub fn capture() -> Self {
+        Self {
+            vars: std::env::vars_os().collect(),
+        }
+    }
+
+    /// Capture an explicit environment, for tests and embedders.
+    #[must_use]
+    pub fn from_vars(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
+        Self {
+            vars: vars.into_iter().collect(),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&OsStr> {
+        self.vars.get(OsStr::new(key)).map(OsString::as_os_str)
+    }
+}
+
 /// Install with the real host scheduler.
 pub fn install(options: &InstallOptions) -> Result<InstallReport, InstallError> {
     let mut scheduler = SystemScheduler;
     install_with(options, &mut scheduler)
 }
 
-/// Install with an injected scheduler seam.
+/// Install with an injected scheduler seam and the ambient environment.
 pub fn install_with(
     options: &InstallOptions,
     scheduler: &mut dyn Scheduler,
 ) -> Result<InstallReport, InstallError> {
+    install_with_environment(options, scheduler, &InstallEnvironment::capture())
+}
+
+/// Install with an injected scheduler and an explicit environment.
+pub fn install_with_environment(
+    options: &InstallOptions,
+    scheduler: &mut dyn Scheduler,
+    environment: &InstallEnvironment,
+) -> Result<InstallReport, InstallError> {
     validate_install_options(options)?;
+    if options.platform == Platform::Launchd {
+        validate_launchd_directory(&options.state_dir, true)?;
+    }
     scheduler.preflight(options.platform)?;
     MaintenanceInputs::load(&options.inputs)?;
     let receipt_path = receipt_path(&options.state_dir);
     let existing = receipt::load(&receipt_path)?;
 
     if let Some(existing) = existing {
+        if existing.launchd_cleanup_started {
+            return Err(InstallError::Drift(
+                "launchd uninstall is incomplete; run ferun uninstall first".to_owned(),
+            ));
+        }
         if !existing.matches_request(&receipt::ReceiptRequest {
             ferun_executable: &options.ferun_executable,
             inputs: &options.inputs,
@@ -230,6 +288,23 @@ pub fn install_with(
                     .to_owned(),
             ));
         }
+        if options.platform == Platform::Launchd {
+            let requested = normalized_launchd_environment(options, environment)?;
+            let evidence = launchd_evidence_from(&existing.scheduler.files).ok_or_else(|| {
+                InstallError::Invalid(
+                    "the existing receipt has no launchd environment evidence; run ferun \
+                     uninstall first"
+                        .to_owned(),
+                )
+            })?;
+            if evidence.environment != requested {
+                return Err(InstallError::Invalid(
+                    "ferun is already installed with a different launchd environment; run ferun \
+                     uninstall first"
+                        .to_owned(),
+                ));
+            }
+        }
         verify_installed_drift(&existing, options)?;
         scheduler.verify_live(existing.platform, &existing.scheduler.files)?;
         return Ok(report_from_receipt(&existing, receipt_path, false));
@@ -238,17 +313,22 @@ pub fn install_with(
     let argv = maintenance_argv(options);
     let hooks = preflight_hook(options)?;
     let profile = preflight_profile(options)?;
-    let scheduler_files = preflight_scheduler(options, &argv)?;
+    let mut scheduler_files = preflight_scheduler(options, &argv, environment)?;
+    if options.platform == Platform::Launchd {
+        validate_launchd_directory(&hooks.hooks_dir, true)?;
+        if profile.is_some() {
+            validate_launchd_directory(&options.cargo_home, true)?;
+        }
+        validate_launchd_directory(&options.state_dir, true)?;
+    }
 
     ensure_dir(&options.state_dir, 0o700)?;
-    ensure_dir(
-        receipt_path.parent().expect("receipt path has a parent"),
-        0o700,
-    )?;
+    create_launchd_logs(&mut scheduler_files, &options.state_dir)?;
 
     let pending = InstallReceipt {
         schema: receipt::SCHEMA.to_owned(),
         pending: true,
+        launchd_cleanup_started: false,
         version: crate::version().to_owned(),
         argv: argv.clone(),
         inputs: options.inputs.clone(),
@@ -269,10 +349,18 @@ pub fn install_with(
             registered: false,
         },
     };
-    write_json_new(&receipt_path, &pending)?;
+    if let Err(error) = write_json_new(&receipt_path, &pending) {
+        for log in launchd_logs(&pending.scheduler.files) {
+            let _ = remove_owned_launchd_log(log, &options.state_dir);
+        }
+        return Err(error);
+    }
 
     let mut applied = Applied::default();
     let result = (|| -> Result<InstallReceipt, InstallError> {
+        if options.platform == Platform::Launchd {
+            validate_launchd_directory(&hooks.hooks_dir, true)?;
+        }
         apply_hook(&hooks, &mut applied)?;
         if hooks.set_global {
             if effective_hooks_path(
@@ -298,6 +386,9 @@ pub fn install_with(
             applied.git = true;
         }
         if let Some(profile) = &profile {
+            if options.platform == Platform::Launchd {
+                validate_launchd_directory(&options.cargo_home, true)?;
+            }
             if read_regular(&profile.receipt_path)? != profile.original {
                 return Err(InstallError::Drift(format!(
                     "Cargo config {} changed during install; refusing to overwrite it",
@@ -308,10 +399,11 @@ pub fn install_with(
             applied.profile = true;
         }
         for file in &scheduler_files {
-            ensure_dir(
-                file.path.parent().expect("scheduler file has a parent"),
-                0o755,
-            )?;
+            let parent = file.path.parent().expect("scheduler file has a parent");
+            if options.platform == Platform::Launchd {
+                validate_launchd_directory(parent, true)?;
+            }
+            ensure_dir(parent, 0o755)?;
             write_new(&file.path, &file.contents, 0o644)?;
             applied.scheduler_files.push(file.path.clone());
         }
@@ -363,7 +455,7 @@ pub fn uninstall_with(
 ) -> Result<UninstallReport, InstallError> {
     validate_uninstall_options(options)?;
     let path = receipt_path(&options.state_dir);
-    let Some(receipt) = receipt::load_including_pending(&path, true)? else {
+    let Some(mut receipt) = receipt::load_including_pending(&path, true)? else {
         return Ok(UninstallReport {
             schema: UNINSTALL_SCHEMA,
             action: "uninstall",
@@ -488,6 +580,10 @@ pub fn uninstall_with(
             }
         }
     }
+    let log_presence = launchd_logs(&receipt.scheduler.files)
+        .into_iter()
+        .map(|log| verify_private_log(log, &options.state_dir, receipt.launchd_cleanup_started))
+        .collect::<Result<Vec<_>, _>>()?;
     let global_current = if receipt.git.set_global {
         let current = global_hooks_path(
             &options.git_executable,
@@ -510,12 +606,33 @@ pub fn uninstall_with(
         None
     };
 
-    if receipt.scheduler.registered || (receipt.pending && !remove_scheduler.is_empty()) {
-        // A pending receipt that already wrote its exact definitions may have
-        // registered the entry just before the crash. A failure before any
-        // owned definition existed is not treated as authorization to touch a
-        // possibly unrelated fixed-name registration.
+    if receipt.launchd_cleanup_started {
+        scheduler.verify_launchd_absent(&receipt.scheduler.files)?;
+    } else if receipt.scheduler.registered
+        || receipt.pending && (!remove_scheduler.is_empty() || !log_presence.is_empty())
+    {
+        // A crash may have occurred during registration. For launchd logs,
+        // require exact absence even if the definition has since disappeared.
         scheduler.unregister(receipt.platform, &receipt.scheduler.files)?;
+    }
+    if !log_presence.is_empty() && !receipt.launchd_cleanup_started {
+        for log in launchd_logs(&receipt.scheduler.files) {
+            verify_private_log(log, &options.state_dir, false)?;
+        }
+        mark_launchd_cleanup(&path, &mut receipt)?;
+    }
+    for (log, was_present) in launchd_logs(&receipt.scheduler.files)
+        .into_iter()
+        .zip(log_presence)
+    {
+        if was_present {
+            remove_owned_launchd_log(log, &options.state_dir)?;
+        } else if verify_private_log(log, &options.state_dir, true)? {
+            return Err(InstallError::Drift(format!(
+                "launchd log {} reappeared during cleanup",
+                log.path.display()
+            )));
+        }
     }
     for path in &remove_scheduler {
         remove_file(path)?;
@@ -589,17 +706,12 @@ pub fn uninstall_with(
         argv: Some(receipt.argv.clone()),
         hook_path: Some(receipt.hook.hook_path.clone()),
         hook_sha256: Some(receipt.hook.sha256.clone()),
-        scheduler: Some(SchedulerEvidence {
-            platform: receipt.platform,
-            definition_dir: receipt.scheduler.definition_dir,
-            files: receipt
-                .scheduler
-                .files
-                .iter()
-                .map(|file| file.path.clone())
-                .collect(),
-            registered: false,
-        }),
+        scheduler: Some(scheduler_evidence(
+            receipt.platform,
+            &receipt.scheduler.definition_dir,
+            &receipt.scheduler.files,
+            false,
+        )),
         profile_path: receipt.profile.map(|profile| profile.path),
     })
 }
@@ -611,6 +723,24 @@ fn maintenance_argv(options: &InstallOptions) -> Vec<String> {
         "--inputs".to_owned(),
         path_string(&options.inputs),
     ]
+}
+
+fn scheduler_evidence(
+    platform: Platform,
+    definition_dir: &Path,
+    files: &[SchedulerFile],
+    registered: bool,
+) -> SchedulerEvidence {
+    let launchd = launchd_evidence_from(files);
+    SchedulerEvidence {
+        platform,
+        definition_dir: definition_dir.to_path_buf(),
+        files: files.iter().map(|file| file.path.clone()).collect(),
+        registered,
+        service_target: launchd.map(|evidence| evidence.service_target.clone()),
+        stdout_path: launchd.and_then(|evidence| evidence.stdout_path.clone()),
+        stderr_path: launchd.and_then(|evidence| evidence.stderr_path.clone()),
+    }
 }
 
 fn report_from_receipt(
@@ -647,17 +777,12 @@ fn report_from_receipt(
             sha256: profile.inserted_sha256.clone(),
             installed: true,
         }),
-        scheduler: SchedulerEvidence {
-            platform: receipt.scheduler.platform,
-            definition_dir: receipt.scheduler.definition_dir.clone(),
-            files: receipt
-                .scheduler
-                .files
-                .iter()
-                .map(|file| file.path.clone())
-                .collect(),
-            registered: receipt.scheduler.registered,
-        },
+        scheduler: scheduler_evidence(
+            receipt.scheduler.platform,
+            &receipt.scheduler.definition_dir,
+            &receipt.scheduler.files,
+            receipt.scheduler.registered,
+        ),
         receipt: receipt_path,
         maintenance_apply_supported: !cfg!(windows),
         maintenance_note: if cfg!(windows) {
@@ -828,11 +953,47 @@ fn preflight_profile(options: &InstallOptions) -> Result<Option<ProfilePreflight
 fn preflight_scheduler(
     options: &InstallOptions,
     argv: &[String],
+    environment: &InstallEnvironment,
 ) -> Result<Vec<SchedulerFile>, InstallError> {
     let definition_dir = scheduler::definition_dir(options.platform, &options.home);
     validate_absolute_clean(&definition_dir, "scheduler definition directory")?;
     let nonce = scheduler::new_nonce(options.platform)?;
-    let files = scheduler::render_definitions(options.platform, argv, &definition_dir, &nonce)?;
+    let launchd = if options.platform == Platform::Launchd {
+        validate_launchd_directory(&definition_dir, true)?;
+        let service_target = scheduler::launchd_service_target(&nonce)?;
+        let (stdout_path, stderr_path) = launchd_log_paths_for(&options.state_dir, &nonce);
+        for path in [&stdout_path, &stderr_path] {
+            validate_absolute_clean(path, "launchd log path")?;
+            if path.parent() != Some(options.state_dir.as_path()) {
+                return Err(InstallError::Invalid(format!(
+                    "launchd log path {} is not anchored in the Ferun state directory",
+                    path.display()
+                )));
+            }
+            if read_regular(path)?.is_some() {
+                return Err(InstallError::Invalid(format!(
+                    "refusing to adopt existing launchd log {}; no install receipt owns it",
+                    path.display()
+                )));
+            }
+        }
+        Some(launchd_evidence(
+            options,
+            environment,
+            service_target,
+            stdout_path,
+            stderr_path,
+        )?)
+    } else {
+        None
+    };
+    let files = scheduler::render_definitions(
+        options.platform,
+        argv,
+        &definition_dir,
+        &nonce,
+        launchd.as_ref(),
+    )?;
     for file in &files {
         validate_absolute_clean(&file.path, "scheduler definition")?;
         if read_regular(&file.path)?.is_some() {
@@ -843,6 +1004,356 @@ fn preflight_scheduler(
         }
     }
     Ok(files)
+}
+
+fn launchd_evidence(
+    options: &InstallOptions,
+    environment: &InstallEnvironment,
+    service_target: String,
+    stdout_path: PathBuf,
+    stderr_path: PathBuf,
+) -> Result<LaunchdEvidence, InstallError> {
+    Ok(LaunchdEvidence {
+        service_target,
+        environment: normalized_launchd_environment(options, environment)?,
+        stdout_path: Some(stdout_path),
+        stderr_path: Some(stderr_path),
+        stdout_log: None,
+        stderr_log: None,
+    })
+}
+
+fn normalized_launchd_environment(
+    options: &InstallOptions,
+    environment: &InstallEnvironment,
+) -> Result<Vec<LaunchdEnvVar>, InstallError> {
+    let mut vars = BTreeMap::<String, String>::new();
+    vars.insert("HOME".to_owned(), path_string(&options.home));
+    vars.insert("CARGO_HOME".to_owned(), path_string(&options.cargo_home));
+    for key in [
+        "TMPDIR",
+        "CI",
+        "CARGO_INCREMENTAL",
+        "PATH",
+        "CARGO_CACHE_RUSTC_INFO",
+        "CARGO_NET_OFFLINE",
+    ] {
+        if let Some(value) = environment.get(key) {
+            vars.insert(key.to_owned(), environment_value(key, value)?);
+        }
+    }
+    for key in ["RUSTC", "RUSTDOC"] {
+        if let Some(value) = environment.get(key).filter(|value| !value.is_empty()) {
+            let path = Path::new(value);
+            if !path.is_absolute() {
+                return Err(InstallError::Invalid(format!(
+                    "{key} must be absolute for launchd evidence, got {}",
+                    path.display()
+                )));
+            }
+            let canonical = fs::canonicalize(path).map_err(|source| InstallError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            let metadata = fs::metadata(&canonical).map_err(|source| InstallError::Io {
+                path: canonical.clone(),
+                source,
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+                    return Err(InstallError::Invalid(format!(
+                        "{key} must name an executable regular file, got {}",
+                        path.display()
+                    )));
+                }
+            }
+            #[cfg(not(unix))]
+            if !metadata.is_file() {
+                return Err(InstallError::Invalid(format!(
+                    "{key} must name a regular file, got {}",
+                    path.display()
+                )));
+            }
+            vars.insert(key.to_owned(), path_string(&canonical));
+        }
+    }
+    Ok(vars
+        .into_iter()
+        .map(|(name, value)| LaunchdEnvVar { name, value })
+        .collect())
+}
+
+fn environment_value(key: &str, value: &OsStr) -> Result<String, InstallError> {
+    let value = value.to_str().ok_or_else(|| {
+        InstallError::Invalid(format!("{key} must be UTF-8 for launchd evidence"))
+    })?;
+    if value.contains(['\0', '\n', '\r']) {
+        return Err(InstallError::Invalid(format!(
+            "{key} must not contain NUL, CR, or LF"
+        )));
+    }
+    Ok(value.to_owned())
+}
+
+fn launchd_log_paths_for(state_dir: &Path, nonce: &str) -> (PathBuf, PathBuf) {
+    let stem = format!("{}.{nonce}", scheduler::LAUNCHD_LABEL);
+    (
+        state_dir.join(format!("{stem}.stdout.log")),
+        state_dir.join(format!("{stem}.stderr.log")),
+    )
+}
+
+fn launchd_logs(files: &[SchedulerFile]) -> Vec<&LaunchdLog> {
+    let mut logs = Vec::new();
+    for file in files {
+        if let Some(evidence) = file.launchd_evidence() {
+            if let Some(log) = &evidence.stdout_log {
+                logs.push(log);
+            }
+            if let Some(log) = &evidence.stderr_log {
+                logs.push(log);
+            }
+        }
+    }
+    logs
+}
+
+/// Create both append-only artifacts with `create_new`, bind their exact
+/// identity into the receipt, and roll back a partial creation.
+fn create_launchd_logs(files: &mut [SchedulerFile], state_dir: &Path) -> Result<(), InstallError> {
+    let stdout = files
+        .iter()
+        .find_map(|file| file.launchd_evidence())
+        .and_then(|evidence| evidence.stdout_path.clone());
+    let Some(stdout) = stdout else {
+        return Ok(());
+    };
+    let stderr = files
+        .iter()
+        .find_map(|file| file.launchd_evidence())
+        .and_then(|evidence| evidence.stderr_path.clone())
+        .expect("stdout and stderr paths are recorded together");
+    validate_launchd_directory(state_dir, false)?;
+    let mut created = Vec::new();
+    let result = (|| -> Result<(), InstallError> {
+        for path in [&stdout, &stderr] {
+            created.push(create_launchd_log(path)?);
+        }
+        for log in &created {
+            verify_private_log(log, state_dir, false)?;
+        }
+        files
+            .iter_mut()
+            .find(|file| file.launchd_evidence().is_some())
+            .expect("launchd evidence exists")
+            .bind_launchd_logs(created[0].clone(), created[1].clone())?;
+        Ok(())
+    })();
+    if result.is_err() {
+        for log in &created {
+            let _ = remove_owned_launchd_log(log, state_dir);
+        }
+    }
+    result
+}
+
+fn create_launchd_log(path: &Path) -> Result<LaunchdLog, InstallError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let metadata = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .and_then(|file| file.metadata())
+            .map_err(|source| InstallError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if metadata.file_type().is_symlink()
+            || !metadata.is_file()
+            || metadata.nlink() != 1
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(InstallError::Invalid(format!(
+                "launchd log {} must be a private, singly-linked regular file",
+                path.display()
+            )));
+        }
+        check_owner(path, &metadata)?;
+        Ok(LaunchdLog {
+            path: path.to_path_buf(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            mode: metadata.mode(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(InstallError::Invalid(
+            "launchd log identity requires a Unix host".to_owned(),
+        ))
+    }
+}
+
+fn validate_launchd_directory(path: &Path, allow_missing: bool) -> Result<(), InstallError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mut existing = path;
+        let metadata = loop {
+            match fs::symlink_metadata(existing) {
+                Ok(metadata) => break metadata,
+                Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => {
+                    existing = existing.parent().ok_or_else(|| InstallError::Io {
+                        path: existing.to_path_buf(),
+                        source: error,
+                    })?;
+                }
+                Err(source) => {
+                    return Err(InstallError::Io {
+                        path: existing.to_path_buf(),
+                        source,
+                    });
+                }
+            }
+        };
+        if inputs::trusted_directory(existing)? != existing
+            || (existing != path && metadata.mode() & 0o022 != 0)
+        {
+            return Err(InstallError::Invalid(format!(
+                "launchd directory {} has aliased or writable ancestry",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, allow_missing);
+    }
+    Ok(())
+}
+
+/// Require the exact receipt identity, or the exact absent leaf in a cleanup retry.
+fn verify_private_log(
+    log: &LaunchdLog,
+    state_dir: &Path,
+    allow_missing: bool,
+) -> Result<bool, InstallError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        validate_launchd_directory(state_dir, false)?;
+        let resolved = inputs::trusted_path(&log.path, allow_missing).map_err(|error| {
+            InstallError::Drift(format!(
+                "owned launchd log {} is not a private, non-aliased regular file: {error}",
+                log.path.display()
+            ))
+        })?;
+        if resolved == log.path {
+            match fs::symlink_metadata(&log.path) {
+                Ok(metadata)
+                    if metadata.is_file()
+                        && metadata.dev() == log.device
+                        && metadata.ino() == log.inode
+                        && metadata.mode() == log.mode
+                        && metadata.nlink() == 1 =>
+                {
+                    check_owner(&log.path, &metadata)?;
+                    return Ok(true);
+                }
+                Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(false);
+                }
+                Err(source) => {
+                    return Err(InstallError::Io {
+                        path: log.path.clone(),
+                        source,
+                    });
+                }
+                Ok(_) => {}
+            }
+        }
+        Err(InstallError::Drift(format!(
+            "owned launchd log {} is replaced, aliased, or no longer matches the receipt",
+            log.path.display()
+        )))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (log, state_dir, allow_missing);
+        Err(InstallError::Invalid(
+            "launchd log identity requires a Unix host".into(),
+        ))
+    }
+}
+
+fn remove_owned_launchd_log(log: &LaunchdLog, state_dir: &Path) -> Result<(), InstallError> {
+    verify_private_log(log, state_dir, false)?;
+    remove_file(&log.path)
+}
+
+fn mark_launchd_cleanup(path: &Path, receipt: &mut InstallReceipt) -> Result<(), InstallError> {
+    validate_launchd_directory(path.parent().expect("receipt parent"), false)?;
+    if inputs::trusted_path(path, false)? != path
+        || receipt::load_including_pending(path, true)?.as_ref() != Some(receipt)
+    {
+        return Err(InstallError::Drift(
+            "launchd receipt changed before cleanup; refusing to replace it".to_owned(),
+        ));
+    }
+    receipt.launchd_cleanup_started = true;
+    write_json_replace(path, receipt)
+}
+
+fn launchd_evidence_from(files: &[SchedulerFile]) -> Option<&LaunchdEvidence> {
+    files.iter().find_map(SchedulerFile::launchd_evidence)
+}
+
+fn validate_launchd_evidence_paths(
+    files: &[SchedulerFile],
+    state_dir: &Path,
+) -> Result<(), InstallError> {
+    let Some(evidence) = launchd_evidence_from(files) else {
+        return Ok(());
+    };
+    let Some(nonce) = files
+        .iter()
+        .map(SchedulerFile::launchd_nonce)
+        .find(|nonce| !nonce.is_empty())
+    else {
+        return Err(InstallError::Drift(
+            "launchd evidence has no receipt nonce".to_owned(),
+        ));
+    };
+    validate_launchd_directory(state_dir, false)?;
+    let (stdout_path, stderr_path) = launchd_log_paths_for(state_dir, nonce);
+    if evidence.stdout_path.as_deref() != Some(stdout_path.as_path())
+        || evidence.stderr_path.as_deref() != Some(stderr_path.as_path())
+        || evidence
+            .stdout_log
+            .as_ref()
+            .is_some_and(|log| log.path != stdout_path)
+        || evidence
+            .stderr_log
+            .as_ref()
+            .is_some_and(|log| log.path != stderr_path)
+    {
+        return Err(InstallError::Drift(
+            "launchd log paths are not the exact receipt-owned paths".to_owned(),
+        ));
+    }
+    let expected_target = scheduler::launchd_service_target(nonce)?;
+    if evidence.service_target != expected_target {
+        return Err(InstallError::Drift(
+            "launchd service target is not this GUI domain and label".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn apply_hook(hooks: &HookPreflight, applied: &mut Applied) -> Result<(), InstallError> {
@@ -1010,6 +1521,20 @@ fn rollback(
             clean = false;
         }
     }
+    let logs = launchd_logs(&pending.scheduler.files);
+    if clean && !logs.is_empty() {
+        return (|| -> Result<(), InstallError> {
+            for log in &logs {
+                verify_private_log(log, &options.state_dir, false)?;
+            }
+            mark_launchd_cleanup(&receipt_path(&options.state_dir), &mut pending.clone())?;
+            for log in logs {
+                remove_owned_launchd_log(log, &options.state_dir)?;
+            }
+            Ok(())
+        })()
+        .is_ok();
+    }
     clean
 }
 
@@ -1091,6 +1616,10 @@ fn verify_installed_drift(
             )));
         }
     }
+    validate_launchd_evidence_paths(&receipt.scheduler.files, &options.state_dir)?;
+    for log in launchd_logs(&receipt.scheduler.files) {
+        verify_private_log(log, &options.state_dir, false)?;
+    }
     if receipt.git.set_global {
         match global_hooks_path(
             &options.git_executable,
@@ -1136,6 +1665,7 @@ fn validate_receipt_locations(
     for file in &receipt.scheduler.files {
         validate_absolute_clean(&file.path, "receipt scheduler file")?;
     }
+    validate_launchd_evidence_paths(&receipt.scheduler.files, &options.state_dir)?;
     Ok(())
 }
 

@@ -74,8 +74,8 @@ use crate::lock::{
 use crate::loose_archiver::parse_archive;
 use crate::loose_macho::{self, MachoKind, OsoForm};
 use crate::report::{
-    Command, CommandReport, ConfigSummary, ItemReport, LayoutReport, Mode, ReclaimBasis, RunStatus,
-    UnitReport, UnresolvedReport,
+    Command, CommandReport, ConfigSummary, ItemReport, LayoutReport, Mode, ReclaimBasis,
+    RefusalReason, RunStatus, UnitReport, UnresolvedReport,
 };
 use crate::roots::{FilesystemSafety, ResolvedRoots, filesystem_safety};
 use crate::util::{is_volatile_path, layout_name, older_than_days, system_time_to_unix_ms};
@@ -406,23 +406,115 @@ fn run_trusted_with_invocation(
     run_impl_with_inventory(resolved, config, options, ScopeMode::Held(&held), inventory)
 }
 
+/// A typed pre-planning refusal. The caller never has to infer benignity from
+/// prose; only a positive legacy classification may authorize a target-only
+/// retry.
+#[derive(Debug)]
+struct GcRefusal {
+    reason: RefusalReason,
+    detail: String,
+}
+
+impl std::fmt::Display for GcRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.detail.fmt(f)
+    }
+}
+
+impl GcRefusal {
+    fn new(reason: RefusalReason, detail: impl Into<String>) -> Self {
+        Self {
+            reason,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl From<String> for GcRefusal {
+    fn from(detail: String) -> Self {
+        Self::new(RefusalReason::Unknown, detail)
+    }
+}
+
+impl From<&str> for GcRefusal {
+    fn from(detail: &str) -> Self {
+        Self::new(RefusalReason::Unknown, detail)
+    }
+}
+
 /// Build the truthful refusal for a lock-first preflight failure. No audit is
 /// opened and no mutation candidate exists yet, so the report says exactly
 /// that and never claims a partial apply.
-fn trusted_refusal(mut report: CommandReport, target_root: &Path, reason: String) -> CommandReport {
+fn trusted_refusal(
+    mut report: CommandReport,
+    target_root: &Path,
+    refusal: GcRefusal,
+) -> CommandReport {
     report.status = RunStatus::Refused;
     report.complete = false;
     report.unresolved.push(UnresolvedReport {
         path: target_root.to_path_buf(),
         reason: format!(
-            "lock-first scoped gc was skipped before planning; no files were deleted: {reason}"
+            "lock-first scoped gc was skipped before planning; no files were deleted: {}",
+            refusal.detail
         ),
         bytes: None,
     });
     report
         .errors
-        .push(format!("lock-first scoped gc refused: {reason}"));
+        .push(format!("lock-first scoped gc refused: {}", refusal.detail));
+    report.refusal = Some(crate::report::RefusalReport {
+        operation: Command::Gc,
+        target: target_root.to_path_buf(),
+        reason: refusal.reason,
+        detail: refusal.detail,
+    });
     report
+}
+
+/// Positive legacy evidence only: every profile is a legacy artifact tree with
+/// the already-present legacy lock protocol and no split producer markers.
+/// Any partial, mixed, complete, or failed inspection is not legacy.
+fn positive_legacy_target(target: &Target) -> bool {
+    target.known_layout
+        && target.layout == LayoutKind::Legacy
+        && !target.profiles.is_empty()
+        && target.profiles.iter().all(|profile| {
+            profile.layout == LayoutKind::Legacy
+                && profile.target_triple.is_none()
+                && matches!(
+                    crate::lock::inspect(&profile.path),
+                    Ok(evidence)
+                        if evidence.kind() == crate::lock::ProfileLockKind::Legacy
+                            && evidence.mutation_safe()
+                )
+        })
+        && matches!(legacy_split_markers_absent(target), Ok(true))
+}
+
+fn legacy_split_markers_absent(target: &Target) -> io::Result<bool> {
+    let mut dirs = vec![target.root.clone()];
+    while let Some(dir) = dirs.pop() {
+        let meta = fs::symlink_metadata(&dir)?;
+        if !meta.is_dir() || is_reparse(&meta) {
+            return Ok(false);
+        }
+        let legacy_profile = target.profiles.iter().any(|profile| profile.path == dir);
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_str();
+            if matches!(name, Some(".cargo-build-lock" | ".cargo-target-lock"))
+                || (!legacy_profile && matches!(name, Some(".cargo-lock" | ".cargo-artifact-lock")))
+            {
+                return Ok(false);
+            }
+            if entry.file_type()?.is_dir() {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Validate the exact target/worktree association and acquire all three locks
@@ -432,20 +524,22 @@ fn prepare_held_scope(
     resolved: &ResolvedRoots,
     inventory: &inventory::Inventory,
     invocation: &CargoInvocation,
-) -> Result<HeldScope, String> {
+) -> Result<HeldScope, GcRefusal> {
     if !invocation.args().is_empty() {
-        return Err(
-            "Cargo invocation carries producer arguments; only a default producer is admitted"
-                .to_owned(),
-        );
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            "Cargo invocation carries producer arguments; only a default producer is admitted",
+        ));
     }
     let checked_target = require_exact_target(input, resolved, inventory)?;
     verify_invocation_association(input, invocation)?;
 
-    let target = inventory
-        .targets
-        .first()
-        .ok_or_else(|| "no Cargo target root was discovered".to_owned())?;
+    let target = inventory.targets.first().ok_or_else(|| {
+        GcRefusal::new(
+            RefusalReason::ScopeMismatch,
+            "no Cargo target root was discovered",
+        )
+    })?;
 
     // The exact profile must be selected before Cargo runs. Only a top-level
     // profile carrying all three existing locks is a lock candidate. Layout,
@@ -469,29 +563,47 @@ fn prepare_held_scope(
     }
     let (profile, evidence) = match candidates.len() {
         0 => {
-            return Err(
-                "no profile in the explicit target carries the complete three-lock protocol"
-                    .to_owned(),
-            );
+            // Positive legacy lock evidence is not a modern proof failure: a
+            // target-only ordinary run may still be correct. Partial, busy,
+            // mixed, complete, or failed lock evidence stays a genuine
+            // modern-proof failure and never authorizes this fallback.
+            if positive_legacy_target(target) {
+                return Err(GcRefusal::new(
+                    RefusalReason::LegacyLayout,
+                    "explicit target is a positive legacy layout; the lock-first modern scope path \
+                     withheld it so a target-only ordinary run may proceed",
+                ));
+            }
+            return Err(GcRefusal::new(
+                RefusalReason::LockUnavailable,
+                "no profile in the explicit target carries the complete three-lock protocol",
+            ));
         }
         1 => candidates.pop().expect("one candidate"),
         _ => {
-            return Err(
-                "multiple profiles carry the complete three-lock protocol; the exact profile identity is ambiguous"
-                    .to_owned(),
-            );
+            return Err(GcRefusal::new(
+                RefusalReason::ScopeProofUnavailable,
+                "multiple profiles carry the complete three-lock protocol; the exact profile \
+                 identity is ambiguous",
+            ));
         }
     };
     if filesystem_safety(&profile.path) != FilesystemSafety::Local {
-        return Err(format!(
-            "profile {} is not on a recognized local filesystem",
-            profile.path.display()
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            format!(
+                "profile {} is not on a recognized local filesystem",
+                profile.path.display()
+            ),
         ));
     }
     if let Some(marker) = profile_split_marker(&profile.path)? {
-        return Err(format!(
-            "reused or split build directory marker at {}; a complete lock set does not prove one producer root",
-            marker.display()
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            format!(
+                "reused or split build directory marker at {}; a complete lock set does not prove one producer root",
+                marker.display()
+            ),
         ));
     }
     let profile_before = DirectoryIdentity::of_dir(&profile.path).map_err(|error| {
@@ -520,7 +632,10 @@ fn prepare_held_scope(
         )
     })? != profile_before
     {
-        return Err("profile directory identity changed while acquiring the locks".to_owned());
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            "profile directory identity changed while acquiring the locks",
+        ));
     }
 
     // The proof is generated here, while all three exact locks are held. It is
@@ -542,12 +657,18 @@ fn prepare_held_scope(
         )
     })? != profile_before
     {
-        return Err("profile directory identity changed while proving scope".to_owned());
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            "profile directory identity changed while proving scope",
+        ));
     }
     if let Some(marker) = profile_split_marker(&profile.path)? {
-        return Err(format!(
-            "reused or split build directory marker appeared at {} while proving scope",
-            marker.display()
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            format!(
+                "reused or split build directory marker appeared at {} while proving scope",
+                marker.display()
+            ),
         ));
     }
     crate::lock::revalidate_held_set_before_write(&locks).map_err(|error| {
@@ -703,29 +824,38 @@ fn reassert_held_inventory(
     held: &HeldScope,
     worktree: &Path,
     inventory: &inventory::Inventory,
-) -> Result<(), String> {
+) -> Result<(), GcRefusal> {
     let [target] = inventory.targets.as_slice() else {
-        return Err(format!(
-            "fresh inventory resolved {} target roots; exactly one is admitted",
-            inventory.targets.len()
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeMismatch,
+            format!(
+                "fresh inventory resolved {} target roots; exactly one is admitted",
+                inventory.targets.len()
+            ),
         ));
     };
     if target.root != held.target.scan_root
         || canonical_existing("fresh target root", &target.root)? != held.target.canonical_root
     {
-        return Err(format!(
-            "fresh target {} differs from the checked explicit target {}",
-            target.root.display(),
-            held.target.canonical_root.display()
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeMismatch,
+            format!(
+                "fresh target {} differs from the checked explicit target {}",
+                target.root.display(),
+                held.target.canonical_root.display()
+            ),
         ));
     }
     held.target.check_worktree_target(worktree)?;
     validate_fresh_held_inventory(target, &held.profile, held.profile_identity)?;
 
     let target_identity = DirectoryIdentity::of_dir(&target.root).map_err(|error| {
-        format!(
-            "cannot establish the explicit target identity for {}: {error}",
-            target.root.display()
+        GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            format!(
+                "cannot establish the explicit target identity for {}: {error}",
+                target.root.display()
+            ),
         )
     })?;
     if held.target.identity != target_identity
@@ -733,18 +863,27 @@ fn reassert_held_inventory(
         || held.proof.target_directory_identity() != target_identity
         || held.proof.build_directory_identity() != target_identity
     {
-        return Err(format!(
-            "fresh target identity or Cargo target/build co-location differs from the proof for {}",
-            target.root.display()
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeMismatch,
+            format!(
+                "fresh target identity or Cargo target/build co-location differs from the proof for {}",
+                target.root.display()
+            ),
         ));
     }
     crate::lock::revalidate_held_set_before_write(&held.locks).map_err(|error| {
-        format!("held lock identities changed after the fresh inventory: {error}")
+        GcRefusal::new(
+            RefusalReason::LockUnavailable,
+            format!("held lock identities changed after the fresh inventory: {error}"),
+        )
     })?;
     held.proof.revalidate_static_binding().map_err(|error| {
-        format!(
-            "held Cargo scope binding revalidation refused after the fresh inventory: {error} ({})",
-            error.reason_code()
+        GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            format!(
+                "held Cargo scope binding revalidation refused after the fresh inventory: {error} ({})",
+                error.reason_code()
+            ),
         )
     })?;
     Ok(())
@@ -755,24 +894,34 @@ fn validate_fresh_held_inventory(
     target: &Target,
     profile_path: &Path,
     expected_identity: DirectoryIdentity,
-) -> Result<(), String> {
+) -> Result<(), GcRefusal> {
     if !target.known_layout {
-        return Err(format!(
-            "fresh target {} is not a positive Cargo target layout",
-            target.root.display()
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            format!(
+                "fresh target {} is not a positive Cargo target layout",
+                target.root.display()
+            ),
         ));
     }
     if !target.cache_tag.is_cargo() {
-        return Err(format!(
-            "fresh target {} no longer carries Cargo's CACHEDIR.TAG signature",
-            target.root.display()
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            format!(
+                "fresh target {} no longer carries Cargo's CACHEDIR.TAG signature",
+                target.root.display()
+            ),
         ));
     }
     if target.layout != LayoutKind::Modern {
-        return Err(format!(
-            "fresh target {} layout {} is not modern; mixed, unknown, or legacy layouts are refused before planning",
-            target.root.display(),
-            layout_name(target.layout)
+        // A held modern scope cannot be downgraded to the legacy protocol.
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            format!(
+                "fresh target {} layout {} is not modern; mixed, unknown, or legacy layouts are refused before planning",
+                target.root.display(),
+                layout_name(target.layout)
+            ),
         ));
     }
     let mut profiles = target
@@ -780,40 +929,58 @@ fn validate_fresh_held_inventory(
         .iter()
         .filter(|profile| profile.path == profile_path);
     let Some(profile) = profiles.next() else {
-        return Err(format!(
-            "fresh inventory no longer names the held profile {}",
-            profile_path.display()
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeMismatch,
+            format!(
+                "fresh inventory no longer names the held profile {}",
+                profile_path.display()
+            ),
         ));
     };
     if profiles.next().is_some() {
-        return Err(format!(
-            "fresh inventory names the held profile {} more than once",
-            profile_path.display()
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeMismatch,
+            format!(
+                "fresh inventory names the held profile {} more than once",
+                profile_path.display()
+            ),
         ));
     }
     if profile.target_triple.is_some() {
-        return Err(format!(
-            "held profile {} is now a probable target-triple container",
-            profile_path.display()
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeMismatch,
+            format!(
+                "held profile {} is now a probable target-triple container",
+                profile_path.display()
+            ),
         ));
     }
     if profile.layout != LayoutKind::Modern {
-        return Err(format!(
-            "held profile {} fresh layout {} is not modern",
-            profile_path.display(),
-            layout_name(profile.layout)
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            format!(
+                "held profile {} fresh layout {} is not modern",
+                profile_path.display(),
+                layout_name(profile.layout)
+            ),
         ));
     }
     let identity = DirectoryIdentity::of_dir(&profile.path).map_err(|error| {
-        format!(
-            "cannot re-establish held profile identity for {}: {error}",
-            profile.path.display()
+        GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            format!(
+                "cannot re-establish held profile identity for {}: {error}",
+                profile.path.display()
+            ),
         )
     })?;
     if identity != expected_identity {
-        return Err(format!(
-            "held profile {} directory identity changed before planning",
-            profile_path.display()
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeMismatch,
+            format!(
+                "held profile {} directory identity changed before planning",
+                profile_path.display()
+            ),
         ));
     }
     Ok(())
@@ -920,6 +1087,7 @@ fn run_impl_with_inventory(
     // modern-layout complete-lock profile. Scoped admission never falls back
     // to the ordinary legacy-only protocol for a supplied root.
     let mut scope_withheld: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut report_only_profiles: BTreeSet<PathBuf> = BTreeSet::new();
     let mut scope_bound_targets = 0_usize;
     for target in &inventory.targets {
         // A supplied proof admits only its exact discovered target root. Do
@@ -999,6 +1167,9 @@ fn run_impl_with_inventory(
             if profile_state.scope_withheld {
                 scope_withheld.insert(profile.path.clone());
             }
+            if profile_state.report_only {
+                report_only_profiles.insert(profile.path.clone());
+            }
             if !profile_state.safe_for_mutation {
                 let _ = profile_report_index;
                 continue;
@@ -1055,15 +1226,21 @@ fn run_impl_with_inventory(
         // proceed into apply, even when legacy-only profiles are independently
         // mutation-safe. A scope-specific run with no bound target is a
         // mismatched request, not a partial success or an empty audit source.
-        report.status = RunStatus::Refused;
-        report.complete = false;
-        report.errors.push(format!(
+        let detail = format!(
             "Cargo scope proof for {} does not bind any requested target root; refusing",
             scope
                 .proof()
                 .map(|proof| proof.target_root().display().to_string())
                 .unwrap_or_default()
-        ));
+        );
+        let root = report.roots.first().cloned().unwrap_or_default();
+        report.refuse(
+            Command::Gc,
+            root,
+            RefusalReason::ScopeMismatch,
+            detail.clone(),
+        );
+        report.errors.push(detail);
         return Ok(report);
     }
 
@@ -1075,10 +1252,9 @@ fn run_impl_with_inventory(
     if plan.iter().all(|item| item.report.status != "planned")
         && (!co_location_unproven.is_empty() || !scope_withheld.is_empty())
     {
-        report.status = RunStatus::Refused;
-        report.complete = false;
+        let mut errors = Vec::new();
         if !co_location_unproven.is_empty() {
-            report.errors.push(format!(
+            errors.push(format!(
                 "no profile is mutation-safe: Cargo build/target co-location unproven for {}",
                 co_location_unproven
                     .iter()
@@ -1088,7 +1264,7 @@ fn run_impl_with_inventory(
             ));
         }
         if !scope_withheld.is_empty() {
-            report.errors.push(format!(
+            errors.push(format!(
                 "no profile is admitted by the scoped gc rules: only the bound modern-layout \
                  complete-lock profile may be mutated; withheld {}",
                 scope_withheld
@@ -1097,6 +1273,27 @@ fn run_impl_with_inventory(
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
+        }
+        let detail = errors.join("; ");
+        let root = report.roots.first().cloned().unwrap_or_default();
+        // Only positively recognized complete-lock evidence that is
+        // deliberately report-only is a benign pre-mutation branch. A held
+        // proof failure, mixed/partial lock set, or scoped withhold stays a
+        // non-benign scope/proof refusal.
+        let benign_report_only = scope_withheld.is_empty()
+            && !co_location_unproven.is_empty()
+            && co_location_unproven.len() == report_only_profiles.len()
+            && co_location_unproven
+                .iter()
+                .all(|profile| report_only_profiles.contains(profile));
+        let reason = if benign_report_only {
+            RefusalReason::ReportOnlyModernLayout
+        } else {
+            RefusalReason::ScopeProofUnavailable
+        };
+        report.refuse(Command::Gc, root, reason, detail.clone());
+        for error in errors {
+            report.errors.push(error);
         }
         return Ok(report);
     }
@@ -1112,11 +1309,15 @@ fn run_impl_with_inventory(
             .map(|(profile, planned)| (profile.clone(), planned.locks.clone()))
             .collect();
         if let Err(error) = lock_profiles_with(&planned) {
-            report.status = RunStatus::Refused;
-            report.complete = false;
-            report
-                .errors
-                .push(format!("preflight lock failure: {error}"));
+            let detail = format!("preflight lock failure: {error}");
+            let root = report.roots.first().cloned().unwrap_or_default();
+            report.refuse(
+                Command::Gc,
+                root,
+                RefusalReason::LockUnavailable,
+                detail.clone(),
+            );
+            report.errors.push(detail);
             return Ok(report);
         }
     }
@@ -1321,6 +1522,10 @@ struct ProfileState {
     scope: Option<ScopeProfileEvidence>,
     co_location_unproven: bool,
     scope_withheld: bool,
+    /// Positively recognized complete three-lock evidence that is report-only
+    /// in ordinary v0.1. These profiles may be named by a benign report-only
+    /// refusal; proof failures never set this.
+    report_only: bool,
 }
 
 fn profile_state(
@@ -1357,6 +1562,7 @@ fn profile_state(
     let mut evidence_scope = None;
     let mut co_location_unproven = false;
     let mut scope_withheld = false;
+    let mut report_only = false;
     for name in crate::lock::LOCK_NAMES {
         match fs::symlink_metadata(profile.path.join(name)) {
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -1494,6 +1700,7 @@ fn profile_state(
                 Ok(planned) if !planned.mutation_safe() => {
                     // Ordinary v0.1: complete three-lock evidence is recognized
                     // but report-only for both modern and legacy artifact layouts.
+                    report_only = true;
                     co_location_unproven = true;
                     lock_problem.get_or_insert_with(|| {
                     "Cargo build/target co-location unproven; complete three-lock protocol is report-only in v0.1"
@@ -1542,6 +1749,7 @@ fn profile_state(
         scope: evidence_scope,
         co_location_unproven,
         scope_withheld,
+        report_only,
     }
 }
 
@@ -3724,12 +3932,17 @@ fn apply_plan(
                 affected.insert(item.profile.clone(), evidence.clone());
             }
             None => {
-                report.status = RunStatus::Refused;
-                report.complete = false;
-                report.errors.push(format!(
+                let detail = format!(
                     "planned profile {} has no carried lock evidence; refusing",
                     item.profile.display()
-                ));
+                );
+                report.refuse(
+                    Command::Gc,
+                    report.roots.first().cloned().unwrap_or_default(),
+                    RefusalReason::EvidenceMismatch,
+                    detail.clone(),
+                );
+                report.errors.push(detail);
                 mark_planned_skipped(
                     report,
                     &mut plan,
@@ -3750,13 +3963,18 @@ fn apply_plan(
         for (profile, planned) in &affected {
             if profile != &held.profile || planned.scope.is_none() || planned.locks != held.evidence
             {
-                report.status = RunStatus::Refused;
-                report.complete = false;
-                report.errors.push(format!(
+                let detail = format!(
                     "lock-first plan profile {} does not carry the exact held complete-lock \
                      evidence; refusing",
                     profile.display()
-                ));
+                );
+                report.refuse(
+                    Command::Gc,
+                    report.roots.first().cloned().unwrap_or_default(),
+                    RefusalReason::EvidenceMismatch,
+                    detail.clone(),
+                );
+                report.errors.push(detail);
                 mark_planned_skipped(
                     report,
                     &mut plan,
@@ -3793,11 +4011,14 @@ fn apply_plan(
         return Ok(report.clone());
     }
     if let Err(error) = revalidate_held_set_before_write(locks) {
-        report.status = RunStatus::Refused;
-        report.complete = false;
-        report
-            .errors
-            .push(format!("lock evidence changed before apply: {error}"));
+        let detail = format!("lock evidence changed before apply: {error}");
+        report.refuse(
+            Command::Gc,
+            report.roots.first().cloned().unwrap_or_default(),
+            RefusalReason::LockUnavailable,
+            detail.clone(),
+        );
+        report.errors.push(detail);
         mark_planned_skipped(report, &mut plan, "lock evidence changed before apply");
         return Ok(report.clone());
     }
@@ -3828,9 +4049,14 @@ fn apply_plan(
     let mut audit = match audit_result {
         Ok(audit) => audit,
         Err(error) => {
-            report.status = RunStatus::Refused;
-            report.complete = false;
-            report.errors.push(error.to_string());
+            let detail = error.to_string();
+            report.refuse(
+                Command::Gc,
+                report.roots.first().cloned().unwrap_or_default(),
+                RefusalReason::AuditUnavailable,
+                detail.clone(),
+            );
+            report.errors.push(detail);
             mark_planned_skipped(report, &mut plan, "audit log could not be opened");
             return Ok(report.clone());
         }
@@ -3968,11 +4194,14 @@ fn sync_plan_statuses(report: &mut CommandReport, plan: &[PlanItem]) {
 }
 
 fn refuse_locked(report: &mut CommandReport, plan: &mut [PlanItem], error: &LockError) {
-    report.status = RunStatus::Refused;
-    report.complete = false;
-    report
-        .errors
-        .push(format!("preflight lock failure: {error}"));
+    let detail = format!("preflight lock failure: {error}");
+    report.refuse(
+        Command::Gc,
+        report.roots.first().cloned().unwrap_or_default(),
+        RefusalReason::LockUnavailable,
+        detail.clone(),
+    );
+    report.errors.push(detail);
     for item in plan.iter_mut() {
         if item.report.status == "planned" {
             item.report.status = "skipped".to_owned();
@@ -3995,11 +4224,14 @@ fn mark_planned_skipped(report: &mut CommandReport, plan: &mut [PlanItem], reaso
 }
 
 fn refuse_scope(report: &mut CommandReport, plan: &mut [PlanItem], reason: &str) {
-    report.status = RunStatus::Refused;
-    report.complete = false;
-    report
-        .errors
-        .push(format!("scope proof refused before apply: {reason}"));
+    let detail = format!("scope proof refused before apply: {reason}");
+    report.refuse(
+        Command::Gc,
+        report.roots.first().cloned().unwrap_or_default(),
+        RefusalReason::ScopeProofUnavailable,
+        detail.clone(),
+    );
+    report.errors.push(detail);
     for item in plan.iter_mut() {
         if item.report.status == "planned" {
             item.report.status = "skipped".to_owned();
@@ -6184,6 +6416,65 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn unopenable_audit_is_a_typed_non_benign_refusal_before_mutation() {
+        let (dir, target, config) = legacy_fixture(7);
+        let resolved = ResolvedRoots {
+            targets: vec![target.clone()],
+            unresolved: Vec::new(),
+        };
+        let audit = dir.path().join("audit-is-a-directory");
+        fs::create_dir(&audit).unwrap();
+        let report = run_with_audit(&resolved, &config, true, Some(audit)).unwrap();
+        assert_eq!(report.status, RunStatus::Refused, "{report:#?}");
+        assert_eq!(
+            report.refusal.as_ref().map(|refusal| refusal.reason),
+            Some(RefusalReason::AuditUnavailable),
+            "{report:#?}"
+        );
+        assert!(
+            target
+                .join("debug/incremental/foo-0123456789abcdef")
+                .exists(),
+            "an audit failure must not authorize any mutation"
+        );
+    }
+
+    #[test]
+    fn legacy_handoff_requires_positive_legacy_lock_evidence() {
+        let (_dir, target, _config) = legacy_fixture(7);
+        let inventory = inventory::discover(std::slice::from_ref(&target), &[]).unwrap();
+        assert!(positive_legacy_target(&inventory.targets[0]));
+
+        // Partial/mixed/complete evidence must never become a legacy hand-off.
+        fs::write(target.join("debug/.cargo-build-lock"), b"").unwrap();
+        let inventory = inventory::discover(std::slice::from_ref(&target), &[]).unwrap();
+        assert!(!positive_legacy_target(&inventory.targets[0]));
+    }
+
+    #[test]
+    fn review_regression_legacy_handoff_requires_absence_of_nested_split_markers() {
+        let (_dir, target, _config) = legacy_fixture(7);
+        let nested = target.join("debug/nested/producer/debug");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join(".cargo-build-lock"), b"").unwrap();
+        let inventory = inventory::discover(std::slice::from_ref(&target), &[]).unwrap();
+        assert_eq!(inventory.targets[0].layout, LayoutKind::Legacy);
+        assert!(!positive_legacy_target(&inventory.targets[0]));
+    }
+
+    #[test]
+    fn review_regression_fresh_held_inventory_never_authorizes_legacy_handoff() {
+        let (_dir, target, _config) = legacy_fixture(7);
+        let inventory = inventory::discover(std::slice::from_ref(&target), &[]).unwrap();
+        let profile = target.join("debug");
+        let identity = DirectoryIdentity::of_dir(&profile).unwrap();
+        let refusal =
+            validate_fresh_held_inventory(&inventory.targets[0], &profile, identity).unwrap_err();
+        assert_eq!(refusal.reason, RefusalReason::ScopeProofUnavailable);
+    }
+
+    #[test]
     fn zero_idle_ages_are_honored() {
         let (_dir, target, config) = legacy_fixture(0);
         let resolved = ResolvedRoots {
@@ -7035,6 +7326,11 @@ mod tests {
         assert_eq!(report.totals.planned.items, 0, "{report:#?}");
         assert_eq!(report.totals.evicted.items, 0, "{report:#?}");
         assert_eq!(report.status, RunStatus::Refused, "{report:#?}");
+        assert_eq!(
+            report.refusal.as_ref().map(|refusal| refusal.reason),
+            Some(RefusalReason::ReportOnlyModernLayout),
+            "{report:#?}"
+        );
         assert!(
             report
                 .unresolved
@@ -8378,21 +8674,24 @@ mod tests {
         let mut mixed = found.clone();
         mixed.layout = LayoutKind::Mixed;
         let error = validate_fresh_held_inventory(&mixed, &profile, identity).unwrap_err();
-        assert!(error.contains("not modern"), "{error}");
+        assert!(error.detail.contains("not modern"), "{error}");
 
         let mut unknown = found.clone();
         unknown.known_layout = false;
         let error = validate_fresh_held_inventory(&unknown, &profile, identity).unwrap_err();
-        assert!(error.contains("positive Cargo target layout"), "{error}");
+        assert!(
+            error.detail.contains("positive Cargo target layout"),
+            "{error}"
+        );
 
         let other = target.join("release");
         let error = validate_fresh_held_inventory(found, &other, identity).unwrap_err();
-        assert!(error.contains("no longer names"), "{error}");
+        assert!(error.detail.contains("no longer names"), "{error}");
 
         fs::create_dir_all(&other).unwrap();
         let other_identity = DirectoryIdentity::of_dir(&other).unwrap();
         let error = validate_fresh_held_inventory(found, &profile, other_identity).unwrap_err();
-        assert!(error.contains("identity changed"), "{error}");
+        assert!(error.detail.contains("identity changed"), "{error}");
     }
 
     /// The lock-first CLI regression is deliberately explicit: it builds a real

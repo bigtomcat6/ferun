@@ -1,0 +1,680 @@
+//! macOS launchd evidence: allowlisted environment, owned log paths, and the
+//! unchanged hook-seed routing. Every test injects a fake scheduler and never
+//! registers, runs, or removes a real launchd job.
+
+#![cfg(target_os = "macos")]
+
+use ferun::install::{
+    InstallEnvironment, InstallOptions, Platform, Scheduler, SchedulerError, SchedulerFile,
+    UninstallOptions, install_with_environment, uninstall_with,
+};
+use std::cell::RefCell;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use tempfile::TempDir;
+
+#[derive(Default)]
+struct FakeScheduler {
+    events: Rc<RefCell<Vec<String>>>,
+    on_unregister: Option<Box<dyn FnOnce()>>,
+    unverifiable_live_job: bool,
+    fail_reload: bool,
+}
+
+impl Scheduler for FakeScheduler {
+    fn register(
+        &mut self,
+        platform: Platform,
+        files: &[SchedulerFile],
+    ) -> Result<(), SchedulerError> {
+        self.events
+            .borrow_mut()
+            .push(format!("register:{platform:?}:{}", files.len()));
+        if self.unverifiable_live_job {
+            return Err(SchedulerError("bootstrap verification failed".into()));
+        }
+        Ok(())
+    }
+
+    fn unregister(
+        &mut self,
+        platform: Platform,
+        files: &[SchedulerFile],
+    ) -> Result<(), SchedulerError> {
+        self.events
+            .borrow_mut()
+            .push(format!("unregister:{platform:?}:{}", files.len()));
+        if self.unverifiable_live_job {
+            return Err(SchedulerError("live job identity differs".into()));
+        }
+        if let Some(callback) = self.on_unregister.take() {
+            callback();
+        }
+        Ok(())
+    }
+
+    fn reload(&mut self, platform: Platform) -> Result<(), SchedulerError> {
+        self.events
+            .borrow_mut()
+            .push(format!("reload:{platform:?}"));
+        if self.fail_reload {
+            Err(SchedulerError(
+                "fixture interrupted uninstall after scheduler cleanup".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn verify_launchd_absent(&mut self, _files: &[SchedulerFile]) -> Result<(), SchedulerError> {
+        self.events.borrow_mut().push("verify_absent".into());
+        Ok(())
+    }
+}
+
+struct Fixture {
+    _temp: TempDir,
+    root: PathBuf,
+    home: PathBuf,
+    cargo_home: PathBuf,
+    state_dir: PathBuf,
+    hook_root: PathBuf,
+    gitconfig: PathBuf,
+    ferun: PathBuf,
+    cargo: PathBuf,
+    rustc: PathBuf,
+    rustdoc: PathBuf,
+    inputs: PathBuf,
+    worktree: PathBuf,
+    git: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let home = root.join("home");
+        let cargo_home = root.join("cargo-home");
+        let state_dir = root.join("state").join("ferun");
+        let hook_root = root.join("ferun-hooks");
+        let gitconfig = root.join("gitconfig");
+        let bin = root.join("bin");
+        for directory in [&home, &cargo_home, &bin, &hook_root] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        fs::write(&gitconfig, "").unwrap();
+        let ferun = bin.join("ferun");
+        let cargo = bin.join("cargo");
+        let rustc = bin.join("rustc");
+        let rustdoc = bin.join("rustdoc");
+        for executable in [&ferun, &cargo, &rustc, &rustdoc] {
+            fs::write(executable, "#!/bin/sh\nexit 0\n").unwrap();
+            executable_mode(executable);
+        }
+
+        let worktree = root.join("repo");
+        let target = worktree.join("target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(
+            worktree.join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\n",
+        )
+        .unwrap();
+        fs::write(
+            target.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55",
+        )
+        .unwrap();
+        let inputs = root.join("inputs.json");
+        fs::write(
+            &inputs,
+            format!(
+                r#"{{"schema":"ferun.maintenance.inputs/v1","targets":[{{"worktree":"{}","target":"{}","cargo":"{}","audit":"{}"}}]}}"#,
+                worktree.display(),
+                target.display(),
+                cargo.display(),
+                root.join("audit.jsonl").display()
+            ),
+        )
+        .unwrap();
+
+        let git = find_binary("git");
+        Self {
+            _temp: temp,
+            root,
+            home,
+            cargo_home,
+            state_dir,
+            hook_root,
+            gitconfig,
+            ferun,
+            cargo,
+            rustc,
+            rustdoc,
+            inputs,
+            worktree,
+            git,
+        }
+    }
+
+    fn options(&self) -> InstallOptions {
+        InstallOptions {
+            ferun_executable: self.ferun.clone(),
+            inputs: self.inputs.clone(),
+            hook_root: self.hook_root.clone(),
+            cargo: self.cargo.clone(),
+            no_local_reuse: true,
+            no_slim_debuginfo: false,
+            home: self.home.clone(),
+            cargo_home: self.cargo_home.clone(),
+            state_dir: self.state_dir.clone(),
+            git_executable: self.git.clone(),
+            platform: Platform::Launchd,
+            git_config_global: Some(self.gitconfig.clone()),
+            git_config_no_system: true,
+        }
+    }
+
+    fn uninstall_options(&self) -> UninstallOptions {
+        UninstallOptions {
+            home: self.home.clone(),
+            cargo_home: self.cargo_home.clone(),
+            state_dir: self.state_dir.clone(),
+            git_executable: self.git.clone(),
+            git_config_global: Some(self.gitconfig.clone()),
+            git_config_no_system: true,
+        }
+    }
+
+    fn environment_vars(&self) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        vec![
+            ("TMPDIR".into(), "/tmp/ferun-evidence".into()),
+            ("CI".into(), "true".into()),
+            ("CARGO_INCREMENTAL".into(), "0".into()),
+            ("CARGO_CACHE_RUSTC_INFO".into(), "0".into()),
+            ("CARGO_NET_OFFLINE".into(), "true".into()),
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("RUSTC".into(), self.rustc.as_os_str().to_owned()),
+            ("RUSTDOC".into(), self.rustdoc.as_os_str().to_owned()),
+            ("SECRET_TOKEN".into(), "must-not-be-stored".into()),
+            ("RUSTFLAGS".into(), "-C target-cpu=native".into()),
+            ("RUSTC_WRAPPER".into(), "/tmp/wrapper".into()),
+        ]
+    }
+
+    fn environment(&self) -> InstallEnvironment {
+        InstallEnvironment::from_vars(self.environment_vars())
+    }
+
+    fn receipt_path(&self) -> PathBuf {
+        self.state_dir.join("install-receipt.json")
+    }
+
+    fn plist_path(&self) -> PathBuf {
+        self.home
+            .join("Library/LaunchAgents/io.github.ferun.maintenance.plist")
+    }
+}
+
+fn executable_mode(path: &Path) {
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(path, permissions).unwrap();
+}
+
+fn find_binary(name: &str) -> PathBuf {
+    let path = std::env::var_os("PATH").expect("PATH");
+    for directory in std::env::split_paths(&path) {
+        let candidate = directory.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!("{name} is not on PATH");
+}
+
+fn receipt(value: &Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(value).unwrap()).unwrap()
+}
+
+fn label_and_paths(plist: &str) -> (String, PathBuf, PathBuf) {
+    let start = plist
+        .find("<string>io.github.ferun.maintenance.")
+        .expect("label")
+        + "<string>".len();
+    let end = start + plist[start..].find("</string>").unwrap();
+    let label = plist[start..end].to_owned();
+    let stdout = plist
+        .split("<key>StandardOutPath</key>\n  <string>")
+        .nth(1)
+        .and_then(|text| text.split("</string>").next())
+        .map(PathBuf::from)
+        .expect("stdout path");
+    let stderr = plist
+        .split("<key>StandardErrorPath</key>\n  <string>")
+        .nth(1)
+        .and_then(|text| text.split("</string>").next())
+        .map(PathBuf::from)
+        .expect("stderr path");
+    (label, stdout, stderr)
+}
+
+#[test]
+fn plist_carries_only_the_allowlisted_environment_and_owned_logs() {
+    let fixture = Fixture::new();
+    let mut scheduler = FakeScheduler::default();
+    let report =
+        install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment())
+            .unwrap();
+
+    let plist = fs::read_to_string(fixture.plist_path()).unwrap();
+    let (label, stdout, stderr) = label_and_paths(&plist);
+
+    let expected_target = format!("gui/{}/{}", effective_uid(), label);
+    assert_eq!(
+        report.scheduler.service_target.as_deref(),
+        Some(expected_target.as_str())
+    );
+    assert_eq!(
+        report.scheduler.stdout_path.as_deref(),
+        Some(stdout.as_path())
+    );
+    assert_eq!(
+        report.scheduler.stderr_path.as_deref(),
+        Some(stderr.as_path())
+    );
+    assert_eq!(stdout.parent(), Some(fixture.state_dir.as_path()));
+    assert_eq!(stderr.parent(), Some(fixture.state_dir.as_path()));
+    assert_eq!(fs::read(&stdout).unwrap(), b"");
+    assert_eq!(fs::read(&stderr).unwrap(), b"");
+
+    for expected in [
+        "<key>HOME</key>",
+        "<key>CARGO_HOME</key>",
+        "<key>TMPDIR</key>",
+        "<key>CI</key>",
+        "<key>CARGO_INCREMENTAL</key>",
+        "<key>PATH</key>",
+        "<key>CARGO_CACHE_RUSTC_INFO</key>",
+        "<key>CARGO_NET_OFFLINE</key>",
+        "<key>RUSTC</key>",
+        "<key>RUSTDOC</key>",
+    ] {
+        assert!(plist.contains(expected), "missing {expected}");
+    }
+    for forbidden in [
+        "SECRET_TOKEN",
+        "RUSTFLAGS",
+        "RUSTC_WRAPPER",
+        "must-not-be-stored",
+    ] {
+        assert!(!plist.contains(forbidden), "captured {forbidden}");
+        assert!(
+            !fs::read_to_string(fixture.receipt_path())
+                .unwrap()
+                .contains(forbidden)
+        );
+    }
+
+    assert!(plist.contains("<string>maintain</string>"));
+    assert!(plist.contains("<string>--inputs</string>"));
+    assert_eq!(
+        plist.matches("<string>maintain</string>").count(),
+        1,
+        "argv must stay exactly [ferun, maintain, --inputs, inputs]"
+    );
+
+    let receipt = receipt(&fixture.receipt_path());
+    let environment = receipt["scheduler"]["files"][0]["launchd_evidence"]["environment"]
+        .as_array()
+        .unwrap();
+    assert!(
+        environment
+            .iter()
+            .all(|entry| entry["name"].as_str().is_some() && entry["value"].as_str().is_some())
+    );
+    assert_eq!(
+        receipt["scheduler"]["files"][0]["launchd_evidence"]["service_target"].as_str(),
+        report.scheduler.service_target.as_deref()
+    );
+
+    assert_eq!(
+        report.hook.hook_path,
+        fixture.hook_root.join("post-checkout")
+    );
+    assert_eq!(
+        report.profile.as_ref().unwrap().path,
+        fixture.cargo_home.join("config.toml")
+    );
+    assert_eq!(report.receipt, fixture.receipt_path());
+}
+
+fn effective_uid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() }
+}
+
+#[test]
+fn reinstall_keeps_appended_bytes_and_uninstall_removes_exact_paths() {
+    let fixture = Fixture::new();
+    let mut scheduler = FakeScheduler::default();
+    let report =
+        install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment())
+            .unwrap();
+    let stdout = report.scheduler.stdout_path.clone().unwrap();
+    fs::write(&stdout, b"first run\n").unwrap();
+
+    let again =
+        install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment())
+            .unwrap();
+    assert!(!again.changed);
+    assert_eq!(
+        fs::read(&stdout).unwrap(),
+        b"first run\n",
+        "install must not truncate"
+    );
+    assert_eq!(scheduler.events.borrow().len(), 1);
+
+    let removed = uninstall_with(&fixture.uninstall_options(), &mut scheduler).unwrap();
+    assert!(removed.removed);
+    assert!(!stdout.exists());
+    assert!(!report.scheduler.stderr_path.unwrap().exists());
+    assert!(!fixture.plist_path().exists());
+    assert!(!fixture.receipt_path().exists());
+}
+
+#[test]
+fn a_symlinked_log_is_drift_and_uninstall_touches_nothing() {
+    let fixture = Fixture::new();
+    let mut scheduler = FakeScheduler::default();
+    let report =
+        install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment())
+            .unwrap();
+    let stdout = report.scheduler.stdout_path.unwrap();
+    let foreign = fixture.root.join("foreign.log");
+    fs::write(&foreign, b"foreign\n").unwrap();
+    fs::remove_file(&stdout).unwrap();
+    std::os::unix::fs::symlink(&foreign, &stdout).unwrap();
+
+    let plans = fs::read(fixture.plist_path()).unwrap();
+    let error = uninstall_with(&fixture.uninstall_options(), &mut scheduler).unwrap_err();
+    assert!(error.to_string().contains("launchd log"), "{error}");
+    assert_eq!(fs::read(&foreign).unwrap(), b"foreign\n");
+    assert_eq!(fs::read(fixture.plist_path()).unwrap(), plans);
+    assert_eq!(fs::read(fixture.receipt_path()).unwrap().len() > 0, true);
+}
+
+#[test]
+fn install_refuses_unsafe_ancestry_before_creating_state_directories() {
+    let fixture = Fixture::new();
+    let mut scheduler = FakeScheduler::default();
+    let mut options = fixture.options();
+    let alias = fixture.root.join("state-alias");
+    std::os::unix::fs::symlink(&fixture.home, &alias).unwrap();
+    options.state_dir = alias.join("new").join("ferun");
+    assert!(install_with_environment(&options, &mut scheduler, &fixture.environment()).is_err());
+    assert!(!fixture.home.join("new").exists());
+    assert!(!fixture.plist_path().exists());
+    assert!(scheduler.events.borrow().is_empty());
+}
+
+#[test]
+fn log_replaced_during_unregistration_is_never_deleted() {
+    let fixture = Fixture::new();
+    let mut scheduler = FakeScheduler::default();
+    let report =
+        install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment())
+            .unwrap();
+    let stdout = report.scheduler.stdout_path.unwrap();
+    let name = stdout.clone();
+    let replacement = fixture.root.join("replacement");
+    fs::write(&replacement, b"unowned bytes").unwrap();
+    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o600)).unwrap();
+    scheduler.on_unregister = Some(Box::new(move || {
+        fs::rename(replacement, name).unwrap();
+    }));
+
+    let error = uninstall_with(&fixture.uninstall_options(), &mut scheduler).unwrap_err();
+    assert!(error.to_string().contains("launchd log"), "{error}");
+    assert_eq!(fs::read(stdout).unwrap(), b"unowned bytes");
+    assert!(fixture.receipt_path().exists());
+}
+
+#[test]
+fn unverifiable_registration_retains_pending_receipt_and_logs() {
+    let fixture = Fixture::new();
+    let mut scheduler = FakeScheduler {
+        unverifiable_live_job: true,
+        ..Default::default()
+    };
+    let error =
+        install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment())
+            .unwrap_err();
+    assert!(
+        error.to_string().contains("pending receipt retained"),
+        "{error}"
+    );
+    assert_eq!(receipt(&fixture.receipt_path())["pending"], true);
+    let (_, stdout, stderr) = label_and_paths(&fs::read_to_string(fixture.plist_path()).unwrap());
+    assert!(stdout.is_file() && stderr.is_file());
+}
+
+#[test]
+fn only_recorded_interrupted_uninstall_accepts_missing_log_leaves() {
+    for interrupted in [false, true] {
+        let fixture = Fixture::new();
+        let mut scheduler = FakeScheduler::default();
+        let report =
+            install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment())
+                .unwrap();
+        if interrupted {
+            scheduler.fail_reload = true;
+            let error = uninstall_with(&fixture.uninstall_options(), &mut scheduler).unwrap_err();
+            assert!(error.to_string().contains("fixture interrupted"), "{error}");
+            scheduler.fail_reload = false;
+        } else {
+            fs::remove_file(report.scheduler.stdout_path.unwrap()).unwrap();
+        }
+        let retry = uninstall_with(&fixture.uninstall_options(), &mut scheduler);
+        if interrupted {
+            assert!(retry.unwrap().removed);
+            assert!(
+                scheduler
+                    .events
+                    .borrow()
+                    .iter()
+                    .any(|event| event == "verify_absent")
+            );
+        } else {
+            assert!(retry.unwrap_err().to_string().contains("launchd log"));
+            assert_eq!(scheduler.events.borrow().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn reinstall_refuses_stale_cargo_overrides_instead_of_reporting_unchanged() {
+    let fixture = Fixture::new();
+    let mut scheduler = FakeScheduler::default();
+    install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment()).unwrap();
+
+    let mut changed = fixture.environment_vars();
+    changed.retain(|(name, _)| name != "CARGO_INCREMENTAL");
+    let error = install_with_environment(
+        &fixture.options(),
+        &mut scheduler,
+        &InstallEnvironment::from_vars(changed),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("different launchd environment"),
+        "{error}"
+    );
+
+    let mut stale_rustc = fixture.environment_vars();
+    for (name, value) in &mut stale_rustc {
+        if name == "RUSTC" {
+            *value = fixture.rustdoc.as_os_str().to_owned();
+        }
+    }
+    let error = install_with_environment(
+        &fixture.options(),
+        &mut scheduler,
+        &InstallEnvironment::from_vars(stale_rustc),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("different launchd environment"),
+        "{error}"
+    );
+    assert_eq!(scheduler.events.borrow().len(), 1);
+}
+
+#[test]
+fn replaced_or_nonprivate_logs_never_pass_idempotence_or_delete() {
+    let fixture = Fixture::new();
+    let mut scheduler = FakeScheduler::default();
+    let report =
+        install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment())
+            .unwrap();
+    let stdout = report.scheduler.stdout_path.clone().unwrap();
+    fs::remove_file(&stdout).unwrap();
+    fs::write(&stdout, b"replacement\n").unwrap();
+    let before = fs::read(fixture.plist_path()).unwrap();
+
+    let error =
+        install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment())
+            .unwrap_err();
+    assert!(error.to_string().contains("launchd log"), "{error}");
+    let error = uninstall_with(&fixture.uninstall_options(), &mut scheduler).unwrap_err();
+    assert!(error.to_string().contains("launchd log"), "{error}");
+    assert_eq!(fs::read(&stdout).unwrap(), b"replacement\n");
+    assert_eq!(fs::read(fixture.plist_path()).unwrap(), before);
+    assert!(fixture.receipt_path().is_file());
+
+    let private = Fixture::new();
+    let mut scheduler = FakeScheduler::default();
+    let report =
+        install_with_environment(&private.options(), &mut scheduler, &private.environment())
+            .unwrap();
+    let stdout = report.scheduler.stdout_path.unwrap();
+    let mut permissions = fs::metadata(&stdout).unwrap().permissions();
+    permissions.set_mode(0o644);
+    fs::set_permissions(&stdout, permissions).unwrap();
+    let error =
+        install_with_environment(&private.options(), &mut scheduler, &private.environment())
+            .unwrap_err();
+    assert!(error.to_string().contains("launchd log"), "{error}");
+
+    fs::remove_file(&stdout).unwrap();
+    let error =
+        install_with_environment(&private.options(), &mut scheduler, &private.environment())
+            .unwrap_err();
+    assert!(error.to_string().contains("launchd log"), "{error}");
+}
+
+#[test]
+fn worktree_add_hook_sees_measured_cargo_environment_and_routes_the_new_tree() {
+    let fixture = Fixture::new();
+    let record = fixture.root.join("hook-record");
+    fs::write(
+        &fixture.ferun,
+        format!(
+            "#!/bin/sh\n\
+             printf 'invoked\\n' > '{}'\n\
+             for arg in \"$@\"; do printf 'arg=%s\\n' \"$arg\" >> '{}'; done\n\
+             printf 'env_CARGO_HOME=%s\\n' \"${{CARGO_HOME-}}\" >> '{}'\n\
+             printf 'env_CARGO_INCREMENTAL=%s\\n' \"${{CARGO_INCREMENTAL-}}\" >> '{}'\n\
+             printf 'env_CI=%s\\n' \"${{CI-}}\" >> '{}'\n\
+             exit 0\n",
+            record.display(),
+            record.display(),
+            record.display(),
+            record.display(),
+            record.display(),
+        ),
+    )
+    .unwrap();
+    executable_mode(&fixture.ferun);
+
+    let mut scheduler = FakeScheduler::default();
+    install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment()).unwrap();
+
+    git(&fixture.worktree, &fixture, &["init", "-q", "-b", "main"]);
+    git(
+        &fixture.worktree,
+        &fixture,
+        &["config", "user.name", "Test"],
+    );
+    git(
+        &fixture.worktree,
+        &fixture,
+        &["config", "user.email", "test@example.invalid"],
+    );
+    git(&fixture.worktree, &fixture, &["add", "Cargo.toml"]);
+    git(
+        &fixture.worktree,
+        &fixture,
+        &["commit", "-q", "-m", "test(fixture): baseline"],
+    );
+
+    let linked = fixture.root.join("linked");
+    let mut command = std::process::Command::new(&fixture.git);
+    command
+        .args([
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            linked.to_str().unwrap(),
+            "main",
+        ])
+        .current_dir(&fixture.worktree);
+    isolate_git(&mut command, &fixture);
+    command.env("CARGO_HOME", &fixture.cargo_home);
+    command.env("CARGO_INCREMENTAL", "0");
+    command.env("CI", "true");
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "git worktree add: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let recorded = fs::read_to_string(&record).unwrap();
+    assert!(recorded.contains("invoked"));
+    assert!(recorded.contains("arg=hook-seed"));
+    assert!(recorded.contains(&format!("arg={}", linked.display())));
+    assert!(recorded.contains(&format!("env_CARGO_HOME={}", fixture.cargo_home.display())));
+    assert!(recorded.contains("env_CARGO_INCREMENTAL=0"));
+    assert!(recorded.contains("env_CI=true"));
+}
+
+fn git(cwd: &Path, fixture: &Fixture, args: &[&str]) {
+    let mut command = std::process::Command::new(&fixture.git);
+    command.args(args).current_dir(cwd);
+    isolate_git(&mut command, fixture);
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn isolate_git(command: &mut std::process::Command, fixture: &Fixture) {
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .env("HOME", &fixture.home)
+        .env("XDG_CONFIG_HOME", fixture.home.join(".config"))
+        .env("GIT_CONFIG_GLOBAL", &fixture.gitconfig)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TEMPLATE_DIR", "");
+}

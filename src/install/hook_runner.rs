@@ -6,11 +6,29 @@
 //! a registered worktree in the same repository with an existing Cargo target,
 //! then re-executes the same Ferun binary as `seed`. No donor means the tree
 //! stays cold; any seed failure is reported on stderr and never fails checkout.
+//!
+//! A caller may explicitly opt in to seed-space evidence by setting
+//! `FERUN_HOOK_SEED_EVIDENCE` to a non-empty value. In that mode the helper
+//! reads `/bin/df -kP` used KiB for the canonical recipient immediately before
+//! and after the real scoped seed, then emits one stderr marker with the actual
+//! seed JSON. Interactive hooks are unchanged when the opt-in is absent.
 
 use super::inputs::{MaintenanceInputs, MaintenanceTarget, trusted_directory, trusted_path};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+/// Opt-in environment variable for the seed-space evidence marker.
+pub const HOOK_SEED_EVIDENCE_ENV: &str = "FERUN_HOOK_SEED_EVIDENCE";
+const HOOK_SEED_EVIDENCE_MARKER: &str = "FERUN_HOOK_SEED_EVIDENCE";
+const HOOK_SEED_EVIDENCE_SCHEMA: &str = "ferun.hook.seed-evidence/v1";
+const HOOK_SEED_EVIDENCE_DIAGNOSTIC_MARKER: &str = "FERUN_HOOK_SEED_EVIDENCE_DIAGNOSTIC";
+const HOOK_SEED_EVIDENCE_DIAGNOSTIC_SCHEMA: &str = "ferun.hook.seed-evidence-diagnostic/v1";
+
+#[cfg(target_os = "macos")]
+const SEED_REPORT_SCHEMA: &str = crate::seed::entry::SEED_REPORT_SCHEMA;
+#[cfg(not(target_os = "macos"))]
+const SEED_REPORT_SCHEMA: &str = "ferun.seed/v1";
 
 /// Hook seed outcome.
 #[derive(Debug, Clone, Serialize)]
@@ -24,6 +42,33 @@ pub struct HookSeedReport {
     pub cargo: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed_exit: Option<i32>,
+}
+
+/// Exact stderr marker payload for one successful measured seed.
+#[derive(Debug, Serialize)]
+struct HookSeedEvidence<'a> {
+    schema: &'static str,
+    worktree: &'a str,
+    donor: &'a str,
+    used_before_kib: u64,
+    used_after_kib: u64,
+    seed_exit_code: i32,
+    seed: serde_json::Value,
+}
+
+/// Stderr diagnostic for an opted-in attempt that could not produce evidence.
+#[derive(Debug, Serialize)]
+struct HookSeedEvidenceDiagnostic<'a> {
+    schema: &'static str,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    donor: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seed_exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<&'a str>,
 }
 
 /// Run the best-effort hook seed attempt.
@@ -84,6 +129,7 @@ fn run_hook_seed_with(
     };
 
     let cargo = pinned_cargo.unwrap_or(&donor.cargo);
+    let evidence = evidence_requested();
     let executable = std::env::current_exe()
         .map_err(|error| format!("cannot resolve the running ferun executable: {error}"))?;
     let mut command = Command::new(&executable);
@@ -105,14 +151,23 @@ fn run_hook_seed_with(
         .arg(cargo)
         .arg("--json")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(if evidence {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped());
     if no_local_reuse {
         command.arg("--no-local-reuse");
     }
+    // The recipient is already checked out. Measure the mount containing it
+    // immediately before and after the real scoped seed so the host can
+    // subtract only seed work, never the worktree checkout itself.
+    let used_before = evidence.then(|| df_used_kib(&worktree));
     let output = command
         .output()
         .map_err(|error| format!("cannot run ferun seed: {error}"))?;
+    let used_after = evidence.then(|| df_used_kib(&worktree));
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         eprintln!(
@@ -120,6 +175,15 @@ fn run_hook_seed_with(
             donor.worktree.display(),
             stderr.trim()
         );
+        if evidence {
+            emit_evidence_diagnostic(
+                "seed-failed",
+                &worktree,
+                Some(&donor.worktree),
+                output.status.code(),
+                "ferun seed exited without successful evidence",
+            );
+        }
         return Ok(report(
             &worktree,
             "seed-failed",
@@ -127,6 +191,16 @@ fn run_hook_seed_with(
             Some(cargo.to_path_buf()),
             output.status.code(),
         ));
+    }
+    if evidence {
+        emit_measured_evidence(
+            &worktree,
+            &donor.worktree,
+            used_before,
+            used_after,
+            output.status.code().unwrap_or(0),
+            &output.stdout,
+        );
     }
     Ok(report(
         &worktree,
@@ -171,6 +245,193 @@ fn report(
         donor,
         cargo,
         seed_exit,
+    }
+}
+
+fn evidence_requested() -> bool {
+    std::env::var_os(HOOK_SEED_EVIDENCE_ENV).is_some_and(|value| !value.is_empty())
+}
+
+/// Exact `/bin/df -kP` used KiB for the filesystem containing `path`.
+fn df_used_kib(path: &Path) -> Result<u64, String> {
+    let output = Command::new("/bin/df")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .args(["-kP"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| format!("cannot run /bin/df -kP: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "/bin/df -kP failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let stdout = std::str::from_utf8(&output.stdout)
+        .map_err(|error| format!("/bin/df -kP output is not UTF-8: {error}"))?;
+    parse_df_used_kib(stdout)
+}
+
+/// Parse the `Used` column (third field) of the last `/bin/df -kP` line.
+fn parse_df_used_kib(stdout: &str) -> Result<u64, String> {
+    let line = stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .ok_or_else(|| "/bin/df -kP produced no filesystem line".to_owned())?;
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    // POSIX -P has one line per filesystem: Filesystem, 1024-blocks, Used,
+    // Available, Capacity, Mounted-on. The mount path may contain spaces, so
+    // only the fixed left-hand columns are indexed.
+    if fields.len() < 6 {
+        return Err(format!(
+            "/bin/df -kP did not report the used KiB column: {}",
+            line.trim()
+        ));
+    }
+    fields[2]
+        .parse::<u64>()
+        .map_err(|_| format!("/bin/df -kP used column is not an integer: {}", fields[2]))
+}
+
+fn emit_measured_evidence(
+    worktree: &Path,
+    donor: &Path,
+    used_before: Option<Result<u64, String>>,
+    used_after: Option<Result<u64, String>>,
+    seed_exit_code: i32,
+    seed_stdout: &[u8],
+) {
+    let (used_before, used_after) = match (used_before, used_after) {
+        (Some(Ok(before)), Some(Ok(after))) => (before, after),
+        (Some(Err(error)), _) | (_, Some(Err(error))) => {
+            emit_evidence_diagnostic("df-unavailable", worktree, Some(donor), Some(0), &error);
+            return;
+        }
+        _ => {
+            emit_evidence_diagnostic(
+                "measurement-missing",
+                worktree,
+                Some(donor),
+                Some(0),
+                "df measurements were not collected",
+            );
+            return;
+        }
+    };
+    let seed = match validate_seed_report(seed_stdout, worktree, donor) {
+        Ok(seed) => seed,
+        Err(error) => {
+            emit_evidence_diagnostic("seed-json-invalid", worktree, Some(donor), Some(0), &error);
+            return;
+        }
+    };
+    match seed_evidence_line(
+        worktree,
+        donor,
+        used_before,
+        used_after,
+        seed_exit_code,
+        seed,
+    ) {
+        Ok(line) => eprintln!("{line}"),
+        Err(error) => emit_evidence_diagnostic(
+            "serialization-failed",
+            worktree,
+            Some(donor),
+            Some(0),
+            &error,
+        ),
+    }
+}
+
+/// Validate the actual seed JSON against the compiled report contract and the
+/// paths this hook scoped for the invocation.
+fn validate_seed_report(
+    stdout: &[u8],
+    worktree: &Path,
+    donor: &Path,
+) -> Result<serde_json::Value, String> {
+    let text = std::str::from_utf8(stdout)
+        .map_err(|error| format!("ferun seed JSON is not UTF-8: {error}"))?;
+    let seed: serde_json::Value = serde_json::from_str(text)
+        .map_err(|error| format!("ferun seed did not emit JSON: {error}"))?;
+    let object = seed
+        .as_object()
+        .ok_or_else(|| "ferun seed JSON is not an object".to_owned())?;
+    if object.get("schema").and_then(serde_json::Value::as_str) != Some(SEED_REPORT_SCHEMA) {
+        return Err("ferun seed JSON has an unexpected schema".into());
+    }
+    if object.get("complete").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err("ferun seed JSON does not report a complete seed".into());
+    }
+    let destination = object
+        .get("destination_worktree")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "ferun seed JSON omits destination_worktree".to_owned())?;
+    if Path::new(destination) != worktree {
+        return Err("ferun seed JSON destination does not match the recipient".into());
+    }
+    let reported_donor = object
+        .get("donor_worktree")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "ferun seed JSON omits donor_worktree".to_owned())?;
+    if Path::new(reported_donor) != donor {
+        return Err("ferun seed JSON donor does not match the selected donor".into());
+    }
+    Ok(seed)
+}
+
+fn seed_evidence_line(
+    worktree: &Path,
+    donor: &Path,
+    used_before_kib: u64,
+    used_after_kib: u64,
+    seed_exit_code: i32,
+    seed: serde_json::Value,
+) -> Result<String, String> {
+    let evidence = HookSeedEvidence {
+        schema: HOOK_SEED_EVIDENCE_SCHEMA,
+        worktree: worktree
+            .to_str()
+            .ok_or_else(|| "recipient path is not UTF-8".to_owned())?,
+        donor: donor
+            .to_str()
+            .ok_or_else(|| "donor path is not UTF-8".to_owned())?,
+        used_before_kib,
+        used_after_kib,
+        seed_exit_code,
+        seed,
+    };
+    let json = serde_json::to_string(&evidence)
+        .map_err(|error| format!("cannot serialize hook seed evidence: {error}"))?;
+    Ok(format!("{HOOK_SEED_EVIDENCE_MARKER} {json}"))
+}
+
+fn emit_evidence_diagnostic(
+    status: &'static str,
+    worktree: &Path,
+    donor: Option<&Path>,
+    seed_exit_code: Option<i32>,
+    detail: &str,
+) {
+    let diagnostic = HookSeedEvidenceDiagnostic {
+        schema: HOOK_SEED_EVIDENCE_DIAGNOSTIC_SCHEMA,
+        status,
+        worktree: worktree.to_str(),
+        donor: donor.and_then(Path::to_str),
+        seed_exit_code,
+        detail: Some(detail),
+    };
+    match serde_json::to_string(&diagnostic) {
+        Ok(json) => eprintln!("{HOOK_SEED_EVIDENCE_DIAGNOSTIC_MARKER} {json}"),
+        Err(_) => eprintln!(
+            "{HOOK_SEED_EVIDENCE_DIAGNOSTIC_MARKER} {{\"schema\":\"{HOOK_SEED_EVIDENCE_DIAGNOSTIC_SCHEMA}\",\"status\":\"serialization-failed\"}}"
+        ),
     }
 }
 
@@ -440,5 +701,153 @@ mod tests {
         assert_eq!(report.status, "not-linked");
         assert!(report.donor.is_none());
         assert!(report.cargo.is_none());
+    }
+
+    #[test]
+    fn df_parser_uses_the_third_column_of_the_last_filesystem_line() {
+        let stdout = "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                      /dev/disk3s1s1 970000000 100000000 870000000 11% /\n";
+        assert_eq!(parse_df_used_kib(stdout).unwrap(), 100_000_000);
+
+        // A trailing blank line is not a filesystem line.
+        assert_eq!(
+            parse_df_used_kib(&format!("{stdout}\n")).unwrap(),
+            100_000_000
+        );
+
+        // The mount path may contain spaces; the fixed left columns still win.
+        assert_eq!(
+            parse_df_used_kib(
+                "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                 /dev/disk9 8 7 1 88% /Volumes/Recipient Space\n"
+            )
+            .unwrap(),
+            7
+        );
+    }
+
+    #[test]
+    fn df_parser_handles_boundary_values_and_rejects_short_or_non_numeric_lines() {
+        assert_eq!(
+            parse_df_used_kib(
+                "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                 /dev/disk1 0 0 0 100% /r\n"
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            parse_df_used_kib(
+                "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                 /dev/disk1 18446744073709551615 18446744073709551615 0 100% /r\n"
+            )
+            .unwrap(),
+            u64::MAX
+        );
+        assert!(
+            parse_df_used_kib("Filesystem 1024-blocks Used Available Capacity Mounted on\n")
+                .is_err()
+        );
+        assert!(
+            parse_df_used_kib("/dev/disk1 1 2 3 4%\n").is_err(),
+            "a line with no mount column is not a POSIX -P record"
+        );
+        assert!(
+            parse_df_used_kib("/dev/disk1 1 not-a-number 3 4% /r\n").is_err(),
+            "the used column must be an integer"
+        );
+    }
+
+    #[test]
+    fn seed_report_validation_requires_the_actual_contract_and_scoped_paths() {
+        let recipient = Path::new("/recipient");
+        let donor = Path::new("/donor");
+        let valid = serde_json::json!({
+            "schema": SEED_REPORT_SCHEMA,
+            "complete": true,
+            "destination_worktree": "/recipient",
+            "donor_worktree": "/donor",
+        });
+        let bytes = serde_json::to_vec(&valid).unwrap();
+        assert_eq!(
+            validate_seed_report(&bytes, recipient, donor).unwrap()["schema"],
+            SEED_REPORT_SCHEMA
+        );
+
+        let mut wrong_schema = valid.clone();
+        wrong_schema["schema"] = serde_json::json!("ferun.seed/other");
+        assert!(
+            validate_seed_report(
+                &serde_json::to_vec(&wrong_schema).unwrap(),
+                recipient,
+                donor
+            )
+            .is_err()
+        );
+
+        let mut incomplete = valid.clone();
+        incomplete["complete"] = serde_json::json!(false);
+        assert!(
+            validate_seed_report(&serde_json::to_vec(&incomplete).unwrap(), recipient, donor)
+                .is_err()
+        );
+
+        let mut wrong_recipient = valid.clone();
+        wrong_recipient["destination_worktree"] = serde_json::json!("/other");
+        assert!(
+            validate_seed_report(
+                &serde_json::to_vec(&wrong_recipient).unwrap(),
+                recipient,
+                donor
+            )
+            .is_err()
+        );
+
+        let mut wrong_donor = valid;
+        wrong_donor["donor_worktree"] = serde_json::json!("/other");
+        assert!(
+            validate_seed_report(&serde_json::to_vec(&wrong_donor).unwrap(), recipient, donor)
+                .is_err()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seed_schema_constant_is_the_compiled_seed_report_source() {
+        assert_eq!(SEED_REPORT_SCHEMA, crate::seed::entry::SEED_REPORT_SCHEMA);
+    }
+
+    #[test]
+    fn evidence_line_is_one_marker_with_boundary_numbers_and_actual_seed_json() {
+        let seed = serde_json::json!({
+            "schema": SEED_REPORT_SCHEMA,
+            "complete": true,
+            "destination_worktree": "/recipient",
+            "donor_worktree": "/donor",
+        });
+        let line = seed_evidence_line(
+            Path::new("/recipient"),
+            Path::new("/donor"),
+            0,
+            u64::MAX,
+            0,
+            seed,
+        )
+        .unwrap();
+        assert!(line.starts_with("FERUN_HOOK_SEED_EVIDENCE "));
+        assert!(
+            !line.contains('\n'),
+            "the marker must stay on one stderr line"
+        );
+        let json = line.strip_prefix("FERUN_HOOK_SEED_EVIDENCE ").unwrap();
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(value["schema"], "ferun.hook.seed-evidence/v1");
+        assert_eq!(value["worktree"], "/recipient");
+        assert_eq!(value["donor"], "/donor");
+        assert_eq!(value["used_before_kib"].as_u64(), Some(0));
+        assert_eq!(value["used_after_kib"].as_u64(), Some(u64::MAX));
+        assert_eq!(value["seed_exit_code"].as_i64(), Some(0));
+        assert_eq!(value["seed"]["schema"], SEED_REPORT_SCHEMA);
+        assert_eq!(value["seed"]["destination_worktree"], "/recipient");
     }
 }
