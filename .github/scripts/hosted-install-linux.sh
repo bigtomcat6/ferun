@@ -4,10 +4,12 @@
 #
 # This script is intentionally for an approved GitHub-hosted verification run,
 # not for a developer workstation. It refuses to execute the lifecycle unless
-# GITHUB_ACTIONS=true, it is running on Linux, and it is not root. A `--check`
-# invocation is inert: it validates only local command availability and prints
-# the planned phases; it never runs `ferun install`, `ferun maintain`, a
-# scheduler command, or any `--apply` operation.
+# GITHUB_ACTIONS=true, RUNNER_ENVIRONMENT=github-hosted, it is running on
+# GitHub-hosted Ubuntu, and it is not root. The workflow gate separately limits
+# this to an explicitly approved same-repository run. A `--check` invocation is
+# inert: it validates only local command availability and prints the planned
+# phases; it never runs `ferun install`, `ferun maintain`, a scheduler command,
+# a linger command, or any `--apply` operation.
 #
 # The lifecycle under test is:
 #   real ferun install -> query the registered user/hourly timer ->
@@ -20,19 +22,29 @@
 # script never invokes `ferun maintain`, `ferun gc`, or `ferun dedupe` directly:
 # the only trigger is the native systemd user manager.
 #
-# Current product behavior is fail-closed on Linux: `SystemScheduler` refuses
-# any live non-macOS registration before the installer mutates disk. That exact
-# refusal is recorded as `non-pass`, with `hook_installed=false` and
-# `profile_installed=false`. If a future partial scheduler implementation
-# installs the hook/profile but cannot register the timer, the script asserts
-# those partial artifacts, then requires `ferun uninstall` to restore the
-# pre-install bytes exactly, and still records `non-pass`. A full lifecycle is
-# reported as `pass` only after the native timer is observed loaded and hourly,
-# one native start produced a successful invocation, uninstall removed the
-# timer and owned files, and the pre-install state was restored byte-for-byte.
+# Current product behavior on Linux is a typed `unvalidated_native_scheduler`
+# non-registration: install succeeds for the hook/profile, no timer is
+# registered, and this harness records an explicit `non-pass` after uninstall
+# restores the pre-install state exactly. If a future partial scheduler
+# implementation installs the hook/profile but cannot register the timer, the
+# script asserts those partial artifacts, then requires `ferun uninstall` to
+# restore the pre-install bytes exactly, and still records `non-pass`. A full
+# lifecycle is reported as `pass` only after the native timer is observed loaded
+# and hourly, one native start produced a successful invocation, uninstall
+# removed the timer and owned files, and the pre-install state was restored
+# byte-for-byte.
+#
+# The user manager is the real GitHub-hosted runner account, not a private
+# manager. This script may invoke the explicitly authorized non-interactive
+# linger request for the verified actual user:
+# `sudo -n loginctl enable-linger "$ACTUAL_USER"`. If that changes an originally
+# disabled setting, it restores it with `sudo -n loginctl disable-linger
+# "$ACTUAL_USER"`. It never stops or signals the ambient runner user manager or
+# session bus.
 #
 # Required environment for a real run:
 #   GITHUB_ACTIONS=true
+#   RUNNER_ENVIRONMENT=github-hosted
 #   RUNNER_TEMP=<hosted runner temp>
 #   FERUN_HOSTED_BIN=<absolute built ferun binary>
 # Optional:
@@ -84,11 +96,17 @@ UNINSTALL_EXIT=''
 UNINSTALL_REMOVED='false'
 RESTORATION='not-checked'
 TASK_ABSENT='not-checked'
+TASK_ABSENT_REASON=''
 CLEANUP_FALLBACK='false'
-DOMAIN_READY='false'
-DOMAIN_REASON=''
-MANAGER_PID=''
-DBUS_PID=''
+USER_MANAGER_READY='false'
+USER_MANAGER_REASON=''
+ACTUAL_UID=''
+ACTUAL_USER=''
+RUNTIME_DIR=''
+LINGER_ORIGINAL='unknown'
+LINGER_CHANGED='false'
+LINGER_RESTORED='not-needed'
+LINGER_RESTORE_ATTEMPTED='false'
 PRE_HOOK_TREE=''
 PRE_CARGO_HASH=''
 PRE_STATE_TREE=''
@@ -136,9 +154,13 @@ write_result() {
   "uninstall_removed": $UNINSTALL_REMOVED,
   "restoration": $(json_escape "$RESTORATION"),
   "task_absent": $(json_escape "$TASK_ABSENT"),
+  "task_absent_reason": $(json_escape "$TASK_ABSENT_REASON"),
   "cleanup_fallback": $CLEANUP_FALLBACK,
-  "private_user_domain": $DOMAIN_READY,
-  "private_user_domain_reason": $(json_escape "$DOMAIN_REASON")
+  "user_manager_ready": $USER_MANAGER_READY,
+  "user_manager_reason": $(json_escape "$USER_MANAGER_REASON"),
+  "linger_original": $(json_escape "$LINGER_ORIGINAL"),
+  "linger_changed": $LINGER_CHANGED,
+  "linger_restored": $(json_escape "$LINGER_RESTORED")
 }
 EOF
 }
@@ -147,6 +169,14 @@ finish() {
   local status="$1"
   local code="$2"
   local reason="$3"
+  if declare -F restore_linger >/dev/null 2>&1; then
+    restore_linger
+  fi
+  if [[ "$status" == pass && "$LINGER_RESTORED" == failed ]]; then
+    status='non-pass'
+    code=3
+    reason="the lifecycle completed but the original linger setting could not be restored; $reason"
+  fi
   write_result "$status" "$reason"
   log "$status: $reason"
   exit "$code"
@@ -167,11 +197,11 @@ usage_fail() {
 # shellcheck disable=SC2329
 on_exit() {
   local code=$?
+  if declare -F restore_linger >/dev/null 2>&1; then
+    restore_linger
+  fi
   if [[ -n "$RESULT_FILE" && ! -f "$RESULT_FILE" ]]; then
     write_result fail "unexpected exit $code during phase $PHASE"
-  fi
-  if declare -F cleanup_private_domain >/dev/null 2>&1; then
-    cleanup_private_domain
   fi
 }
 trap on_exit EXIT
@@ -194,7 +224,7 @@ check_only() {
     fail "inert check: required local commands are missing"
   fi
   if [[ "$(uname -s)" == Linux ]]; then
-    log "check: host is Linux; a real run would attempt the isolated lifecycle"
+    log "check: host is Linux; a real run would attempt the hosted lifecycle"
   else
     log "check: host is $(uname -s); inert check only, a real run will refuse"
   fi
@@ -210,8 +240,15 @@ fi
 require_real_run_environment() {
   [[ "${GITHUB_ACTIONS:-}" == true ]] ||
     usage_fail "GITHUB_ACTIONS must be exactly true; refusing a non-hosted run"
+  [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]] ||
+    usage_fail "RUNNER_ENVIRONMENT must be exactly github-hosted; refusing a non-hosted or self-hosted runner"
+  [[ "${RUNNER_OS:-Linux}" == Linux ]] ||
+    usage_fail "RUNNER_OS must be Linux, got ${RUNNER_OS:-unset}"
   [[ "$(uname -s)" == Linux ]] ||
     usage_fail "this hosted validation is Linux-only, got $(uname -s)"
+  if [[ ! -r /etc/os-release ]] || ! grep -q '^ID=ubuntu$' /etc/os-release; then
+    usage_fail "this disposable run requires GitHub-hosted Ubuntu"
+  fi
   [[ "$(id -u)" -ne 0 ]] ||
     usage_fail "root is refused: this validation must run with user-level privileges only"
   [[ -n "${RUNNER_TEMP:-}" ]] ||
@@ -277,94 +314,151 @@ PY
   chmod 600 "$inputs"
 }
 
-prepare_linux_user_domain() {
-  local root="$1"
-  local systemd_bin=''
-  local candidate
-  local bus_socket=''
+linger_state() {
+  loginctl show-user "$ACTUAL_USER" -p Linger --value 2>/dev/null || true
+}
 
-  export XDG_RUNTIME_DIR="$root/run"
-  mkdir -p "$XDG_RUNTIME_DIR"
-  chmod 700 "$XDG_RUNTIME_DIR"
-
-  # Never inherit the runner's session bus. All systemctl --user calls below
-  # must reach the private socket created under this run's XDG_RUNTIME_DIR.
-  unset DBUS_SESSION_BUS_ADDRESS
-  bus_socket="$XDG_RUNTIME_DIR/bus"
-  export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus_socket"
-
-  for candidate in /usr/lib/systemd/systemd /lib/systemd/systemd; do
-    if [[ -x "$candidate" ]]; then
-      systemd_bin="$candidate"
-      break
-    fi
-  done
-  if [[ -z "$systemd_bin" ]] && command -v systemd >/dev/null 2>&1; then
-    systemd_bin="$(command -v systemd)"
+# The only elevated operations this harness performs are the authorized linger
+# request and, only if this run changed it, the restoration of the original
+# disabled setting.
+restore_linger() {
+  [[ "$LINGER_CHANGED" == true ]] || return 0
+  [[ "$LINGER_RESTORE_ATTEMPTED" != true ]] || return 0
+  LINGER_RESTORE_ATTEMPTED='true'
+  local log_path='/dev/null'
+  if [[ -n "$ARTIFACT_DIR" ]]; then
+    log_path="$ARTIFACT_DIR/linger-restore.log"
   fi
-  if [[ -z "$systemd_bin" ]]; then
-    DOMAIN_REASON='systemd --user is not available; cannot establish an isolated user manager'
+  # The redirect is intentionally performed by the unprivileged shell into this
+  # user-owned artifact directory; sudo applies only to loginctl itself.
+  # shellcheck disable=SC2024
+  if sudo -n loginctl disable-linger "$ACTUAL_USER" >"$log_path" 2>&1; then
+    LINGER_RESTORED='true'
+    log "linger: restored the original disabled setting for $ACTUAL_USER"
+  else
+    LINGER_RESTORED='failed'
+    log "warning: could not restore the original linger setting for $ACTUAL_USER; see $log_path"
+  fi
+}
+
+# Reach the real GitHub-hosted user manager. The previous private manager was
+# spawned under the runner temp directory, where the product and systemctl
+# could not reliably reach it. Here the runtime directory and session bus are
+# pinned to the verified uid under /run/user, and the ambient manager is never
+# stopped or signalled.
+prepare_linux_user_manager() {
+  ACTUAL_UID="$(id -u)"
+  ACTUAL_USER="$(id -un)"
+  if [[ ! "$ACTUAL_UID" =~ ^[0-9]+$ || "$ACTUAL_UID" -eq 0 ]]; then
+    USER_MANAGER_REASON="cannot establish a user manager for uid '$ACTUAL_UID'"
     return 0
   fi
-  if ! command -v systemctl >/dev/null 2>&1; then
-    DOMAIN_REASON='systemctl is not available; cannot establish an isolated user manager'
+  local passwd_uid
+  passwd_uid="$(getent passwd "$ACTUAL_USER" 2>/dev/null | cut -d: -f3 || true)"
+  if [[ "$passwd_uid" != "$ACTUAL_UID" ]]; then
+    USER_MANAGER_REASON="id -un '$ACTUAL_USER' does not match uid $ACTUAL_UID in the password database"
+    return 0
+  fi
+  if [[ -n "${USER:-}" && "${USER}" != "$ACTUAL_USER" ]]; then
+    log "user-manager: USER=${USER} differs from verified account $ACTUAL_USER; using the verified account"
+  fi
+  if ! command -v loginctl >/dev/null 2>&1 || ! command -v systemctl >/dev/null 2>&1; then
+    USER_MANAGER_REASON='loginctl or systemctl is not available; cannot reach the hosted user manager'
     return 0
   fi
 
-  if command -v dbus-daemon >/dev/null 2>&1; then
-    dbus-daemon --session --address="$DBUS_SESSION_BUS_ADDRESS" --nofork --nopidfile \
-      >"$ARTIFACT_DIR/dbus-user.log" 2>&1 &
-    DBUS_PID=$!
-  fi
+  # Pin the runtime directory to the verified uid before any product install, so
+  # no install path can silently inherit an unrelated runtime or bus.
+  RUNTIME_DIR="/run/user/$ACTUAL_UID"
+  export XDG_RUNTIME_DIR="$RUNTIME_DIR"
 
-  "$systemd_bin" --user --log-target=console >"$ARTIFACT_DIR/systemd-user.log" 2>&1 &
-  MANAGER_PID=$!
-  for _ in $(seq 1 50); do
-    if [[ -S "$bus_socket" ]] &&
-      [[ "$(stat -c '%u' "$bus_socket" 2>/dev/null || true)" == "$(id -u)" ]] &&
-      [[ "$DBUS_SESSION_BUS_ADDRESS" == "unix:path=$bus_socket" ]] &&
-      systemctl --user show-environment >/dev/null 2>&1; then
-      DOMAIN_READY='true'
-      DOMAIN_REASON='isolated systemd --user manager is reachable through the private XDG_RUNTIME_DIR'
+  LINGER_ORIGINAL="$(linger_state)"
+  case "$LINGER_ORIGINAL" in
+    yes) ;;
+    no)
+      if ! command -v sudo >/dev/null 2>&1; then
+        USER_MANAGER_REASON='sudo is not available; cannot request lingering for the actual user'
+        return 0
+      fi
+      # Same deliberate unprivileged redirect into the user-owned artifact dir.
+      # shellcheck disable=SC2024
+      if ! sudo -n loginctl enable-linger "$ACTUAL_USER" \
+        >"$ARTIFACT_DIR/linger-enable.log" 2>&1; then
+        USER_MANAGER_REASON="sudo -n loginctl enable-linger $ACTUAL_USER exited nonzero; see linger-enable.log"
+        return 0
+      fi
+      LINGER_CHANGED='true'
+      ;;
+    *)
+      USER_MANAGER_REASON="cannot read the current linger setting for $ACTUAL_USER; refusing to change an unknown ambient setting"
       return 0
+      ;;
+  esac
+
+  if [[ "$LINGER_CHANGED" == true ]]; then
+    for _ in $(seq 1 50); do
+      if [[ "$(linger_state)" == yes ]]; then break; fi
+      sleep 0.1
+    done
+    if [[ "$(linger_state)" != yes ]]; then
+      USER_MANAGER_REASON="loginctl did not report Linger=yes for $ACTUAL_USER after enable-linger"
+      return 0
+    fi
+  fi
+
+  local dir_uid dir_mode
+  for _ in $(seq 1 50); do
+    dir_uid="$(stat -c '%u' "$RUNTIME_DIR" 2>/dev/null || true)"
+    dir_mode="$(stat -c '%a' "$RUNTIME_DIR" 2>/dev/null || true)"
+    if [[ -d "$RUNTIME_DIR" && ! -L "$RUNTIME_DIR" &&
+      "$dir_uid" == "$ACTUAL_UID" && "$dir_mode" == 700 ]]; then
+      break
     fi
     sleep 0.1
   done
-  DOMAIN_REASON='could not reach a private systemd --user manager; live registration is not isolated'
-  return 0
-}
-
-# Stop only a process this script spawned, after proving it is still our child
-# and still the expected program. A recycled or runner-owned PID is never
-# signalled.
-stop_spawned_process() {
-  local pid="$1"
-  local expected="$2"
-  [[ "$pid" =~ ^[0-9]+$ ]] || return 0
-  [[ "$pid" -gt 1 ]] || return 0
-  local parent command
-  parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" || return 0
-  command="$(ps -o comm= -p "$pid" 2>/dev/null)" || return 0
-  if [[ "$parent" != "$$" || "$command" != *"$expected"* ]]; then
-    log "cleanup: refusing to signal PID $pid ($command, parent ${parent:-unknown}); it is not the spawned $expected"
+  dir_uid="$(stat -c '%u' "$RUNTIME_DIR" 2>/dev/null || true)"
+  dir_mode="$(stat -c '%a' "$RUNTIME_DIR" 2>/dev/null || true)"
+  if [[ ! -d "$RUNTIME_DIR" || -L "$RUNTIME_DIR" ||
+    "$dir_uid" != "$ACTUAL_UID" || "$dir_mode" != 700 ]]; then
+    USER_MANAGER_REASON="runtime directory $RUNTIME_DIR must be a non-symlink directory owned by uid $ACTUAL_UID with mode 700 (owner=${dir_uid:-missing}, mode=${dir_mode:-missing})"
     return 0
   fi
-  kill "$pid" >/dev/null 2>&1 || true
-}
 
-cleanup_private_domain() {
-  if [[ -n "$MANAGER_PID" ]]; then
-    stop_spawned_process "$MANAGER_PID" systemd
+  local bus_socket="$RUNTIME_DIR/bus"
+  unset DBUS_SESSION_BUS_ADDRESS
+  local bus_uid
+  for _ in $(seq 1 50); do
+    bus_uid="$(stat -c '%u' "$bus_socket" 2>/dev/null || true)"
+    if [[ -S "$bus_socket" && "$bus_uid" == "$ACTUAL_UID" ]]; then break; fi
+    sleep 0.1
+  done
+  bus_uid="$(stat -c '%u' "$bus_socket" 2>/dev/null || true)"
+  if [[ ! -S "$bus_socket" || "$bus_uid" != "$ACTUAL_UID" ]]; then
+    USER_MANAGER_REASON="session bus $bus_socket must be a socket owned by uid $ACTUAL_UID (owner=${bus_uid:-missing})"
+    return 0
   fi
-  if [[ -n "$DBUS_PID" ]]; then
-    stop_spawned_process "$DBUS_PID" dbus-daemon
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus_socket"
+
+  if systemctl --user list-timers --all --no-pager \
+    >"$ARTIFACT_DIR/user-manager-list-timers.txt" 2>&1; then
+    USER_MANAGER_READY='true'
+    USER_MANAGER_REASON="hosted user manager for uid $ACTUAL_UID is reachable through $XDG_RUNTIME_DIR and $DBUS_SESSION_BUS_ADDRESS"
+  else
+    USER_MANAGER_REASON='systemctl --user list-timers exited nonzero; see user-manager-list-timers.txt'
   fi
+  return 0
 }
 
 scheduler_query() {
   local out="$ARTIFACT_DIR/scheduler-query.txt"
   {
-    printf '=== systemctl --user show %s ===\n' "$TIMER_NAME"
+    printf '=== hosted user manager ===\n'
+    printf 'actual_uid=%s\nactual_user=%s\n' "$ACTUAL_UID" "$ACTUAL_USER"
+    printf 'XDG_RUNTIME_DIR=%s\nDBUS_SESSION_BUS_ADDRESS=%s\n' \
+      "${XDG_RUNTIME_DIR:-}" "${DBUS_SESSION_BUS_ADDRESS:-}"
+    printf '\n=== systemctl --user list-timers --all ===\n'
+    systemctl --user list-timers --all --no-pager 2>&1 || true
+    printf '\n=== systemctl --user show %s ===\n' "$TIMER_NAME"
     systemctl --user show "$TIMER_NAME" \
       -p LoadState -p UnitFileState -p ActiveState -p FragmentPath \
       -p NextElapseUSecRealtime -p TimersCalendar --no-pager 2>&1 || true
@@ -401,12 +495,25 @@ timer_is_registered_and_hourly() {
   [[ -n "$next_elapse" && "$next_elapse" != n/a && "$next_elapse" != 0 ]] || return 1
 }
 
-task_absent_now() {
-  local load_state
-  if ! load_state="$(systemctl --user show "$TIMER_NAME" -p LoadState --value 2>/dev/null)"; then
-    return 1
+# Report absence only when the manager answered. A nonzero systemctl result is
+# recorded as `unavailable`, never as absence or presence.
+query_task_absence() {
+  local load_state status
+  TASK_ABSENT='unavailable'
+  TASK_ABSENT_REASON=''
+  set +e
+  load_state="$(systemctl --user show "$TIMER_NAME" -p LoadState --value 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -ne 0 ]]; then
+    TASK_ABSENT_REASON="systemctl --user show $TIMER_NAME exited $status: $(printf '%s' "$load_state" | tr '\n' ' ')"
+    return 0
   fi
-  [[ -z "$load_state" || "$load_state" == 'not-found' ]]
+  if [[ -z "$load_state" || "$load_state" == 'not-found' ]]; then
+    TASK_ABSENT='true'
+  else
+    TASK_ABSENT='false'
+  fi
 }
 
 run_uninstall() {
@@ -464,10 +571,14 @@ verify_restoration() {
     cp "$ARTIFACT_DIR/post-uninstall.manifest" "$ARTIFACT_DIR/post-uninstall.mismatch" || true
     fail "uninstall did not restore the pre-install state exactly; see post-uninstall.mismatch"
   fi
-  TASK_ABSENT="$(if task_absent_now; then printf true; else printf false; fi)"
-  if [[ "$TASK_ABSENT" != true ]]; then
-    fail "the owned hourly timer is still present after uninstall"
-  fi
+  query_task_absence
+  case "$TASK_ABSENT" in
+    true) ;;
+    false) fail "the owned hourly timer is still present after uninstall" ;;
+    unavailable)
+      log "diagnostic: cannot verify $TIMER_NAME absence: $TASK_ABSENT_REASON; not claiming absence"
+      ;;
+  esac
 }
 
 installation_touched_artifacts() {
@@ -533,11 +644,14 @@ if [[ -d "$ORIGINAL_RUSTUP_HOME" ]]; then
   export RUSTUP_HOME="$ORIGINAL_RUSTUP_HOME"
 fi
 
-prepare_linux_user_domain "$ROOT"
-if [[ "$DOMAIN_READY" != true ]]; then
-  log "warning: $DOMAIN_REASON"
+PHASE='user-manager'
+prepare_linux_user_manager
+if [[ "$USER_MANAGER_READY" != true ]]; then
+  # Keep going: the current product's typed non-registration can still be
+  # asserted and cleaned up, but no manager-dependent claim will be made.
+  log "warning: $USER_MANAGER_REASON"
 fi
-if [[ "$DOMAIN_READY" == true ]] &&
+if [[ "$USER_MANAGER_READY" == true ]] &&
   systemctl --user show "$TIMER_NAME" -p LoadState --value 2>/dev/null | grep -qx 'loaded'; then
   usage_fail "refusing to adopt a pre-existing $TIMER_NAME registration"
 fi
@@ -583,7 +697,11 @@ if [[ "$INSTALL_EXIT" -ne 0 ]]; then
     fi
     require_uninstall_removed 'refused partial install'
     verify_restoration
-    nonpass "install refused after a partial install; hook/profile were asserted and uninstall restored the pre-install state exactly: $INSTALL_REASON"
+    REFUSED_REASON="install refused after a partial install; hook/profile were asserted and uninstall restored the pre-install state exactly: $INSTALL_REASON"
+    if [[ "$TASK_ABSENT" == unavailable ]]; then
+      REFUSED_REASON="$REFUSED_REASON; timer absence is unverified: $TASK_ABSENT_REASON"
+    fi
+    nonpass "$REFUSED_REASON"
   fi
 
   # Fail-closed path: the installer must not have changed any owned artifact.
@@ -656,6 +774,18 @@ fi
 
 PHASE='query'
 scheduler_query
+if [[ "$USER_MANAGER_READY" != true ]]; then
+  log "diagnostic: $USER_MANAGER_REASON"
+  if [[ "$REPORT_NON_REGISTRATION" != unvalidated_native_scheduler ]]; then
+    run_uninstall
+    if [[ "$UNINSTALL_EXIT" -ne 0 ]]; then
+      fail "cannot verify registration because the hosted user manager is unavailable, and uninstall failed: $(tr '\n' ' ' <"$ARTIFACT_DIR/uninstall.stderr")"
+    fi
+    require_uninstall_removed 'unavailable user manager'
+    verify_restoration
+    nonpass "install succeeded but the hosted user manager is unavailable ($USER_MANAGER_REASON); the timer could not be listed or verified, and uninstall restored the pre-install state (task absence: $TASK_ABSENT)"
+  fi
+fi
 if timer_is_registered_and_hourly "$TIMER_PATH" "$SERVICE_PATH"; then
   SCHEDULER_REGISTERED='true'
 else
@@ -670,7 +800,11 @@ else
   fi
   require_uninstall_removed 'typed partial install'
   verify_restoration
-  nonpass "install succeeded for hook/profile but intentionally did not register the user/hourly timer ($REPORT_NON_REGISTRATION); partial artifacts were asserted and uninstall restored the pre-install state exactly"
+  PARTIAL_REASON="install succeeded for hook/profile but intentionally did not register the user/hourly timer ($REPORT_NON_REGISTRATION); partial artifacts were asserted and uninstall restored the pre-install state exactly"
+  if [[ "$TASK_ABSENT" == unavailable ]]; then
+    PARTIAL_REASON="$PARTIAL_REASON; timer absence is unverified: $TASK_ABSENT_REASON"
+  fi
+  nonpass "$PARTIAL_REASON"
 fi
 
 PHASE='trigger'
@@ -717,7 +851,12 @@ fi
 if [[ "$REPORT_APPLY_SUPPORTED" != true ]]; then
   nonpass 'the scheduled maintenance unit completed, but the install report says GC/dedupe apply is unsupported on this target; no full lifecycle pass is claimed'
 fi
+if [[ "$USER_MANAGER_READY" != true ]]; then
+  nonpass "the lifecycle otherwise completed but the hosted user manager was unavailable ($USER_MANAGER_REASON); no pass is claimed"
+fi
+if [[ "$TASK_ABSENT" != true ]]; then
+  nonpass "the lifecycle completed but timer absence could not be verified ($TASK_ABSENT_REASON); no pass is claimed"
+fi
 
-cleanup_private_domain
 PHASE='complete'
 finish pass 0 'real install, hourly user timer query, one native trigger, verified completion, uninstall, timer disappearance, and exact pre-install restoration all passed'

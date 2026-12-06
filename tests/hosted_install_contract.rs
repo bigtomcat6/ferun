@@ -5,7 +5,7 @@
 //! only child process it may start is the Linux script's `--check` mode, which
 //! is explicitly inert and writes a `check` result.
 //!
-//! These checks keep the new workflow from becoming an accidental push
+//! These checks keep the new workflow from becoming an accidental broad push
 //! activation, an unpinned action consumer, a secret/pull_request_target
 //! surface, or a direct `maintain` substitute.
 
@@ -55,6 +55,78 @@ fn assert_no_direct_scheduler_substitute(name: &str, text: &str) {
     }
 }
 
+/// Split the first whitespace-delimited token off a line.
+fn split_first_token(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim_start();
+    if text.is_empty() {
+        return None;
+    }
+    let end = text.find(char::is_whitespace).unwrap_or(text.len());
+    Some((&text[..end], &text[end..]))
+}
+
+/// True only when `sudo` is the command being executed on this line, ignoring
+/// leading shell control words. A `sudo` that appears only inside a comment or
+/// a quoted diagnostic message is not treated as an invocation.
+fn line_invokes_sudo(line: &str) -> bool {
+    let mut rest = line.trim_start();
+    loop {
+        let Some((token, tail)) = split_first_token(rest) else {
+            return false;
+        };
+        match token {
+            "if" | "!" | "then" | "else" | "elif" | "do" | "while" | "until" => {
+                rest = tail.trim_start();
+            }
+            "sudo" => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// The only elevated operations the user expressly authorized are the two
+/// non-interactive linger calls against the verified hosted account.
+const AUTHORIZED_LINGER_ENABLE: &str = "sudo -n loginctl enable-linger \"$ACTUAL_USER\"";
+const AUTHORIZED_LINGER_DISABLE: &str = "sudo -n loginctl disable-linger \"$ACTUAL_USER\"";
+
+fn assert_only_authorized_sudo(name: &str, text: &str) {
+    let mut enable = 0;
+    let mut disable = 0;
+    let mut total = 0;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') || !line_invokes_sudo(trimmed) {
+            continue;
+        }
+        total += 1;
+        let index = trimmed
+            .find("sudo ")
+            .expect("a sudo command line must contain the sudo token");
+        let invocation = &trimmed[index..];
+        if invocation.starts_with(AUTHORIZED_LINGER_ENABLE) {
+            enable += 1;
+        } else if invocation.starts_with(AUTHORIZED_LINGER_DISABLE) {
+            disable += 1;
+        } else {
+            panic!(
+                "{name} may run sudo only for the authorized non-interactive linger calls, got: {trimmed}"
+            );
+        }
+    }
+    assert_eq!(
+        total, 2,
+        "{name} must use sudo only for the two expressly authorized linger calls"
+    );
+    assert_eq!(
+        enable, 1,
+        "{name} must enable lingering for the verified actual user"
+    );
+    assert_eq!(
+        disable, 1,
+        "{name} must restore the original linger setting"
+    );
+}
+
 fn assert_uses_are_sha_pinned(text: &str) {
     let mut uses = 0;
     for line in text.lines() {
@@ -84,14 +156,25 @@ fn assert_uses_are_sha_pinned(text: &str) {
 #[test]
 fn workflow_activates_only_manually_or_on_the_owned_pull_request() {
     let text = workflow();
+    // The temporary push trigger must be present, but scoped to exactly the
+    // public feature branch: never main, never a wildcard, never unbounded.
+    let push = text
+        .split("\n  push:")
+        .nth(1)
+        .expect("the temporary exact-branch push trigger must be present");
+    let push = push.split("\npermissions:").next().unwrap_or(push);
     assert!(
-        !text.contains("\n  push:"),
-        "the temporary exact-branch push trigger must stay removed"
+        push.contains("branches:") && push.contains("- feat/v0.1-compression-parity"),
+        "the push trigger must be filtered to the exact feature branch: {push}"
+    );
+    assert!(
+        !push.contains("- main") && !push.contains('*'),
+        "the push trigger must not be persistent or broad: {push}"
     );
     assert_eq!(
         text.matches("branches:").count(),
-        1,
-        "only the pull_request trigger may declare a branch filter"
+        2,
+        "only the scoped push trigger and the pull_request filter may declare branches"
     );
     assert!(!text.contains("pull_request_target"));
     assert!(!text.contains("secrets."));
@@ -106,8 +189,17 @@ fn workflow_activates_only_manually_or_on_the_owned_pull_request() {
 #[test]
 fn workflow_is_gated_to_the_owned_pull_request_and_uploads_both_outcomes() {
     let text = workflow();
-    assert!(!text.contains("github.event_name == 'push'"));
-    assert!(!text.contains("refs/heads/feat/v0.1-compression-parity"));
+    assert_eq!(
+        text.matches("github.event_name == 'push'").count(),
+        2,
+        "both hosted cells must gate the temporary push trigger"
+    );
+    assert_eq!(
+        text.matches("github.ref == 'refs/heads/feat/v0.1-compression-parity'")
+            .count(),
+        2,
+        "the push route must require the exact public feature branch on both cells"
+    );
     assert!(text.contains("github.repository == 'bigtomcat6/ferun'"));
     assert!(text.contains("github.event.inputs.confirm == 'yes'"));
     assert!(text.contains("github.event.pull_request.head.repo.full_name == github.repository"));
@@ -166,8 +258,10 @@ fn scripts_use_native_triggers_and_record_non_pass_honestly() {
     assert!(windows.contains("<LogonType>InteractiveToken</LogonType>"));
     assert!(windows.contains("<RunLevel>LeastPrivilege</RunLevel>"));
 
+    // Elevated access is limited to the two non-interactive linger calls the
+    // user expressly authorized for the verified hosted account; nothing that
+    // reaches a system-wide manager or elevates another command is allowed.
     for forbidden in [
-        "sudo ",
         "systemctl --system",
         "schtasks.exe /RU SYSTEM",
         "/RL HIGHEST",
@@ -177,6 +271,19 @@ fn scripts_use_native_triggers_and_record_non_pass_honestly() {
             "system-wide privilege marker must be absent: {forbidden}"
         );
     }
+    assert!(
+        !windows.contains("sudo"),
+        "the Windows harness must never invoke sudo"
+    );
+    assert_only_authorized_sudo("linux", &linux);
+
+    // Keep the nonproduction, verified-user, query, and exact-cleanup
+    // invariants that surround that access.
+    assert!(linux.contains("RUNNER_ENVIRONMENT") && linux.contains("github-hosted"));
+    assert!(linux.contains("id -un"));
+    assert!(linux.contains("loginctl show-user"));
+    assert!(linux.contains("restore_linger"));
+    assert!(linux.contains("LINGER_CHANGED"));
 }
 
 #[cfg(unix)]

@@ -396,7 +396,7 @@ try {
   }
 
   $script:Root = Join-Path $env:RUNNER_TEMP ('ferun-hosted-install-' + [guid]::NewGuid().ToString('N'))
-  $home = Join-Path $script:Root 'home'
+  $homeDir = Join-Path $script:Root 'home'
   $cargoHome = Join-Path $script:Root 'cargo-home'
   $localAppData = Join-Path $script:Root 'AppData\Local'
   $gitconfig = Join-Path $script:Root 'gitconfig'
@@ -407,14 +407,14 @@ try {
   $inputs = Join-Path $script:Root 'inputs.json'
   $script:InputsPath = $inputs
   $audit = Join-Path $script:Root 'audit.jsonl'
-  $schedulerDir = Join-Path $home 'AppData\Local\ferun\scheduler'
+  $schedulerDir = Join-Path $homeDir 'AppData\Local\ferun\scheduler'
   $stateDir = Join-Path $localAppData 'ferun'
   $cargoConfig = Join-Path $cargoHome 'config.toml'
   $hookPath = Join-Path $hookRoot 'post-commit'
   $originalHome = $env:USERPROFILE
   $originalRustup = $env:RUSTUP_HOME
 
-  foreach ($directory in @($script:Root, $home, $cargoHome, $localAppData,
+  foreach ($directory in @($script:Root, $homeDir, $cargoHome, $localAppData,
       $hookRoot, $worktree, (Join-Path $worktree 'src'), $target)) {
     New-Item -ItemType Directory -Force -Path $directory | Out-Null
   }
@@ -449,8 +449,8 @@ try {
   }
   Write-Utf8NoBom $inputs ($inputsDocument | ConvertTo-Json -Depth 5)
 
-  $env:USERPROFILE = $home
-  $env:HOME = $home
+  $env:USERPROFILE = $homeDir
+  $env:HOME = $homeDir
   $env:CARGO_HOME = $cargoHome
   $env:LOCALAPPDATA = $localAppData
   $env:GIT_CONFIG_GLOBAL = $gitconfig
