@@ -1,21 +1,25 @@
 #!/usr/bin/env bash
-# Scenario one: five fresh linked Leptos worktrees on a dedicated APFS image.
+# Scenario one: fresh linked Leptos worktrees on a dedicated APFS image.
 #
-# This is a deliberately small, single-file runner for the temporary
-# branch-only push experiment.  It does not use the Python parity framework,
-# does not add test doubles, and never fabricates a result.
+# This is a deliberately small, single-file runner for the hosted experiment.
+# It does not use the Python parity framework, does not add test doubles, and
+# never fabricates a result.  Formal runs keep the production path unchanged:
+# five linked worktrees of the pinned Leptos commit.  The opt-in preflight sets
+# SCENARIO_WORKTREES=2 and SCENARIO_WORKSPACE_SOURCE=fixture, swapping only the
+# pinned Leptos source for the tracked tiny Git workspace fixture; the build,
+# seed, maintenance, manifest, marker, and validator phases stay identical.
 #
 # Arms (one hosted macos-26-intel job each):
-#   stock  Rust 1.100.1 stock Cargo, five independent cold builds.
+#   stock  Rust 1.100.1 stock Cargo, independent cold builds.
 #   fork   the pinned official huacnlee/cargo Intel release installed as the
-#          runner's actual ~/.cargo/bin/cargo, same five builds.
+#          runner's actual ~/.cargo/bin/cargo, same cold builds.
 #   ferun  stock Cargo plus the normal Ferun seed/gc CLI.  Worktree zero is
-#          built once as the donor; worktrees one through four are created
+#          built once as the donor; later worktrees are created
 #          just-in-time, seeded from it with `--no-local-reuse`, and rebuilt
 #          cold.  Slim debuginfo is requested only inside this arm's isolated
 #          CARGO_HOME.
 #   ferun-members
-#          identical to `ferun` (same A commit, image size, Leptos pin,
+#          identical to `ferun` (same B commit, image size, Leptos pin,
 #          packages, Rust 1.100.1, slim config, GC schedule) except every
 #          seeded recipient omits `--no-local-reuse`, so local reuse stays on
 #          by default.
@@ -25,8 +29,8 @@
 # child; that behavior is left untouched rather than disabled.
 #
 # Measured state stays on the mounted sparse image: the git object store, the
-# five linked worktrees (the donor before the post-fetch checkpoint, the other
-# four just-in-time inside the measured window), their targets, an isolated
+# linked worktrees (the donor before the post-fetch checkpoint, the others
+# just-in-time inside the measured window), their targets, an isolated
 # HOME (Cargo registry/git caches plus the fork's hard-coded
 # $HOME/.cargo/targets), temporary files, and the Ferun trial root.  Toolchains
 # and the Ferun binary build live outside the image on the runner disk.
@@ -40,10 +44,25 @@
 #   ferun gc <absolute workspace/target> --worktree <absolute workspace> \
 #     --cargo <absolute real stock Cargo> --apply \
 #     --audit <outside-target measured root file> --json
+#   ABS_FERUN maintain --inputs <absolute owner-controlled JSON file>
+#   The maintenance envelope is the shared contract with the packaged hourly
+#   job: {"schema":"ferun.maintenance.inputs/v1","targets":[{"worktree":abs,
+#   "target":abs,"cargo":abs,"audit":abs}]} in and
+#   {"schema":"ferun.maintenance/v1","targets":[{"worktree":abs,"target":abs,
+#   "gc":<ferun.report/v1>,"dedupe":<report>}]} out.  Exactly one newly
+#   completed tuple is supplied per invocation.  Every official and preflight
+#   Ferun run uses this exact `ABS_FERUN maintain --inputs` form; the B binary
+#   is pinned at workflow launch and is consumed without install.  A missing
+#   `maintain --inputs` surface fails early, never with a gc fallback.
 #   A clean zero plan is not treatment; evictions need matching audit rows and
-#   absent paths.  The requested GC proof is `evict-incremental` on a real
-#   modern Cargo 1.100 profile; modern-unit observations are report-only and
-#   are never the proof.
+#   absent paths.  All named A `29935c1` actions are recognized: stdout
+#   `evict-modern-unit`, `evict-incremental`, `remove-loose-object`,
+#   `cleanup-quarantine`, `legacy-unit`; audit `evict-unit`,
+#   `evict-incremental`, `remove-loose-object`, `cleanup-quarantine`.  Only
+#   `evict-incremental` and `remove-loose-object` may count as actual scoped
+#   mutations; modern-unit/evict-unit, cleanup-quarantine and legacy-unit must
+#   stay report-only, and an `evicted`/`ok` claim is denied with the literal
+#   action name.  Unknown actions are rejected with their literal name.
 #
 # Disk headline: raw APFS `final - post-fetch` is reported alongside a
 # build-only headline that subtracts the signed just-in-time worktree-add
@@ -60,12 +79,674 @@
 # same Cargo binary and pinned project.  Local, registry, git and unknown
 # sources are counted separately; an id is never classified by path prefix.
 #
-# Workflow: .github/workflows/experiment.yml restores the scenario-one push
-# trigger from b014193be5f18131207c86645b07c84690f79570 and pins the current
-# immutable public A commit for the two Ferun cells.
+# Workflow: .github/workflows/experiment.yml exposes scenario one through the
+# permanent `scenario_one` dispatch opt-in.  Preflight (2 worktrees, tracked
+# fixture) gates the formal A matrix (5 worktrees, pinned Leptos), and the
+# controller pins the public B maintain commit at launch.  No push trigger is
+# active.
 #
 # Usage: scenario-one-apfs.sh <stock|fork|ferun|ferun-members>
+#        scenario-one-apfs.sh --gc-evidence [--out FILE] AUDIT REPORT TARGET
+#
+# Optional environment:
+#   SCENARIO_WORKTREES=2|5       linked worktrees (preflight 2, formal 5)
+#   SCENARIO_WORKSPACE_SOURCE=leptos|fixture
+#   SCENARIO_FIXTURE_DIR=DIR     tracked fixture directory (fixture source)
+#   SCENARIO_PREFLIGHT=0|1       preflight evidence requirements
+#   SCENARIO_FIXTURE_TARGET_DIR  host target reused by hosted GC fixture tests
+#
+# `--gc-evidence` is the inert, preflight parser seam for the same scoped GC
+# report/audit rules used by the benchmark.  It needs no RUNNER_TEMP, mounts,
+# network, cargo, Ferun binary or mutable state.  It exits 0 only when every
+# supported action+path+bytes row matches the report and audit; exit 3 prints
+# the evidence JSON with literal unknown action names.
 set -euo pipefail
+
+PYTHON="${PYTHON:-python3}"
+GC_EVIDENCE_PY="$(cat <<'PY'
+import json
+import os
+import sys
+
+# Exact named scoped product GC actions from A commit 29935c1.  Every name is
+# recognized, but only the two truly allowed scoped product mutations may
+# count: complete incremental-compilation directories and provably redundant
+# loose codegen objects.  Modern units, quarantine cleanup and legacy units are
+# report-only in v0.1; a report `evicted` or audit `ok` claim for them is denied
+# with the literal action name.
+REPORT_ACTIONS = {
+    "evict-modern-unit": ("evict-unit", False),
+    "evict-incremental": ("evict-incremental", True),
+    "remove-loose-object": ("remove-loose-object", True),
+    "cleanup-quarantine": ("cleanup-quarantine", False),
+    "legacy-unit": (None, False),
+}
+REPORT_TO_AUDIT = {
+    action: audit
+    for action, (audit, _) in REPORT_ACTIONS.items()
+    if audit is not None
+}
+MUTATION_REPORT_ACTIONS = frozenset(
+    action for action, (_, allowed) in REPORT_ACTIONS.items() if allowed
+)
+MUTATION_AUDIT_ACTIONS = frozenset(
+    REPORT_ACTIONS[action][0] for action in MUTATION_REPORT_ACTIONS
+)
+AUDIT_ACTIONS = frozenset(REPORT_TO_AUDIT.values())
+REPORT_ONLY_ACTIONS = frozenset(
+    action for action in REPORT_ACTIONS if action not in MUTATION_REPORT_ACTIONS
+)
+REQUESTED_PROOF_ACTION = "evict-incremental"
+
+
+def u64(value):
+    return type(value) is int and 0 <= value < 2**64
+
+
+def canonical_descendant(path, target_root):
+    if (not isinstance(path, str) or not path or "\0" in path
+            or not os.path.isabs(path) or path == target_root):
+        return None
+    try:
+        if os.path.realpath(path) != path:
+            return None
+        if os.path.commonpath((target_root, path)) != target_root:
+            return None
+    except (OSError, ValueError):
+        return None
+    return path
+
+
+def eviction(value, target_root):
+    path = canonical_descendant(value.get("path"), target_root)
+    if path is None:
+        raise ValueError(
+            "eviction path is not a canonical descendant of this target: "
+            f"{value.get('path')!r}"
+        )
+    size = value.get("bytes")
+    reclaimable = value.get("reclaimable_bytes")
+    basis = value.get("reclaim_basis")
+    if (not u64(size) or not u64(reclaimable)
+            or basis not in ("logical", "physical-exclusive")):
+        raise ValueError(f"invalid eviction accounting for {path}")
+    return path, size, reclaimable, basis
+
+
+def parse_report(path, audit_path, target_root, errors):
+    result = {
+        "report": None,
+        "expected": {},
+        "report_action_counts": {},
+        "report_items": 0,
+        "totals": {},
+    }
+    try:
+        with open(path, encoding="utf-8") as stream:
+            report = json.load(stream)
+    except (OSError, ValueError) as err:
+        errors.append(f"GC stdout: {err}")
+        return result
+    if (not isinstance(report, dict)
+            or report.get("schema") != "ferun.report/v1"
+            or report.get("schema_version") != 1
+            or report.get("command") != "gc"
+            or report.get("mode") != "apply"
+            or report.get("status") != "applied"
+            or report.get("complete") is not True
+            or report.get("errors") not in (None, [])):
+        errors.append("GC stdout: expected a complete, successful ferun.report/v1 gc apply")
+        return result
+    config = report.get("config")
+    if (report.get("roots") != [target_root]
+            or not os.path.isdir(target_root)
+            or report.get("excludes") != []
+            or not isinstance(report.get("layouts"), list)
+            or not u64(report.get("generated_at_unix_ms"))
+            or not isinstance(config, dict)
+            or any(not u64(config.get(key))
+                   for key in ("idle_days", "stale_days", "min_file_size"))
+            or os.path.realpath(str(config.get("audit"))) != os.path.realpath(audit_path)
+            or os.path.realpath(str(report.get("audit_path", audit_path)))
+            != os.path.realpath(audit_path)):
+        errors.append("GC stdout: report context belongs to another target/audit")
+        return result
+    totals = report.get("totals")
+    if not isinstance(totals, dict):
+        errors.append("GC stdout: totals is not an object")
+        return result
+    parsed_totals = {}
+    for name in ("known", "unresolved", "planned", "evicted", "reclaimed",
+                 "skipped", "failed"):
+        bucket = totals.get(name)
+        if not isinstance(bucket, dict):
+            errors.append(f"GC stdout: missing totals.{name}")
+            return result
+        pair = (bucket.get("items"), bucket.get("bytes"))
+        if not all(u64(value) for value in pair):
+            errors.append(f"GC stdout: invalid totals.{name}")
+            return result
+        parsed_totals[name] = pair
+    items = report.get("items", [])
+    if not isinstance(items, list):
+        errors.append("GC stdout: items is not an array")
+        return result
+    expected = {}
+    report_action_counts = {}
+    for position, item in enumerate(items, 1):
+        if not isinstance(item, dict):
+            errors.append(f"GC stdout item {position}: not an object: {item!r}")
+            continue
+        action = item.get("action")
+        if action not in REPORT_ACTIONS:
+            errors.append(
+                f"GC stdout item {position}: unsupported GC report action "
+                f"{action!r}; recognized report actions are "
+                f"{sorted(REPORT_ACTIONS)}"
+            )
+            continue
+        report_action_counts[action] = report_action_counts.get(action, 0) + 1
+        status = item.get("status")
+        mutation_allowed = action in MUTATION_REPORT_ACTIONS
+        if status == "report-only":
+            if "error" in item:
+                errors.append(
+                    f"GC stdout item {position}: report-only action {action!r} "
+                    f"carries an error: {item.get('error')!r}"
+                )
+            continue
+        if not mutation_allowed:
+            # Non-mutation actions must stay report-only; any other status is a
+            # denied mutation claim.  Literal action name in the diagnostic.
+            errors.append(
+                f"GC stdout item {position}: action {action!r} is report-only "
+                f"in the scoped GC policy but claimed status {status!r}; "
+                f"literal action denied as a mutation"
+            )
+            continue
+        if status == "failed":
+            errors.append(
+                f"GC stdout item {position}: action {action!r} failed: "
+                f"{item.get('error')!r}"
+            )
+            continue
+        if status != "evicted":
+            errors.append(
+                f"GC stdout item {position}: unexpected action/status "
+                f"{action}/{status!r}"
+            )
+            continue
+        try:
+            item_path, size, reclaimable, basis = eviction(item, target_root)
+        except ValueError as err:
+            errors.append(f"GC stdout item {position}: {err}")
+            continue
+        key = (REPORT_TO_AUDIT[action], item_path)
+        if key in expected:
+            errors.append(
+                f"GC stdout item {position}: duplicate eviction action "
+                f"{action!r} path {item_path}"
+            )
+            continue
+        expected[key] = {
+            "report_action": action,
+            "audit_action": REPORT_TO_AUDIT[action],
+            "path": item_path,
+            "bytes": size,
+            "reclaimable_bytes": reclaimable,
+            "reclaim_basis": basis,
+        }
+    result.update({
+        "report": report,
+        "expected": expected,
+        "report_action_counts": report_action_counts,
+        "report_items": len(items),
+        "totals": parsed_totals,
+    })
+    return result
+
+
+def parse_audit(path, target_root, errors):
+    audited = {}
+    audit_action_counts = {}
+    failed = skipped = rows = 0
+    missing = False
+    try:
+        stream = open(path, encoding="utf-8")
+    except FileNotFoundError:
+        return audited, audit_action_counts, failed, skipped, rows, True
+    with stream:
+        for position, line in enumerate(stream, 1):
+            if not line.strip():
+                errors.append(f"GC audit row {position}: blank line")
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError as err:
+                errors.append(f"GC audit row {position}: {err}")
+                continue
+            rows += 1
+            if (not isinstance(row, dict)
+                    or row.get("schema") != "ferun.audit/v1"
+                    or row.get("command") != "gc"
+                    or not u64(row.get("ts_unix_ms"))):
+                errors.append(
+                    f"GC audit row {position}: not a scoped GC ferun.audit/v1 row"
+                )
+                continue
+            action = row.get("action")
+            if action not in AUDIT_ACTIONS:
+                errors.append(
+                    f"GC audit row {position}: unsupported GC audit action "
+                    f"{action!r}; recognized audit actions are "
+                    f"{sorted(AUDIT_ACTIONS)}"
+                )
+                continue
+            audit_action_counts[action] = audit_action_counts.get(action, 0) + 1
+            status = row.get("status")
+            if action not in MUTATION_AUDIT_ACTIONS:
+                # `evict-unit` and `cleanup-quarantine` are recognized names
+                # but remain report-only in the scoped v0.1 product; a
+                # successful audit row is a denied mutation claim.
+                errors.append(
+                    f"GC audit row {position}: action {action!r} is "
+                    f"report-only in the scoped GC policy but audit status is "
+                    f"{status!r}; literal action denied as a mutation"
+                )
+                continue
+            if status == "failed":
+                failed += 1
+                errors.append(
+                    f"GC audit row {position}: action {action!r} status "
+                    f"{status!r}: {row.get('error')!r}"
+                )
+                continue
+            if status == "skipped":
+                skipped += 1
+                errors.append(
+                    f"GC audit row {position}: action {action!r} status "
+                    f"{status!r}: {row.get('error')!r}"
+                )
+                continue
+            if status != "ok" or "error" in row:
+                errors.append(
+                    f"GC audit row {position}: action {action!r} is not a "
+                    f"successful status 'ok': {status!r}"
+                )
+                continue
+            try:
+                row_path, size, reclaimable, basis = eviction(row, target_root)
+            except ValueError as err:
+                errors.append(f"GC audit row {position}: {err}")
+                continue
+            key = (action, row_path)
+            if key in audited:
+                errors.append(
+                    f"GC audit row {position}: duplicate action {action!r} "
+                    f"path {row_path}"
+                )
+                continue
+            try:
+                os.lstat(row_path)
+            except FileNotFoundError:
+                pass
+            else:
+                errors.append(
+                    f"GC audit row {position}: audited eviction path still "
+                    f"exists: {row_path}"
+                )
+            audited[key] = {
+                "audit_action": action,
+                "path": row_path,
+                "bytes": size,
+                "reclaimable_bytes": reclaimable,
+                "reclaim_basis": basis,
+            }
+    return audited, audit_action_counts, failed, skipped, rows, missing
+
+
+def compare(expected, audited, totals, errors):
+    missing = sorted(set(expected) - set(audited))
+    extra = sorted(set(audited) - set(expected))
+    for action, path in missing:
+        errors.append(
+            f"GC report eviction has no successful audit row: action "
+            f"{action!r} path {path}"
+        )
+    for action, path in extra:
+        errors.append(
+            f"GC audit row has no report eviction: action {action!r} "
+            f"path {path}"
+        )
+    for key in sorted(set(expected) & set(audited)):
+        left, right = expected[key], audited[key]
+        for field in ("bytes", "reclaimable_bytes", "reclaim_basis"):
+            if left[field] != right[field]:
+                errors.append(
+                    f"GC report/audit mismatch for action {key[0]!r} path "
+                    f"{key[1]}: {field} report={left[field]!r} "
+                    f"audit={right[field]!r}"
+                )
+    expected_by_action = {}
+    for value in expected.values():
+        expected_by_action[value["report_action"]] = (
+            expected_by_action.get(value["report_action"], 0) + 1
+        )
+    for report_action in MUTATION_REPORT_ACTIONS:
+        audit_action = REPORT_TO_AUDIT[report_action]
+        left = expected_by_action.get(report_action, 0)
+        right = sum(
+            1 for value in audited.values()
+            if value["audit_action"] == audit_action
+        )
+        if left != right:
+            errors.append(
+                f"GC action count mismatch for report {report_action!r} -> "
+                f"audit {audit_action!r}: report={left} audit={right}"
+            )
+    planned = totals.get("planned", (0, 0))
+    evicted = totals.get("evicted", (0, 0))
+    reclaimed = totals.get("reclaimed", (0, 0))
+    logical = (len(expected), sum(value["bytes"] for value in expected.values()))
+    physical = (
+        len(expected),
+        sum(value["reclaimable_bytes"] for value in expected.values()),
+    )
+    if planned != logical or evicted != logical or reclaimed != physical:
+        errors.append(
+            f"GC totals do not match completed evictions: planned={planned} "
+            f"evicted={evicted} reclaimed={reclaimed} expected_logical="
+            f"{logical} expected_reclaimable={physical}"
+        )
+    if totals.get("failed") != (0, 0) or totals.get("skipped") != (0, 0):
+        errors.append(
+            f"GC report has failed/skipped totals: failed={totals.get('failed')} "
+            f"skipped={totals.get('skipped')}"
+        )
+
+
+def validate(audit_path, report_path, target_root):
+    errors = []
+    report_result = parse_report(report_path, audit_path, target_root, errors)
+    expected = report_result["expected"]
+    audited, audit_action_counts, failed, skipped, rows, missing = parse_audit(
+        audit_path, target_root, errors
+    )
+    if missing and not expected:
+        # A complete zero-plan apply legitimately opens no audit rows.
+        pass
+    elif missing:
+        errors.append(f"GC audit: missing required rows: {audit_path}")
+    totals = report_result["totals"]
+    if totals:
+        compare(expected, audited, totals, errors)
+    elif expected or audited:
+        errors.append("GC stdout: totals unavailable; report/audit equality unproven")
+    return {
+        "schema": "ferun.scenario-one.gc-evidence/v1",
+        "ok": not errors,
+        "errors": errors,
+        "target": target_root,
+        "audit_path": audit_path,
+        "report_path": report_path,
+        "audit_missing": missing,
+        "report_items": report_result["report_items"],
+        "audit_rows": rows,
+        "report_action_counts": report_result["report_action_counts"],
+        "audit_action_counts": audit_action_counts,
+        "mutation_count": len(expected),
+        "mutation_bytes": sum(value["bytes"] for value in expected.values()),
+        "mutation_reclaimable_bytes": sum(
+            value["reclaimable_bytes"] for value in expected.values()
+        ),
+        "failed_rows": failed,
+        "skipped_rows": skipped,
+        "requested_proof_action": REQUESTED_PROOF_ACTION,
+        "requested_proof_count": sum(
+            1 for value in expected.values()
+            if value["report_action"] == REQUESTED_PROOF_ACTION
+        ),
+        "recognized_report_actions": sorted(REPORT_ACTIONS),
+        "recognized_audit_actions": sorted(AUDIT_ACTIONS),
+        "mutation_report_actions": sorted(MUTATION_REPORT_ACTIONS),
+        "mutation_audit_actions": sorted(MUTATION_AUDIT_ACTIONS),
+        "report_only_report_actions": sorted(REPORT_ONLY_ACTIONS),
+        "supported_report_actions": sorted(REPORT_ACTIONS),
+        "supported_audit_actions": sorted(AUDIT_ACTIONS),
+        "no_mutation": not errors and len(expected) == 0,
+        "structured_zero": (
+            not errors and report_result["report_items"] == 0
+        ),
+        "expected": sorted(expected.values(), key=lambda value: value["path"]),
+        "audited": sorted(audited.values(), key=lambda value: value["path"]),
+    }
+
+
+def main(argv):
+    out = None
+    positional = []
+    position = 0
+    while position < len(argv):
+        if argv[position] == "--out" and position + 1 < len(argv):
+            out = argv[position + 1]
+            position += 2
+        else:
+            positional.append(argv[position])
+            position += 1
+    if len(positional) != 3:
+        print("usage: --gc-evidence [--out FILE] AUDIT REPORT TARGET",
+              file=sys.stderr)
+        return 2
+    audit, report, target = positional
+    target_root = os.path.realpath(target)
+    payload = validate(audit, report, target_root)
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    if out:
+        with open(out, "w", encoding="utf-8") as stream:
+            stream.write(text)
+    print(text, end="")
+    return 0 if payload["ok"] else 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
+PY
+)"
+incremental_logical_json() {
+  local worktree="$1" build_log="$2" cargo_home="$3" arm="$4"
+  local detail="${5:-}"
+  "$PYTHON" - "$worktree" "$build_log" "$cargo_home" "$arm" "$detail" <<'PY'
+import glob
+import json
+import os
+import re
+import shlex
+import sys
+
+worktree, build_log, cargo_home, arm, detail = sys.argv[1:6]
+roots = []
+
+def add_root(path, source):
+    if not isinstance(path, str) or not path or not os.path.isabs(path):
+        return
+    normalized = os.path.realpath(path)
+    if all(existing["path"] != normalized for existing in roots):
+        roots.append({"path": normalized, "source": source})
+
+# Real known roots first: the actual `-C incremental=<dir>` paths from this
+# build's Cargo rustc invocations.  This is what catches fork sessions that
+# live under the measured CARGO_HOME shared target rather than the worktree.
+invocation_roots = []
+try:
+    with open(build_log, encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            match = re.match(r"^\s*Running `(.+?)`\s*$", line)
+            if not match:
+                continue
+            try:
+                argv = shlex.split(match.group(1))
+            except ValueError:
+                continue
+            for position, token in enumerate(argv):
+                value = None
+                if token == "-C" and position + 1 < len(argv):
+                    candidate = argv[position + 1]
+                    if candidate.startswith("incremental="):
+                        value = candidate.split("=", 1)[1]
+                elif token.startswith("-Cincremental="):
+                    value = token.split("=", 1)[1]
+                if value:
+                    invocation_roots.append(value)
+except OSError:
+    invocation_roots = []
+for root in invocation_roots:
+    add_root(root, "cargo-invocation")
+
+# The worktree-local profile root is always checked so a true zero is not
+# confused with an unknown root.
+add_root(os.path.join(worktree, "target", "debug", "incremental"),
+         "worktree-default")
+
+# The fork's hard-coded measured CARGO_HOME/targets is only peeked for the
+# stock/fork arms and only at known `.../debug/incremental` shapes.  These are
+# diagnostic logical peeks, never part of the final df report.
+fork_shared_present = os.path.isdir(os.path.join(cargo_home, "targets"))
+if arm in ("stock", "fork"):
+    for pattern in ("targets/*/debug/incremental",
+                    "targets/*/*/debug/incremental"):
+        for path in glob.glob(os.path.join(cargo_home, pattern)):
+            add_root(path, "cargo-home-target-peek")
+
+seen = set()
+files = 0
+bytes_ = 0
+unique_inodes = 0
+duplicate_inodes = 0
+walk_errors = []
+per_root = []
+for entry in roots:
+    root = entry["path"]
+    root_files = 0
+    root_bytes = 0
+    present = os.path.isdir(root) and not os.path.islink(root)
+    if present:
+        for directory, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = [
+                name for name in dirnames
+                if not os.path.islink(os.path.join(directory, name))
+            ]
+            for name in filenames:
+                path = os.path.join(directory, name)
+                try:
+                    info = os.lstat(path)
+                except OSError as err:
+                    walk_errors.append(f"{path}: {err}")
+                    continue
+                if os.path.islink(path) or not os.path.isfile(path):
+                    continue
+                root_files += 1
+                root_bytes += info.st_size
+                identity = (info.st_dev, info.st_ino)
+                if identity in seen:
+                    duplicate_inodes += 1
+                    continue
+                seen.add(identity)
+                files += 1
+                bytes_ += info.st_size
+    per_root.append({
+        "path": root,
+        "source": entry["source"],
+        "present": present,
+        "files": root_files,
+        "logical_bytes": root_bytes,
+    })
+    unique_inodes = len(seen)
+
+if not any(entry["present"] for entry in per_root):
+    if arm == "fork" and fork_shared_present:
+        measured = False
+        uncertainty = (
+            "fork shared CARGO_HOME/targets exists but no known incremental "
+            "root was found; reporting unmeasured rather than a false zero"
+        )
+    else:
+        measured = True
+        uncertainty = None
+else:
+    measured = True
+    uncertainty = None
+
+payload = {
+    "schema": "ferun.scenario-one.incremental-logical/v2",
+    "arm": arm,
+    "scope": (
+        "stock/fork-peek-logical-only" if arm in ("stock", "fork")
+        else "ferun-logical-only"
+    ),
+    "measured": measured,
+    "unmeasured": not measured,
+    "uncertainty": uncertainty,
+    "files": files if measured else None,
+    "logical_bytes": bytes_ if measured else None,
+    "unique_inodes": unique_inodes if measured else None,
+    "duplicate_inode_files_skipped": duplicate_inodes,
+    "roots": per_root,
+    "root_count": len(roots),
+    "cargo_invocation_roots": sorted(set(invocation_roots)),
+    "fork_shared_target_present": fork_shared_present,
+    "walk_errors": walk_errors[:8],
+    "walk_error_count": len(walk_errors),
+    "follows_symlinks": False,
+    "counts_hardlinks_once": True,
+    "used_as_final_df": False,
+    "basis": (
+        "raw logical lstat sizes from actual Cargo invocation roots plus known "
+        "worktree/fork paths, deduplicated by (dev, ino); never df"
+    ),
+}
+if detail:
+    with open(detail, "w", encoding="utf-8") as stream:
+        json.dump(payload, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+print(json.dumps(payload, sort_keys=True))
+PY
+}
+
+# Shared prompt: a B binary must advertise both the maintain subcommand and
+# its --inputs flag.  A's global `--help` shortcut can exit 0 for any leading
+# token, so exit status alone is not evidence.
+maintain_help_supports() {
+  local help_text="${1:-}"
+  printf '%s\n' "$help_text" |
+    grep -Eq '(^|[[:space:]])maintain([[:space:]]|$)' &&
+    printf '%s\n' "$help_text" | grep -q -- '--inputs'
+}
+if [ "${1:-}" = "--incremental-probe" ]; then
+  [ "$#" -ge 5 ] || {
+    echo "usage: $0 --incremental-probe WORKTREE BUILD_LOG CARGO_HOME ARM [DETAIL]" >&2
+    exit 2
+  }
+  shift
+  incremental_logical_json "$@"
+  exit $?
+fi
+if [ "${1:-}" = "--maintain-probe" ]; then
+  [ "$#" -eq 2 ] || {
+    echo "usage: $0 --maintain-probe ABS_FERUN" >&2
+    exit 2
+  }
+  maintain_probe_help="$("$2" maintain --help 2>&1 || true)"
+  if maintain_help_supports "$maintain_probe_help"; then
+    printf '%s\n' "$maintain_probe_help"
+    exit 0
+  fi
+  printf '%s\n' "$maintain_probe_help" >&2
+  exit 3
+fi
+if [ "${1:-}" = "--gc-evidence" ]; then
+  shift
+  exec "$PYTHON" -c "$GC_EVIDENCE_PY" "$@"
+fi
 
 ARM="${1:-}"
 case "$ARM" in
@@ -77,11 +758,50 @@ case "$ARM" in
 esac
 
 PYTHON="${PYTHON:-python3}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 LEPTOS_URL="https://github.com/leptos-rs/leptos.git"
 LEPTOS_TAG="v0.8.12"
 LEPTOS_COMMIT="7f4b5eb4d1f89ab8fadfa1adca6b2acb7557e66d"
-WORKTREES=5
+WORKTREES="${SCENARIO_WORKTREES:-5}"
+case "$WORKTREES" in
+  2|3|4|5) ;;
+  *)
+    echo "SCENARIO_WORKTREES must be 2..5, got: $WORKTREES" >&2
+    exit 2
+    ;;
+esac
+export SCENARIO_WORKTREES="$WORKTREES"
+WORKSPACE_SOURCE="${SCENARIO_WORKSPACE_SOURCE:-leptos}"
+case "$WORKSPACE_SOURCE" in
+  leptos|fixture) ;;
+  *)
+    echo "SCENARIO_WORKSPACE_SOURCE must be leptos or fixture, got: $WORKSPACE_SOURCE" >&2
+    exit 2
+    ;;
+esac
+PREFLIGHT="${SCENARIO_PREFLIGHT:-0}"
+case "$PREFLIGHT" in
+  0|1) ;;
+  *)
+    echo "SCENARIO_PREFLIGHT must be 0 or 1, got: $PREFLIGHT" >&2
+    exit 2
+    ;;
+esac
+FIXTURE_WORKSPACE_DIR="${SCENARIO_FIXTURE_DIR:-$SCRIPT_DIR/../fixtures/scenario-one-workspace}"
+FIXTURE_REPO=""
 RUST_VERSION="1.100.1"
+# Explicit runner input.  `ci` preserves the historical CI=1 behavior (no
+# -C incremental in measured Cargo calls).  `on` sets CARGO_INCREMENTAL=1 on
+# every measured Cargo invocation and requires actual -C incremental flags on
+# local workspace units while reporting (not enabling) registry-unit scope.
+INCREMENTAL_MODE="${FERUN_SCENARIO_INCREMENTAL:-ci}"
+case "$INCREMENTAL_MODE" in
+  ci|on) ;;
+  *)
+    echo "FERUN_SCENARIO_INCREMENTAL must be ci or on, got: $INCREMENTAL_MODE" >&2
+    exit 2
+    ;;
+esac
 
 FORK_REPO="huacnlee/cargo"
 FORK_TAG="v0.103.0-2"
@@ -113,9 +833,15 @@ GIT_DIR="$GIT_ROOT/repo.git"
 HOST_BUILD="$BASE/host"
 FERUN_A_REPO="${FERUN_A_REPO:-https://github.com/bigtomcat6/ferun.git}"
 FERUN_A_COMMIT="${FERUN_A_COMMIT:-}"
+# The B maintenance implementation is pinned by the workflow launch.  This
+# script only consumes the pinned absolute binary and its `maintain --inputs`
+# contract; it never installs, seeds or applies a local B build.
+FERUN_B_COMMIT="${FERUN_B_COMMIT:-}"
 
 CONTRACT_SEED='ferun seed <absolute destination worktree> --donor <absolute donor worktree> --cargo <absolute real stock Cargo> [--no-local-reuse] (local reuse on by default)'
 CONTRACT_GC='ferun gc <absolute workspace/target> --worktree <absolute workspace> --cargo <absolute real stock Cargo> --apply --audit <outside-target measured root file> --json'
+CONTRACT_MAINTAIN='ABS_FERUN maintain --inputs <absolute owner-controlled ferun.maintenance.inputs/v1 file>'
+MAINTAIN_SUPPORTED=""
 
 STATUS="running"
 REASON=""
@@ -132,7 +858,6 @@ FORK_ARCH=""
 FIXTURE_MOUNT=""
 FIXTURE_IMAGE=""
 METADATA_DELTA_KIB=0
-WORKFLOW_RESTORE_COMMIT="b014193be5f18131207c86645b07c84690f79570"
 MANIFEST_HELPER="$BASE/manifest-delta.py"
 FIXTURE_EXPECTED_IGNORED_CASES=4
 HOSTED_GC_MODERN_TEST="hosted_gc_modern"
@@ -151,15 +876,59 @@ HOSTED_GC_LOOSE_EVIDENCE_MARKER="FERUN_HOSTED_LOOSE_EVIDENCE action=remove-loose
 HOSTED_GC_MODERN_DF_MARKER="FERUN_HOSTED_GC_EVIDENCE df_direction="
 # `unset` means the add happened before the post-fetch checkpoint (or was not
 # measured); a real post-fetch delta may be any signed integer, including a
-# negative one.  Entries 1..4 are set only for just-in-time adds after it.
-WORKTREE_ADD_KIB=(unset unset unset unset unset)
-
-mkdir -p "$BASE" "$REPORT_DIR" "$LOGS" "$RAW_DIR/logs" "$REPORT_DIR/builds" \
-  "$REPORT_DIR/seed" "$REPORT_DIR/gc" "$REPORT_DIR/df" "$REPORT_DIR/manifests"
+# negative one.  Entries 1..N-1 are set only for just-in-time adds after it.
+WORKTREE_ADD_KIB=()
+for ((worktree_index = 0; worktree_index < WORKTREES; worktree_index++)); do
+  WORKTREE_ADD_KIB[worktree_index]="unset"
+done
 
 log() { printf '%s\n' "$*"; }
 note() { printf '%s\n' "$*" >> "$REPORT_DIR/notes.txt"; }
-note "temporary scenario-one push trigger restored from $WORKFLOW_RESTORE_COMMIT; Ferun arms pin A commit $FERUN_A_COMMIT."
+
+mkdir -p "$BASE" "$REPORT_DIR" "$LOGS" "$RAW_DIR/logs" "$REPORT_DIR/builds" \
+  "$REPORT_DIR/seed" "$REPORT_DIR/gc" "$REPORT_DIR/df" "$REPORT_DIR/manifests" \
+  "$BASE/maintenance"
+
+# Fixture source: build a real tiny Git commit from the tracked preflight
+# workspace.  Only the source object store changes; the build, seed,
+# maintenance, manifest, marker, and evidence-validator paths are identical.
+if [ "$WORKSPACE_SOURCE" = "fixture" ]; then
+  [ -d "$FIXTURE_WORKSPACE_DIR" ] ||
+    block "tracked scenario-one fixture directory is absent: $FIXTURE_WORKSPACE_DIR"
+  FIXTURE_WORKSPACE_DIR="$(cd "$FIXTURE_WORKSPACE_DIR" && pwd -P)"
+  SCENARIO_FIXTURE_DIR="$FIXTURE_WORKSPACE_DIR"
+  export SCENARIO_FIXTURE_DIR
+  FIXTURE_REPO="$BASE/fixture.git"
+  FIXTURE_INDEX="$BASE/fixture.index"
+  rm -rf "$FIXTURE_REPO" "$FIXTURE_INDEX"
+  {
+    git init --quiet --bare "$FIXTURE_REPO"
+    GIT_INDEX_FILE="$FIXTURE_INDEX" git --git-dir="$FIXTURE_REPO" \
+      --work-tree="$FIXTURE_WORKSPACE_DIR" add -A
+    FIXTURE_TREE="$(GIT_INDEX_FILE="$FIXTURE_INDEX" \
+      git --git-dir="$FIXTURE_REPO" --work-tree="$FIXTURE_WORKSPACE_DIR" \
+      write-tree)"
+    FIXTURE_PREPARED_COMMIT="$(
+      printf '%s\n' 'scenario-one tracked fixture' |
+        GIT_AUTHOR_NAME=ferun-fixture \
+        GIT_AUTHOR_EMAIL=ferun-fixture@example.invalid \
+        GIT_AUTHOR_DATE='2000-01-01T00:00:00Z' \
+        GIT_COMMITTER_NAME=ferun-fixture \
+        GIT_COMMITTER_EMAIL=ferun-fixture@example.invalid \
+        GIT_COMMITTER_DATE='2000-01-01T00:00:00Z' \
+        git --git-dir="$FIXTURE_REPO" commit-tree "$FIXTURE_TREE"
+    )"
+    git --git-dir="$FIXTURE_REPO" update-ref \
+      "refs/tags/scenario-one-fixture" "$FIXTURE_PREPARED_COMMIT"
+  } > "$RAW_DIR/logs/fixture-prep.log" 2>&1 ||
+    block "could not prepare the tracked scenario-one fixture Git commit"
+  LEPTOS_URL="fixture:scenario-one-workspace"
+  LEPTOS_TAG="scenario-one-fixture"
+  LEPTOS_COMMIT="$FIXTURE_PREPARED_COMMIT"
+  note "preflight source is the tracked fixture $FIXTURE_WORKSPACE_DIR at $LEPTOS_COMMIT; formal source remains pinned Leptos."
+fi
+
+note "scenario-one runs through manual dispatch plus the temporary reviewed branch-only push trigger; Ferun arms build the single public B commit $FERUN_B_COMMIT (descends A $FERUN_A_COMMIT) for seed, maintain, and hosted tests."
 
 cat > "$MANIFEST_HELPER" <<'PY'
 #!/usr/bin/env python3
@@ -1026,14 +1795,15 @@ PY
   emit final_output_identity "path=$out"
 }
 record_rustc_commands() {
-  local index="$1" worktree="$2" rc="$3"
+  local index="$1" worktree="$2" rc="$3" package_index="${4:-}"
   local out="$REPORT_DIR/builds/rustc-$index.json"
   local summary
   summary="$("$PYTHON" - "$out" "$RAW_DIR/logs/build-$index.log" "$ARM" \
-    "$index" "$worktree" "$rc" "$STOCK_RUSTC" "$STOCK_RUSTDOC" <<'PY'
+    "$index" "$worktree" "$rc" "$STOCK_RUSTC" "$STOCK_RUSTDOC" \
+    "$INCREMENTAL_MODE" "$package_index" <<'PY'
 import json, os, re, shlex, sys
 (out, log_path, arm, index, worktree, rc, stock_rustc,
- stock_rustdoc) = sys.argv[1:9]
+ stock_rustdoc, incremental_mode, package_index) = sys.argv[1:11]
 try:
     raw = open(log_path, encoding="utf-8", errors="replace").read()
 except Exception:
@@ -1094,8 +1864,98 @@ def z_flags(argv):
             found.append(token)
     return found
 
+def crate_name(argv):
+    for position, token in enumerate(argv):
+        if token == "--crate-name" and position + 1 < len(argv):
+            return argv[position + 1]
+        if token.startswith("--crate-name="):
+            return token.split("=", 1)[1]
+    return None
+
+# Exact local-unit scope comes from the locked offline package index, never
+# from a path prefix.  Cargo names dependencies with registry/git metadata
+# sources; workspace/path packages have a null source and are classified local.
+name_kinds = {}
+local_classification_ok = False
+if package_index and os.path.isfile(package_index):
+    try:
+        index_doc = json.load(open(package_index, encoding="utf-8"))
+        for package in index_doc.get("packages") or []:
+            names = [package.get("name")]
+            names += [target.get("name")
+                      for target in package.get("targets") or []]
+            for name in names:
+                if not isinstance(name, str) or not name:
+                    continue
+                for variant in (name, name.replace("-", "_")):
+                    name_kinds.setdefault(variant, set()).add(
+                        package.get("kind")
+                    )
+        local_classification_ok = True
+    except (OSError, ValueError):
+        name_kinds = {}
+local_names = {
+    name for name, kinds in name_kinds.items() if kinds == {"local"}
+}
+local_classification_ok = (
+    local_classification_ok and (bool(local_names) or not compiler_commands)
+)
+ambiguous_names = {
+    name for name, kinds in name_kinds.items()
+    if "local" in kinds and len(kinds) > 1
+}
+
+def capped_lints(argv):
+    for position, token in enumerate(argv):
+        if token == "--cap-lints" and position + 1 < len(argv):
+            return argv[position + 1] == "allow"
+        if token.startswith("--cap-lints="):
+            return token.split("=", 1)[1] == "allow"
+    return False
+
+local_commands = []
+ambiguous_commands = []
+nonlocal_commands = []
+for argv in compiler_commands:
+    name = crate_name(argv)
+    if name in ambiguous_names:
+        ambiguous_commands.append(argv)
+    elif name in local_names:
+        if capped_lints(argv):
+            # Cargo caps future-incompat dependency lints at allow; a local
+            # package always carries its own lint flags, so this is nonlocal.
+            nonlocal_commands.append(argv)
+        else:
+            local_commands.append(argv)
+    else:
+        nonlocal_commands.append(argv)
+local_incremental = [
+    argv for argv in local_commands if incremental_flag(argv)
+]
+nonlocal_incremental = [
+    argv for argv in nonlocal_commands if incremental_flag(argv)
+]
 incremental = [argv for argv in compiler_commands if incremental_flag(argv)]
 all_z = [flag for argv in compiler_commands for flag in z_flags(argv)]
+if incremental_mode == "on":
+    # Verify local-unit coverage; registry/git scope is reported, never
+    # required.  Cargo normally withholds -C incremental from dependencies, but
+    # an observed nonlocal flag is evidence, not a harness failure.
+    if local_commands:
+        effective_local = len(local_incremental) == len(local_commands)
+        policy_ok = effective_local
+    else:
+        effective_local = None
+        policy_ok = True
+    expected_incremental = "local-units-required;registry-reported-not-enabled"
+elif incremental_mode == "ci":
+    effective_local = False
+    policy_ok = not incremental
+    expected_incremental = "disabled-by-ci"
+else:
+    effective_local = None
+    policy_ok = False
+    expected_incremental = "invalid-mode"
 if arm == "fork":
     allowed_z = [
         flag for flag in all_z
@@ -1138,6 +1998,26 @@ payload = {
     "running_rustc_commands_truncated": len(compiler_commands) > 64,
     "incremental_flag_command_count": len(incremental),
     "incremental_split_or_joined_flag_seen": bool(incremental),
+    "incremental_mode": incremental_mode,
+    "incremental_scope": expected_incremental,
+    "incremental_scope_rule": (
+        "local units come from the locked offline package index (metadata "
+        "source null); registry/git units are the remainder, never a path prefix"
+    ),
+    "local_package_index_path": package_index or None,
+    "local_unit_classification_ok": local_classification_ok,
+    "local_ambiguous_crate_names": sorted(ambiguous_names),
+    "local_ambiguous_command_count": len(ambiguous_commands),
+    "local_unit_rule": (
+        "workspace/local package name from locked offline metadata, excluding "
+        "Cargo dependency --cap-lints allow units; ambiguous names are reported"
+    ),
+    "local_compiler_command_count": len(local_commands),
+    "local_incremental_flag_command_count": len(local_incremental),
+    "nonlocal_compiler_command_count": len(nonlocal_commands),
+    "nonlocal_incremental_flag_command_count": len(nonlocal_incremental),
+    "effective_incremental_for_local_units": effective_local,
+    "incremental_policy_ok": policy_ok,
     "z_flag_command_count": len(all_z),
     "allowed_z_flags": allowed_z,
     "disallowed_z_flags": disallowed_z,
@@ -1148,7 +2028,7 @@ payload = {
     "harness_added_z_flag": False,
     "rustc_wrapper_present": False,
     "measured_state": {
-        "CARGO_INCREMENTAL": "unset",
+        "CARGO_INCREMENTAL": "1" if incremental_mode == "on" else "unset",
         "CI": "1",
         "CARGO_FORK_AUTO_UPDATE": "0",
         "CARGO_CACHE_RUSTC_INFO": "0",
@@ -1160,15 +2040,27 @@ payload = {
         "Only actual --crate-name rustc compilations are selected; build "
         "script programs and rustdoc are excluded, and any other compiler "
         "program is unrecognized. Cargo -v is observability only. "
-        "CARGO_INCREMENTAL/RUSTFLAGS/RUSTC_WRAPPER are unset and the harness "
-        "adds no -C incremental or -Z. Fork may carry only its exact default "
-        "-Zremap-cwd-prefix=. or -Zallow-features=... flags."
+        f"FERUN_SCENARIO_INCREMENTAL={incremental_mode}: "
+        + (
+            "CARGO_INCREMENTAL=1 is set on measured Cargo calls; actual local "
+            "-C incremental coverage is recorded (zero is a failure, partial "
+            "coverage is reported), and any nonlocal flag is observed scope "
+            "evidence, not required."
+            if incremental_mode == "on" else
+            "CARGO_INCREMENTAL is unset and no -C incremental is allowed."
+        )
+        + " RUSTFLAGS/RUSTC_WRAPPER are unset and the harness adds no -Z. "
+        "Fork may carry only its exact default -Zremap-cwd-prefix=. or "
+        "-Zallow-features=... flags."
     ),
 }
 with open(out, "w", encoding="utf-8") as stream:
     stream.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
 print(len(compiler_commands), len(incremental), len(all_z),
-      len(disallowed_z), len(unrecognized), str(program_ok).lower())
+      len(disallowed_z), len(unrecognized), str(program_ok).lower(),
+      len(local_commands), len(local_incremental), len(nonlocal_incremental),
+      str(policy_ok).lower(), str(local_classification_ok).lower(),
+      "unknown" if effective_local is None else str(effective_local).lower())
 PY
 )" || {
     RUSTC_COMPILER_COUNT=0
@@ -1177,17 +2069,32 @@ PY
     RUSTC_DISALLOWED_Z_COUNT=0
     RUSTC_UNRECOGNIZED_COUNT=0
     RUSTC_PROGRAM_OK=false
+    RUSTC_LOCAL_COUNT=0
+    RUSTC_LOCAL_INCREMENTAL_COUNT=0
+    RUSTC_NONLOCAL_INCREMENTAL_COUNT=0
+    RUSTC_INCREMENTAL_POLICY_OK=false
+    RUSTC_LOCAL_CLASSIFICATION_OK=false
+    RUSTC_EFFECTIVE_LOCAL_INCREMENTAL=unknown
     note "could not record actual compiler commands for arm=$ARM wt-$index"
     return 0
   }
   read -r RUSTC_COMPILER_COUNT RUSTC_INCREMENTAL_COUNT RUSTC_Z_COUNT \
     RUSTC_DISALLOWED_Z_COUNT RUSTC_UNRECOGNIZED_COUNT RUSTC_PROGRAM_OK \
+    RUSTC_LOCAL_COUNT RUSTC_LOCAL_INCREMENTAL_COUNT \
+    RUSTC_NONLOCAL_INCREMENTAL_COUNT RUSTC_INCREMENTAL_POLICY_OK \
+    RUSTC_LOCAL_CLASSIFICATION_OK RUSTC_EFFECTIVE_LOCAL_INCREMENTAL \
     <<< "$summary"
   emit rustc_commands "index=$index" "compiler_commands=$RUSTC_COMPILER_COUNT" \
     "incremental=$RUSTC_INCREMENTAL_COUNT" "z_flags=$RUSTC_Z_COUNT" \
     "disallowed_z=$RUSTC_DISALLOWED_Z_COUNT" \
     "unrecognized=$RUSTC_UNRECOGNIZED_COUNT" \
-    "absolute_stock_rustc=$RUSTC_PROGRAM_OK"
+    "absolute_stock_rustc=$RUSTC_PROGRAM_OK" \
+    "mode=$INCREMENTAL_MODE" "local=$RUSTC_LOCAL_COUNT" \
+    "local_incremental=$RUSTC_LOCAL_INCREMENTAL_COUNT" \
+    "nonlocal_incremental=$RUSTC_NONLOCAL_INCREMENTAL_COUNT" \
+    "incremental_policy_ok=$RUSTC_INCREMENTAL_POLICY_OK" \
+    "local_classification_ok=$RUSTC_LOCAL_CLASSIFICATION_OK" \
+    "effective_local_incremental=$RUSTC_EFFECTIVE_LOCAL_INCREMENTAL"
 }
 
 write_measured_state() {
@@ -1204,9 +2111,10 @@ print(json.dumps({key: os.environ.get(key, "unset") for key in keys},
                  sort_keys=True))
 PY
 )" || actual='{}'
-  "$PYTHON" - "$out" "$ARM" "$actual" "$REPORT_DIR/builds" <<'PY'
+  "$PYTHON" - "$out" "$ARM" "$actual" "$REPORT_DIR/builds" \
+    "$INCREMENTAL_MODE" <<'PY'
 import glob, json, sys
-out, arm, actual, builds_dir = sys.argv[1:5]
+out, arm, actual, builds_dir, incremental_mode = sys.argv[1:6]
 try:
     actual_state = json.loads(actual)
 except Exception:
@@ -1217,6 +2125,12 @@ nonempty = True
 incremental = 0
 z_flags = 0
 program_ok = True
+local_total = 0
+local_incremental_total = 0
+nonlocal_incremental_total = 0
+policy_ok = True
+classification_ok = True
+effective_modes = []
 for path in sorted(glob.glob(builds_dir + "/rustc-*.json")):
     try:
         record = json.load(open(path, encoding="utf-8"))
@@ -1245,6 +2159,27 @@ for path in sorted(glob.glob(builds_dir + "/rustc-*.json")):
         "incremental_flag_command_count": record.get(
             "incremental_flag_command_count", 0
         ),
+        "incremental_mode": record.get("incremental_mode"),
+        "incremental_scope": record.get("incremental_scope"),
+        "local_compiler_command_count": record.get(
+            "local_compiler_command_count", 0
+        ),
+        "local_incremental_flag_command_count": record.get(
+            "local_incremental_flag_command_count", 0
+        ),
+        "nonlocal_compiler_command_count": record.get(
+            "nonlocal_compiler_command_count", 0
+        ),
+        "nonlocal_incremental_flag_command_count": record.get(
+            "nonlocal_incremental_flag_command_count", 0
+        ),
+        "effective_incremental_for_local_units": record.get(
+            "effective_incremental_for_local_units"
+        ),
+        "incremental_policy_ok": bool(record.get("incremental_policy_ok")),
+        "local_unit_classification_ok": bool(
+            record.get("local_unit_classification_ok")
+        ),
         "z_flag_command_count": record.get("z_flag_command_count", 0),
         "disallowed_z_flag_count": len(record.get("disallowed_z_flags") or []),
         "all_programs_are_absolute_stock_rustc": bool(
@@ -1254,12 +2189,28 @@ for path in sorted(glob.glob(builds_dir + "/rustc-*.json")):
     total += count
     nonempty = nonempty and (count > 0 or all_fresh)
     incremental += int(record.get("incremental_flag_command_count") or 0)
+    local_total += int(record.get("local_compiler_command_count") or 0)
+    local_incremental_total += int(
+        record.get("local_incremental_flag_command_count") or 0
+    )
+    nonlocal_incremental_total += int(
+        record.get("nonlocal_incremental_flag_command_count") or 0
+    )
+    policy_ok = policy_ok and bool(record.get("incremental_policy_ok"))
+    classification_ok = classification_ok and bool(
+        record.get("local_unit_classification_ok")
+    )
+    effective_modes.append(
+        record.get("effective_incremental_for_local_units")
+    )
     z_flags += int(record.get("z_flag_command_count") or 0)
     program_ok = program_ok and bool(
         record.get("all_programs_are_absolute_stock_rustc")
     )
+non_null_effective = [value for value in effective_modes if value is not None]
+effective_local = all(non_null_effective) if non_null_effective else None
 expected = {
-    "CARGO_INCREMENTAL": "unset",
+    "CARGO_INCREMENTAL": "1" if incremental_mode == "on" else "unset",
     "CI": "1",
     "CARGO_FORK_AUTO_UPDATE": "0",
     "CARGO_CACHE_RUSTC_INFO": "0",
@@ -1290,6 +2241,17 @@ payload = {
         nonempty and bool(files)
     ),
     "rustc_incremental_flag_command_count_total": incremental,
+    "incremental_mode": incremental_mode,
+    "incremental_scope": (
+        "local-units-required;registry-reported-not-enabled"
+        if incremental_mode == "on" else "disabled-by-ci"
+    ),
+    "local_compiler_command_count_total": local_total,
+    "local_incremental_flag_command_count_total": local_incremental_total,
+    "nonlocal_incremental_flag_command_count_total": nonlocal_incremental_total,
+    "effective_incremental_for_local_units": effective_local,
+    "incremental_policy_ok": policy_ok and bool(files),
+    "local_unit_classification_ok": classification_ok and bool(files),
     "rustc_z_flag_command_count_total": z_flags,
     "all_rustc_programs_are_absolute_stock_rustc": program_ok and bool(files),
     "harness_added_incremental_flag": False,
@@ -1298,10 +2260,19 @@ payload = {
     "note": (
         "Actual measured child environment and actual selected --crate-name "
         "rustc compilations from build-0..4 stderr. Build-script programs and "
-        "rustdoc are excluded. CARGO_INCREMENTAL/RUSTFLAGS/RUSTC_WRAPPER are "
-        "unset, CI=1, and both pinned Cargo default switches are off; the "
-        "harness adds no -C incremental and no -Z, and any -C incremental "
-        "found in the actual command is an evidence failure."
+        "rustdoc are excluded. Local units come from the locked offline package "
+        "index and registry/git units from the remainder. "
+        + (
+            "FERUN_SCENARIO_INCREMENTAL=on: CARGO_INCREMENTAL=1 is expected on "
+            "measured Cargo calls; actual local -C incremental coverage is "
+            "recorded (zero is a failure, partial is reported) and nonlocal "
+            "flags are observed scope evidence. "
+            if incremental_mode == "on" else
+            "FERUN_SCENARIO_INCREMENTAL=ci: CARGO_INCREMENTAL is unset and any "
+            "-C incremental in an actual command is an evidence failure. "
+        )
+        + "CI=1, RUSTFLAGS/RUSTC_WRAPPER are unset, both pinned Cargo default "
+        "switches are off, and the harness adds no -C incremental and no -Z."
     ),
 }
 with open(out, "w", encoding="utf-8") as stream:
@@ -1356,7 +2327,7 @@ fixture_cleanup() {
 write_report() {
   local rc="$1"
   local i logfile
-  for i in 0 1 2 3 4; do
+  for ((i = 0; i < WORKTREES; i++)); do
     for logfile in "build-$i" "seed-$i" "gc-$i" "prefetch"; do
       if [ -f "$RAW_DIR/logs/$logfile.log" ]; then
         {
@@ -1374,7 +2345,8 @@ write_report() {
       tail -n 300 "$RAW_DIR/logs/$logfile.log" > "$LOGS/$logfile.tail.log" 2>/dev/null || true
     fi
   done
-  "$PYTHON" - "$REPORT_DIR" "$ARM" "$STATUS" "$REASON" "$rc" "$CONTRACT_SEED" "$CONTRACT_GC" \
+  SCENARIO_WORKTREES="$WORKTREES" \
+    "$PYTHON" - "$REPORT_DIR" "$ARM" "$STATUS" "$REASON" "$rc" "$CONTRACT_SEED" "$CONTRACT_GC" \
     "${WORKTREE_ADD_KIB[*]}" <<'PY' || true
 import glob, json, os, sys
 from pathlib import Path
@@ -1382,6 +2354,10 @@ from pathlib import Path
 report_dir = Path(sys.argv[1])
 arm, status, reason, rc = sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
 seed_contract, gc_contract = sys.argv[6], sys.argv[7]
+try:
+    worktree_count = int(os.environ.get("SCENARIO_WORKTREES", "5"))
+except ValueError:
+    worktree_count = 5
 def add_value(value):
     # `unset` (and any other non-numeric token) means not measured.  A real
     # signed delta, including -1 KiB, stays an int.
@@ -1389,13 +2365,6 @@ def add_value(value):
         return int(value)
     except ValueError:
         return None
-try:
-    worktree_add_kib = [add_value(value) for value in sys.argv[8].split()]
-except IndexError:
-    worktree_add_kib = [None] * 5
-if len(worktree_add_kib) != 5:
-    worktree_add_kib = [None] * 5
-
 def load(name):
     path = report_dir / name
     if not path.is_file():
@@ -1413,6 +2382,13 @@ def load_many(folder):
         except Exception as err:
             out.append({"path": path.name, "read_error": str(err)})
     return out
+
+try:
+    worktree_add_kib = [add_value(value) for value in sys.argv[8].split()]
+except IndexError:
+    worktree_add_kib = [None] * worktree_count
+if len(worktree_add_kib) != worktree_count:
+    worktree_add_kib = [None] * worktree_count
 
 timeline = []
 timeline_path = report_dir / "timeline.jsonl"
@@ -1510,7 +2486,7 @@ def add_delta(index):
 
 per_worktree = {}
 previous_endpoint = post_fetch if isinstance(post_fetch, int) else None
-for index in range(5):
+for index in range(worktree_count):
     build_record = builds_by_index.get(index) or {}
     seed_record = seeds_by_index.get(index) or {}
     gc_record = gcs_by_index.get(index) or {}
@@ -1554,16 +2530,15 @@ for index in range(5):
     per_worktree[index] = row
 
 donor_phase_kib = checkpoint_delta(donor_record) if donor_record else None
-last_worktree_end = worktree_endpoint(4)
+last_worktree_end = worktree_endpoint(worktree_count - 1)
 donor_attribution_kib = None
 tail_kib = None
 if isinstance(last_worktree_end, int) and isinstance(final_used, int):
     if donor_record:
         donor_attribution_kib = final_used - last_worktree_end
     else:
-        # Non-Ferun arms have no deferred donor GC; keep any post-last-build
-        # tail (usually 0 KiB) in wt-4 so the signed sum still equals the
-        # headline exactly.
+        # No arm defers donor GC; keep any post-last-build tail (usually 0 KiB)
+        # in the last worktree so the signed sum still equals the headline exactly.
         tail_kib = final_used - last_worktree_end
 if donor_record:
     per_worktree[0]["donor_gc_kib"] = donor_phase_kib
@@ -1575,22 +2550,28 @@ for index, row in per_worktree.items():
         if (index == 0 and donor_record
                 and isinstance(donor_attribution_kib, int)):
             total += donor_attribution_kib
-        if (index == 4 and not donor_record
+        if (index == worktree_count - 1 and not donor_record
                 and isinstance(tail_kib, int)):
             total += tail_kib
             row["post_last_build_tail_kib"] = tail_kib
         row["wt_total_kib"] = total
         row["measured"] = True
         add = row["worktree_add_kib"]
-        if index == 0 or isinstance(add, int):
-            row["build_only_wt_total_kib"] = total - (add or 0)
+        # wt-0 was added before post-fetch, so its add is never subtracted from
+        # the build-only basis; only measured post-fetch JIT adds are.
+        if index > 0 and isinstance(add, int):
+            row["build_only_wt_total_kib"] = total - add
+        elif index == 0:
+            row["build_only_wt_total_kib"] = total
 
 raw_headline_kib = None
 if isinstance(final_used, int) and isinstance(post_fetch, int):
     raw_headline_kib = final_used - post_fetch
 post_fetch_worktree_add_kib = None
-if all(isinstance(add_delta(index), int) for index in range(1, 5)):
-    post_fetch_worktree_add_kib = sum(add_delta(index) for index in range(1, 5))
+if all(isinstance(add_delta(index), int) for index in range(1, worktree_count)):
+    post_fetch_worktree_add_kib = sum(
+        add_delta(index) for index in range(1, worktree_count)
+    )
 build_only_headline_kib = None
 if (isinstance(raw_headline_kib, int)
         and isinstance(post_fetch_worktree_add_kib, int)):
@@ -1632,8 +2613,7 @@ physical = {
         "baseline-pre-install-fetch",
         "post-setup-pre-fetch",
         "post-fetch",
-        "build/seed/gc per worktree",
-        "deferred donor gc",
+        "seed/build/per-build-maintenance per worktree (wt-0 first)",
         "final",
     ],
     "headline": {
@@ -1648,7 +2628,8 @@ physical = {
         "post_fetch_worktree_add_kib": post_fetch_worktree_add_kib,
         "basis_raw": (
             "raw df -kP on the dedicated APFS image; final minus post-fetch "
-            "(the five builds, seed, GC and any just-in-time worktree adds)"
+            f"(the {worktree_count} builds, seed, per-build maintenance and any "
+            "just-in-time worktree adds)"
         ),
         "ratio_basis_only": True,
         "excludes": [
@@ -1659,14 +2640,15 @@ physical = {
             "outside the measured image",
         ],
         "excludes_note": (
-            "worktrees one through four are added just-in-time after the "
-            "post-fetch checkpoint; their signed df deltas are measured "
-            "individually, subtracted into the build-only headline above, and "
-            "reported per worktree as `worktree_add_kib`."
+            f"worktrees one through {worktree_count - 1} are added "
+            "just-in-time after the post-fetch checkpoint; their signed df "
+            "deltas are measured individually, subtracted into the build-only "
+            "headline above, and reported per worktree as `worktree_add_kib`."
         ),
         "includes": [
-            "signed per-worktree seed, build and GC deltas",
-            "the deferred donor GC, included in wt-0's total",
+            "signed per-worktree seed, build and per-build maintenance deltas "
+            "where the arm runs them",
+            "Ferun maintenance immediately after every build, including wt-0",
         ],
         "per_worktree_sum_kib": attributed_build_only_kib,
         "raw_per_worktree_sum_kib": attributed_kib,
@@ -1680,13 +2662,21 @@ physical = {
         "dependency_download_kib": dependency_download_kib,
         "worktree_setup_basis": (
             "baseline-pre-install-fetch -> post-setup-pre-fetch; includes the git "
-            "object store, five linked worktrees, and the arm-local Cargo config"
+            f"object store, {worktree_count} linked worktrees, and the arm-local "
+            "Cargo config"
         ),
         "dependency_download_basis": (
             "post-setup-pre-fetch -> post-fetch; one shared cargo fetch --locked"
         ),
     },
-    "worktrees": [per_worktree[index] for index in range(5)],
+    "worktrees": [per_worktree[index] for index in range(worktree_count)],
+    "maintenance_schedule": {
+        "after_every_build": True,
+        "includes_wt_0_donor": True,
+        "deferred_donor_gc": False,
+        "impl": (gcs_by_index.get(0) or {}).get("maintenance_impl", "not-run"),
+    },
+    "worktree_count": worktree_count,
     "donor_gc": {
         "deferred": donor_record is not None,
         "phase_delta_kib": donor_phase_kib,
@@ -1699,6 +2689,10 @@ physical = {
             donor_phase_kib - donor_attribution_kib
             if isinstance(donor_attribution_kib, int)
             and isinstance(donor_phase_kib, int) else None
+        ),
+        "note": (
+            "legacy compatibility block; current runs schedule maintenance "
+            "immediately after every build and do not create a separate donor record"
         ),
     },
     "metadata_harness_kib_total": metadata_total_kib,
@@ -1734,7 +2728,11 @@ payload = {
     "status": status,
     "reason": reason or None,
     "exit_code": rc,
-    "contract": {"seed": seed_contract, "gc": gc_contract},
+    "contract": {
+        "seed": seed_contract,
+        "gc": gc_contract,
+        "maintain": "ABS_FERUN maintain --inputs ABS_FILE (ferun.maintenance.inputs/v1 -> ferun.maintenance/v1)",
+    },
     "meta": load("meta.json"),
     "toolchain": load("toolchain.json"),
     "fork": load("fork.json"),
@@ -1742,6 +2740,7 @@ payload = {
     "fixture": load("fixture.json"),
     "fixture_gc_modern": load("fixture-gc-modern.json"),
     "fixture_gc_loose": load("fixture-gc-loose.json"),
+    "preflight_evidence": load("preflight-evidence.json"),
     "final_output_identity": load("final-output-identity.json"),
     "measured_state": load("measured-state.json"),
     "slim_config": load("slim-config.json"),
@@ -1769,6 +2768,16 @@ lines = [
 ]
 if reason:
     lines.append(f"- Reason: {reason}")
+measured = payload.get("measured_state") or {}
+if measured:
+    lines.extend([
+        f"- Incremental input: `{measured.get('incremental_mode')}`; scope "
+        f"`{measured.get('incremental_scope')}`; effective local coverage "
+        f"`{measured.get('effective_incremental_for_local_units')}`; local "
+        f"flags {measured.get('local_incremental_flag_command_count_total')}/"
+        f"{measured.get('local_compiler_command_count_total')}; nonlocal "
+        f"flags {measured.get('nonlocal_incremental_flag_command_count_total')}.",
+    ])
 if build_only_headline_kib is not None:
     excluded = physical["excluded_setup"]
     lines.extend([
@@ -1782,7 +2791,7 @@ if build_only_headline_kib is not None:
         "- The build-only headline is the ratio basis; the raw value is reported "
         "beside it, not hidden.",
         f"- Signed per-worktree build-only sum: `{attributed_build_only_kib}` KiB; "
-        f"deferred donor GC is in wt-0's total; residual "
+        f"per-build maintenance (including wt-0) is in each total; residual "
         f"`{build_only_residual_kib}` KiB; reconciles exactly "
         f"`{build_only_reconciles}`",
         f"- Raw signed per-worktree bucket sum: `{attributed_kib}` KiB; "
@@ -1842,11 +2851,24 @@ if toolchain:
         f"sha256 `{toolchain.get('stock_rustc_sha256')}` arch `{toolchain.get('stock_rustc_arch')}`",
         "- Bootstrap policy: harness adds no RUSTC_BOOTSTRAP/-Z; the factory fork may inject its own.",
     ])
+preflight_evidence = payload.get("preflight_evidence")
+if preflight_evidence:
+    lines.extend([
+        "",
+        "## Preflight scoped GC evidence",
+        f"- Audit action counts: `{preflight_evidence.get('audit_action_counts')}`",
+        f"- Report action counts: `{preflight_evidence.get('report_action_counts')}`",
+        f"- Evidence OK: `{preflight_evidence.get('evidence_ok')}`; "
+        f"removed total `{preflight_evidence.get('removed_total')}`",
+        f"- Required loose proof: `{preflight_evidence.get('require_loose')}` "
+        f"(count `{preflight_evidence.get('loose_audit_action_count')}`); "
+        f"hosted_gc_modern passed: `{preflight_evidence.get('hosted_gc_modern_passed')}`",
+    ])
 fixture = payload.get("fixture")
 if fixture:
     lines.extend([
         "",
-        "## A hosted_seed_env fixture",
+        "## B hosted_seed_env fixture",
         f"- Status: **{fixture.get('status')}** (passed `{fixture.get('passed')}`, invoked `{fixture.get('invoked')}`)",
         f"- Checked-out A HEAD: `{fixture.get('checked_out_head')}`",
         f"- Command: `{' '.join(fixture.get('command') or [])}`",
@@ -1902,7 +2924,7 @@ if builds:
     lines.extend([
         "",
         "## Five linked worktree builds",
-        "| # | worktree | rc | seed | local cold rebuild | elapsed ms | used KiB before/after | build delta KiB | fresh local/registry/git/unknown | compiled local/registry/git/unknown | du incremental KiB | du output KiB |",
+        "| # | worktree | rc | seed | local cold rebuild | elapsed ms | used KiB before/after | net df KiB | fresh local/registry/git/unknown | compiled local/registry/git/unknown | incremental logical files/B | du incremental KiB |",
         "|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for item in builds:
@@ -1910,12 +2932,14 @@ if builds:
             f"| {item.get('index')} | `{item.get('worktree')}` | {item.get('exit_code')} | "
             f"{item.get('seed_mode')} | {item.get('local_cold_rebuild')} | {item.get('elapsed_ms')} | "
             f"{item.get('used_kib_before')}/{item.get('used_kib_after')} | "
-            f"{item.get('growth_kib')} | "
+            f"{item.get('net_df_delta_kib')} | "
             f"{item.get('fresh_local')}/{item.get('fresh_registry')}/"
             f"{item.get('fresh_git')}/{item.get('fresh_unknown')} | "
             f"{item.get('compiled_local')}/{item.get('compiled_registry')}/"
             f"{item.get('compiled_git')}/{item.get('compiled_unknown')} | "
-            f"{item.get('du_incremental_kib')} | {item.get('du_output_kib')} |"
+            f"{(item.get('incremental_logical') or {}).get('files') if (item.get('incremental_logical') or {}).get('measured') else 'unmeasured'}/"
+            f"{(item.get('incremental_logical') or {}).get('logical_bytes') if (item.get('incremental_logical') or {}).get('measured') else 'unmeasured'} | "
+            f"{item.get('du_incremental_kib')} |"
         )
 provenance = payload.get("recipient_debug_provenance")
 if provenance and provenance.get("status") != "not_applicable":
@@ -1967,7 +2991,7 @@ if physical.get("worktrees"):
     lines.extend([
         "",
         "## Per-worktree signed physical delta (APFS `df -kP`)",
-        "| # | worktree | add KiB | seed KiB | build KiB | GC KiB | deferred donor GC KiB | metadata harness KiB | bucket minus phases KiB | wt total KiB | build-only wt total KiB |",
+        "| # | worktree | add KiB | seed KiB | build KiB | maintenance KiB | deferred donor GC KiB | metadata harness KiB | bucket minus phases KiB | wt total KiB | build-only wt total KiB |",
         "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for row in physical["worktrees"]:
@@ -1990,9 +3014,16 @@ if physical.get("worktrees"):
         f"build-only residual `{physical['reconciliation']['residual_kib']}` KiB; "
         f"build-only exact `{physical['reconciliation']['exact']}`.",
     ])
+    schedule = physical.get("maintenance_schedule") or {}
+    lines.append(
+        "- Ferun maintenance runs immediately after every build "
+        f"(wt-0 donor included): `{schedule.get('after_every_build')}`; "
+        f"implementation `{schedule.get('impl')}`; deferred donor GC "
+        f"`{schedule.get('deferred_donor_gc')}`."
+    )
     if physical["donor_gc"].get("deferred"):
         lines.append(
-            f"- Deferred donor GC phase "
+            f"- Legacy deferred donor GC phase "
             f"`{kib(physical['donor_gc'].get('phase_delta_kib'))}` KiB, "
             f"attributed bucket "
             f"`{kib(physical['donor_gc'].get('attributed_bucket_kib'))}` KiB; "
@@ -2000,7 +3031,7 @@ if physical.get("worktrees"):
         )
     if isinstance(physical["donor_gc"].get("tail_after_last_worktree_kib"), int):
         lines.append(
-            "- Post-last-build tail in wt-4: "
+            f"- Post-last-build tail in wt-{worktree_count - 1}: "
             f"`{physical['donor_gc']['tail_after_last_worktree_kib']}` KiB."
         )
 if manifest_deltas:
@@ -2072,10 +3103,14 @@ if gcs:
     for item in gcs:
         lines.append(
             f"- wt-{item.get('index')}: rc `{item.get('exit_code')}`; "
+            f"impl `{item.get('maintenance_impl')}`; "
             f"df before/after `{item.get('used_kib_before')}/{item.get('used_kib_after')}` KiB; "
-            f"df delta `{item.get('df_delta_kib')}` KiB (not logical frees); "
+            f"net df delta `{item.get('df_delta_kib')}` KiB (not logical frees); "
+            f"incremental logical `{((item.get('incremental_logical') or {}).get('files') if (item.get('incremental_logical') or {}).get('measured') else 'unmeasured')}` files/"
+            f"`{((item.get('incremental_logical') or {}).get('logical_bytes') if (item.get('incremental_logical') or {}).get('measured') else 'unmeasured')}` B; "
             f"evidence OK `{item.get('evidence_ok')}`; records `{item.get('record_count')}`; "
             f"verified removals `{item.get('removed')}`; zero eligible `{item.get('structured_zero')}`; "
+            f"actions `{item.get('action_counts')}`; "
             f"treatment applied `{item.get('treatment_applied')}`; audit `{item.get('audit_path')}`"
         )
 lines.extend([
@@ -2143,11 +3178,11 @@ fi
 "$PYTHON" - "$REPORT_DIR/meta.json" "$ARM" "$LEPTOS_URL" "$LEPTOS_TAG" \
   "$LEPTOS_COMMIT" "$WORKTREES" "$RUST_VERSION" "$FERUN_A_REPO" \
   "$FERUN_A_COMMIT" "$IMAGE_SIZE" "$HOST_FREE_MIB" "$REAL_HOME" \
-  "$CONTRACT_SEED" "$CONTRACT_GC" <<'PY'
+  "$CONTRACT_SEED" "$CONTRACT_GC" "$INCREMENTAL_MODE" "$FERUN_B_COMMIT" <<'PY'
 import json, os, platform, subprocess, sys
 (out, arm, leptos_url, leptos_tag, leptos_commit, worktrees, rust_version,
  a_repo, a_commit, image_size, host_free, real_home, seed_contract,
- gc_contract) = sys.argv[1:15]
+ gc_contract, incremental_mode, b_commit) = sys.argv[1:17]
 def run(argv):
     try:
         return subprocess.run(argv, capture_output=True, text=True, check=False).stdout.strip()
@@ -2170,11 +3205,35 @@ payload = {
         "url": leptos_url, "tag": leptos_tag, "commit": leptos_commit,
         "worktrees": int(worktrees), "build": ["build", "-p", "leptos", "--locked"],
     },
+    "workspace_source": {
+        "mode": "fixture" if leptos_url.startswith("fixture:") else "leptos",
+        "fixture_only_for_preflight": leptos_url.startswith("fixture:"),
+        "tracked_fixture_dir": os.environ.get("SCENARIO_FIXTURE_DIR"),
+        "worktrees": int(worktrees),
+    },
+    "preflight": os.environ.get("SCENARIO_PREFLIGHT") == "1",
     "rust_version": rust_version,
     "ferun_a": {"repo": a_repo, "commit": a_commit,
+                "ancestor_of_b": bool(b_commit),
+                "hosted_regression_tests_from_b": bool(b_commit),
                 "same_source_sha_for_both_ferun_cells": True},
-    "contract": {"seed": seed_contract, "gc": gc_contract},
+    "ferun_b": {
+        "commit": b_commit or None,
+        "pinned_at_workflow_launch": bool(b_commit),
+        "built_once_for_seed_maintain_and_hosted_tests": True,
+        "adds_only_installer_cli": True,
+        "gc_or_reuse_change": False,
+        "contract": "ABS_FERUN maintain --inputs ABS_FILE",
+        "gc_fallback_present": False,
+    },
+    "contract": {
+        "seed": seed_contract,
+        "gc": gc_contract,
+        "maintain": "ABS_FERUN maintain --inputs ABS_FILE (ferun.maintenance.inputs/v1 -> ferun.maintenance/v1)",
+    },
     "anti_auto_update": "CARGO_FORK_AUTO_UPDATE=0",
+    "incremental_mode": incremental_mode,
+    "incremental_input": "FERUN_SCENARIO_INCREMENTAL=ci|on (default ci)",
     "uninstall_performed": False,
     "measured_env": {
         "rustup_home": "unset",
@@ -2435,8 +3494,11 @@ PY
 fi
 
 #
-# Ferun binary from the separate immutable public A commit, built outside the
-# measured image with its own CARGO_HOME and target directory.
+# Ferun binary from the one immutable public B commit, built outside the
+# measured image with its own CARGO_HOME and target directory.  B descends the
+# public A commit and only adds the installer/CLI (`maintain`); the GC/reuse
+# implementation and hosted regression tests are the A code.  Building B once
+# is the single Ferun build for both seed/maintain and hosted fixtures.
 #
 case "$ARM" in ferun|ferun-members)
   case "$FERUN_A_COMMIT" in
@@ -2446,30 +3508,45 @@ case "$ARM" in ferun|ferun-members)
   esac
   printf '%s' "$FERUN_A_COMMIT" | grep -Eq '^[0-9a-f]{40}$' ||
     block "FERUN_A_COMMIT is not a 40-hex commit: $FERUN_A_COMMIT"
-  A_SRC="$HOST_BUILD/ferun-a"
+  case "$FERUN_B_COMMIT" in
+    ""|0000000000000000000000000000000000000000)
+      block "FERUN_B_COMMIT placeholder was not furnished with the reviewed public B maintain commit"
+      ;;
+  esac
+  printf '%s' "$FERUN_B_COMMIT" | grep -Eq '^[0-9a-f]{40}$' ||
+    block "FERUN_B_COMMIT is not a 40-hex commit: $FERUN_B_COMMIT"
+  A_SRC="$HOST_BUILD/ferun-b"
   FERUN_BIN="$HOST_BUILD/target/debug/ferun"
   rm -rf "$A_SRC"
   mkdir -p "$A_SRC"
-  a_prep_rc=0
+  b_prep_rc=0
   set +e
   (
     set -e
     git init --quiet "$A_SRC"
     git -C "$A_SRC" remote add origin "$FERUN_A_REPO"
+    # Fetch commit and tree history without blobs so the A ancestry check uses
+    # real parent links, not a shallow-root guess.  Checkout/B build lazily
+    # fetch the B tree blobs from the same public origin.
     GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git -C "$A_SRC" \
-      fetch --depth=1 origin "$FERUN_A_COMMIT"
-    git -C "$A_SRC" checkout --detach FETCH_HEAD
+      fetch --filter=blob:none --no-tags origin \
+      "$FERUN_B_COMMIT" "$FERUN_A_COMMIT"
+    git -C "$A_SRC" cat-file -e "$FERUN_B_COMMIT^{commit}"
+    git -C "$A_SRC" cat-file -e "$FERUN_A_COMMIT^{commit}"
+    git -C "$A_SRC" merge-base --is-ancestor \
+      "$FERUN_A_COMMIT" "$FERUN_B_COMMIT"
+    git -C "$A_SRC" checkout --detach "$FERUN_B_COMMIT"
   ) > "$RAW_DIR/logs/ferun-build.log" 2>&1
-  a_prep_rc=$?
+  b_prep_rc=$?
   set -e
-  if [ "$a_prep_rc" -ne 0 ]; then
+  if [ "$b_prep_rc" -ne 0 ]; then
     tail -n 100 "$RAW_DIR/logs/ferun-build.log" || true
-    block "Ferun A checkout failed (exit $a_prep_rc)"
+    block "Ferun B checkout/ancestry check failed (exit $b_prep_rc); B must descend A $FERUN_A_COMMIT"
   fi
   A_HEAD="$(git -C "$A_SRC" rev-parse HEAD 2>/dev/null || true)"
-  [ "$A_HEAD" = "$FERUN_A_COMMIT" ] ||
-    block "Ferun A checked-out HEAD $A_HEAD != pinned $FERUN_A_COMMIT"
-  a_build_rc=0
+  [ "$A_HEAD" = "$FERUN_B_COMMIT" ] ||
+    block "Ferun B checked-out HEAD $A_HEAD != pinned $FERUN_B_COMMIT"
+  b_build_rc=0
   set +e
   (
     cd "$A_SRC" || exit 1
@@ -2482,14 +3559,14 @@ case "$ARM" in ferun|ferun-members)
       RUSTC="$STOCK_RUSTC" RUSTDOC="$STOCK_RUSTDOC" \
       "$STOCK_CARGO" build --locked
   ) >> "$RAW_DIR/logs/ferun-build.log" 2>&1
-  a_build_rc=$?
+  b_build_rc=$?
   set -e
-  if [ "$a_build_rc" -ne 0 ]; then
+  if [ "$b_build_rc" -ne 0 ]; then
     tail -n 120 "$RAW_DIR/logs/ferun-build.log" || true
-    block "Ferun A build failed (exit $a_build_rc)"
+    block "Ferun B build failed (exit $b_build_rc)"
   fi
   [ -f "$FERUN_BIN" ] && [ -x "$FERUN_BIN" ] ||
-    block "Ferun A build did not produce an executable $FERUN_BIN"
+    block "Ferun B build did not produce an executable $FERUN_BIN"
   FERUN_BIN="$(cd "$(dirname "$FERUN_BIN")" && pwd -P)/$(basename "$FERUN_BIN")"
   case "$FERUN_BIN" in
     /*) ;;
@@ -2497,28 +3574,44 @@ case "$ARM" in ferun|ferun-members)
   esac
   [ -f "$FERUN_BIN" ] && [ -x "$FERUN_BIN" ] ||
     block "Ferun binary is not an executable regular file: $FERUN_BIN"
+  # Every official and preflight Ferun run must use the exact B contract
+  # `ABS_FERUN maintain --inputs ABS_FILE`.  There is deliberately no
+  # gc fallback: probe the help surface once, before any build is measured, and
+  # fail early if the pinned B binary does not provide the subcommand.
+  MAINTAIN_HELP="$("$FERUN_BIN" maintain --help 2>&1 || true)"
+  echo "$MAINTAIN_HELP" > "$RAW_DIR/logs/maintenance-help.txt"
+  if ! maintain_help_supports "$MAINTAIN_HELP"; then
+    tail -n 80 "$RAW_DIR/logs/maintenance-help.txt" || true
+    block "pinned Ferun binary $FERUN_BIN does not expose maintain --inputs; official/preflight Ferun runs require the B contract pinned at workflow launch (no gc fallback)"
+  fi
+  MAINTAIN_SUPPORTED=1
   {
-    echo "a_src=$A_SRC"
-    echo "a_head=$A_HEAD"
-    echo "a_build_rc=$a_build_rc"
+    echo "b_src=$A_SRC"
+    echo "b_head=$A_HEAD"
+    echo "a_ancestor=$FERUN_A_COMMIT"
+    echo "b_build_rc=$b_build_rc"
     echo "ferun_bin=$FERUN_BIN"
     "$FERUN_BIN" --version 2>&1 || true
     "$FERUN_BIN" --help 2>&1 | head -n 80 || true
   } >> "$RAW_DIR/logs/ferun-build.log" 2>&1
   ferun_sha="$(sha256_file "$FERUN_BIN")"
-  "$PYTHON" - "$REPORT_DIR/ferun-build.json" "$FERUN_A_REPO" "$FERUN_A_COMMIT" \
-    "$A_HEAD" "$A_SRC" "$FERUN_BIN" "$ferun_sha" "$HOST_BUILD/cargo-home" \
-    "$HOST_BUILD/target" "$STOCK_CARGO" "$STOCK_RUSTC" "$STOCK_RUSTDOC" \
-    "$a_build_rc" <<'PY'
+  "$PYTHON" - "$REPORT_DIR/ferun-build.json" "$FERUN_A_REPO" \
+    "$FERUN_A_COMMIT" "$FERUN_B_COMMIT" "$A_HEAD" "$A_SRC" "$FERUN_BIN" \
+    "$ferun_sha" "$HOST_BUILD/cargo-home" "$HOST_BUILD/target" \
+    "$STOCK_CARGO" "$STOCK_RUSTC" "$STOCK_RUSTDOC" "$b_build_rc" \
+    "$MAINTAIN_HELP" <<'PY'
 import json, sys
-(out, repo, pin, head, src, binary, sha, cargo_home, target,
- cargo, rustc, rustdoc, build_rc) = sys.argv[1:15]
+(out, repo, a_commit, b_commit, head, src, binary, sha, cargo_home, target,
+ cargo, rustc, rustdoc, build_rc, maintain_help) = sys.argv[1:17]
 payload = {
     "schema": "ferun.scenario-one.ferun-build/v1",
     "repo": repo,
-    "commit": pin,
+    "commit": b_commit,
+    "ferun_b_commit": b_commit,
+    "ancestor_a_commit": a_commit,
+    "ancestor_verified": True,
     "checked_out_head": head,
-    "commit_matches_pin": head == pin,
+    "commit_matches_pin": head == b_commit,
     "source_dir": src,
     "build_cwd": src,
     "argv": ["cargo", "build", "--locked"],
@@ -2538,27 +3631,47 @@ payload = {
                   "absolute_no_proxy_dispatch": True},
     "harness_added_rustc_bootstrap_or_z_flags": False,
     "factory_fork_may_inject_bootstrap": False,
+    "ferun_b_pinned_at_workflow_launch": True,
+    "b_adds_only_installer_cli": True,
+    "b_gc_or_reuse_change": False,
+    "maintain_contract": (
+        "ABS_FERUN maintain --inputs ABS_FILE "
+        "(ferun.maintenance.inputs/v1 -> ferun.maintenance/v1)"
+    ),
+    "maintain_capability_verified": True,
+    "maintain_help_sha256": __import__("hashlib").sha256(
+        maintain_help.encode("utf-8")
+    ).hexdigest(),
+    "maintain_help_excerpt": maintain_help[:240],
+    "gc_fallback_present": False,
 }
 open(out, "w", encoding="utf-8").write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
 PY
-  log "Ferun binary built outside the image: $FERUN_BIN (HEAD $A_HEAD)"
+  log "Ferun binary built outside the image from B: $FERUN_BIN (HEAD $A_HEAD, descends $FERUN_A_COMMIT)"
 ;; esac
 
 #
-# One immutable Leptos commit, materialized just-in-time.  The donor worktree
-# must exist before the shared dependency fetch; worktrees one through four are
-# added only immediately before their own seed/build, after the donor has
-# actually been built.
+# One immutable workspace commit (pinned Leptos for formal, tracked fixture for
+# preflight), materialized just-in-time.  The donor worktree must exist before
+# the shared dependency fetch; worktrees one through N-1 are added only
+# immediately before their own seed/build, after the donor has actually been
+# built.
 #
 {
   git init --quiet --bare "$GIT_DIR"
-  GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git --git-dir="$GIT_DIR" \
-    fetch --quiet --depth=1 "$LEPTOS_URL" \
-    "refs/tags/$LEPTOS_TAG:refs/tags/$LEPTOS_TAG"
+  if [ "$WORKSPACE_SOURCE" = "fixture" ]; then
+    GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git --git-dir="$GIT_DIR" \
+      fetch --quiet --depth=1 "$FIXTURE_REPO" \
+      "refs/tags/$LEPTOS_TAG:refs/tags/$LEPTOS_TAG"
+  else
+    GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git --git-dir="$GIT_DIR" \
+      fetch --quiet --depth=1 "$LEPTOS_URL" \
+      "refs/tags/$LEPTOS_TAG:refs/tags/$LEPTOS_TAG"
+  fi
   ACTUAL_COMMIT="$(git --git-dir="$GIT_DIR" rev-parse "refs/tags/$LEPTOS_TAG^{commit}")"
   [ "$ACTUAL_COMMIT" = "$LEPTOS_COMMIT" ] ||
-    fail_arm "Leptos tag $LEPTOS_TAG resolved to $ACTUAL_COMMIT, expected $LEPTOS_COMMIT"
-} > "$RAW_DIR/logs/fetch.log" 2>&1 || fail_arm "could not fetch the pinned Leptos commit"
+    fail_arm "$WORKSPACE_SOURCE source tag $LEPTOS_TAG resolved to $ACTUAL_COMMIT, expected $LEPTOS_COMMIT"
+} > "$RAW_DIR/logs/fetch.log" 2>&1 || fail_arm "could not fetch the pinned $WORKSPACE_SOURCE commit"
 
 # Add a linked worktree immediately before it is used.  A post-fetch add is
 # measured as its own signed df phase for the build-only headline; the donor
@@ -2644,8 +3757,15 @@ measured_env+=(
   -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u RUSTC_WRAPPER
   -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET -u CARGO_BUILD_BUILD_DIR
   -u SCCACHE_DIR -u SCCACHE_CACHE_SIZE
-  -u CARGO_INCREMENTAL -u __CARGO_FORK_DEFAULTS_OPT_OUT
+  -u __CARGO_FORK_DEFAULTS_OPT_OUT
   -u FERUN_HOSTED_TRIAL
+)
+# Darwin /usr/bin/env only accepts options before the first assignment; an
+# option after `HOME=...` is treated as the executable name (exit 127).
+if [ "$INCREMENTAL_MODE" = "ci" ]; then
+  measured_env+=(-u CARGO_INCREMENTAL)
+fi
+measured_env+=(
   HOME="$MEASURED_HOME"
   CARGO_HOME="$MEASURED_CARGO_HOME"
   TMPDIR="$MEASURED_TMP" TMP="$MEASURED_TMP" TEMP="$MEASURED_TMP"
@@ -2655,6 +3775,9 @@ measured_env+=(
   PATH="$MEASURED_PATH"
   RUSTC="$STOCK_RUSTC" RUSTDOC="$STOCK_RUSTDOC"
 )
+if [ "$INCREMENTAL_MODE" = "on" ]; then
+  measured_env+=(CARGO_INCREMENTAL=1)
+fi
 
 {
   echo "arm=$ARM"
@@ -2675,13 +3798,21 @@ measured_env+=(
   case "$ARM" in ferun|ferun-members) echo "slim_config=yes" ;; *) echo "slim_config=no" ;; esac
   echo "cargo_fork_auto_update=0"
   echo "cargo_cache_rustc_info=0"
+  echo "incremental_mode=$INCREMENTAL_MODE"
+  if [ "$INCREMENTAL_MODE" = "on" ]; then
+    echo "cargo_incremental_effective=1"
+    echo "incremental_scope=local-units-required;registry-reported-not-enabled"
+  else
+    echo "cargo_incremental_effective=unset"
+    echo "incremental_scope=disabled-by-ci"
+  fi
 } > "$RAW_DIR/logs/measured-env.log" 2>&1
 cat "$RAW_DIR/logs/measured-env.log"
 
 # Capture the setup checkpoint after the git object store, the donor worktree
 # and the arm-local Cargo config, but before the shared dependency download.
 # The donor add is excluded from the measured window; worktrees one through
-# four are added just-in-time after post-fetch and subtracted into the
+# N-1 are added just-in-time after post-fetch and subtracted into the
 # build-only headline.
 df -kP "$MOUNT" > "$REPORT_DIR/df/post-setup-pre-fetch.txt"
 POST_SETUP_PRE_FETCH_USED_KIB="$(used_kib "$MOUNT")"
@@ -2700,7 +3831,7 @@ fi
 df -kP "$MOUNT" > "$REPORT_DIR/df/post-fetch.txt"
 POST_FETCH_USED_KIB="$(used_kib "$MOUNT")"
 emit post_fetch_df "used_kib=$POST_FETCH_USED_KIB" "mount=$MOUNT"
-log "post-fetch df used KiB (before five builds): $POST_FETCH_USED_KIB"
+log "post-fetch df used KiB (before $WORKTREES builds): $POST_FETCH_USED_KIB"
 
 check_capacity() {
   local label="$1" mount_free host_free
@@ -2771,6 +3902,11 @@ for package in document.get("packages") or []:
         "source": source,
         "kind": kind,
         "manifest_path": package.get("manifest_path"),
+        "targets": [
+            {"name": target.get("name"), "kind": target.get("kind")}
+            for target in package.get("targets") or []
+            if isinstance(target, dict) and target.get("name")
+        ],
     })
 workspace_root = document.get("workspace_root")
 payload = {
@@ -2817,6 +3953,7 @@ parse_build_json() {
   local package_index="${11}" metadata_delta="${12}"
   local debug_dir="$worktree/target/debug"
   local du_target du_debug du_incremental du_deps du_build du_output
+  local incremental_logical
   du_target="$(du_kib "$worktree/target")"
   du_debug="$(du_kib "$debug_dir")"
   du_incremental="$(du_kib "$debug_dir/incremental")"
@@ -2824,14 +3961,19 @@ parse_build_json() {
   du_build="$(du_kib "$debug_dir/build")"
   du_output=$((du_debug - du_incremental))
   if [ "$du_output" -lt 0 ]; then du_output=0; fi
+  incremental_logical="$(incremental_logical_json "$worktree" \
+    "$RAW_DIR/logs/build-$index.log" "$MEASURED_CARGO_HOME" "$ARM" \
+    "$REPORT_DIR/builds/incremental-peek-$index.json")"
   "$PYTHON" - "$jsonl" "$out" "$index" "$worktree" "$exit_code" "$elapsed_ms" \
     "$used_before" "$used_after" "$seed_mode" "$du_target" "$du_debug" \
     "$du_incremental" "$du_deps" "$du_build" "$du_output" "$arm" \
-    "$package_index" "$metadata_delta" <<'PY'
-import json, sys
+    "$package_index" "$metadata_delta" "$incremental_logical" \
+    "$INCREMENTAL_MODE" <<'PY'
+import json, os, sys
 (jsonl, out, index, worktree, exit_code, elapsed_ms, before, after,
  seed_mode, du_target, du_debug, du_incremental, du_deps, du_build,
- du_output, arm, package_index_path, metadata_delta) = sys.argv[1:20]
+ du_output, arm, package_index_path, metadata_delta, incremental_logical,
+ incremental_mode) = sys.argv[1:21]
 
 with open(package_index_path, encoding="utf-8") as stream:
     package_index = json.load(stream)
@@ -2944,6 +4086,18 @@ payload = {
     "du_build_kib": int(du_build),
     "du_output_kib": int(du_output),
     "du_note": "logical per-directory estimates; not physical APFS reclaim",
+    "net_df_delta_kib": int(after) - int(before),
+    "incremental_mode": incremental_mode,
+    "incremental_logical": json.loads(incremental_logical),
+    "incremental_logical_detail": (
+        f"{os.path.dirname(out)}/incremental-peek-{index}.json"
+    ),
+    "incremental_logical_note": (
+        "raw logical files/bytes from actual Cargo -C incremental roots plus "
+        "known worktree/fork paths, deduplicated by (dev, ino), are reported "
+        "separately from net df; unmeasured is distinct from a false zero and "
+        "neither is physical reclaim"
+    ),
 }
 open(out, "w", encoding="utf-8").write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
 PY
@@ -3013,28 +4167,22 @@ open(out, "w", encoding="utf-8").write(json.dumps(payload, indent=2, sort_keys=T
 PY
 }
 
-run_gc() {
-  local target="$1" audit="$2" worktree="$3" index="$4"
-  local rc used_before used_after delta validation_rc gc_stdout
-  local gc_argv=(gc "$target" --worktree "$worktree" --cargo "$STOCK_CARGO"
-    --apply --audit "$audit" --json)
-  # The audit writer appends; this run must own every row at this path.
-  [ ! -e "$audit" ] && [ ! -L "$audit" ] || block "GC audit already exists: $audit"
-  gc_stdout="$RAW_DIR/logs/gc-$index.stdout.json"
-  used_before="$(used_kib "$MOUNT")"
-  df -kP "$MOUNT" > "$REPORT_DIR/df/gc-$index-before.txt"
-  set +e
-  ( cd "$MOUNT" && "${measured_env[@]}" \
-      "$FERUN_BIN" "${gc_argv[@]}" ) > "$gc_stdout" 2> "$RAW_DIR/logs/gc-$index.log"
-  rc=$?
-  set -e
-  used_after="$(used_kib "$MOUNT")"
-  delta=$((used_after - used_before))
-  df -kP "$MOUNT" > "$REPORT_DIR/df/gc-$index-after.txt"
-  [ -f "$audit" ] && cp "$audit" "$REPORT_DIR/gc/audit-$index.json" 2>/dev/null || true
-  [ -f "$gc_stdout" ] && cp "$gc_stdout" "$REPORT_DIR/gc/gc-$index.stdout.json" 2>/dev/null || true
+record_gc_evidence() {
+  local audit="$1" gc_stdout="$2" target="$3" index="$4" worktree="$5"
+  local rc="$6" used_before="$7" used_after="$8" delta="$9" impl="${10}"
+  shift 10
+  local gc_argv=("$@")
+  local evidence="$REPORT_DIR/gc/evidence-$index.json"
+  local validation_rc=0
+  # One shared validator, also exposed as `--gc-evidence` for the inert
+  # preflight test.  No scoped action/path/count rule is duplicated here.
+  "$PYTHON" -c "$GC_EVIDENCE_PY" --out "$evidence" \
+    "$audit" "$gc_stdout" "$target" \
+    > "$RAW_DIR/logs/gc-$index.evidence.json" \
+    2> "$RAW_DIR/logs/gc-$index.evidence.log" || validation_rc=$?
 
   local du_target du_debug du_incremental du_deps du_build du_output
+  local incremental_logical
   du_target="$(du_kib "$worktree/target")"
   du_debug="$(du_kib "$worktree/target/debug")"
   du_incremental="$(du_kib "$worktree/target/debug/incremental")"
@@ -3042,184 +4190,104 @@ run_gc() {
   du_build="$(du_kib "$worktree/target/debug/build")"
   du_output=$((du_debug - du_incremental))
   if [ "$du_output" -lt 0 ]; then du_output=0; fi
+  incremental_logical="$(incremental_logical_json "$worktree" \
+    "$RAW_DIR/logs/build-$index.log" "$MEASURED_CARGO_HOME" "$ARM" \
+    "$REPORT_DIR/gc/incremental-peek-$index.json")"
 
-  validation_rc=0
-  "$PYTHON" - "$audit" "$gc_stdout" "$target" \
-    "$REPORT_DIR/gc/gc-$index.json" "$index" "$worktree" "$rc" \
-    "$used_before" "$used_after" "$delta" "$du_target" "$du_debug" \
-    "$du_incremental" "$du_deps" "$du_build" "$du_output" "${gc_argv[@]}" <<'PY' || validation_rc=$?
+  "$PYTHON" - "$evidence" "$REPORT_DIR/gc/gc-$index.json" "$audit" \
+    "$gc_stdout" "$target" "$index" "$worktree" "$rc" "$used_before" \
+    "$used_after" "$delta" "$du_target" "$du_debug" "$du_incremental" \
+    "$du_deps" "$du_build" "$du_output" "$incremental_logical" "$impl" \
+    "${gc_argv[@]}" <<'PY'
 import json, os, sys
 
-(audit_path, stdout_path, target, out, index, worktree, rc, before, after,
- delta, du_target, du_debug, du_incremental, du_deps, du_build,
- du_output) = sys.argv[1:17]
+(evidence_path, out, audit_path, stdout_path, target, index, worktree, rc,
+ before, after, delta, du_target, du_debug, du_incremental, du_deps,
+ du_build, du_output, incremental_logical, impl) = sys.argv[1:20]
+gc_argv = sys.argv[20:]
 
-def u64(value):
-    return type(value) is int and 0 <= value < 2**64
-
-target_root = os.path.realpath(target)
-
-# The requested proof is `evict-incremental` on a real modern Cargo 1.100
-# profile.  Modern-unit, loose-object, quarantine and legacy observations may
-# be reported, but they must stay report-only: only `evict-incremental` rows are
-# accepted as audited mutations.  Stale-unit/.o deletion is not enabled here.
-report_actions = (
-    "evict-incremental", "evict-modern-unit", "remove-loose-object",
-    "cleanup-quarantine", "legacy-unit",
-)
-requested_proof_action = "evict-incremental"
-
-def eviction(entry, reclaimable):
-    path = entry.get("path")
-    if (not isinstance(path, str) or "\0" in path or not os.path.isabs(path)
-            or path == target_root or os.path.commonpath((target_root, path)) != target_root
-            or os.path.realpath(path) != path):
-        raise ValueError(f"eviction path is not a canonical descendant of this target: {path!r}")
-    size, basis = entry.get("bytes"), entry.get("reclaim_basis")
-    if not u64(size) or not u64(reclaimable) or basis not in ("logical", "physical-exclusive"):
-        raise ValueError(f"invalid eviction accounting for {path}")
-    return path, (size, reclaimable, basis)
-
-def report_evictions():
-    with open(stdout_path, encoding="utf-8") as stream:
-        report = json.load(stream)
-    if (not isinstance(report, dict) or report.get("schema") != "ferun.report/v1"
-            or not u64(report.get("schema_version")) or report["schema_version"] != 1
-            or report.get("command") != "gc" or report.get("mode") != "apply"
-            or report.get("status") != "applied" or report.get("complete") is not True
-            or report.get("errors", []) != []):
-        raise ValueError("expected a complete, successful ferun.report/v1 gc apply")
-    config = report.get("config")
-    if (report.get("roots") != [target_root] or not os.path.isdir(target_root)
-            or report.get("excludes") != [] or not isinstance(report.get("layouts"), list)
-            or not u64(report.get("generated_at_unix_ms")) or not isinstance(config, dict)
-            or any(not u64(config.get(key)) for key in ("idle_days", "stale_days", "min_file_size"))
-            or config.get("audit") != audit_path or report.get("audit_path", audit_path) != audit_path):
-        raise ValueError("GC report is missing required context or belongs to another target/audit")
-    totals = report["totals"]
-    buckets = {}
-    for name in ("known", "unresolved", "planned", "evicted", "reclaimed", "skipped", "failed"):
-        bucket = totals[name]
-        pair = (bucket["items"], bucket["bytes"])
-        if not all(u64(value) for value in pair):
-            raise ValueError(f"invalid GC totals.{name}")
-        buckets[name] = pair
-    if buckets["failed"] != (0, 0) or buckets["skipped"] != (0, 0):
-        raise ValueError("GC report has failed or skipped operations")
-
-    items = report.get("items", [])
-    if not isinstance(items, list):
-        raise ValueError("GC report items is not an array")
-    expected = {}
-    for item in items:
-        if not isinstance(item, dict) or item.get("action") not in report_actions or "error" in item:
-            raise ValueError(f"invalid GC report item: {item!r}")
-        if item.get("status") == "report-only":
-            continue
-        if item.get("status") != "evicted" or item["action"] != "evict-incremental":
-            raise ValueError(f"unexpected GC report item action/status: {item['action']}/{item.get('status')}")
-        path, accounting = eviction(item, item["reclaimable_bytes"])
-        if path in expected:
-            raise ValueError(f"duplicate GC eviction in report: {path}")
-        expected[path] = accounting
-    logical = (len(expected), sum(value[0] for value in expected.values()))
-    reclaimed = (len(expected), sum(value[1] for value in expected.values()))
-    if buckets["planned"] != logical or buckets["evicted"] != logical or buckets["reclaimed"] != reclaimed:
-        raise ValueError("GC report totals do not match completed eviction items")
-    if expected and report.get("audit_path") != audit_path:
-        raise ValueError("GC report with evictions did not identify its opened audit log")
-    return expected
-
-evidence_errors = []
-expected = stdout_error = audit_error = None
 try:
-    expected = report_evictions()
-except (OSError, ValueError, KeyError, TypeError) as err:
-    stdout_error = str(err)
-    evidence_errors.append(f"GC stdout: {err}")
-
-records = []
-try:
-    with open(audit_path, encoding="utf-8") as stream:
-        for line in stream:
-            records.append(json.loads(line))
-except FileNotFoundError:
-    audit_error = "missing"
+    with open(evidence_path, encoding="utf-8") as stream:
+        evidence = json.load(stream)
 except (OSError, ValueError) as err:
-    audit_error = str(err)
-    evidence_errors.append(f"GC audit: {err}")
+    evidence = {
+        "ok": False,
+        "errors": [f"GC evidence parser output unavailable: {err}"],
+        "report_items": 0,
+        "audit_rows": 0,
+        "mutation_count": 0,
+        "failed_rows": 0,
+        "skipped_rows": 0,
+        "audit_action_counts": {},
+        "report_action_counts": {},
+        "structured_zero": False,
+        "requested_proof_action": "evict-incremental",
+        "requested_proof_count": 0,
+        "supported_report_actions": [],
+        "supported_audit_actions": [],
+        "expected": [],
+        "audited": [],
+    }
+if not isinstance(evidence, dict):
+    evidence = {"ok": False, "errors": ["GC evidence parser output is not an object"]}
 
-audited = {}
-action_counts = {}
-failed = skipped = 0
-for position, row in enumerate(records, 1):
-    try:
-        if (not isinstance(row, dict) or row.get("schema") != "ferun.audit/v1"
-                or row.get("command") != "gc" or not u64(row.get("ts_unix_ms"))
-                or row.get("action") != "evict-incremental"):
-            raise ValueError("not a scoped GC ferun.audit/v1 eviction row")
-        action_counts["evict-incremental"] = action_counts.get("evict-incremental", 0) + 1
-        status = row.get("status")
-        failed += status == "failed"
-        skipped += status == "skipped"
-        if status != "ok" or "error" in row:
-            raise ValueError(f"not a successful eviction: status {status!r}")
-        path, accounting = eviction(row, row.get("reclaimable_bytes", 0))
-        if path in audited:
-            raise ValueError(f"duplicate GC audit row for {path}")
-        try:
-            os.lstat(path)
-        except FileNotFoundError:
-            pass
-        else:
-            raise ValueError(f"audited eviction path still exists: {path}")
-        audited[path] = accounting
-    except (OSError, ValueError) as err:
-        evidence_errors.append(f"GC audit row {position}: {err}")
-
-if expected is not None and expected != audited:
-    evidence_errors.append("GC report evictions do not match the successful audit rows")
+errors = list(evidence.get("errors") or [])
 if int(rc) != 0:
-    evidence_errors.append(f"GC exited {rc}")
-
-evidence_ok = not evidence_errors
-removed = len(audited) if evidence_ok else 0
-structured_zero = evidence_ok and not expected
+    errors.append(f"GC maintenance exited {rc}")
+evidence_ok = bool(evidence.get("ok")) and int(rc) == 0
+removed = int(evidence.get("mutation_count") or 0) if evidence_ok else 0
+structured_zero = bool(evidence.get("structured_zero")) and evidence_ok
 payload_out = {
     "schema": "ferun.scenario-one.gc/v1",
     "index": index if not index.isdigit() else int(index),
     "worktree": worktree,
     "target": target,
+    "maintenance_impl": impl,
+    "maintenance_contract": "ABS_FERUN maintain --inputs ABS_FILE",
     "used_kib_before": int(before),
     "used_kib_after": int(after),
     "df_delta_kib": int(delta),
+    "net_df_delta_kib": int(delta),
     "logical_bytes_used_as_freed": False,
     "exit_code": int(rc),
     "evidence_source": ("stdout+audit" if removed else "stdout") if evidence_ok else None,
     "audit_path": audit_path,
     "audit_exists": os.path.isfile(audit_path),
-    "audit_error": audit_error,
+    "audit_error": None if evidence_ok else "; ".join(errors) or None,
     "stdout_path": stdout_path,
     "stdout_exists": os.path.isfile(stdout_path),
-    "stdout_error": stdout_error,
-    "record_count": len(records),
-    "attempted": len(records),
-    "succeeded": len(audited),
+    "stdout_error": None if evidence_ok else "; ".join(errors) or None,
+    "record_count": int(evidence.get("audit_rows") or 0),
+    "attempted": int(evidence.get("report_items") or 0),
+    "succeeded": len(evidence.get("audited") or []),
     "removed": removed,
     "cloned": 0,
-    "failed": failed,
-    "skipped": skipped,
-    "action_counts": action_counts,
+    "failed": int(evidence.get("failed_rows") or 0),
+    "skipped": int(evidence.get("skipped_rows") or 0),
+    "action_counts": evidence.get("audit_action_counts") or {},
+    "report_action_counts": evidence.get("report_action_counts") or {},
     "structured_zero": structured_zero,
     "zero_reason": "complete apply report with no planned operations" if structured_zero else None,
     "no_op": structured_zero,
     "treatment_applied": removed > 0,
     "evidence_ok": evidence_ok,
-    "evidence_errors": evidence_errors,
-    "requested_proof_action": requested_proof_action,
-    "modern_unit_report_only": True,
+    "evidence_errors": errors,
+    "evidence_detail": evidence,
+    "requested_proof_action": evidence.get("requested_proof_action", "evict-incremental"),
+    "requested_proof_count": int(evidence.get("requested_proof_count") or 0),
+    "recognized_report_actions": evidence.get("recognized_report_actions") or [],
+    "recognized_audit_actions": evidence.get("recognized_audit_actions") or [],
+    "mutation_report_actions": evidence.get("mutation_report_actions") or [],
+    "mutation_audit_actions": evidence.get("mutation_audit_actions") or [],
+    "report_only_report_actions": (
+        evidence.get("report_only_report_actions") or []
+    ),
+    "no_mutation": bool(evidence.get("no_mutation")),
+    "supported_report_actions": evidence.get("supported_report_actions") or [],
+    "supported_audit_actions": evidence.get("supported_audit_actions") or [],
+    "modern_unit_report_only": False,
     "stale_unit_or_loose_object_enabled": False,
-    "argv": sys.argv[17:],
+    "argv": gc_argv,
     "du_target_kib": int(du_target),
     "du_debug_kib": int(du_debug),
     "du_incremental_kib": int(du_incremental),
@@ -3227,31 +4295,150 @@ payload_out = {
     "du_build_kib": int(du_build),
     "du_output_kib": int(du_output),
     "du_note": "logical per-directory estimates; never used as physical frees",
+    "incremental_logical": json.loads(incremental_logical),
+    "incremental_logical_detail": (
+        f"{os.path.dirname(out)}/incremental-peek-{index}.json"
+    ),
+    "incremental_logical_note": (
+        "raw logical files/bytes from actual Cargo -C incremental roots plus "
+        "known worktree/fork paths, deduplicated by (dev, ino), are reported "
+        "separately from net df; unmeasured is distinct from a false zero and "
+        "neither is physical reclaim"
+    ),
 }
-open(out, "w", encoding="utf-8").write(json.dumps(payload_out, indent=2, sort_keys=True) + "\n")
+with open(out, "w", encoding="utf-8") as stream:
+    stream.write(json.dumps(payload_out, indent=2, sort_keys=True) + "\n")
 if not evidence_ok:
-    for item in evidence_errors:
+    for item in errors:
         print(item, file=sys.stderr)
     raise SystemExit(3)
 PY
   emit gc "index=$index" "worktree=$worktree" "exit_code=$rc" \
-    "delta_kib=$delta" "validation_rc=$validation_rc"
+    "maintenance_impl=$impl" "delta_kib=$delta" "validation_rc=$validation_rc"
   if [ "$rc" -ne 0 ]; then
     tail -n 120 "$RAW_DIR/logs/gc-$index.log" || true
-    block "Ferun gc --apply --json failed or refused in wt-$index (exit $rc); no substitute is used"
+    block "Ferun maintenance/gc failed or refused in wt-$index (exit $rc); no substitute is used"
   fi
   if [ "$validation_rc" -ne 0 ]; then
     tail -n 160 "$RAW_DIR/logs/gc-$index.log" || true
     cat "$REPORT_DIR/gc/gc-$index.json" 2>/dev/null || true
-    block "GC JSON/audit in wt-$index did not prove a clean zero plan or audited evictions; evidence retained"
+    block "GC JSON/audit in wt-$index did not prove a clean zero plan or supported audited evictions; evidence retained"
   fi
+}
+
+run_maintenance() {
+  local target="$1" audit="$2" worktree="$3" index="$4"
+  emit maintenance_contract "argv=$CONTRACT_MAINTAIN" "index=$index"
+  [ "$MAINTAIN_SUPPORTED" = "1" ] ||
+    block "maintenance requested before the B maintain --inputs capability was verified; refusing a gc fallback"
+  local inputs="$BASE/maintenance/maintenance-$index.inputs.json"
+  local stdout="$RAW_DIR/logs/maintenance-$index.stdout.json"
+  local log="$RAW_DIR/logs/maintenance-$index.log"
+  local gc_report="$REPORT_DIR/gc/gc-$index.stdout.json"
+  local rc used_before used_after delta validation_rc=0
+  [ ! -e "$audit" ] && [ ! -L "$audit" ] ||
+    block "maintenance audit already exists: $audit"
+  [ ! -e "$inputs" ] && [ ! -L "$inputs" ] ||
+    block "maintenance inputs file already exists: $inputs"
+  "$PYTHON" - "$inputs" "$worktree" "$target" "$STOCK_CARGO" "$audit" <<'PY'
+import json, sys
+out, worktree, target, cargo, audit = sys.argv[1:6]
+payload = {
+    "schema": "ferun.maintenance.inputs/v1",
+    "targets": [{
+        "worktree": worktree,
+        "target": target,
+        "cargo": cargo,
+        "audit": audit,
+    }],
+}
+with open(out, "w", encoding="utf-8") as stream:
+    json.dump(payload, stream, indent=2, sort_keys=True)
+    stream.write("\n")
+PY
+  used_before="$(used_kib "$MOUNT")"
+  df -kP "$MOUNT" > "$REPORT_DIR/df/gc-$index-before.txt"
+  set +e
+  ( cd "$MOUNT" && "${measured_env[@]}" \
+      "$FERUN_BIN" maintain --inputs "$inputs" ) \
+    > "$stdout" 2> "$log"
+  rc=$?
+  set -e
+  used_after="$(used_kib "$MOUNT")"
+  delta=$((used_after - used_before))
+  df -kP "$MOUNT" > "$REPORT_DIR/df/gc-$index-after.txt"
+  [ -f "$audit" ] && cp "$audit" "$REPORT_DIR/gc/audit-$index.json" 2>/dev/null || true
+  [ -f "$stdout" ] && cp "$stdout" "$REPORT_DIR/gc/maintenance-$index.stdout.json" 2>/dev/null || true
+  # Validate the maintenance envelope and extract the unchanged gc report.  The
+  # gc/audit rows themselves are validated by the one shared validator below.
+  "$PYTHON" - "$stdout" "$inputs" "$gc_report" "$audit" "$worktree" "$target" <<'PY' || validation_rc=$?
+import json, os, sys
+stdout_path, inputs_path, gc_out, audit_path, worktree, target = sys.argv[1:7]
+
+def load(path):
+    with open(path, encoding="utf-8") as stream:
+        return json.load(stream)
+
+def real(path):
+    return os.path.realpath(path) if isinstance(path, str) and path else None
+
+errors = []
+try:
+    inputs = load(inputs_path)
+    output = load(stdout_path)
+except (OSError, ValueError) as err:
+    raise SystemExit(f"maintenance envelope unreadable: {err}")
+if (not isinstance(inputs, dict)
+        or inputs.get("schema") != "ferun.maintenance.inputs/v1"
+        or not isinstance(inputs.get("targets"), list)
+        or len(inputs["targets"]) != 1):
+    raise SystemExit("maintenance inputs is not exactly one ferun.maintenance.inputs/v1 tuple")
+in_tuple = inputs["targets"][0]
+for key in ("worktree", "target", "cargo", "audit"):
+    if not isinstance(in_tuple.get(key), str) or not os.path.isabs(in_tuple[key]):
+        raise SystemExit(f"maintenance inputs.{key} is not absolute")
+if real(in_tuple["worktree"]) != real(worktree) or real(in_tuple["target"]) != real(target):
+    raise SystemExit("maintenance inputs worktree/target does not match this invocation")
+if real(in_tuple["audit"]) != real(audit_path):
+    raise SystemExit("maintenance inputs audit does not match this invocation")
+if (not isinstance(output, dict)
+        or output.get("schema") != "ferun.maintenance/v1"
+        or not isinstance(output.get("targets"), list)
+        or len(output["targets"]) != 1):
+    raise SystemExit("maintenance output is not exactly one ferun.maintenance/v1 target")
+out_tuple = output["targets"][0]
+if (not isinstance(out_tuple, dict)
+        or real(out_tuple.get("worktree")) != real(worktree)
+        or real(out_tuple.get("target")) != real(target)):
+    raise SystemExit("maintenance output worktree/target does not match the completed tuple")
+gc = out_tuple.get("gc")
+dedupe = out_tuple.get("dedupe")
+if not isinstance(gc, dict) or gc.get("schema") != "ferun.report/v1":
+    raise SystemExit("maintenance output gc is not an unchanged ferun.report/v1")
+if not isinstance(dedupe, dict) or not isinstance(dedupe.get("schema"), str):
+    raise SystemExit("maintenance output dedupe is not an unchanged report object")
+with open(gc_out, "w", encoding="utf-8") as stream:
+    json.dump(gc, stream, indent=2, sort_keys=True)
+    stream.write("\n")
+PY
+  if [ "$rc" -ne 0 ]; then
+    tail -n 120 "$log" || true
+    block "Ferun maintain --inputs failed or refused in wt-$index (exit $rc); evidence retained"
+  fi
+  if [ "$validation_rc" -ne 0 ]; then
+    tail -n 120 "$log" || true
+    block "Ferun maintenance envelope in wt-$index did not match the shared contract; evidence retained"
+  fi
+  record_gc_evidence "$audit" "$gc_report" "$target" "$index" "$worktree" \
+    "$rc" "$used_before" "$used_after" "$delta" "maintain" \
+    maintain --inputs "$inputs"
 }
 
 ferun_arm=0
 case "$ARM" in ferun|ferun-members) ferun_arm=1 ;; esac
-for i in 0 1 2 3 4; do
+for ((i = 0; i < WORKTREES; i++)); do
   WT="$GIT_ROOT/wt-$i"
-  # Just in time: wt-0 was added before the shared fetch; wt-1..4 are added
+  # Just in time: wt-0 was added before the shared fetch; wt-1..N-1 are added
   # immediately before their own seed/build, after the donor has been built.
   create_worktree "$i" post-fetch
   [ -d "$WT" ] || fail_arm "missing linked worktree $WT"
@@ -3643,7 +4830,8 @@ PY
   set -e
   end_ms="$(now_ms)"
   elapsed_ms=$((end_ms - start_ms))
-  record_rustc_commands "$i" "$WT" "$build_rc"
+  record_rustc_commands "$i" "$WT" "$build_rc" \
+    "$REPORT_DIR/builds/package-index-$i.json"
   if [ "$manifest_this_build" -eq 1 ]; then
     if manifest_snapshot "$i" after "$WT"; then manifest_after_ok=1; fi
     if [ "$manifest_before_ok" -eq 1 ] && [ "$manifest_after_ok" -eq 1 ]; then
@@ -3702,8 +4890,29 @@ PY
     fail_arm "wt-$i emitted $RUSTC_UNRECOGNIZED_COUNT unrecognized compiler program(s) after --crate-name selection"
   [ "$RUSTC_PROGRAM_OK" = "true" ] 2>/dev/null ||
     fail_arm "wt-$i selected compiler command is not the absolute stock rustc ($STOCK_RUSTC)"
-  [ "$RUSTC_INCREMENTAL_COUNT" -eq 0 ] ||
-    fail_arm "wt-$i actual rustc commands contain $RUSTC_INCREMENTAL_COUNT -C incremental flag(s); measured env CARGO_INCREMENTAL is unset and no harness flag is allowed"
+  if [ "$INCREMENTAL_MODE" = "on" ]; then
+    [ "$RUSTC_LOCAL_CLASSIFICATION_OK" = "true" ] ||
+      fail_arm "wt-$i could not classify local units from the locked offline package index; incremental scope is unproven"
+    if [ "$RUSTC_LOCAL_COUNT" -gt 0 ]; then
+      # Prove the `on` input reached local rustc argv.  Partial per-unit
+      # coverage is reported with its exact counts (Cargo can legitimately
+      # withhold incremental from some unit kinds); only zero coverage means
+      # the mode did not take effect.
+      [ "$RUSTC_LOCAL_INCREMENTAL_COUNT" -gt 0 ] ||
+        fail_arm "wt-$i incremental on: 0/$RUSTC_LOCAL_COUNT local rustc commands carried -C incremental; CARGO_INCREMENTAL=1 did not reach local units"
+      if [ "$RUSTC_LOCAL_INCREMENTAL_COUNT" -ne "$RUSTC_LOCAL_COUNT" ]; then
+        note "wt-$i incremental on: actual local coverage $RUSTC_LOCAL_INCREMENTAL_COUNT/$RUSTC_LOCAL_COUNT rustc commands; the remainder is reported, not treated as a different unit."
+      fi
+    else
+      note "wt-$i incremental on: no local compiler command (verified all-fresh path); effective local coverage is not measurable for this build."
+    fi
+    if [ "$RUSTC_NONLOCAL_INCREMENTAL_COUNT" -gt 0 ]; then
+      note "wt-$i incremental on: $RUSTC_NONLOCAL_INCREMENTAL_COUNT nonlocal (registry/git/unknown) rustc command(s) carried -C incremental as observed evidence; local coverage remains the required scope."
+    fi
+  else
+    [ "$RUSTC_INCREMENTAL_COUNT" -eq 0 ] ||
+      fail_arm "wt-$i actual rustc commands contain $RUSTC_INCREMENTAL_COUNT -C incremental flag(s); mode ci requires CARGO_INCREMENTAL unset and no harness flag"
+  fi
   if [ "$ARM" != "fork" ]; then
     [ "$RUSTC_Z_COUNT" -eq 0 ] ||
       fail_arm "measured rustc command in wt-$i contains $RUSTC_Z_COUNT -Z flag(s) for arm $ARM"
@@ -3755,19 +4964,17 @@ PY
       ;;
   esac
 
-  if [ "$ferun_arm" -eq 1 ] && [ "$i" -gt 0 ]; then
-    run_gc "$WT/target" "$MOUNT/reports/gc-$i.json" "$WT" "$i"
-  fi
-  if [ "$ferun_arm" -eq 1 ] && [ "$i" -eq 0 ]; then
-    note "wt-0 donor build retained; its gc is deferred until the four seeded destinations have been measured."
-    emit gc_deferred "index=0" "reason=donor-retained-for-seeding"
+  # Ferun maintenance runs immediately after every build, including the wt-0
+  # donor used for seeding.  Nothing is deferred and no extra cleanup runs;
+  # stock/fork keep their factory-native target behavior untouched.
+  if [ "$ferun_arm" -eq 1 ]; then
+    run_maintenance "$WT/target" "$MOUNT/reports/gc-$i.json" "$WT" "$i"
   fi
 done
 
 if [ "$ferun_arm" -eq 1 ]; then
-  run_gc "$GIT_ROOT/wt-0/target" "$MOUNT/reports/gc-donor.json" "$GIT_ROOT/wt-0" "donor"
-  note "deferred donor gc completed after all five builds."
-  note "both Ferun cells (ferun, ferun-members) use the identical pinned A commit $FERUN_A_COMMIT."
+  note "per-build Ferun maintenance completed immediately after wt-0..wt-$((WORKTREES - 1)); no donor GC was deferred and no extra cleanup was run."
+  note "both Ferun cells (ferun, ferun-members) use the single public B commit $FERUN_B_COMMIT, which descends A $FERUN_A_COMMIT; B adds only installer/CLI."
 fi
 
 # All five worktrees exist now (JIT adds are complete); record their immutable
@@ -3817,11 +5024,44 @@ emit final_df "used_kib=$FINAL_USED_KIB" "mount=$MOUNT" \
   "post_fetch_to_final_growth_kib=$POST_FETCH_TO_FINAL_GROWTH_KIB"
 log "final measured df used KiB: $FINAL_USED_KIB"
 log "baseline pre-install/fetch -> final growth KiB: $BASELINE_TO_FINAL_GROWTH_KIB"
-log "post-fetch -> final growth KiB (five builds only): $POST_FETCH_TO_FINAL_GROWTH_KIB"
+log "post-fetch -> final growth KiB ($WORKTREES builds only): $POST_FETCH_TO_FINAL_GROWTH_KIB"
 record_final_output_identity
 write_measured_state
 
-# Hosted loose-object GC regression from the checked-out A commit. Runs on the
+# Dedicated fixture APFS volume used by the exact hosted regressions in both
+# preflight and formal runs.  It is created after the measured final df so it
+# cannot enter the build-only headline; the measured mount is checked before
+# and after fixture execution.
+preflight_fixture_volume() {
+  FIXTURE_BASE="$BASE/preflight-fixture"
+  FIXTURE_MOUNT="$FIXTURE_BASE/apfs"
+  FIXTURE_IMAGE="$FIXTURE_BASE/fixture.sparseimage"
+  fixture_cleanup
+  mkdir -p "$FIXTURE_BASE" "$FIXTURE_MOUNT"
+  local host_free fixture_fs
+  host_free="$(free_mib "$REAL_HOME")"
+  if [ "$host_free" -lt "$MIN_FIXTURE_HOST_FREE_MIB" ]; then
+    fail_arm "host free ${host_free} MiB < ${MIN_FIXTURE_HOST_FREE_MIB} MiB for the preflight fixture APFS volume"
+  fi
+  hdiutil create -quiet -type SPARSE -size "$FIXTURE_IMAGE_SIZE" -fs APFS \
+    -volname "FerunScenarioPreflightFixture" "$FIXTURE_IMAGE" \
+    > "$RAW_DIR/logs/preflight-fixture-volume.log" 2>&1 ||
+    fail_arm "could not create the preflight fixture APFS image"
+  hdiutil attach -nobrowse -mountpoint "$FIXTURE_MOUNT" "$FIXTURE_IMAGE" \
+    >> "$RAW_DIR/logs/preflight-fixture-volume.log" 2>&1 ||
+    fail_arm "could not attach the preflight fixture APFS image"
+  mount | grep -F " on $FIXTURE_MOUNT " >/dev/null 2>&1 ||
+    fail_arm "preflight fixture APFS image did not mount at $FIXTURE_MOUNT"
+  fixture_fs="$(diskutil info "$FIXTURE_MOUNT" 2>/dev/null |
+    awk -F: '/File System Personality/ {gsub(/^ +/, "", $2); print $2}' |
+    head -n 1)"
+  case "$fixture_fs" in
+    APFS*) ;;
+    *) fail_arm "preflight fixture volume is not APFS: ${fixture_fs:-unknown}" ;;
+  esac
+}
+
+# Hosted loose-object GC regression from the checked-out B commit. Runs on the
 # same dedicated fixture APFS volume as hosted_seed_env, after the benchmark
 # final df, with the same absolute stock Cargo and isolated environment,
 # inheriting GITHUB_ACTIONS from the caller. The exact command is
@@ -3841,13 +5081,13 @@ run_hosted_gc_loose_fixture() {
   local FIXTURE_GC_LOOSE_POSITIVE_EVIDENCE="false"
   local FIXTURE_GC_LOOSE_TEST_PATH="$A_SRC/tests/${HOSTED_GC_LOOSE_TEST}.rs"
   if [ ! -f "$FIXTURE_GC_LOOSE_TEST_PATH" ]; then
-    FIXTURE_GC_LOOSE_REASON="tests/${HOSTED_GC_LOOSE_TEST}.rs is absent from the checked-out A commit $(git -C "$A_SRC" rev-parse HEAD 2>/dev/null || true); hosted regression not run"
+    FIXTURE_GC_LOOSE_REASON="tests/${HOSTED_GC_LOOSE_TEST}.rs is absent from the checked-out B commit $(git -C "$A_SRC" rev-parse HEAD 2>/dev/null || true); hosted regression not run"
   elif [ -z "$FIXTURE_MOUNT" ] || ! mount | grep -F " on $FIXTURE_MOUNT " >/dev/null 2>&1; then
     FIXTURE_GC_LOOSE_REASON="fixture APFS mount unavailable for the hosted loose-object GC regression"
   else
     FIXTURE_GC_LOOSE_HOME="$FIXTURE_MOUNT/gc-loose-home"
-    FIXTURE_GC_LOOSE_CARGO_HOME="$FIXTURE_GC_LOOSE_HOME/.cargo"
-    FIXTURE_GC_LOOSE_TARGET="$FIXTURE_GC_LOOSE_HOME/target"
+    FIXTURE_GC_LOOSE_CARGO_HOME="$REAL_HOME/.cargo"
+    FIXTURE_GC_LOOSE_TARGET="${SCENARIO_FIXTURE_TARGET_DIR:-$HOST_BUILD/fixture-test-target}/$HOSTED_GC_LOOSE_TEST"
     FIXTURE_GC_LOOSE_TMP="$FIXTURE_GC_LOOSE_HOME/tmp"
     mkdir -p "$FIXTURE_GC_LOOSE_HOME" "$FIXTURE_GC_LOOSE_CARGO_HOME" \
       "$FIXTURE_GC_LOOSE_TARGET" "$FIXTURE_GC_LOOSE_TMP"
@@ -3980,7 +5220,7 @@ payload = {
     "stdout_path": os.path.join(os.path.dirname(out), "fixture-gc-loose.stdout.log"),
     "stderr_path": os.path.join(os.path.dirname(out), "fixture-gc-loose.stderr.log"),
     "note": (
-        "Hosted loose-object GC regression from the checked-out A commit. "
+        "Hosted loose-object GC regression from the checked-out B commit. "
         "Runs outside the measured volume after the benchmark final df on the "
         "dedicated fixture volume with absolute stock Cargo. Proof is "
         "supported only by a real passing ignored test emitting the exact "
@@ -3998,7 +5238,7 @@ PY
   fi
 }
 
-# Hosted modern GC regression from the checked-out A commit. This runs outside
+# Hosted modern GC regression from the checked-out B commit. This runs outside
 # the measured APFS volume, after the benchmark final df, on the same dedicated
 # fixture volume with the same absolute stock Cargo and isolated environment,
 # inheriting GITHUB_ACTIONS from the caller. The exact command is
@@ -4027,13 +5267,13 @@ run_hosted_gc_modern_fixture() {
   local FIXTURE_GC_MODERN_DF_EXTERNAL_INODES="0"
   local FIXTURE_GC_MODERN_TEST_PATH="$A_SRC/tests/${HOSTED_GC_MODERN_TEST}.rs"
   if [ ! -f "$FIXTURE_GC_MODERN_TEST_PATH" ]; then
-    FIXTURE_GC_MODERN_REASON="tests/${HOSTED_GC_MODERN_TEST}.rs is absent from the checked-out A commit $(git -C "$A_SRC" rev-parse HEAD 2>/dev/null || true); hosted regression not run, result unsupported"
+    FIXTURE_GC_MODERN_REASON="tests/${HOSTED_GC_MODERN_TEST}.rs is absent from the checked-out B commit $(git -C "$A_SRC" rev-parse HEAD 2>/dev/null || true); hosted regression not run, result unsupported"
   elif [ -z "$FIXTURE_MOUNT" ] || ! mount | grep -F " on $FIXTURE_MOUNT " >/dev/null 2>&1; then
     FIXTURE_GC_MODERN_REASON="fixture APFS mount unavailable for the hosted modern GC regression; result unsupported"
   else
     FIXTURE_GC_MODERN_HOME="$FIXTURE_MOUNT/gc-modern-home"
-    FIXTURE_GC_MODERN_CARGO_HOME="$FIXTURE_GC_MODERN_HOME/.cargo"
-    FIXTURE_GC_MODERN_TARGET="$FIXTURE_GC_MODERN_HOME/target"
+    FIXTURE_GC_MODERN_CARGO_HOME="$REAL_HOME/.cargo"
+    FIXTURE_GC_MODERN_TARGET="${SCENARIO_FIXTURE_TARGET_DIR:-$HOST_BUILD/fixture-test-target}/$HOSTED_GC_MODERN_TEST"
     FIXTURE_GC_MODERN_TMP="$FIXTURE_GC_MODERN_HOME/tmp"
     mkdir -p "$FIXTURE_GC_MODERN_HOME" "$FIXTURE_GC_MODERN_CARGO_HOME" \
       "$FIXTURE_GC_MODERN_TARGET" "$FIXTURE_GC_MODERN_TMP"
@@ -4236,7 +5476,7 @@ payload = {
     "stdout_path": os.path.join(os.path.dirname(out), "fixture-gc-modern.stdout.log"),
     "stderr_path": os.path.join(os.path.dirname(out), "fixture-gc-modern.stderr.log"),
     "note": (
-        "Hosted modern GC regression from the checked-out A commit. Runs "
+        "Hosted modern GC regression from the checked-out B commit. Runs "
         "outside the measured volume after the benchmark final df with the "
         "dedicated fixture-volume/absolute-stock-cargo environment and "
         "inherited GITHUB_ACTIONS. Proof is supported only by a real passing "
@@ -4276,9 +5516,8 @@ payload = {
         "baseline-pre-install-fetch",
         "post-setup-pre-fetch",
         "post-fetch",
-        "jit worktree add wt-1..4",
-        "build/seed/gc per worktree",
-        "deferred donor gc",
+        f"jit worktree add wt-1..{int(os.environ.get('SCENARIO_WORKTREES', '5')) - 1}",
+        "seed/build/per-build-maintenance per worktree (wt-0 first)",
         "final",
     ],
     "baseline_pre_install_fetch_used_kib": int(baseline),
@@ -4318,9 +5557,10 @@ payload = {
         ),
     },
     "jit_worktree_adds_basis": (
-        "worktrees one through four are added just-in-time after the post-fetch "
-        "checkpoint; their signed df deltas are measured individually and "
-        "subtracted into the build-only headline"
+        f"worktrees one through {int(os.environ.get('SCENARIO_WORKTREES', '5')) - 1} "
+        "are added just-in-time after the post-fetch checkpoint; their signed "
+        "df deltas are measured individually and subtracted into the build-only "
+        "headline"
     ),
     "headline_excludes": [
         "common cargo dependency downloads",
@@ -4336,9 +5576,11 @@ payload = {
         "Raw df -kP checkpoints: baseline is after APFS mount and before "
         "toolchain/fork/A/worktree/fetch; post-setup-pre-fetch is after the "
         "donor worktree and arm-local config but before the shared dependency "
-        "download; post-fetch is after that fetch; worktrees one through four "
-        "are then added just-in-time with signed df deltas; final is after the "
-        "five builds and any GC. Both the raw and the build-only headline are "
+        f"download; post-fetch is after that fetch; worktrees one through "
+        f"{int(os.environ.get('SCENARIO_WORKTREES', '5')) - 1} are then added "
+        "just-in-time with signed df deltas; final is after the "
+        f"{int(os.environ.get('SCENARIO_WORKTREES', '5'))} builds and any GC. "
+        "Both the raw and the build-only headline are "
         "reconciled per worktree."
     ),
 }
@@ -4346,8 +5588,8 @@ open(out, "w", encoding="utf-8").write(json.dumps(payload, indent=2, sort_keys=T
 PY
 
 build_records="$(find "$REPORT_DIR/builds" -name 'build-*.json' -type f | wc -l | tr -d ' ')"
-[ "$build_records" -eq 5 ] ||
-  fail_arm "expected five build records, found $build_records; an incomplete matrix is not a pass"
+[ "$build_records" -eq "$WORKTREES" ] ||
+  fail_arm "expected $WORKTREES build records, found $build_records; an incomplete matrix is not a pass"
 empty_streams="$("$PYTHON" - "$REPORT_DIR/builds" <<'PY'
 import glob, json, sys
 empty = 0
@@ -4372,7 +5614,7 @@ print(total)
 PY
 )"
 [ "$compiled_units_total" -gt 0 ] ||
-  fail_arm "completed arm has zero compiled units across all five parsed build records; all-fresh output is not a completed treatment"
+  fail_arm "completed arm has zero compiled units across all $WORKTREES parsed build records; all-fresh output is not a completed treatment"
 
 if [ "$ferun_arm" -eq 1 ]; then
   ferun_summary="$("$PYTHON" - "$REPORT_DIR/builds" "$REPORT_DIR/seed" <<'PY'
@@ -4416,25 +5658,20 @@ PY
   note "du figures are logical per-directory estimates, not physical APFS reclaim."
 fi
 
-# The A fixture test is requested exactly once, in the ferun-members cell,
-# after the benchmark final df.  It runs from the checked-out A tree with the
-# same common measured environment (including RUSTUP_HOME/RUSTUP_TOOLCHAIN
-# unset and absolute stock compiler paths), only redirecting HOME/CARGO_HOME/
-# TMPDIR/CARGO_TARGET_DIR to a separate disposable APFS volume.  Four actual
-# distinct ignored seed cases must pass, including the new late-wt-2/edit case;
-# the parser requires exactly four distinct passing case names and rejects a
-# count-only or duplicate-name result.  If the runner cannot provide that
-# volume, record not_run and a direct alternative; never mark the fixture
-# passed without an actual run.
-if [ "$ARM" = "ferun-members" ]; then
+# Exact existing hosted_seed_env regression (four seed/Fresh/LLDB-backtrace
+# cases), reused by formal ferun-members and by preflight.  The Cargo test
+# executable is compiled with Ferun's already-populated real host CARGO_HOME
+# and a host target; the test fixture itself creates its disposable HOME,
+# CARGO_HOME and workspace on the separate APFS volume.
+run_hosted_seed_env_fixture() {
   FIXTURE_BASE="$BASE/fixture"
   FIXTURE_MOUNT="$FIXTURE_BASE/apfs"
   FIXTURE_IMAGE="$FIXTURE_BASE/fixture.sparseimage"
-  FIXTURE_HOME="$FIXTURE_MOUNT/home"
-  FIXTURE_CARGO_HOME="$FIXTURE_HOME/.cargo"
-  FIXTURE_TARGET="$FIXTURE_HOME/target"
+  FIXTURE_HOME="$FIXTURE_MOUNT/hosted-seed-env-home"
+  FIXTURE_CARGO_HOME="$REAL_HOME/.cargo"
+  FIXTURE_COMPILE_TARGET="${SCENARIO_FIXTURE_TARGET_DIR:-$HOST_BUILD/fixture-test-target}"
+  FIXTURE_TARGET="$FIXTURE_COMPILE_TARGET/hosted_seed_env"
   FIXTURE_TMP="$FIXTURE_HOME/tmp"
-  fixture_cleanup
   mkdir -p "$FIXTURE_BASE" "$FIXTURE_MOUNT" "$REPORT_DIR/fixture"
   fixture_status="not_run"
   fixture_reason=""
@@ -4451,32 +5688,15 @@ if [ "$ARM" = "ferun-members" ]; then
   fixture_clone="not_tested"
   fixture_head="$(git -C "$A_SRC" rev-parse HEAD 2>/dev/null || true)"
   fixture_test="$A_SRC/tests/hosted_seed_env.rs"
-  fixture_host_free="$(free_mib "$REAL_HOME")"
   if [ ! -f "$fixture_test" ]; then
-    fixture_reason="tests/hosted_seed_env.rs is absent from the checked-out A commit $fixture_head"
-  elif [ "$fixture_host_free" -lt "$MIN_FIXTURE_HOST_FREE_MIB" ]; then
-    fixture_reason="host free ${fixture_host_free} MiB < ${MIN_FIXTURE_HOST_FREE_MIB} MiB for a separate fixture volume"
-  else
-    fixture_volume_ok=0
-    if hdiutil create -quiet -type SPARSE -size "$FIXTURE_IMAGE_SIZE" -fs APFS \
-      -volname "FerunScenarioFixture" "$FIXTURE_IMAGE" \
-      > "$RAW_DIR/logs/fixture-volume.log" 2>&1 &&
-      hdiutil attach -nobrowse -mountpoint "$FIXTURE_MOUNT" "$FIXTURE_IMAGE" \
-        >> "$RAW_DIR/logs/fixture-volume.log" 2>&1; then
-      if mount | grep -F " on $FIXTURE_MOUNT " >/dev/null 2>&1; then
-        fixture_fs="$(diskutil info "$FIXTURE_MOUNT" 2>/dev/null | awk -F: '/File System Personality/ {gsub(/^ +/, "", $2); print $2}' | head -n 1)"
-        case "$fixture_fs" in
-          APFS*) fixture_volume_ok=1 ;;
-          *) fixture_reason="fixture volume filesystem is not APFS: ${fixture_fs:-unknown}" ;;
-        esac
-      else
-        fixture_reason="fixture APFS image did not mount at $FIXTURE_MOUNT"
-      fi
-    else
-      fixture_reason="could not create/attach the separate fixture APFS image"
-    fi
-    if [ "$fixture_volume_ok" -eq 1 ]; then
-      mkdir -p "$FIXTURE_HOME" "$FIXTURE_CARGO_HOME" "$FIXTURE_TARGET" "$FIXTURE_TMP"
+    fail_arm "tests/hosted_seed_env.rs is absent from the B build commit $fixture_head; no seed/Fresh/LLDB fixture result is claimed"
+  fi
+  if ! mount | grep -F " on $FIXTURE_MOUNT " >/dev/null 2>&1; then
+    preflight_fixture_volume
+  fi
+  fixture_volume_ok=1
+  mkdir -p "$FIXTURE_HOME" "$FIXTURE_CARGO_HOME" "$FIXTURE_TARGET" "$FIXTURE_TMP"
+  if [ "$fixture_volume_ok" -eq 1 ]; then
       printf 'fixture cow probe\n' > "$FIXTURE_MOUNT/.cow-probe"
       if cp -c "$FIXTURE_MOUNT/.cow-probe" "$FIXTURE_MOUNT/.cow-clone" >/dev/null 2>&1; then
         fixture_clone="yes"
@@ -4592,7 +5812,7 @@ PY
         fi
         if [ "$fixture_rc" -eq 0 ] && [ "$fixture_positive_evidence" = "true" ]; then
           fixture_status="passed"
-          note "hosted_seed_env fixture passed in $fixture_elapsed_ms ms from A $fixture_head (tests passed=$fixture_tests_passed, required ignored cases=$fixture_case_count/$fixture_case_count)."
+          note "hosted_seed_env fixture passed in $fixture_elapsed_ms ms from B $fixture_head (tests passed=$fixture_tests_passed, required ignored cases=$fixture_case_count/$fixture_case_count)."
         elif [ "$fixture_rc" -ne 0 ]; then
           fixture_status="failed"
           fixture_reason="hosted_seed_env exited $fixture_rc"
@@ -4607,15 +5827,12 @@ PY
     if [ "$fixture_volume_ok" -ne 1 ] && [ -z "$fixture_reason" ]; then
       fixture_reason="fixture volume setup failed without a specific reason"
     fi
-  fi
   if [ "$fixture_status" = "not_run" ]; then
-    note "fixture not run: ${fixture_reason:-unknown reason}; direct alternative: dispatch the same A fixture on a dedicated larger-headroom runner; no fixture result is claimed here."
+    note "fixture not run: ${fixture_reason:-unknown reason}; direct alternative: dispatch the same fixture on a dedicated larger-headroom runner; no fixture result is claimed here."
   fi
   if [ "$fixture_measured_df_delta" -ne 0 ]; then
-    note "fixture measured-mount df changed by $fixture_measured_df_delta KiB during the fixture child; recorded evidence, not a pass/fail gate."
+    note "fixture measured-mount df changed by $fixture_measured_df_delta KiB during the fixture child; recorded evidence; this is asserted separately outside the measured APFS."
   fi
-  # Hosted modern GC regression from the checked-out A commit.
-  run_hosted_gc_modern_fixture
   "$PYTHON" - "$REPORT_DIR/fixture.json" "$fixture_status" "$fixture_reason" \
     "$fixture_rc" "$fixture_elapsed_ms" "$A_SRC" "$fixture_head" \
     "$A_SRC/tests/hosted_seed_env.rs" "$STOCK_CARGO" "$STOCK_RUSTC" \
@@ -4704,8 +5921,8 @@ payload = {
         str(measured_delta).isdigit() and int(measured_delta) == 0
     ),
     "not_run_alternative": (
-        "Re-run on a dedicated larger-headroom runner with an A commit that "
-        "contains tests/hosted_seed_env.rs; no fixture result is claimed when "
+        "Re-run on a dedicated larger-headroom runner with the reviewed B commit "
+        "that contains tests/hosted_seed_env.rs; no fixture result is claimed when "
         "status is not_run."
     ) if status == "not_run" else None,
 }
@@ -4717,20 +5934,282 @@ PY
     fail_arm "hosted_seed_env fixture not passed (status=$fixture_status, exit=${fixture_rc}, reason=${fixture_reason:-none}); four actual passing ignored cases required, benchmark evidence retained"
   fi
 
-  modern_status="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status") or "missing")' "$REPORT_DIR/fixture-gc-modern.json" 2>/dev/null || echo missing)"
-  if [ "$modern_status" != "passed" ]; then
-    tail -n 160 "$REPORT_DIR/fixture-gc-modern.stderr.log" || true
-    fail_arm "${HOSTED_GC_MODERN_TEST} fixture evidence not passed (status=$modern_status); benchmark evidence retained"
-  fi
+}
 
-  # Hosted loose-object GC regression from the checked-out A commit. Runs on
-  # the same dedicated fixture APFS volume as hosted_seed_env, after the
-  # benchmark final df, with the same absolute stock Cargo and isolated
-  # environment. Requires an actual passing ignored test and the exact
-  # FERUN_HOSTED_LOOSE_EVIDENCE marker with positive deleted + audit_rows; a
-  # missing marker, zero counts, or report-only output is not proof and fails
-  # the arm while retaining reports via the existing EXIT trap.
+# Formal ferun-members keeps all three exact hosted regressions: the four
+# seed/Fresh/LLDB-backtrace cases, the real incremental eviction, and the
+# loose-object eviction.  Preflight splits the same three across its members
+# CI/on cells so fixture mismatches fail before the formal matrix.
+if [ "$ARM" = "ferun-members" ]; then
+  fixture_measured_apfs_before="$(used_kib "$MOUNT")"
+  run_hosted_seed_env_fixture
+  run_hosted_gc_modern_fixture
   run_hosted_gc_loose_fixture
+  fixture_measured_apfs_after="$(used_kib "$MOUNT")"
+  [ "$fixture_measured_apfs_before" = "$fixture_measured_apfs_after" ] ||
+    fail_arm "formal hosted fixtures changed the measured APFS by $((fixture_measured_apfs_after - fixture_measured_apfs_before)) KiB after final df; fixtures must stay outside the measured volume"
+fi
+
+# Preflight evidence gate.  It reuses the exact same validator and hosted
+# fixtures as formal runs, but requires the two actual scoped mutations the
+# preflight matrix exists to prove:
+#   * ci + ferun must have a real remove-loose-object/evicted audit row;
+#   * on + ferun-members must reuse the exact hosted_gc_modern real
+#     evict-incremental fixture and pass it.
+# A missing action, skipped test, or report-only result fails the cell.
+if [ "$PREFLIGHT" = "1" ]; then
+  require_loose=false
+  require_modern=false
+  require_seed=false
+  require_loose_fixture=false
+  if [ "$ARM" = "ferun" ] && [ "$INCREMENTAL_MODE" = "ci" ]; then
+    require_loose=true
+  fi
+  if [ "$ARM" = "ferun-members" ] && [ "$INCREMENTAL_MODE" = "ci" ]; then
+    require_seed=true
+    require_loose_fixture=true
+  fi
+  if [ "$ARM" = "ferun-members" ] && [ "$INCREMENTAL_MODE" = "on" ]; then
+    require_modern=true
+  fi
+  preflight_fixtures_required=false
+  if [ "$require_seed" = "true" ] || [ "$require_loose_fixture" = "true" ] ||
+    [ "$require_modern" = "true" ]; then
+    preflight_fixtures_required=true
+    preflight_fixture_volume
+    preflight_measured_apfs_before="$(used_kib "$MOUNT")"
+  fi
+  if [ "$require_seed" = "true" ]; then
+    rm -f "$REPORT_DIR/fixture.json"
+    run_hosted_seed_env_fixture
+    seed_status="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status") or "missing")' "$REPORT_DIR/fixture.json" 2>/dev/null || echo missing)"
+    if [ "$seed_status" != "passed" ]; then
+      tail -n 160 "$REPORT_DIR/fixture/stderr.log" || true
+      fail_arm "hosted_seed_env preflight fixture evidence not passed (status=$seed_status); no skip is a pass"
+    fi
+  fi
+  if [ "$require_loose_fixture" = "true" ]; then
+    rm -f "$REPORT_DIR/fixture-gc-loose.json"
+    run_hosted_gc_loose_fixture
+    loose_status="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status") or "missing")' "$REPORT_DIR/fixture-gc-loose.json" 2>/dev/null || echo missing)"
+    loose_proof="$("$PYTHON" -c 'import json,sys; print(str(json.load(open(sys.argv[1])).get("proof_supported")).lower())' "$REPORT_DIR/fixture-gc-loose.json" 2>/dev/null || echo false)"
+    if [ "$loose_status" != "passed" ] || [ "$loose_proof" != "true" ]; then
+      tail -n 160 "$REPORT_DIR/fixture-gc-loose.stderr.log" || true
+      fail_arm "hosted_gc_loose preflight fixture evidence not passed (status=$loose_status, proof=$loose_proof); no skip is a pass"
+    fi
+  fi
+  if [ "$require_modern" = "true" ]; then
+    rm -f "$REPORT_DIR/fixture-gc-modern.json"
+    run_hosted_gc_modern_fixture
+    modern_status="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status") or "missing")' "$REPORT_DIR/fixture-gc-modern.json" 2>/dev/null || echo missing)"
+    if [ "$modern_status" != "passed" ]; then
+      tail -n 160 "$REPORT_DIR/fixture-gc-modern.stderr.log" || true
+      fail_arm "${HOSTED_GC_MODERN_TEST} preflight fixture evidence not passed (status=$modern_status); no skip is a pass"
+    fi
+  fi
+  if [ "$preflight_fixtures_required" = "true" ]; then
+    preflight_measured_apfs_after="$(used_kib "$MOUNT")"
+    [ "$preflight_measured_apfs_before" = "$preflight_measured_apfs_after" ] ||
+      fail_arm "preflight hosted fixtures changed the measured APFS by $((preflight_measured_apfs_after - preflight_measured_apfs_before)) KiB after final df; fixtures must stay outside the measured volume"
+  fi
+  "$PYTHON" - "$REPORT_DIR" "$ARM" "$INCREMENTAL_MODE" "$WORKTREES" \
+    "$require_loose" "$require_modern" "$require_seed" \
+    "$require_loose_fixture" <<'PY' || fail_arm "preflight scoped GC evidence gate failed"
+import glob, json, os, sys
+(report_dir, arm, mode, worktrees, require_loose, require_modern,
+ require_seed, require_loose_fixture) = sys.argv[1:9]
+require_loose = require_loose == "true"
+require_modern = require_modern == "true"
+require_seed = require_seed == "true"
+require_loose_fixture = require_loose_fixture == "true"
+rows = []
+audit_counts = {}
+report_counts = {}
+evidence_ok = True
+removed_total = 0
+for path in sorted(glob.glob(os.path.join(report_dir, "gc", "gc-*.json"))):
+    with open(path, encoding="utf-8") as stream:
+        record = json.load(stream)
+    counts = record.get("action_counts") or {}
+    reports = record.get("report_action_counts") or {}
+    for name, count in counts.items():
+        audit_counts[name] = audit_counts.get(name, 0) + int(count)
+    for name, count in reports.items():
+        report_counts[name] = report_counts.get(name, 0) + int(count)
+    evidence_ok = evidence_ok and bool(record.get("evidence_ok"))
+    removed_total += int(record.get("removed") or 0)
+    rows.append({
+        "index": record.get("index"),
+        "worktree": record.get("worktree"),
+        "maintenance_impl": record.get("maintenance_impl"),
+        "exit_code": record.get("exit_code"),
+        "evidence_ok": bool(record.get("evidence_ok")),
+        "removed": int(record.get("removed") or 0),
+        "structured_zero": bool(record.get("structured_zero")),
+        "audit_action_counts": counts,
+        "report_action_counts": reports,
+    })
+modern = None
+modern_path = os.path.join(report_dir, "fixture-gc-modern.json")
+if os.path.isfile(modern_path):
+    with open(modern_path, encoding="utf-8") as stream:
+        modern = json.load(stream)
+loose = int(audit_counts.get("remove-loose-object") or 0)
+incremental = int(audit_counts.get("evict-incremental") or 0)
+modern_ok = bool(modern and modern.get("status") == "passed"
+                 and modern.get("proof_supported") is True)
+if not rows and arm in ("ferun", "ferun-members"):
+    raise SystemExit("preflight Ferun cell has no actual maintenance GC records")
+if require_loose and loose <= 0:
+    raise SystemExit(
+        "preflight ci ferun requires an actual remove-loose-object/evicted "
+        f"audit action accepted by --gc-evidence; counts={audit_counts}"
+    )
+if require_modern and not modern_ok:
+    raise SystemExit(
+        "preflight on ferun-members requires the exact hosted_gc_modern "
+        f"evict-incremental/fixture proof; status={(modern or {}).get('status')}"
+    )
+payload = {
+    "schema": "ferun.scenario-one.preflight-evidence/v1",
+    "phase": "preflight",
+    "arm": arm,
+    "incremental_mode": mode,
+    "worktrees": int(worktrees),
+    "validator": "--gc-evidence (same shared GC_EVIDENCE_PY)",
+    "gc_records": rows,
+    "evidence_ok": evidence_ok,
+    "removed_total": removed_total,
+    "audit_action_counts": audit_counts,
+    "report_action_counts": report_counts,
+    "require_loose": require_loose,
+    "require_modern": require_modern,
+    "require_seed": require_seed,
+    "require_loose_fixture": require_loose_fixture,
+    "loose_audit_action_count": loose,
+    "incremental_audit_action_count": incremental,
+    "hosted_gc_modern": modern,
+    "hosted_gc_modern_passed": modern_ok,
+    "hosted_seed_env": (
+        json.load(open(os.path.join(report_dir, "fixture.json"), encoding="utf-8"))
+        if os.path.isfile(os.path.join(report_dir, "fixture.json")) else None
+    ),
+    "hosted_gc_loose": (
+        json.load(open(os.path.join(report_dir, "fixture-gc-loose.json"),
+                       encoding="utf-8"))
+        if os.path.isfile(os.path.join(report_dir, "fixture-gc-loose.json"))
+        else None
+    ),
+}
+with open(os.path.join(report_dir, "preflight-evidence.json"), "w",
+          encoding="utf-8") as stream:
+    json.dump(payload, stream, indent=2, sort_keys=True)
+    stream.write("\n")
+print(json.dumps({
+    "audit_action_counts": audit_counts,
+    "report_action_counts": report_counts,
+    "removed_total": removed_total,
+    "evidence_ok": evidence_ok,
+    "hosted_gc_modern_passed": modern_ok,
+}, sort_keys=True))
+PY
+  # Negative control on a COPY of one actual audit row and a COPY of its actual
+# report with audit_path/config.audit precisely rebound.  The authoritative
+# --gc-evidence path must exit 3 with exactly the unsupported-action literal
+# and no other validation failure.  Real audit/report bytes are hashed before
+# and after and must be unchanged.
+  if [ "$ferun_arm" -eq 1 ]; then
+    audit_src="$(find "$REPORT_DIR/gc" -name 'audit-*.json' -type f | sort | head -n 1)"
+    if [ -z "$audit_src" ]; then
+      fail_arm "preflight negative control requires a verified nonempty actual audit; none was found"
+    fi
+    negative_dir="$REPORT_DIR/preflight-negative-control"
+    mkdir -p "$negative_dir"
+    audit_sha_before="$(sha256_file "$audit_src")"
+    audit_index="$(basename "$audit_src" | sed -E 's/^audit-(.*)\.json$/\1/')"
+    report_src="$REPORT_DIR/gc/gc-$audit_index.stdout.json"
+    [ -s "$report_src" ] || fail_arm "preflight negative control requires the actual report for audit $audit_src"
+    report_sha_before="$(sha256_file "$report_src")"
+    target="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["target"])' "$REPORT_DIR/gc/gc-$audit_index.json")"
+    "$PYTHON" - "$audit_src" "$report_src" "$negative_dir/unknown-action-audit.json" \
+      "$negative_dir/unknown-action-report.json" <<'PY'
+import json, sys
+audit_src, report_src, audit_out, report_out = sys.argv[1:5]
+rows = []
+with open(audit_src, encoding="utf-8") as stream:
+    for line in stream:
+        if line.strip():
+            rows.append(json.loads(line))
+if not rows:
+    raise SystemExit("actual audit has no rows for the negative control")
+with open(audit_out, "w", encoding="utf-8") as stream:
+    for row in rows:
+        stream.write(json.dumps(row, sort_keys=True) + "\n")
+    altered = dict(rows[0])
+    altered["action"] = "not-a-product-action"
+    stream.write(json.dumps(altered, sort_keys=True) + "\n")
+with open(report_src, encoding="utf-8") as stream:
+    report = json.load(stream)
+if not isinstance(report.get("config"), dict):
+    raise SystemExit("actual report has no config object")
+report["config"]["audit"] = audit_out
+report["audit_path"] = audit_out
+with open(report_out, "w", encoding="utf-8") as stream:
+    json.dump(report, stream, indent=2, sort_keys=True)
+    stream.write("\n")
+PY
+    set +e
+    "$PYTHON" -c "$GC_EVIDENCE_PY" --out "$negative_dir/unknown-action-evidence.json" \
+      "$negative_dir/unknown-action-audit.json" \
+      "$negative_dir/unknown-action-report.json" "$target" \
+      > "$negative_dir/unknown-action.stdout.log" \
+      2> "$negative_dir/unknown-action.stderr.log"
+    negative_rc=$?
+    set -e
+    audit_sha_after="$(sha256_file "$audit_src")"
+    report_sha_after="$(sha256_file "$report_src")"
+    if [ "$negative_rc" -ne 3 ] ||
+      [ "$audit_sha_before" != "$audit_sha_after" ] ||
+      [ "$report_sha_before" != "$report_sha_after" ] ||
+      ! "$PYTHON" - "$negative_dir/unknown-action-evidence.json" <<'PY'
+import json, sys
+payload = json.load(open(sys.argv[1], encoding="utf-8"))
+errors = payload.get("errors") or []
+expected = "unsupported GC audit action 'not-a-product-action'"
+if len(errors) != 1 or expected not in errors[0]:
+    print(json.dumps(errors), file=sys.stderr)
+    raise SystemExit(1)
+PY
+    then
+      fail_arm "preflight unknown-action negative control failed (rc=$negative_rc, exact-literal-only required, real audit/report unchanged required)"
+    fi
+    "$PYTHON" - "$negative_dir/negative-control.json" "$negative_rc" \
+      "$audit_sha_before" "$audit_sha_after" \
+      "$report_sha_before" "$report_sha_after" <<'PY'
+import json, sys
+out, rc, audit_before, audit_after, report_before, report_after = sys.argv[1:7]
+payload = {
+    "schema": "ferun.scenario-one.preflight-negative-control/v1",
+    "source": "copy of one actual audit row and copy of the actual report",
+    "altered_action": "not-a-product-action",
+    "validator": "--gc-evidence",
+    "exit_code": int(rc),
+    "required_exit_code": 3,
+    "literal_name_required": True,
+    "only_unsupported_action_error": True,
+    "real_audit_sha256_before": audit_before,
+    "real_audit_sha256_after": audit_after,
+    "real_report_sha256_before": report_before,
+    "real_report_sha256_after": report_after,
+    "real_evidence_unmodified": (
+        audit_before == audit_after and report_before == report_after
+    ),
+}
+with open(out, "w", encoding="utf-8") as stream:
+    json.dump(payload, stream, indent=2, sort_keys=True)
+    stream.write("\n")
+PY
+  fi
 fi
 
 
@@ -4842,6 +6321,14 @@ run_recipient_debug_provenance() {
   if [ "$ARM" != "ferun-members" ]; then
     return 0
   fi
+  if [ "$PREFLIGHT" = "1" ]; then
+    note "recipient debug provenance skipped in preflight: the formal-only LLDB diagnostic is not a preflight pass and no formal acceptance is claimed."
+    return 0
+  fi
+  if [ "$INCREMENTAL_MODE" != "on" ]; then
+    note "recipient debug provenance skipped: the C debugger observation runs only in the real ferun-members 'on' incremental arm (current mode=$INCREMENTAL_MODE)."
+    return 0
+  fi
   local out_json="$REPORT_DIR/recipient-debug-provenance.json"
   local prov_dir="$REPORT_DIR/provenance"
   local rc=0
@@ -4853,7 +6340,7 @@ run_recipient_debug_provenance() {
     "$(command -v dwarfdump 2>/dev/null || true)" \
     "$(command -v lldb 2>/dev/null || true)" \
     "$MOUNT" "$BASE" \
-    "${FINAL_USED_KIB:-}" "$LEPTOS_COMMIT" <<'PY' || rc=$?
+    "${FINAL_USED_KIB:-}" "$LEPTOS_COMMIT" "$INCREMENTAL_MODE" <<'PY' || rc=$?
 """External recipient debug-provenance diagnostic for scenario-one ferun-members.
 
 Runs only after the benchmark final df.  It reads the actual wt-1 Cargo build
@@ -6045,6 +7532,7 @@ def main():
         base,
         final_df_kib,
         leptos_commit,
+        incremental_mode,
     ) = args
     os.makedirs(prov_dir, exist_ok=True)
     os.makedirs(os.path.join(prov_dir, "tmp"), exist_ok=True)
@@ -6066,6 +7554,7 @@ def main():
         "mount": mount,
         "base": base,
         "leptos_commit": leptos_commit,
+        "incremental_mode": incremental_mode,
         "final_df_kib": int(final_df_kib) if final_df_kib.isdigit() else None,
         "started_ms": now_ms(),
     }
@@ -6076,6 +7565,7 @@ def main():
         "reason": None,
         "arm": arm,
         "applies_to_arm": "ferun-members",
+        "incremental_mode": incremental_mode,
         "phase": "after-final-df-and-all-measurement",
         "final_df_recorded_before_diagnostics": True,
         "final_df_used_kib": ctx["final_df_kib"],
@@ -6113,6 +7603,9 @@ def main():
             "A stop without displayable source is recorded as no_source; a "
             "breakpoint that does not resolve or does not stop is recorded as "
             "no_hit. Neither is turned into a pass.",
+            "An lldb/dwarfdump launch, crash, timeout or missing-metadata "
+            "failure is recorded as tool_failure and is never silently "
+            "counted as a breakpoint miss.",
             "The donor removal happens only after the benchmark final df was "
             "recorded, inside the script's disposable hosted APFS.",
         ],
@@ -6120,11 +7613,11 @@ def main():
     }
 
     try:
-        if arm != "ferun-members":
+        if arm != "ferun-members" or incremental_mode != "on":
             result["status"] = "not_applicable"
             result["reason"] = (
-                "recipient debug provenance is scoped to the ferun-members cell; "
-                f"arm={arm}"
+                "recipient debug provenance is scoped to the real ferun-members "
+                f"'on' incremental cell; arm={arm} mode={incremental_mode}"
             )
             finish_result(ctx, result)
             return 0
@@ -6182,6 +7675,18 @@ def main():
                   encoding="utf-8") as stream:
             stream.write("\n".join(ctx["search_dirs"]) + "\n")
         result["selection"] = public_selection
+        observed_kinds = [
+            unit.get("kind") for unit in public_selection.get("selected_units") or []
+        ]
+        result["case_tracking"] = {
+            "expected": ["fresh", "rebuilt"],
+            "observed": observed_kinds,
+            "both_cases_present": (
+                "fresh" in observed_kinds and "rebuilt" in observed_kinds
+            ),
+            "debug_probe_failure_is_not_a_miss": True,
+            "miss_requires_a_completed_probe_that_does_not_stop": True,
+        }
         result["tools"]["rustc_selected_units"] = stock_rustc
         result["tools"]["dwarfdump_version"] = tool_version(
             dwarfdump_path, ["--version"]

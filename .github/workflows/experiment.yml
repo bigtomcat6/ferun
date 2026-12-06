@@ -1,11 +1,18 @@
 # Ferun hosted experiment.
 #
-# Two entry points:
+# Three entry points:
 #
-#   1. workflow_dispatch (manual) — full or reduced A/B experiment. Formal
-#      execution is additionally gated by a confirmation string and must only
-#      be dispatched after Task 1 has been squash-merged and the user's
-#      verify-first gate has completed.
+#   1. workflow_dispatch (manual) — full or reduced A/B experiment, plus the
+#      permanent `scenario_one` opt-in. Formal execution is additionally gated
+#      by a confirmation string and must only be dispatched after Task 1 has
+#      been squash-merged and the user's verify-first gate has completed.
+#      `scenario_one` runs an eight-cell preflight on macos-26-intel with two
+#      JIT worktrees and the tracked tiny Git fixture, then the formal A
+#      matrix (2 incremental modes x 4 arms) with five JIT worktrees and the
+#      pinned Leptos source. The formal matrix needs preflight success; it has
+#      no always() bypass. `scenario_b_commit` must be the reviewed 40-hex
+#      public B maintain commit; the documented all-zero placeholder is
+#      rejected before any scenario cell starts.
 #   2. pull_request — short three-platform regression matrix, but only when
 #      the change touches gc, dedupe, or a native clone backend. The full
 #      matrix is never a PR gate.
@@ -76,6 +83,23 @@ on:
         description: "Run the separate xcode-27 macOS 27 arm64 real pinned 10-step paired smoke"
         type: boolean
         default: true
+      scenario_one:
+        description: "Permanent opt-in: scenario-one preflight (8 cells x 2 worktrees, tracked fixture) then formal A (8 cells x 5 worktrees, pinned Leptos)"
+        type: boolean
+        default: false
+      scenario_b_commit:
+        description: "Optional override for the reviewed public B maintain commit (40 lowercase hex). Empty uses the protected SCENARIO_B_COMMIT_PIN; the all-zero placeholder is rejected."
+        type: string
+        required: false
+        default: ""
+  # TEMPORARY: exact public branch-only activation for scenario-one.  The
+  # permanent workflow_dispatch `scenario_one` opt-in stays available.  All
+  # pre-existing jobs remain dispatch/PR-only, so a push runs only the scenario
+  # preflight and its dependent formal matrix.  Remove this trigger together
+  # with the literal B pin below after the reviewed deployment.
+  push:
+    branches:
+      - feat/v0.1-experiment-harness
   pull_request:
     branches:
       - main
@@ -98,12 +122,20 @@ env:
   PYTHONHASHSEED: "0"
   CARGO_TERM_COLOR: never
   NO_COLOR: "1"
+  # ONE literal protected B pin to replace after PR4 publishes the reviewed
+  # public B maintain commit.  The all-zero placeholder is read-only/refusing:
+  # the gate rejects it before any scenario cell starts.
+  SCENARIO_B_COMMIT_PIN: "67a5e6b13c56ef87acffab190af621f524352a3b"
 
 jobs:
   gate:
     name: gate
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request' || inputs.mode != 'smoke'
+    if: >-
+      github.event_name == 'push' ||
+      github.event_name == 'pull_request' ||
+      inputs.mode != 'smoke' ||
+      inputs.scenario_one == true
     steps:
       - name: Runner info (first step)
         shell: bash
@@ -129,7 +161,7 @@ jobs:
             --root "$RUNNER_TEMP" \
             --out "$RUNNER_TEMP/runner-spec-gate.json"
       - name: Require explicit formal gate
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'workflow_dispatch'
         shell: bash
         env:
           DISPATCH_CONFIRM: ${{ inputs.confirm }}
@@ -139,6 +171,20 @@ jobs:
             exit 1
           fi
           echo "gate confirmed"
+      - name: Require scenario-one B pin
+        if: >-
+          github.event_name == 'push' ||
+          (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true)
+        shell: bash
+        env:
+          SCENARIO_B_COMMIT: ${{ inputs.scenario_b_commit || env.SCENARIO_B_COMMIT_PIN }}
+        run: |
+          if [[ ! "$SCENARIO_B_COMMIT" =~ ^[0-9a-f]{40}$ ]] ||
+             [[ "$SCENARIO_B_COMMIT" == "0000000000000000000000000000000000000000" ]]; then
+            echo "::error::scenario_one requires the single reviewed 40-hex public B maintain commit; the all-zero placeholder refuses to run"
+            exit 1
+          fi
+          echo "scenario B pin accepted: $SCENARIO_B_COMMIT"
       - name: PR short regression needs no manual gate
         if: github.event_name == 'pull_request'
         shell: bash
@@ -556,6 +602,188 @@ jobs:
         if: always() && matrix.provision == 'windows'
         shell: pwsh
         run: pwsh -NoProfile -File tools/experiment/scripts/provision-windows.ps1 -Action cleanup
+
+  scenario_preflight:
+    name: scenario-one-preflight-${{ matrix.mode }}-${{ matrix.arm }}
+    needs: gate
+    if: >-
+      needs.gate.result == 'success' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/feat/v0.1-experiment-harness') ||
+       (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true))
+    runs-on: macos-26-intel
+    # Hard bound: two JIT worktrees, tracked fixture, and one shared host
+    # fixture Cargo target per cell.  A timeout fails the cell; it is not a pass.
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        mode: [ci, on]
+        arm: [stock, fork, ferun, ferun-members]
+    env:
+      FERUN_A_REPO: https://github.com/bigtomcat6/ferun.git
+      FERUN_A_COMMIT: "29935c11a77a5a111d9dd3f76de9b5da5cfc4005"
+      FERUN_SCENARIO_INCREMENTAL: ${{ matrix.mode }}
+      SCENARIO_WORKSPACE_SOURCE: fixture
+      SCENARIO_WORKTREES: "2"
+      SCENARIO_PREFLIGHT: "1"
+      SCENARIO_IMAGE_SIZE: 4g
+      SCENARIO_MIN_HOST_FREE_MIB: "3072"
+      SCENARIO_MIN_MOUNT_FREE_MIB: "1024"
+      SCENARIO_FIXTURE_IMAGE_SIZE: 2g
+      SCENARIO_MIN_FIXTURE_HOST_FREE_MIB: "1536"
+    steps:
+      - name: Runner info (first step)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "runner=${RUNNER_NAME:-unknown} os=${RUNNER_OS:-unknown} arch=${RUNNER_ARCH:-unknown} image=${ImageOS:-unknown}"
+          uname -a
+          sw_vers || true
+          sysctl -n hw.ncpu hw.memsize || true
+          df -kP /
+          df -kP "$RUNNER_TEMP"
+          test "$(uname -m)" = "x86_64"
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Run scenario-one preflight (2 worktrees, tracked fixture)
+        id: scenario
+        shell: bash
+        env:
+          ARM: ${{ matrix.arm }}
+          SCENARIO_MODE: ${{ matrix.mode }}
+          FERUN_B_COMMIT: ${{ inputs.scenario_b_commit || env.SCENARIO_B_COMMIT_PIN }}
+          SCENARIO_FIXTURE_TARGET_DIR: ${{ runner.temp }}/scenario-one/shared-fixture-target
+        run: |
+          set +e
+          start="$(date +%s)"
+          bash tools/experiment/scripts/scenario-one-apfs.sh "$ARM"
+          rc=$?
+          end="$(date +%s)"
+          set -e
+          report="$RUNNER_TEMP/scenario-one/$ARM/report"
+          mkdir -p "$report"
+          python3 - "$report/cell.json" "$SCENARIO_MODE" "$ARM" \
+            "$((end - start))" "$rc" <<'PY'
+          import json, sys
+          out, mode, arm, seconds, rc = sys.argv[1:6]
+          payload = {
+              "schema": "ferun.scenario-one.cell/v1",
+              "phase": "preflight",
+              "mode": mode,
+              "arm": arm,
+              "worktrees": 2,
+              "duration_seconds": int(seconds),
+              "exit_code": int(rc),
+              "status": "passed" if int(rc) == 0 else "failed",
+          }
+          with open(out, "w", encoding="utf-8") as stream:
+              json.dump(payload, stream, indent=2, sort_keys=True)
+              stream.write("\n")
+          PY
+          exit "$rc"
+      - name: Upload scenario-one preflight report and raw logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: scenario-one-preflight-${{ matrix.mode }}-${{ matrix.arm }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/scenario-one/${{ matrix.arm }}/report
+            ${{ runner.temp }}/scenario-one/${{ matrix.arm }}/raw/logs
+          if-no-files-found: warn
+          retention-days: 30
+
+  scenario_formal:
+    name: scenario-one-formal-${{ matrix.mode }}-${{ matrix.arm }}
+    needs: [gate, scenario_preflight]
+    if: >-
+      needs.gate.result == 'success' &&
+      needs.scenario_preflight.result == 'success' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/feat/v0.1-experiment-harness') ||
+       (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true))
+    runs-on: macos-26-intel
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        mode: [ci, on]
+        arm: [stock, fork, ferun, ferun-members]
+    env:
+      FERUN_A_REPO: https://github.com/bigtomcat6/ferun.git
+      FERUN_A_COMMIT: "29935c11a77a5a111d9dd3f76de9b5da5cfc4005"
+      FERUN_SCENARIO_INCREMENTAL: ${{ matrix.mode }}
+      SCENARIO_WORKSPACE_SOURCE: leptos
+      SCENARIO_WORKTREES: "5"
+      SCENARIO_PREFLIGHT: "0"
+      SCENARIO_IMAGE_SIZE: 12g
+      SCENARIO_MIN_HOST_FREE_MIB: "4096"
+      SCENARIO_MIN_MOUNT_FREE_MIB: "1536"
+      SCENARIO_FIXTURE_IMAGE_SIZE: 4g
+      SCENARIO_MIN_FIXTURE_HOST_FREE_MIB: "2048"
+    steps:
+      - name: Runner info (first step)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "runner=${RUNNER_NAME:-unknown} os=${RUNNER_OS:-unknown} arch=${RUNNER_ARCH:-unknown} image=${ImageOS:-unknown}"
+          uname -a
+          sw_vers || true
+          sysctl -n hw.ncpu hw.memsize || true
+          df -kP /
+          df -kP "$RUNNER_TEMP"
+          test "$(uname -m)" = "x86_64"
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Run scenario-one formal A (5 worktrees, pinned Leptos)
+        id: scenario
+        shell: bash
+        env:
+          ARM: ${{ matrix.arm }}
+          SCENARIO_MODE: ${{ matrix.mode }}
+          FERUN_B_COMMIT: ${{ inputs.scenario_b_commit || env.SCENARIO_B_COMMIT_PIN }}
+        run: |
+          set +e
+          start="$(date +%s)"
+          bash tools/experiment/scripts/scenario-one-apfs.sh "$ARM"
+          rc=$?
+          end="$(date +%s)"
+          set -e
+          report="$RUNNER_TEMP/scenario-one/$ARM/report"
+          mkdir -p "$report"
+          python3 - "$report/cell.json" "$SCENARIO_MODE" "$ARM" \
+            "$((end - start))" "$rc" <<'PY'
+          import json, sys
+          out, mode, arm, seconds, rc = sys.argv[1:6]
+          payload = {
+              "schema": "ferun.scenario-one.cell/v1",
+              "phase": "formal",
+              "mode": mode,
+              "arm": arm,
+              "worktrees": 5,
+              "duration_seconds": int(seconds),
+              "exit_code": int(rc),
+              "status": "passed" if int(rc) == 0 else "failed",
+          }
+          with open(out, "w", encoding="utf-8") as stream:
+              json.dump(payload, stream, indent=2, sort_keys=True)
+              stream.write("\n")
+          PY
+          exit "$rc"
+      - name: Upload scenario-one formal report and raw logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: scenario-one-formal-${{ matrix.mode }}-${{ matrix.arm }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/scenario-one/${{ matrix.arm }}/report
+            ${{ runner.temp }}/scenario-one/${{ matrix.arm }}/raw/logs
+          if-no-files-found: warn
+          retention-days: 30
 
   regression:
     name: regression-${{ matrix.platform }}

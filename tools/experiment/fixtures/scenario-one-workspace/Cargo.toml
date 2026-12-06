@@ -1,0 +1,14 @@
+# Tracked preflight-only scenario-one workspace.  It deliberately keeps the
+# primary package name `leptos` so the benchmark's `cargo build -p leptos
+# --locked` path, seed contract, manifests, and markers are unchanged.  Two
+# local rlib producers plus a pinned lightweight registry dependency exercise
+# real Cargo 1.100 unit, rlib, and loose-object layouts without the Leptos
+# download or five-worktree cost.  This fixture is never used by formal runs.
+[workspace]
+members = ["leptos", "leptos-core"]
+resolver = "2"
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
