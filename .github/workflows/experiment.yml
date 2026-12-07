@@ -51,7 +51,8 @@
 
 # Safety: hosted runners only, read-only `contents`, pinned action SHAs, no
 # secrets, no `pull_request_target`, no self-hosted runners, and no push
-# trigger. Every job's first step prints runner/filesystem information, and
+# trigger outside the temporary exact public PR5 branch activation below.
+# Every job's first step prints runner/filesystem information, and
 # every shard's first harness step captures the full runner spec.
 
 name: experiment
@@ -97,6 +98,15 @@ on:
         type: string
         required: false
         default: ""
+  # TEMPORARY: exact public PR5 branch-only activation for scenario-one.  The
+  # permanent workflow_dispatch `scenario_one` opt-in stays available.  All
+  # pre-existing jobs remain dispatch/PR-only, so a push runs only the scenario
+  # compile, preflight, and its dependent formal matrix.  Remove this trigger
+  # together with the push-only gate/job conditions after the reviewed
+  # deployment.
+  push:
+    branches:
+      - feat/v0.1-experiment-harness
   pull_request:
     branches:
       - main
@@ -119,13 +129,15 @@ env:
   PYTHONHASHSEED: "0"
   CARGO_TERM_COLOR: never
   NO_COLOR: "1"
-  # Reviewed public PR4 B head: 443b096 hardens the Rust 1.100.1 loose-object
-  # frame matcher used by the hosted regression and retains 0cadd30's seed
-  # metadata platforms plus Windows-only lock installed-hook regression.
-  # Supersedes 0cadd30d48de5a97a4fd545587fb235002a6b807 and the earlier
-  # 469fcc0ae59427d4ac36605ff9e4e81d8fed9656 pin still used by the focused
+  # Reviewed public PR4 B head: 8af2cb6 centralizes hosted fixture environments
+  # and guards maintenance, retaining 443b096's Rust 1.100.1 loose-object frame
+  # matcher, e8a936c's stable opt-in seed-space measurement, 0cadd30's seed
+  # metadata platforms, and the Windows-only lock installed-hook regression.
+  # Supersedes 443b096321bed829cc35182630e7a1f8f115ca71 and the earlier
+  # 0cadd30d48de5a97a4fd545587fb235002a6b807 pin; the older
+  # 469fcc0ae59427d4ac36605ff9e4e81d8fed9656 pin remains in the focused
   # launchd diagnostic route.
-  SCENARIO_B_COMMIT_PIN: "443b096321bed829cc35182630e7a1f8f115ca71"
+  SCENARIO_B_COMMIT_PIN: "8af2cb696e3e374abc1c4af1fefab6daa2d460d7"
 
 jobs:
   gate:
@@ -134,6 +146,7 @@ jobs:
     outputs:
       pr4_pin: ${{ steps.scenario_pin.outputs.pr4_pin }}
     if: >-
+      github.event_name == 'push' ||
       github.event_name == 'pull_request' ||
       inputs.mode != 'smoke' ||
       inputs.scenario_one == true
@@ -175,6 +188,7 @@ jobs:
       - name: Require validated PR4 pin when scenario-one is requested
         id: scenario_pin
         if: >-
+          github.event_name == 'push' ||
           (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true)
         shell: bash
         env:
@@ -203,6 +217,7 @@ jobs:
     needs: gate
     if: >-
       needs.gate.result == 'success' &&
+      github.event_name == 'push' ||
       (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true)
     uses: ./.github/workflows/static-script-checks.yml
     with:
@@ -627,7 +642,8 @@ jobs:
     needs: [gate, static-script-checks]
     if: >-
       needs.gate.result == 'success' &&
-      (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true)
+      ((github.event_name == 'push' && github.ref == 'refs/heads/feat/v0.1-experiment-harness') ||
+       (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true))
     runs-on: macos-26-intel
     timeout-minutes: 90
     outputs:
@@ -966,7 +982,8 @@ jobs:
     if: >-
       needs.gate.result == 'success' &&
       needs.scenario_compile.result == 'success' &&
-      (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true)
+      ((github.event_name == 'push' && github.ref == 'refs/heads/feat/v0.1-experiment-harness') ||
+       (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true))
     runs-on: macos-26-intel
     # Hard bound: two JIT worktrees, tracked fixture, and one shared host
     # fixture Cargo target per cell.  A timeout fails the cell; it is not a pass.
@@ -1094,7 +1111,8 @@ jobs:
       needs.gate.result == 'success' &&
       needs.scenario_compile.result == 'success' &&
       needs.scenario_preflight.result == 'success' &&
-      (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true)
+      ((github.event_name == 'push' && github.ref == 'refs/heads/feat/v0.1-experiment-harness') ||
+       (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true))
     runs-on: macos-26-intel
     timeout-minutes: 360
     strategy:

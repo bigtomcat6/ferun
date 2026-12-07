@@ -304,6 +304,18 @@ class ScenarioInstallHookTests(unittest.TestCase):
             "donor": str(donor),
             "used_before_kib": 110,
             "used_after_kib": 150,
+            "before_df": {
+                "samples_used_kib": [109, 110, 110],
+                "used_kib": 110,
+                "read_count": 3,
+                "drift_kib": 1,
+            },
+            "after_df": {
+                "samples_used_kib": [149, 150, 150],
+                "used_kib": 150,
+                "read_count": 3,
+                "drift_kib": 1,
+            },
             "seed_exit_code": 0,
             "seed": seed,
         }
@@ -349,6 +361,58 @@ class ScenarioInstallHookTests(unittest.TestCase):
         self.assertEqual(seed["growth_kib"], 40)
         self.assertEqual(seed["worktree_delta_kib"], 10)
         self.assertEqual(seed["source"], "git-post-checkout-hook")
+
+    def test_hook_evidence_requires_before_after_df_objects_and_scalar_match(self) -> None:
+        stderr, donor, _ = self._hook_fixture()
+        line = stderr.read_text()
+        payload = json.loads(line.split("FERUN_HOOK_SEED_EVIDENCE ", 1)[1])
+        payload.pop("before_df")
+        stderr.write_text("FERUN_HOOK_SEED_EVIDENCE " + json.dumps(payload) + "\n")
+        result = self._verify_hook(stderr, donor)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("before_df", result.stderr)
+
+        stderr, donor, _ = self._hook_fixture()
+        line = stderr.read_text()
+        payload = json.loads(line.split("FERUN_HOOK_SEED_EVIDENCE ", 1)[1])
+        payload["after_df"]["used_kib"] = 151
+        stderr.write_text("FERUN_HOOK_SEED_EVIDENCE " + json.dumps(payload) + "\n")
+        result = self._verify_hook(stderr, donor)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("after_df.used_kib", result.stderr)
+
+        stderr, donor, _ = self._hook_fixture()
+        line = stderr.read_text()
+        payload = json.loads(line.split("FERUN_HOOK_SEED_EVIDENCE ", 1)[1])
+        payload["before_df"]["drift_kib"] = 99
+        stderr.write_text("FERUN_HOOK_SEED_EVIDENCE " + json.dumps(payload) + "\n")
+        result = self._verify_hook(stderr, donor)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("drift_kib", result.stderr)
+
+        stderr, donor, _ = self._hook_fixture()
+        line = stderr.read_text()
+        payload = json.loads(line.split("FERUN_HOOK_SEED_EVIDENCE ", 1)[1])
+        payload["before_df"]["samples_used_kib"] = [109, 111, 110]
+        payload["before_df"]["used_kib"] = 110
+        payload["before_df"]["drift_kib"] = 2
+        stderr.write_text("FERUN_HOOK_SEED_EVIDENCE " + json.dumps(payload) + "\n")
+        result = self._verify_hook(stderr, donor)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("consecutive equal", result.stderr)
+
+    def test_hook_evidence_retains_exact_signed_df_split(self) -> None:
+        stderr, donor, _ = self._hook_fixture()
+        result = self._verify_hook(stderr, donor)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(
+            payload["seed_delta_kib"],
+            payload["after_df"]["used_kib"] - payload["before_df"]["used_kib"],
+        )
+        seed = json.loads((self.root / "seed-record.json").read_text())
+        self.assertEqual(seed["before_df"], payload["before_df"])
+        self.assertEqual(seed["after_df"], payload["after_df"])
 
     def test_hook_evidence_requires_exact_canonical_effective_cargo_home(self) -> None:
         stderr, donor, _ = self._hook_fixture()

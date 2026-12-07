@@ -271,6 +271,7 @@ def _loose_fixture(
                 / "localpkg-0123456789abcdef" / "build-script-build"
             ),
             "filenames": [],
+            "fresh": False,
         }) + "\n",
         encoding="utf-8",
     )
@@ -314,18 +315,22 @@ def _run_loose_diagnostic(
     package_path: Path,
     build_jsonl: Path,
     index: int = 0,
+    **extra: str,
 ):
     out_path = root / f"loose-diagnostic-{index}.json"
+    argv = [
+        BASH, str(SCRIPT), "--loose-diagnostic",
+        "--target", str(target),
+        "--worktree", str(root),
+        "--index", str(index),
+        "--package-index", str(package_path),
+        "--build-jsonl", str(build_jsonl),
+        "--out", str(out_path),
+    ]
+    for key, value in extra.items():
+        argv.extend([f"--{key.replace('_', '-')}", str(value)])
     completed = subprocess.run(
-        [
-            BASH, str(SCRIPT), "--loose-diagnostic",
-            "--target", str(target),
-            "--worktree", str(root),
-            "--index", str(index),
-            "--package-index", str(package_path),
-            "--build-jsonl", str(build_jsonl),
-            "--out", str(out_path),
-        ],
+        argv,
         capture_output=True,
         text=True,
         check=False,
@@ -1080,6 +1085,194 @@ class ScenarioOneLooseDiagnosticTests(unittest.TestCase):
             self.assertTrue(payload["zero_candidates"])
 
 
+class ScenarioOnePostKickstartDecisionTests(unittest.TestCase):
+    def _evidence(self, root: Path, object_path: Path) -> Path:
+        path = root / "gc-audit.jsonl"
+        path.write_text(json.dumps({
+            "schema": "ferun.audit/v1",
+            "command": "gc",
+            "action": "remove-loose-object",
+            "status": "ok",
+            "path": str(object_path),
+            "bytes": 1,
+            "ts_unix_ms": 1,
+        }) + "\n", encoding="utf-8")
+        return path
+
+    def _seed(self, root: Path, target: Path) -> Path:
+        path = root / "seed.json"
+        path.write_text(json.dumps({
+            "schema": "ferun.scenario-one.seed/v1",
+            "mode": "members",
+            "source": "git-post-checkout-hook",
+            "exit_code": 0,
+            "tag_verified": True,
+            "seed_stdout_json_valid": True,
+            "no_op_seed": False,
+            "published_target": str(target),
+            "published_target_exists": True,
+            "published_target_matches_expected": True,
+            "seeded_regular_files": 1,
+            "whole_target_clone": True,
+            "hook_evidence": {
+                "schema": "ferun.hook.seed-evidence/v1",
+                "seed": {
+                    "schema": "ferun.seed/v1",
+                    "mode": "members",
+                    "member": {"report": {"admitted": [{
+                        "package": "localpkg",
+                        "unit_hash": "0123456789abcdef",
+                        "origin": "local",
+                        "files": 1,
+                        "bytes": 1,
+                    }]}},
+                },
+            },
+        }), encoding="utf-8")
+        return path
+
+    def test_surviving_nlink_one_is_joined_then_reported_unresolved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target, object_path, package_path, build_jsonl = _loose_fixture(root)
+            _, before = _run_loose_diagnostic(
+                root, target, package_path, build_jsonl
+            )
+            audit = self._evidence(root, object_path)
+            seed = self._seed(root, target)
+            completed, after = _run_loose_diagnostic(
+                root, target, package_path, build_jsonl, index=1,
+                phase="post-kickstart",
+                previous=str(root / "loose-diagnostic-0.json"),
+                audit=str(audit), seed=str(seed),
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertFalse(after["before_kickstart"])
+            self.assertTrue(after["after_kickstart"])
+            self.assertEqual(after["phase"], "post-launchctl-kickstart")
+            self.assertEqual(after["decision_count"], 1)
+            decision = after["loose_object_decisions"][0]
+            self.assertEqual(decision["target_root"], str(target))
+            self.assertEqual(decision["path"], str(object_path.relative_to(target)))
+            self.assertFalse(os.path.isabs(decision["path"]))
+            for key in ("layout", "dev", "ino", "nlink", "status",
+                        "reason_code", "reason"):
+                self.assertIn(key, decision)
+            self.assertEqual(decision["nlink"], 1)
+            self.assertEqual(decision["status"], "unresolved")
+            self.assertTrue(decision["join"]["all_required_proven"])
+            self.assertTrue(decision["join"]["worktree"]["exact"])
+            self.assertTrue(decision["join"]["unit"]["exact"])
+            self.assertEqual(decision["join"]["cargo"]["state"], "rebuilt")
+            self.assertTrue(decision["join"]["seed"]["proven"])
+            self.assertTrue(decision["worktree_exact"])
+            self.assertTrue(decision["unit_exact"])
+            self.assertEqual(decision["cargo_state"], "rebuilt")
+            self.assertTrue(decision["cargo_state_proven"])
+            self.assertTrue(decision["seed_admission_applicable"])
+            self.assertTrue(decision["seed_admission_proven"])
+            self.assertEqual(after["unresolved_decision_count"], 1)
+            self.assertEqual(before["loose_object_decisions"], [])
+
+    def test_removed_path_requires_a_matching_remove_audit_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target, object_path, package_path, build_jsonl = _loose_fixture(root)
+            _run_loose_diagnostic(root, target, package_path, build_jsonl)
+            audit = self._evidence(root, object_path)
+            seed = self._seed(root, target)
+            object_path.unlink()
+            completed, after = _run_loose_diagnostic(
+                root, target, package_path, build_jsonl, index=1,
+                phase="post-kickstart",
+                previous=str(root / "loose-diagnostic-0.json"),
+                audit=str(audit), seed=str(seed),
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            decision = after["loose_object_decisions"][0]
+            self.assertEqual(decision["status"], "removed_audited")
+            self.assertEqual(decision["reason_code"], "removed_audited")
+
+            untrusted = root / "untrusted-audit.json"
+            untrusted.write_text(json.dumps({"audit_rows": []}), encoding="utf-8")
+            completed, after = _run_loose_diagnostic(
+                root, target, package_path, build_jsonl, index=2,
+                phase="post-kickstart",
+                previous=str(root / "loose-diagnostic-0.json"),
+                audit=str(untrusted), seed=str(seed),
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            decision = after["loose_object_decisions"][0]
+            self.assertEqual(decision["status"], "unresolved")
+            self.assertEqual(decision["reason_code"], "missing_without_audit")
+
+    def test_same_path_with_new_inode_is_not_a_survivor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target, object_path, package_path, build_jsonl = _loose_fixture(root)
+            _run_loose_diagnostic(root, target, package_path, build_jsonl)
+            original = object_path.read_bytes()
+            object_path.unlink()
+            object_path.write_bytes(original)
+            audit = self._evidence(root, object_path)
+            seed = self._seed(root, target)
+            completed, after = _run_loose_diagnostic(
+                root, target, package_path, build_jsonl, index=1,
+                phase="post-kickstart",
+                previous=str(root / "loose-diagnostic-0.json"),
+                audit=str(audit), seed=str(seed),
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            decision = after["loose_object_decisions"][0]
+            self.assertEqual(decision["status"], "unresolved")
+            self.assertEqual(decision["reason_code"], "identity_changed")
+
+    def test_invalid_hook_seed_record_cannot_supply_seed_admission(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target, object_path, package_path, build_jsonl = _loose_fixture(root)
+            _run_loose_diagnostic(root, target, package_path, build_jsonl)
+            audit = self._evidence(root, object_path)
+            seed = self._seed(root, target)
+            document = json.loads(seed.read_text())
+            document["seed_stdout_json_valid"] = False
+            seed.write_text(json.dumps(document), encoding="utf-8")
+            completed, after = _run_loose_diagnostic(
+                root, target, package_path, build_jsonl, index=1,
+                phase="post-kickstart",
+                previous=str(root / "loose-diagnostic-0.json"),
+                audit=str(audit), seed=str(seed),
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            decision = after["loose_object_decisions"][0]
+            self.assertEqual(decision["status"], "unresolved")
+            self.assertFalse(decision["seed_admission_proven"])
+
+    def test_missing_previous_scan_is_explicitly_unresolved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target, object_path, package_path, build_jsonl = _loose_fixture(root)
+            audit = self._evidence(root, object_path)
+            seed = self._seed(root, target)
+            completed, after = _run_loose_diagnostic(
+                root, target, package_path, build_jsonl,
+                phase="post-kickstart",
+                previous=str(root / "absent.json"),
+                audit=str(audit), seed=str(seed),
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertFalse(after["loose_join_evidence"]["previous_available"])
+            self.assertIn(
+                "previous loose scan unavailable",
+                "\n".join(after["walk_errors"]),
+            )
+            decision = after["loose_object_decisions"][0]
+            self.assertEqual(decision["status"], "unresolved")
+            self.assertEqual(
+                decision["reason_code"], "unexpected_after_without_baseline"
+            )
+
+
 class ScenarioOnePreflightGateTests(unittest.TestCase):
     def test_running_preflight_command_kills_its_child_group_at_reserve(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1484,13 +1677,24 @@ class ScenarioOneSignedAccountingTests(unittest.TestCase):
             report = root / "report"
             for name in ("builds", "seed", "gc", "df"):
                 (report / name).mkdir(parents=True)
-            header = "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
-            (report / "df" / "post-fetch.txt").write_text(
-                header + "fs 10000 1000 9000 10% /x\n", encoding="utf-8"
-            )
-            (report / "df" / "final.txt").write_text(
-                header + "fs 10000 1930 8070 19% /x\n", encoding="utf-8"
-            )
+            def sample(label: str, used: int) -> None:
+                (report / "df" / f"sample-{label}.json").write_text(
+                    json.dumps({
+                        "schema": "ferun.scenario-one.df-sample/v1",
+                        "label": label,
+                        "ok": True,
+                        "stable": True,
+                        "samples_used_kib": [used, used],
+                        "used_kib": used,
+                        "read_count": 2,
+                        "drift_kib": 0,
+                        "synced_before_sampling": True,
+                    }),
+                    encoding="utf-8",
+                )
+
+            sample("post-fetch", 1000)
+            sample("final", 1930)
 
             def build(index, before, after):
                 (report / "builds" / f"build-{index}.json").write_text(
@@ -1592,6 +1796,40 @@ class ScenarioOneSignedAccountingTests(unittest.TestCase):
                 ],
                 [150, 120, 180, 170, 210],
             )
+
+            final_sample = report / "df" / "sample-final.json"
+            unstable = json.loads(final_sample.read_text())
+            unstable.update({
+                "ok": False,
+                "stable": False,
+                "samples_used_kib": [1930, 1931],
+                "used_kib": 1931,
+                "drift_kib": 1,
+            })
+            final_sample.write_text(json.dumps(unstable), encoding="utf-8")
+            completed = subprocess.run(
+                [
+                    "python3", str(script), str(report), "ferun", "ok", "",
+                    "0", "seed-contract", "gc-contract", "unset 10 20 30 40",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            document = json.loads(
+                (report / "report.json").read_text(encoding="utf-8")
+            )
+            self.assertFalse(document["df_sampling_stable_only"])
+            self.assertTrue(
+                any(
+                    item.get("label") == "final"
+                    for item in document["df_sampling_failures"]
+                ),
+                document["df_sampling_failures"],
+            )
+            rejected = json.loads(
+                (report / "physical-deltas.json").read_text(encoding="utf-8")
+            )
+            self.assertIsNone(rejected["headline"]["value_kib"])
 
 
 if __name__ == "__main__":

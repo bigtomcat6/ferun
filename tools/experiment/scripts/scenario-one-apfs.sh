@@ -148,6 +148,25 @@
 # member index per unit, never changes GC policy, never fails the arm for zero,
 # and is never used as df.  New preflight fixtures and diagnostics are bounded
 # by the whole-job deadline minus the existing evidence/cleanup reserve.
+#
+# Accounting is fail-closed: every df checkpoint syncs, reads a bounded short
+# series, and requires two consecutive equal used-KiB values on the expected
+# device.  Raw samples, read counts and peak-to-peak drift are retained beside
+# the stable value.  The PR4 hook evidence must carry matching before_df and
+# after_df objects; their existing scalar values and signed seed split are
+# retained.  Disposable measurement and fixture APFS volumes are verified for
+# attach/device/ownership/non-system identity before use, with
+# .metadata_never_index and .fseventsd/no_log sentinels, raw mdutil status and
+# a bounded FSEvents journal probe.  Hosted fixture windows fingerprint the
+# measured volume with a full nofollow path/dev/ino/size/mtime_ns/nlink
+# manifest in addition to exact df equality.  After every installed launchctl
+# kickstart the loose-object scanner runs again; its GC record carries nested
+# target-relative `.loose_object_decisions[]`, joins surviving nlink=1
+# candidates to the exact worktree/unit/Cargo state and member-seed admission
+# when that evidence is proven, and reports unmatched evidence as an explicit
+# unresolved GC issue.  The A3 hosted_maintenance parent-Cargo-target case runs
+# exactly once from the verified shared artifact on the fixture APFS volume and
+# requires its exact environment marker in addition to one passing exact case.
 set -euo pipefail
 
 JOB_START_EPOCH="${SCENARIO_JOB_START_EPOCH:-$(date +%s)}"
@@ -968,6 +987,7 @@ def compiler_artifacts(path: str, packages: dict, debug_root: str):
     lib_artifacts = {}
     artifact_paths = {}
     package_artifacts = {}
+    unit_states = {}
     messages = 0
     with open(path, encoding="utf-8", errors="replace") as stream:
         for line in stream:
@@ -983,6 +1003,8 @@ def compiler_artifacts(path: str, packages: dict, debug_root: str):
             package_id = str(message.get("package_id") or "")
             target = message.get("target") or {}
             kinds = target.get("kind") or []
+            fresh = message.get("fresh")
+            state = "fresh" if fresh is True else "rebuilt" if fresh is False else "unknown"
             for filename in message.get("filenames") or []:
                 if isinstance(filename, str) and os.path.isabs(filename):
                     artifact_paths[filename] = package_id
@@ -996,6 +1018,9 @@ def compiler_artifacts(path: str, packages: dict, debug_root: str):
                         info = regular_lstat(filename)
                         if info is not None:
                             lib_artifacts.setdefault((info.st_dev, info.st_ino), set()).add(package_id)
+                        match = re.search(r"-([0-9a-f]{16})\.rlib$", filename)
+                        if match:
+                            unit_states[(package_id, match.group(1))] = state
             if "custom-build" not in kinds:
                 continue
             executable = message.get("executable")
@@ -1006,12 +1031,16 @@ def compiler_artifacts(path: str, packages: dict, debug_root: str):
             name, separator, unit_hash = base.rpartition("-")
             if not separator or not HEX16.fullmatch(unit_hash):
                 continue
+            unit_states[(package_id, unit_hash)] = state
             package = packages.get(package_id) or {}
             package_name = package.get("name") or name
             custom_units.setdefault((package_name.replace("-", "_"), unit_hash), set()).add(package_id)
     for values in package_artifacts.values():
         values.sort()
-    return custom_units, lib_artifacts, artifact_paths, package_artifacts, messages
+    return (
+        custom_units, lib_artifacts, artifact_paths, package_artifacts, messages,
+        unit_states,
+    )
 
 
 def incremental_snapshot(root: str):
@@ -1258,6 +1287,399 @@ def candidate_reason(candidate: dict, inodes: dict, archive_cache: dict):
     })
 
 
+def load_optional_json(path):
+    if not path:
+        return None, "not supplied"
+    try:
+        with open(path, encoding="utf-8") as stream:
+            return json.load(stream), None
+    except (OSError, ValueError) as error:
+        return None, str(error)
+
+
+def audited_removals(path, target):
+    if not path:
+        return set(), "GC audit not supplied"
+    try:
+        with open(path, encoding="utf-8") as stream:
+            raw = stream.read()
+    except OSError as error:
+        return set(), f"GC audit unavailable: {error}"
+    rows = None
+    try:
+        document = json.loads(raw)
+    except ValueError:
+        document = None
+    if isinstance(document, dict):
+        rows = document.get("audit_rows")
+        if not isinstance(rows, list):
+            rows = document.get("audited")
+    if not isinstance(rows, list):
+        rows = []
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            try:
+                value = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(value, dict):
+                rows.append(value)
+    removed = set()
+    for row in rows:
+        if (not isinstance(row, dict)
+                or row.get("action") != "remove-loose-object"
+                or row.get("status") != "ok"
+                or not isinstance(row.get("path"), str)):
+            continue
+        candidate = row["path"]
+        try:
+            if (os.path.realpath(candidate) == candidate
+                    and os.path.commonpath((target, candidate)) == target
+                    and candidate != target):
+                removed.add(os.path.relpath(candidate, target))
+        except (OSError, ValueError):
+            continue
+    return removed, None
+
+
+def seed_admissions(path, target):
+    document, error = load_optional_json(path)
+    if not isinstance(document, dict):
+        return {
+            "available": False,
+            "applicable": False,
+            "reason": f"validated seed record unavailable: {error}",
+            "admitted": {},
+            "mode": None,
+        }
+    validation = {
+        "schema": document.get("schema")
+        == "ferun.scenario-one.seed/v1",
+        "tag_verified": document.get("tag_verified") is True,
+        "exit_code": document.get("exit_code") == 0,
+        "source": (
+            isinstance(document.get("source"), str)
+            and document["source"].startswith("git-post-")
+            and document["source"].endswith("-hook")
+        ),
+        "seed_stdout_json_valid": document.get("seed_stdout_json_valid") is True,
+        "no_op_seed": document.get("no_op_seed") is False,
+        "published_target_matches_expected": (
+            document.get("published_target_matches_expected") is True
+        ),
+        "published_target_exists": document.get("published_target_exists") is True,
+        "seeded_regular_files": (
+            type(document.get("seeded_regular_files")) is int
+            and document["seeded_regular_files"] > 0
+        ),
+        "whole_target_clone": document.get("whole_target_clone") is True,
+    }
+    hook = document.get("hook_evidence")
+    seed = hook.get("seed") if isinstance(hook, dict) else None
+    if not isinstance(seed, dict) or not str(seed.get("schema", "")).startswith(
+            "ferun.seed/"):
+        validation["hook_seed_schema"] = False
+    else:
+        validation["hook_seed_schema"] = True
+    mode = document.get("mode")
+    if not mode and isinstance(seed, dict):
+        mode = seed.get("mode")
+    member_mode = mode == "members"
+    published = document.get("published_target")
+    if not isinstance(published, str) or os.path.realpath(published) != target:
+        validation["published_target"] = False
+    else:
+        validation["published_target"] = True
+    failed = sorted(name for name, value in validation.items() if not value)
+    if failed:
+        return {
+            "available": False,
+            "applicable": member_mode,
+            "reason": f"validated hook/seed record failed: {failed}",
+            "admitted": {},
+            "mode": mode,
+            "validation": validation,
+        }
+    member = seed.get("member")
+    report = member.get("report") if isinstance(member, dict) else None
+    admitted = report.get("admitted") if isinstance(report, dict) else None
+    if not isinstance(admitted, list):
+        return {
+            "available": False,
+            "applicable": member_mode,
+            "reason": (
+                "validated seed.member.report.admitted is absent"
+                if member_mode else "basic seed has no member admission list"
+            ),
+            "admitted": {},
+            "mode": mode,
+            "validation": validation,
+        }
+    values = {}
+    for item in admitted:
+        if not isinstance(item, dict):
+            continue
+        package = item.get("package")
+        unit_hash = item.get("unit_hash")
+        origin = item.get("origin")
+        if (isinstance(package, str) and package
+                and isinstance(unit_hash, str) and unit_hash
+                and origin in ("local", "local-path")):
+            values[(package, unit_hash)] = {
+                "package": package,
+                "unit_hash": unit_hash,
+                "origin": origin,
+                "files": item.get("files"),
+                "bytes": item.get("bytes"),
+            }
+    return {
+        "available": True,
+        "applicable": member_mode,
+        "reason": (
+            None if member_mode
+            else "basic/no-member seed; admission not applicable"
+        ),
+        "admitted": values,
+        "admitted_count": len(values),
+        "seed_mode": mode,
+        "seed_schema": document.get("schema"),
+        "validation": validation,
+    }
+
+
+def build_loose_decisions(previous_path, candidates, target, worktree,
+                          unit_states, audit_path, seed_path, errors):
+    previous_document, previous_error = load_optional_json(previous_path)
+    if isinstance(previous_document, dict) and isinstance(
+            previous_document.get("candidates"), list):
+        previous = {
+            item.get("relative_path"): item
+            for item in previous_document["candidates"]
+            if isinstance(item, dict) and isinstance(item.get("relative_path"), str)
+        }
+        previous_available = True
+    else:
+        previous = {}
+        previous_available = False
+        errors.append(
+            "post-kickstart previous loose scan unavailable: "
+            f"{previous_error or 'no candidates array'}"
+        )
+    removed, audit_error = audited_removals(audit_path, target)
+    if audit_error:
+        errors.append(audit_error)
+    seed_info = seed_admissions(seed_path, os.path.realpath(target))
+    current = {
+        item["relative_path"]: item
+        for item in candidates
+        if isinstance(item.get("relative_path"), str)
+    }
+    worktree_root = os.path.realpath(worktree)
+    target_root = os.path.realpath(target)
+    expected_target = os.path.join(worktree_root, "target")
+    worktree_identity_ok = (
+        target_root == expected_target
+        and os.path.isdir(worktree_root)
+        and os.path.isdir(target_root)
+        and not os.path.islink(worktree_root)
+        and not os.path.islink(target_root)
+        and int(os.stat(worktree_root).st_dev) == int(os.stat(target_root).st_dev)
+    )
+    decisions = []
+    for relative in sorted(set(previous) | set(current)):
+        before = previous.get(relative)
+        after = current.get(relative)
+        candidate = after or before
+        if candidate is None:
+            continue
+        if before is not None and after is not None:
+            if (int(before.get("dev") or -1) != int(after.get("dev") or -2)
+                    or int(before.get("ino") or -1)
+                    != int(after.get("ino") or -2)):
+                status = "unresolved"
+                reason_code = "identity_changed"
+                reason = (
+                    "same relative path survived with a different dev/ino; "
+                    "this is not the same loose object"
+                )
+            else:
+                status = "survived"
+                reason_code = "survived_after_kickstart"
+                reason = (
+                    "the same dev/ino loose object is still present after the "
+                    "installed launchctl kickstart"
+                )
+        elif before is not None and after is None:
+            if relative in removed:
+                status = "removed_audited"
+                reason_code = "removed_audited"
+                reason = (
+                    "path is absent after kickstart and has a matching "
+                    "remove-loose-object/ok GC audit row"
+                )
+            else:
+                status = "unresolved"
+                reason_code = "missing_without_audit"
+                reason = (
+                    "path is absent after kickstart but has no matching "
+                    "remove-loose-object/ok audit row; removal is not attributed"
+                )
+        else:
+            status = "unresolved"
+            reason_code = "unexpected_after_without_baseline"
+            reason = (
+                "path appeared only in the post-kickstart scan; there is no "
+                "pre-kickstart baseline decision"
+            )
+        decision = {
+            "target_root": target_root,
+            "path": relative,
+            "layout": candidate.get("layout") or "modern-build-out",
+            "dev": int(candidate.get("dev") or 0),
+            "ino": int(candidate.get("ino") or 0),
+            "nlink": int(candidate.get("nlink") or 0),
+            "status": status,
+            "reason_code": reason_code,
+            "reason": reason,
+            "path_basis": "relative-to-target-root",
+        }
+        if status == "survived":
+            package_id = candidate.get("package_id")
+            unit_hash = candidate.get("unit_hash")
+            package_name = candidate.get("package_name")
+            canonical = (
+                os.path.realpath(candidate["path"]) == candidate["path"]
+                if isinstance(candidate.get("path"), str) else False
+            )
+            under_target = False
+            if canonical:
+                try:
+                    under_target = (
+                        os.path.commonpath((target_root, candidate["path"]))
+                        == target_root
+                        and candidate["path"] != target_root
+                    )
+                except (OSError, ValueError):
+                    under_target = False
+            same_dev = int(candidate.get("dev") or -1) == int(
+                os.stat(target_root).st_dev
+            ) if os.path.isdir(target_root) else False
+            unit_verified = bool(candidate.get("verified_cargo_unit"))
+            cargo_state = unit_states.get(
+                (package_id, unit_hash), "unknown"
+            ) if package_id else "unknown"
+            cargo_proven = cargo_state in ("fresh", "rebuilt")
+            seed_match = (
+                seed_info["admitted"].get((package_name, unit_hash))
+                if seed_info["applicable"] and package_name and unit_hash
+                else None
+            )
+            seed_required = bool(seed_info["applicable"])
+            seed_proven = seed_match is not None
+            join = {
+                "worktree": {
+                    "root": worktree_root,
+                    "target_root": target_root,
+                    "expected_target": expected_target,
+                    "path_under_target": under_target,
+                    "canonical_nofollow": canonical,
+                    "same_st_dev": same_dev,
+                    "exact": bool(
+                        worktree_identity_ok and canonical and under_target
+                        and same_dev
+                    ),
+                },
+                "unit": {
+                    "package_id": package_id,
+                    "package_name": package_name,
+                    "unit_hash": unit_hash,
+                    "verified_cargo_unit": unit_verified,
+                    "exact": bool(unit_verified and package_id and unit_hash),
+                },
+                "cargo": {
+                    "state": cargo_state,
+                    "proven": cargo_proven,
+                },
+                "seed": {
+                    "applicable": seed_required,
+                    "available": seed_info["available"],
+                    "proven": seed_proven,
+                    "admitted": seed_match,
+                    "reason": seed_info["reason"],
+                },
+                "all_required_proven": False,
+            }
+            required = [
+                ("worktree", join["worktree"]["exact"]),
+                ("unit", join["unit"]["exact"]),
+                ("cargo", join["cargo"]["proven"]),
+            ]
+            if seed_required:
+                required.append(("seed", join["seed"]["proven"]))
+            join["all_required_proven"] = all(value for _, value in required)
+            decision["join"] = join
+            decision.update({
+                "worktree": worktree_root,
+                "package_id": package_id,
+                "package_name": package_name,
+                "unit_hash": unit_hash,
+                "worktree_exact": join["worktree"]["exact"],
+                "unit_exact": join["unit"]["exact"],
+                "cargo_state": cargo_state,
+                "cargo_state_proven": cargo_proven,
+                "cargo_fresh": cargo_state == "fresh",
+                "cargo_rebuilt": cargo_state == "rebuilt",
+                "seed_admission_applicable": seed_required,
+                "seed_admission_proven": seed_proven,
+                "seed_admission": seed_match,
+            })
+            failed = [name for name, value in required if not value]
+            if candidate.get("nlink") != 1:
+                decision["status"] = "survived_ineligible"
+                decision["reason_code"] = candidate.get("reason_code")
+                decision["reason"] = candidate.get("reason")
+            elif failed:
+                decision["status"] = "unresolved"
+                decision["reason_code"] = "unmatched_" + "_".join(failed)
+                decision["reason"] = (
+                    "surviving nlink=1 evidence could not be joined to "
+                    + ", ".join(failed)
+                    + "; reported as an unresolved GC issue rather than a "
+                    "fabricated admission or removal"
+                )
+            elif candidate.get("unresolved"):
+                decision["status"] = "unresolved"
+                decision["reason_code"] = candidate.get("reason_code")
+                decision["reason"] = candidate.get("reason")
+            elif candidate.get("resolved"):
+                decision["status"] = "survived_ineligible"
+                decision["reason_code"] = candidate.get("reason_code")
+                decision["reason"] = candidate.get("reason")
+            else:
+                decision["status"] = "unresolved"
+                decision["reason_code"] = "unresolved_product_specific_gate"
+                decision["reason"] = (
+                    "all joined evidence is proven but the product-specific "
+                    "gate remains unresolved"
+                )
+        decisions.append(decision)
+    return decisions, {
+        "previous_available": previous_available,
+        "previous_candidate_count": len(previous),
+        "post_candidate_count": len(current),
+        "audit_available": audit_error is None,
+        "audit_error": audit_error,
+        "seed": {
+            "available": seed_info["available"],
+            "applicable": seed_info["applicable"],
+            "reason": seed_info["reason"],
+            "admitted_count": seed_info.get("admitted_count", 0),
+        },
+        "worktree_identity_ok": worktree_identity_ok,
+    }
+
+
 def main(argv):
     parser = argparse.ArgumentParser()
     parser.add_argument("--target", required=True)
@@ -1266,6 +1688,11 @@ def main(argv):
     parser.add_argument("--package-index", required=True)
     parser.add_argument("--build-jsonl", required=True)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--phase", choices=("pre-kickstart", "post-kickstart"),
+                        default="pre-kickstart")
+    parser.add_argument("--previous", default="")
+    parser.add_argument("--audit", default="")
+    parser.add_argument("--seed", default="")
     args = parser.parse_args(argv)
     started = time.time()
     errors = []
@@ -1277,12 +1704,22 @@ def main(argv):
         "not_used_as_df": True,
         "logical_only": True,
         "physical_reclaim_measured": False,
-        "before_kickstart": True,
-        "phase": "post-build-pre-kickstart",
+        "before_kickstart": args.phase == "pre-kickstart",
+        "after_kickstart": args.phase == "post-kickstart",
+        "phase": (
+            "post-build-pre-kickstart"
+            if args.phase == "pre-kickstart"
+            else "post-launchctl-kickstart"
+        ),
         "index": args.index,
         "worktree": args.worktree,
         "target": args.target,
         "candidates": [],
+        "loose_object_decisions": [],
+        "decision_count": 0,
+        "unresolved_decision_count": 0,
+        "decision_counts_by_status": {},
+        "decision_path_basis": "relative-to-target-root",
         "candidate_count": 0,
         "local_candidate_count": 0,
         "nlink_histogram": {},
@@ -1312,8 +1749,9 @@ def main(argv):
             raise ValueError("target is not an exact real directory")
         document, packages, by_name = package_index(args.package_index)
         debug_root = os.path.join(target, "debug")
-        custom_units, lib_artifacts, artifact_paths, package_artifacts, messages = (
-            compiler_artifacts(args.build_jsonl, packages, debug_root)
+        (custom_units, lib_artifacts, artifact_paths, package_artifacts,
+         messages, unit_states) = compiler_artifacts(
+            args.build_jsonl, packages, debug_root
         )
         incremental_root = os.path.join(target, "debug", "incremental")
         inc_files, inodes, inc_symlinks, inc_errors, inc_present = (
@@ -1448,6 +1886,30 @@ def main(argv):
         payload["local_candidate_count"] = sum(
             1 for item in candidates if item.get("local_unit")
         )
+        if args.phase == "post-kickstart":
+            decisions, join_info = build_loose_decisions(
+                args.previous, candidates, target, args.worktree,
+                unit_states, args.audit, args.seed, errors,
+            )
+            payload["loose_object_decisions"] = decisions
+            payload["decision_count"] = len(decisions)
+            payload["unresolved_decision_count"] = sum(
+                1 for item in decisions if item["status"] == "unresolved"
+            )
+            counts = {}
+            for item in decisions:
+                counts[item["status"]] = counts.get(item["status"], 0) + 1
+            payload["decision_counts_by_status"] = dict(sorted(counts.items()))
+            payload["loose_join_evidence"] = join_info
+        else:
+            payload["loose_join_evidence"] = {
+                "phase": "pre-kickstart",
+                "decisions_deferred": True,
+                "reason": (
+                    "pre-kickstart candidates are the baseline for the "
+                    "post-kickstart decision join"
+                ),
+            }
         payload["archive_member_index_cache_hits"] = archive_cache["hits"]
         payload["archive_member_index_cache_basis"] = (
             "one parsed member index per actual sibling rlib identity "
@@ -2508,6 +2970,47 @@ def regular_bytes(path):
         return stream.read(), None
 
 
+def validate_df_evidence(evidence, name, scalar, errors):
+    value = evidence.get(name)
+    if not isinstance(value, dict):
+        errors.append(f"{name} is not a df evidence object")
+        return None
+    samples = value.get("samples_used_kib")
+    used = value.get("used_kib")
+    read_count = value.get("read_count")
+    drift = value.get("drift_kib")
+    if (not isinstance(samples, list) or len(samples) < 2
+            or any(type(item) is not int or item < 0 for item in samples)):
+        errors.append(
+            f"{name}.samples_used_kib is not at least two non-negative integers"
+        )
+        samples = []
+    if type(used) is not int or used < 0:
+        errors.append(f"{name}.used_kib is not a non-negative integer")
+        used = None
+    if type(read_count) is not int or read_count < 2:
+        errors.append(f"{name}.read_count is not an integer >= 2")
+        read_count = None
+    if type(drift) is not int or drift < 0:
+        errors.append(f"{name}.drift_kib is not a non-negative integer")
+        drift = None
+    if samples and used is not None and samples[-1] != used:
+        errors.append(f"{name}.used_kib does not equal the final df sample")
+    if len(samples) >= 2 and samples[-1] != samples[-2]:
+        errors.append(
+            f"{name}.samples_used_kib does not end with consecutive equal readings"
+        )
+    if samples and drift is not None and drift != max(samples) - min(samples):
+        errors.append(f"{name}.drift_kib is not the exact peak-to-peak drift")
+    if samples and read_count is not None and read_count < len(samples):
+        errors.append(f"{name}.read_count is smaller than the retained samples")
+    if used is not None and type(scalar) is int and used != scalar:
+        errors.append(
+            f"{name}.used_kib {used} != hook scalar {scalar}"
+        )
+    return value
+
+
 def main(argv):
     values = options(argv)
     errors = []
@@ -2582,6 +3085,12 @@ def main(argv):
         errors.append("used_before_kib is not a non-negative integer")
     if type(used_after) is not int or used_after < 0:
         errors.append("used_after_kib is not a non-negative integer")
+    before_df = validate_df_evidence(
+        evidence, "before_df", used_before, errors
+    )
+    after_df = validate_df_evidence(
+        evidence, "after_df", used_after, errors
+    )
     seed_exit = evidence.get("seed_exit_code")
     if seed_exit != 0:
         errors.append(f"seed_exit_code {seed_exit!r} != 0")
@@ -2705,6 +3214,8 @@ def main(argv):
         "hook_diagnostics": diagnostics[:8],
         "used_before_kib": used_before,
         "used_after_kib": used_after,
+        "before_df": before_df,
+        "after_df": after_df,
         "before_git_kib": before_git,
         "after_git_kib": after_git,
         "worktree_delta_kib": worktree_delta,
@@ -2765,6 +3276,8 @@ def main(argv):
             "exit_code": 0 if seed_exit == 0 else seed_exit,
             "used_kib_before": used_before,
             "used_kib_after": used_after,
+            "before_df": before_df,
+            "after_df": after_df,
             "growth_kib": seed_delta,
             "worktree_delta_kib": worktree_delta,
             "git_delta_kib": git_delta,
@@ -3413,8 +3926,7 @@ REAL_HOME="$HOME"
 DOMAIN="gui/$(id -u)"
 RUNNER_TEMP_REAL="$(cd "$RUNNER_TEMP" && pwd -P)"
 BASE="$RUNNER_TEMP_REAL/scenario-one/$ARM"
-MOUNT="$BASE/apfs"
-IMAGE="$BASE/scenario-one-$ARM.sparseimage"
+MOUNT=""
 REPORT_DIR="$BASE/report"
 RAW_DIR="$BASE/raw"
 LOGS="$REPORT_DIR/logs"
@@ -3427,10 +3939,6 @@ LOGS="$REPORT_DIR/logs"
 # target directories are unchanged; explicit effective variables are used,
 # never .cargo/tmp symlinks.
 MEASURED_HOME="$BASE/measured-home"
-MEASURED_CARGO_HOME="$MOUNT/home/.cargo"
-MEASURED_TMP="$MOUNT/home/tmp"
-GIT_ROOT="$MOUNT/leptos"
-GIT_DIR="$GIT_ROOT/repo.git"
 HOST_BUILD="$BASE/host"
 FERUN_A_REPO="${FERUN_A_REPO:-https://github.com/bigtomcat6/ferun.git}"
 FERUN_A_COMMIT="${FERUN_A_COMMIT:-}"
@@ -3495,7 +4003,16 @@ STOCK_CARGO_VERSION=""
 FORK_VERSION=""
 FORK_ARCH=""
 FIXTURE_MOUNT=""
-FIXTURE_IMAGE=""
+FIXTURE_HOME=""
+FIXTURE_TARGET=""
+FIXTURE_TMP=""
+FIXTURE_ST_DEV=""
+MEASUREMENT_DEVICE=""
+MEASUREMENT_ST_DEV=""
+FIXTURE_BINDING=""
+MEASUREMENT_BINDING=""
+ACCOUNTING_EXPECTED_DEVICE=""
+ACCOUNTING_EXPECTED_ST_DEV=""
 METADATA_DELTA_KIB=0
 MANIFEST_HELPER="$BASE/manifest-delta.py"
 FIXTURE_EXPECTED_IGNORED_CASES=4
@@ -3503,6 +4020,11 @@ HOSTED_GC_MODERN_TEST="hosted_gc_modern"
 HOSTED_GC_LOOSE_TEST="hosted_gc_loose"
 HOSTED_MAINTENANCE_TEST="hosted_maintenance"
 HOSTED_MAINTENANCE_CASE="maintain_reports_positive_gc_and_proved_dedupe_refusal"
+# A3 exact case supplied by the verified shared PR4 artifact.  It runs once in
+# the same fixture phase, on the disposable fixture APFS volume, with the same
+# runner environment; no rebuild or separate workflow is used.
+HOSTED_MAINTENANCE_PARENT_PATHS_CASE="hosted_maintenance_ignores_parent_cargo_target_and_build_dirs"
+HOSTED_MAINTENANCE_ENV_EVIDENCE_MARKER="FERUN_HOSTED_MAINTENANCE_ENV_EVIDENCE status=passed test=hosted_maintenance_ignores_parent_cargo_target_and_build_dirs local_target=target locks=3 parent_target_untouched=true parent_build_untouched=true ferun_exit=0 test_exit=0"
 # The real test emits this exact literal and returns early when the caller did
 # not set GITHUB_ACTIONS=true.  Seeing it is an environment skip, never a pass.
 HOSTED_MAINTENANCE_SKIP="skipping: set GITHUB_ACTIONS=true to run the hosted maintenance regression"
@@ -4057,9 +4579,1400 @@ if __name__ == "__main__":
     sys.exit(main())
 PY
 chmod 0644 "$MANIFEST_HELPER"
+
+# Bounded, fail-closed df accounting.  Every accounting sample syncs first,
+# then reads df and the path's actual device until two consecutive reads agree
+# on both used KiB and the expected device.  Raw samples, read count and the
+# peak-to-peak drift are retained beside the stable value.  A path that never
+# stabilizes is a hard failure; there is no single-read fallback.
+DF_SAMPLE_PY="$(cat <<'PY'
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+
+
+def read_df(path):
+    completed = subprocess.run(
+        ["/bin/df", "-kP", path],
+        capture_output=True, text=True, check=False,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(
+            f"/bin/df -kP {path!r} exited {completed.returncode}: "
+            f"{completed.stderr.strip()}"
+        )
+    lines = [line for line in completed.stdout.splitlines() if line.strip()]
+    if len(lines) < 2:
+        raise RuntimeError(f"/bin/df -kP {path!r} produced no filesystem line")
+    fields = lines[-1].split()
+    if len(fields) < 3:
+        raise RuntimeError(f"/bin/df -kP {path!r} has too few fields")
+    try:
+        used = int(fields[2])
+    except ValueError as error:
+        raise RuntimeError(
+            f"/bin/df -kP {path!r} used column is not an integer: {fields[2]!r}"
+        ) from error
+    if used < 0:
+        raise RuntimeError(f"/bin/df -kP {path!r} reported negative used KiB")
+    return fields[0], used
+
+
+def main(argv):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--path", required=True)
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--label", required=True)
+    parser.add_argument("--expected-device", default="")
+    parser.add_argument("--expected-st-dev", default="")
+    parser.add_argument("--max-reads", type=int, default=12)
+    parser.add_argument("--interval-ms", type=int, default=50)
+    args = parser.parse_args(argv)
+    if args.max_reads < 2 or args.max_reads > 64:
+        raise SystemExit("--max-reads must be between 2 and 64")
+    if args.interval_ms < 0 or args.interval_ms > 1000:
+        raise SystemExit("--interval-ms must be between 0 and 1000")
+    path = os.path.realpath(args.path)
+    expected_device = args.expected_device
+    expected_st_dev = None
+    if args.expected_st_dev:
+        try:
+            expected_st_dev = int(args.expected_st_dev)
+        except ValueError:
+            raise SystemExit("--expected-st-dev must be an integer") from None
+    if not os.path.isdir(path) or os.path.islink(args.path):
+        raise SystemExit(f"df sample path is not an exact real directory: {args.path!r}")
+
+    os.sync()
+    samples = []
+    devices = []
+    stable = False
+    error = None
+    try:
+        for _ in range(args.max_reads):
+            device, used = read_df(path)
+            st_dev = int(os.stat(path).st_dev)
+            if expected_st_dev is not None and st_dev != expected_st_dev:
+                raise RuntimeError(
+                    f"df sample path device {st_dev} != expected {expected_st_dev}"
+                )
+            if expected_device and device != expected_device:
+                raise RuntimeError(
+                    f"df device {device!r} != expected {expected_device!r}"
+                )
+            samples.append(used)
+            devices.append(device)
+            if (len(samples) >= 2 and samples[-1] == samples[-2]
+                    and devices[-1] == devices[-2]
+                    and (not expected_device or devices[-1] == expected_device)
+                    and (expected_st_dev is None or st_dev == expected_st_dev)):
+                stable = True
+                break
+            time.sleep(args.interval_ms / 1000.0)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as caught:
+        error = str(caught)
+    if not stable and error is None:
+        error = (
+            "df did not produce two consecutive equal used KiB readings on "
+            "the expected device within the bounded read count"
+        )
+
+    payload = {
+        "schema": "ferun.scenario-one.df-sample/v1",
+        "label": args.label,
+        "path": path,
+        "ok": stable and error is None,
+        "stable": stable,
+        "error": error,
+        "expected_device": expected_device or (devices[0] if devices else None),
+        "expected_st_dev": expected_st_dev,
+        "device": devices[-1] if devices else None,
+        "samples_used_kib": samples,
+        "used_kib": samples[-1] if samples else None,
+        "read_count": len(samples),
+        "drift_kib": (max(samples) - min(samples)) if samples else None,
+        "max_reads": args.max_reads,
+        "interval_ms": args.interval_ms,
+        "synced_before_sampling": True,
+        "consecutive_same_used_required": 2,
+        "raw_samples": [
+            {"device": device, "used_kib": used}
+            for device, used in zip(devices, samples)
+        ],
+        "note": (
+            "sync, then bounded df -kP reads until two consecutive used KiB "
+            "values agree on the expected device; unstable is fail-closed"
+        ),
+    }
+    with open(args.out, "w", encoding="utf-8") as stream:
+        json.dump(payload, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+    print(json.dumps(payload, sort_keys=True))
+    return 0 if payload["ok"] else 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
+PY
+)"
+
+# Verify a disposable APFS volume before any benchmark state is written.  This
+# records the raw attach/mount/diskutil/mdutil observations, refuses a system
+# volume or another user's mount, installs the two metadata/index sentinels,
+# and proves with a bounded probe that the FSEvents source journal stays
+# unchanged.  The only mutations are the two sentinels and `mdutil -i off` on
+# this disposable volume; no erase, index rebuild, or other disk operation is
+# performed.
+VOLUME_VERIFY_PY="$(cat <<'PY'
+import argparse
+import ctypes
+import hashlib
+import json
+import os
+import plistlib
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+SENTINELS = (".metadata_never_index", os.path.join(".fseventsd", "no_log"))
+NOFOLLOW = os.O_NOFOLLOW
+DIRECTORY = os.O_DIRECTORY
+DISK = re.compile(r"/dev/disk[0-9]+(?:s[0-9]+)*\Z")
+HDIUTIL = "/usr/bin/hdiutil"
+
+
+def run(argv):
+    try:
+        completed = subprocess.run(argv, capture_output=True, text=True, check=False)
+    except OSError as error:
+        return {
+            "argv": list(argv),
+            "returncode": 127,
+            "stdout": "",
+            "stderr": str(error),
+        }
+    return {
+        "argv": list(argv),
+        "returncode": completed.returncode,
+        "stdout": completed.stdout[-16384:],
+        "stderr": completed.stderr[-16384:],
+    }
+
+
+def diskutil(path):
+    try:
+        completed = subprocess.run(
+            ["/usr/sbin/diskutil", "info", "-plist", path],
+            capture_output=True, check=False,
+        )
+    except OSError as error:
+        return None, {"error": str(error)}
+    if completed.returncode != 0:
+        return None, {
+            "argv": ["/usr/sbin/diskutil", "info", "-plist", path],
+            "returncode": completed.returncode,
+            "stderr": completed.stderr.decode("utf-8", "replace")[-4096:],
+        }
+    try:
+        value = plistlib.loads(completed.stdout)
+    except Exception as error:
+        return None, {"error": str(error)}
+    return value, {
+        "argv": ["/usr/sbin/diskutil", "info", "-plist", path],
+        "returncode": 0,
+    }
+
+
+def mount_source(mount):
+    completed = subprocess.run(["/sbin/mount"], capture_output=True, text=True, check=True)
+    rows = [line for line in completed.stdout.splitlines()
+            if " on " in line and line.split(" on ", 1)[1].rsplit(" (", 1)[0] == mount]
+    if len(rows) > 1:
+        raise ValueError(f"ambiguous live mount at {mount}")
+    if rows:
+        return rows[0].split(" on ", 1)[0], rows[0]
+    return None, None
+
+
+def whole_disk(*values):
+    for value in values:
+        if isinstance(value, str):
+            match = re.search(r"disk[0-9]+", value)
+            if match:
+                return match.group(0)
+    return None
+
+
+def identity(info):
+    return {
+        "dev": int(info.st_dev),
+        "ino": int(info.st_ino),
+        "mode": int(info.st_mode),
+        "nlink": int(info.st_nlink),
+        "size": int(info.st_size),
+        "mtime_ns": int(info.st_mtime_ns),
+    }
+
+
+def open_dir_nofollow(path, *, trusted=False):
+    flags = os.O_RDONLY | DIRECTORY | NOFOLLOW
+    if (not path.startswith("/") or os.path.normpath(path) != path or path.startswith("//")
+            or any(ord(char) < 32 for char in path)):
+        raise ValueError(f"not a canonical absolute directory: {path!r}")
+    fd = os.open("/", flags)
+    current = "/"
+    try:
+        for part in ["", *path.split("/")[1:]]:
+            if part:
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+                current = os.path.join(current, part)
+            info = os.fstat(fd)
+            if trusted:
+                if info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
+                    raise ValueError(f"untrusted directory ancestry: {current!r}")
+                # Darwin ACLs may grant rights despite the POSIX mode bits.
+                rows = subprocess.check_output(["/bin/ls", "-blde", current], text=True).splitlines()
+                if any(not re.fullmatch(r"\s*\d+: (?:user|group):\S+ (?:inherited )?deny [\w,]+", row)
+                       for row in rows[1:]):
+                    raise ValueError(f"untrusted directory ACL: {current!r}")
+        return fd, identity(info)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def binding_matches(fd, saved):
+    try:
+        current = identity(os.fstat(fd))
+    except OSError:
+        return False
+    return current["dev"] == saved["dev"] and current["ino"] == saved["ino"]
+
+
+def key(info):
+    return f'{info["dev"]}:{info["ino"]}'
+
+
+def mounted_entity(entities, mount):
+    if not isinstance(entities, list) or not all(isinstance(row, dict) for row in entities):
+        raise ValueError("missing disk-image system-entities")
+    # An APFS attach normally includes unmounted partition/container devices.
+    mounted = [row for row in entities if row.get("mount-point") == mount]
+    if len(mounted) != 1 or not DISK.fullmatch(str(mounted[0].get("dev-entry", ""))):
+        raise ValueError("disk image does not have exactly the requested mounted entity")
+    return mounted[0]["dev-entry"]
+
+
+def image_rows():
+    rows = plistlib.loads(subprocess.check_output([HDIUTIL, "info", "-plist"]))["images"]
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("invalid hdiutil image inventory")
+    return rows
+
+
+def private_parent(args):
+    parent = os.path.dirname(args.mount)
+    if os.path.dirname(args.image) != parent or args.image != os.path.normpath(args.image):
+        raise ValueError("image and mount must share the private parent")
+    fd, info = open_dir_nofollow(parent, trusted=True)
+    if (os.fstat(fd).st_uid != os.geteuid() or info["mode"] & 0o077
+            or key(info) != args.parent_id):
+        os.close(fd)
+        raise ValueError("private mount parent binding changed")
+    return fd
+
+
+def backing_identity(args, parent_fd):
+    info = os.stat(os.path.basename(args.image), dir_fd=parent_fd, follow_symlinks=False)
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+            or info.st_mode & 0o022 or info.st_dev != os.fstat(parent_fd).st_dev):
+        raise ValueError("backing image is not a private regular file")
+    return key(identity(info))
+
+
+def unmounted(args, parent_fd):
+    fd = os.open(os.path.basename(args.mount), os.O_RDONLY | DIRECTORY | NOFOLLOW, dir_fd=parent_fd)
+    try:
+        if (key(identity(os.fstat(fd))) != args.empty_id or os.listdir(fd)
+                or mount_source(args.mount)[0] is not None
+                or any(row.get("image-path") == args.image for row in image_rows())):
+            raise ValueError("mountpoint or image is no longer the saved unattached pair")
+    finally:
+        os.close(fd)
+
+
+def clone_probe(fd, revalidate):
+    # fclonefileat keeps the copy and its removal on the proven directory FD.
+    # Fresh, exclusive names avoid following or overwriting existing files.
+    from uuid import uuid4
+    source = f".cow-probe-{uuid4().hex}"
+    clone = source + ".clone"
+    revalidate()
+    item = os.open(source, os.O_RDWR | os.O_CREAT | os.O_EXCL | NOFOLLOW, 0o600, dir_fd=fd)
+    cloned = False
+    try:
+        os.write(item, b"ferun scenario one cow probe\n")
+        revalidate()
+        fclone = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True).fclonefileat
+        fclone.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        if fclone(item, fd, os.fsencode(clone), 0) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        cloned = True
+    finally:
+        os.close(item)
+        revalidate()
+        if cloned:
+            os.unlink(clone, dir_fd=fd)
+        revalidate()
+        os.unlink(source, dir_fd=fd)
+
+
+def volume_operation(args):
+    if args.action == "prepare":
+        fd, _ = open_dir_nofollow(args.mount, trusted=True)
+        try:
+            parent = tempfile.mkdtemp(prefix="private-volume-", dir=args.mount)
+            base = os.path.basename(parent)
+            child = os.open(base, os.O_RDONLY | DIRECTORY | NOFOLLOW, dir_fd=fd)
+            try:
+                os.mkdir("apfs", 0o700, dir_fd=child)
+                empty = os.stat("apfs", dir_fd=child, follow_symlinks=False)
+                print(f"{base} {key(identity(os.fstat(child)))} {key(identity(empty))}")
+            finally:
+                os.close(child)
+        finally:
+            os.close(fd)
+        return 0
+
+    parent_fd = private_parent(args)
+    try:
+        if args.action in ("create", "attach"):
+            unmounted(args, parent_fd)
+            if args.action == "create":
+                if lstat_at(parent_fd, os.path.basename(args.image)) is not None:
+                    raise ValueError("refusing to overwrite an existing image")
+                subprocess.run([HDIUTIL, "create", "-quiet", "-type", "SPARSE", "-size", args.size,
+                                "-fs", "APFS", "-volname", args.volname, args.image], check=True)
+                print(backing_identity(args, parent_fd))
+            elif backing_identity(args, parent_fd) == args.image_id:
+                subprocess.run([HDIUTIL, "attach", "-plist", "-nobrowse", "-mountpoint",
+                                args.mount, args.image], check=True)
+            else:
+                raise ValueError("backing image changed before attach")
+            return 0
+
+        device, mount_id = args.binding.split(" ")
+        fd, saved = open_dir_nofollow(args.mount)
+        try:
+            if not DISK.fullmatch(device) or key(saved) != mount_id:
+                raise ValueError("saved volume binding changed")
+            if args.action == "clone-probe":
+                clone_probe(fd, lambda: volume_authority(args, device, fd, saved))
+            else:
+                volume_authority(args, device, fd, saved)
+        finally:
+            # A live FD may keep this volume busy during detach.
+            os.close(fd)
+        if args.action == "detach":
+            subprocess.run([HDIUTIL, "detach", device], check=True)
+            unmounted(args, parent_fd)
+            reopened = private_parent(args)
+            try:
+                if backing_identity(args, reopened) != args.image_id:
+                    raise ValueError("backing image changed after detach")
+                os.unlink(os.path.basename(args.image), dir_fd=reopened)
+            finally:
+                os.close(reopened)
+        return 0
+    finally:
+        os.close(parent_fd)
+
+
+def volume_authority(args, device, mount_fd, saved):
+    parent_fd = private_parent(args)
+    try:
+        if backing_identity(args, parent_fd) != args.image_id:
+            raise ValueError("saved backing image identity changed")
+        rows = image_rows()
+        images = [row for row in rows if row.get("image-path") == args.image]
+        claims = [row for row in rows if any(
+            item.get("dev-entry") == device or item.get("mount-point") == args.mount
+            for item in row.get("system-entities", []))]
+        if len(images) != 1 or claims != images or mounted_entity(
+                images[0].get("system-entities"), args.mount) != device:
+            raise ValueError("live mounted entity does not belong uniquely to the saved backing image")
+        if any(row.get("mount-point") not in (None, args.mount)
+               for row in images[0]["system-entities"]):
+            raise ValueError("private image has an unexpected additional mounted volume")
+        source, mount_line = mount_source(args.mount)
+        info, raw = diskutil(args.mount)
+        root, _ = diskutil("/")
+        data, _ = diskutil("/System/Volumes/Data")
+        checks = ((info, args.mount), (root, "/"), (data, "/System/Volumes/Data"))
+        nodes = []
+        wholes = []
+        for report, path in checks:
+            if not isinstance(report, dict) or report.get("MountPoint") != path:
+                raise ValueError(f"no exact diskutil mount identity for {path}")
+            node = f'/dev/{report.get("DeviceIdentifier")}'
+            if not DISK.fullmatch(node) or report.get("DeviceNode") != node:
+                raise ValueError(f"no diskutil device identity for {path}")
+            if not str(report.get("FileSystemPersonality", "")).startswith("APFS"):
+                raise ValueError(f"not an APFS volume: {path}")
+            device_info = os.stat(node, follow_symlinks=False)
+            volume_dev = saved["dev"] if path == args.mount else os.stat(path).st_dev
+            if not stat.S_ISBLK(device_info.st_mode) or device_info.st_rdev != volume_dev:
+                raise ValueError(f"diskutil device does not match the filesystem device for {path}")
+            nodes.append((node, volume_dev))
+            wholes.append(whole_disk(node))
+        if (source != device or nodes[0][0] != device or len({node for node, _ in nodes}) != 3
+                or len({dev for _, dev in nodes}) != 3 or wholes[0] in wholes[1:]):
+            raise ValueError("disposable mount is not distinct from System and Data")
+        # A lookup relative to the old parent FD alone misses pathname replacement.
+        current, _ = open_dir_nofollow(args.mount)
+        try:
+            if (backing_identity(args, parent_fd) != args.image_id
+                    or not binding_matches(mount_fd, saved) or not binding_matches(current, saved)
+                    or os.fstat(current).st_uid != os.geteuid()
+                    or not os.access(args.mount, os.W_OK)):
+                raise ValueError("mount path does not match the saved writable nofollow directory")
+        finally:
+            os.close(current)
+        return source, mount_line, info, raw, nodes, wholes
+    finally:
+        os.close(parent_fd)
+
+
+def fixture_directories(measured_dev, exclusions, requests, create=False):
+    def beneath(path, root):
+        return path == root or path.startswith(root + "/")
+
+    def inspect(anchor, expected, path, allow_missing, make):
+        folded = path.casefold()
+        if (not path or os.path.normpath(path) != path or not beneath(path, anchor)
+                or any(ord(char) < 32 for char in path)
+                or any(beneath(folded, denied.casefold()) or beneath(denied.casefold(), folded)
+                       for denied in exclusions)):
+            raise ValueError(f"fixture write path outside its allowed scope: {path!r}")
+        fd, saved = open_dir_nofollow(anchor)
+        try:
+            if key(saved) != expected or str(saved["dev"]) == measured_dev:
+                raise ValueError(f"fixture write anchor changed or is measured: {anchor!r}")
+            for part in path[len(anchor):].strip("/").split("/") if path != anchor else ():
+                try:
+                    child = os.open(part, os.O_RDONLY | DIRECTORY | NOFOLLOW, dir_fd=fd)
+                except FileNotFoundError:
+                    if not allow_missing:
+                        raise
+                    if not make:
+                        return None
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                    child = os.open(part, os.O_RDONLY | DIRECTORY | NOFOLLOW, dir_fd=fd)
+                os.close(fd)
+                fd = child
+                saved = identity(os.fstat(fd))
+                if str(saved["dev"]) != expected.split(":", 1)[0]:
+                    raise ValueError(f"fixture write path changed devices: {path!r}")
+            reopened, current = open_dir_nofollow(path)
+            os.close(reopened)
+            if key(current) != key(saved):
+                raise ValueError(f"fixture write path changed during nofollow walk: {path!r}")
+            return {"path": path, **current}
+        finally:
+            os.close(fd)
+
+    if not requests:
+        raise ValueError("no required fixture write paths")
+    for anchor, expected, path, missing in requests:
+        inspect(anchor, expected, path, create and missing == "create", False)
+    return sorted((inspect(anchor, expected, path, create and missing == "create", True)
+                   for anchor, expected, path, missing in requests), key=lambda row: row["path"])
+
+
+def lstat_at(directory, name):
+    try:
+        return os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except OSError:
+        return None
+
+
+def create_sentinel_file(directory, name, payload):
+    existing = lstat_at(directory, name)
+    if existing is not None:
+        if not stat.S_ISREG(existing.st_mode) or stat.S_ISLNK(existing.st_mode):
+            raise ValueError(f"sentinel is not a regular file: {name!r}")
+        return {
+            "path": name,
+            "created": False,
+            "identity": identity(existing),
+            "sha256": None,
+        }
+    fd = os.open(
+        name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW,
+        0o644,
+        dir_fd=directory,
+    )
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            info = os.fstat(stream.fileno())
+    except Exception:
+        try:
+            os.unlink(name, dir_fd=directory)
+        except OSError:
+            pass
+        raise
+    return {
+        "path": name,
+        "created": True,
+        "identity": identity(info),
+        "sha256": hashlib.sha256(payload).hexdigest(),
+    }
+
+
+def install_sentinels(mount_fd, revalidate):
+    meta = create_sentinel_file(
+        mount_fd, ".metadata_never_index",
+        b"ferun scenario-one disposable volume sentinel\n",
+    )
+    events_info = lstat_at(mount_fd, ".fseventsd")
+    if events_info is None:
+        revalidate()
+        os.mkdir(".fseventsd", 0o700, dir_fd=mount_fd)
+    elif not stat.S_ISDIR(events_info.st_mode) or stat.S_ISLNK(events_info.st_mode):
+        raise ValueError(".fseventsd is not a real directory")
+    events_fd = os.open(
+        ".fseventsd", os.O_RDONLY | DIRECTORY | NOFOLLOW, dir_fd=mount_fd
+    )
+    try:
+        revalidate()
+        if os.fstat(events_fd).st_dev != os.fstat(mount_fd).st_dev:
+            raise ValueError(".fseventsd is on a different volume")
+        no_log = create_sentinel_file(
+            events_fd, "no_log",
+            b"ferun scenario-one disposable volume sentinel\n",
+        )
+    finally:
+        os.close(events_fd)
+    return [meta, dict(no_log, path=".fseventsd/no_log")]
+
+
+def snapshot_fsevents(mount_fd):
+    info = lstat_at(mount_fd, ".fseventsd")
+    if info is None or not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        return None, None
+    events_fd = os.open(
+        ".fseventsd", os.O_RDONLY | DIRECTORY | NOFOLLOW, dir_fd=mount_fd
+    )
+    try:
+        rows = []
+        no_log = None
+        for name in sorted(os.listdir(events_fd)):
+            child = lstat_at(events_fd, name)
+            if child is None:
+                continue
+            item = {"name": name}
+            item.update(identity(child))
+            if name == "no_log":
+                no_log = item
+                continue
+            rows.append(item)
+    finally:
+        os.close(events_fd)
+    return rows, no_log
+
+
+def main(argv):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mount", required=True)
+    parser.add_argument("--label")
+    parser.add_argument("--attach-log")
+    parser.add_argument("--out")
+    parser.add_argument("--action", default="verify",
+                        choices=("prepare", "create", "attach", "verify", "check", "detach",
+                                 "clone-probe", "directory-id", "fixture-paths"))
+    parser.add_argument("--image", default="")
+    parser.add_argument("--image-id", default="")
+    parser.add_argument("--parent-id", default="")
+    parser.add_argument("--empty-id", default="")
+    parser.add_argument("--binding", default="")
+    parser.add_argument("--size")
+    parser.add_argument("--volname")
+    parser.add_argument("--measured-dev")
+    parser.add_argument("--exclude", action="append", default=[])
+    parser.add_argument("--path", nargs=4, action="append", default=[])
+    parser.add_argument("--create-dirs", action="store_true")
+    parser.add_argument("--probe", action="store_true")
+    args = parser.parse_args(argv)
+    authority_errors = (OSError, ValueError, KeyError, TypeError, AttributeError,
+                        subprocess.SubprocessError, plistlib.InvalidFileException)
+    if args.action != "verify":
+        try:
+            if args.action == "directory-id":
+                fd, current = open_dir_nofollow(args.mount)
+                os.close(fd)
+                print(key(current))
+                return 0
+            if args.action == "fixture-paths":
+                rows = fixture_directories(args.measured_dev, args.exclude, args.path, args.create_dirs)
+                print(json.dumps({"schema": "ferun.scenario-one.fixture-paths/v1",
+                                  "path_count": len(rows), "nonempty": bool(rows),
+                                  "entries": rows, "follows_symlinks": False}))
+                return 0
+            return volume_operation(args)
+        except authority_errors as error:
+            print(f"volume {args.action} refused: {error}", file=sys.stderr)
+            return 3
+    mount = args.mount
+    errors = []
+    attached = b""
+    attach_devices = []
+    mount_fd = None
+    saved = info = diskutil_raw = {}
+    device = source = mount_line = st_dev = root_st_dev = data_st_dev = None
+    root_device = data_device = mount_whole = owner_uid = None
+    excluded_wholes = []
+    try:
+        with open(args.attach_log, "rb") as stream:
+            attached = stream.read()
+        entities = plistlib.loads(attached)["system-entities"]
+        device = mounted_entity(entities, mount)
+        attach_devices = sorted({row["dev-entry"] for row in entities if "dev-entry" in row})
+        mount_fd, saved = open_dir_nofollow(mount)
+        source, mount_line, info, diskutil_raw, nodes, groups = volume_authority(
+            args, device, mount_fd, saved)
+        (_, st_dev), (root_device, root_st_dev), (data_device, data_st_dev) = nodes
+        mount_whole, *excluded_wholes = groups
+        owner_uid = os.fstat(mount_fd).st_uid
+    except authority_errors as error:
+        errors.append(f"disposable volume authority did not verify: {error}")
+        if mount_fd is not None:
+            os.close(mount_fd)
+
+    payload = {
+        "schema": "ferun.scenario-one.volume-verification/v1",
+        "label": args.label,
+        "ok": False,
+        "errors": errors,
+        "aborted_before_mutation": bool(errors),
+        "mount": mount,
+        "source_device": source,
+        "mount_line": mount_line,
+        "st_dev": st_dev,
+        "system_st_dev": root_st_dev,
+        "data_st_dev": data_st_dev,
+        "non_system_identity": not errors,
+        "owner_uid": owner_uid,
+        "euid": os.geteuid(),
+        "owner_matches_euid": owner_uid == os.geteuid(),
+        "filesystem_personality": info.get("FileSystemPersonality"),
+        "diskutil_device_identifier": info.get("DeviceIdentifier"),
+        "system_device_identifier": root_device.removeprefix("/dev/") if root_device else None,
+        "data_device_identifier": data_device.removeprefix("/dev/") if data_device else None,
+        "mount_whole_disk": mount_whole,
+        "excluded_whole_disks": sorted(excluded_wholes),
+        "diskutil": info,
+        "diskutil_raw": diskutil_raw,
+        "attach_log": args.attach_log,
+        "attach_log_devices": sorted(set(attach_devices)),
+        "attach_log_has_mountpoint": device is not None,
+        "attach_log_sha256": hashlib.sha256(attached).hexdigest() if attached else None,
+        "image": args.image,
+        "image_id": args.image_id,
+        "saved_binding": None,
+        "binding_revalidated_before_mdutil": False,
+        "sentinels": [],
+        "sentinels_required": list(SENTINELS),
+        "mdutil_before": None,
+        "mdutil_off": None,
+        "mdutil_after": None,
+        "mdutil_disabled": False,
+        "source_fsevents_journal_probe": {
+            "attempted": bool(args.probe),
+            "feasible": False,
+            "observation": "not_observed",
+            "conclusion": "inconclusive",
+            "proven_globally": False,
+            "scope": "bounded-1s-observation-only",
+            "no_log_before": None,
+            "no_log_after": None,
+            "no_log_unchanged": None,
+        },
+        "source_journal_probe_feasible": False,
+        "source_journal_unchanged": None,
+        "source_journal_conclusion": "inconclusive",
+        "source_journal_proven_globally": False,
+        "no_erase_or_index_rebuild": True,
+        "mutations": [],
+    }
+    def finish():
+        with open(args.out, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+        print(json.dumps(payload, sort_keys=True))
+        return 0 if payload["ok"] else 3
+
+    if errors:
+        return finish()
+
+    def revalidate():
+        volume_authority(args, device, mount_fd, saved)
+
+    def mdutil(*argv):
+        revalidate()
+        result = run([*argv, mount])
+        revalidate()
+        return result
+
+    payload["saved_binding"] = saved
+    try:
+        revalidate()
+        payload["aborted_before_mutation"] = False
+        try:
+            payload["sentinels"] = install_sentinels(mount_fd, revalidate)
+            payload["mutations"].append(
+                "created .metadata_never_index and .fseventsd/no_log sentinels"
+            )
+        except (OSError, ValueError) as error:
+            errors.append(f"cannot install metadata/index sentinels: {error}")
+        if errors:
+            pass
+        else:
+            revalidate()
+            payload["binding_revalidated_before_mdutil"] = True
+            mdutil_before = mdutil("/usr/bin/mdutil", "-s")
+            payload["mdutil_before"] = mdutil_before
+            combined_before = (
+                mdutil_before["stdout"] + mdutil_before["stderr"]
+            ).lower()
+            already_disabled = (
+                mdutil_before["returncode"] == 0
+                and ("disabled" in combined_before or "not indexed" in combined_before)
+            )
+            mdutil_off = None
+            mdutil_after = mdutil_before
+            if not already_disabled:
+                mdutil_off = mdutil("/usr/bin/mdutil", "-i", "off")
+                if mdutil_off["returncode"] != 0 and shutil.which("sudo"):
+                    mdutil_off = mdutil("/usr/bin/sudo", "-n", "/usr/bin/mdutil", "-i", "off")
+                mdutil_after = mdutil("/usr/bin/mdutil", "-s")
+                payload["mutations"].append(
+                    "disabled Spotlight indexing on this disposable volume only"
+                )
+            payload["mdutil_off"] = mdutil_off
+            payload["mdutil_after"] = mdutil_after
+            combined_after = (
+                mdutil_after["stdout"] + mdutil_after["stderr"]
+            ).lower()
+            mdutil_disabled = (
+                mdutil_after["returncode"] == 0
+                and ("disabled" in combined_after or "not indexed" in combined_after)
+            )
+            payload["mdutil_disabled"] = mdutil_disabled
+            if not mdutil_disabled:
+                errors.append(
+                    "mdutil -s did not successfully report disabled/not indexed"
+                )
+
+        probe = payload["source_fsevents_journal_probe"]
+        if args.probe and not errors:
+            revalidate()
+            before, no_log_before = snapshot_fsevents(mount_fd)
+            probe["no_log_before"] = no_log_before
+            if before is None:
+                probe["reason"] = "no .fseventsd directory to observe"
+            else:
+                revalidate()
+                try:
+                    probe_fd = os.open(".ferun-volume-probe",
+                                       os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW,
+                                       0o600, dir_fd=mount_fd)
+                except OSError as error:
+                    probe["reason"] = f"probe failed: {error}"
+                else:
+                    with os.fdopen(probe_fd, "wb") as stream:
+                        stream.write(b"bounded source-journal probe\n")
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                        time.sleep(1.0)
+                        revalidate()
+                        current = os.stat(".ferun-volume-probe", dir_fd=mount_fd, follow_symlinks=False)
+                        if key(identity(current)) != key(identity(os.fstat(stream.fileno()))):
+                            raise ValueError("journal probe path was replaced; refusing unlink")
+                        os.unlink(".ferun-volume-probe", dir_fd=mount_fd)
+                    after, no_log_after = snapshot_fsevents(mount_fd)
+                    probe["no_log_after"] = no_log_after
+                    probe["feasible"] = True
+                    probe["observation"] = "unchanged" if before == after else "changed"
+                    probe["journal_unchanged"] = before == after
+                    probe["no_log_unchanged"] = no_log_before == no_log_after and no_log_before is not None
+                    if before != after:
+                        errors.append("FSEvents journal changed during bounded observation")
+                    if not probe["no_log_unchanged"]:
+                        errors.append("no_log sentinel changed during bounded observation")
+        payload["source_journal_probe_feasible"] = probe["feasible"]
+        payload["source_journal_unchanged"] = probe.get("journal_unchanged")
+        payload["source_journal_conclusion"] = "inconclusive"
+
+        revalidate()
+    except authority_errors as error:
+        errors.append(f"volume mutation stopped: {error}")
+    finally:
+        os.close(mount_fd)
+
+    payload["errors"] = errors
+    payload["ok"] = not errors
+    return finish()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
+PY
+)"
+
+# Full nofollow stat manifest for the measured volume around hosted fixtures.
+# Paths are relative to the manifest root.  The before/after comparison is
+# exact on path/type/dev/ino/size/mtime_ns/nlink; a difference is persisted and
+# fails even when df happens to be equal.
+FIXTURE_MANIFEST_PY="$(cat <<'PY'
+import argparse
+import json
+import os
+import stat
+import sys
+
+
+def entries(root):
+    rows = []
+    stack = [""]
+    while stack:
+        relative = stack.pop()
+        directory = os.path.join(root, relative) if relative else root
+        try:
+            children = sorted(os.scandir(directory), key=lambda item: item.name)
+        except OSError as error:
+            raise SystemExit(f"manifest walk failed at {directory!r}: {error}") from error
+        for child in children:
+            path = os.path.join(directory, child.name)
+            rel = os.path.join(relative, child.name) if relative else child.name
+            try:
+                info = os.lstat(path)
+            except OSError as error:
+                raise SystemExit(f"manifest lstat failed at {path!r}: {error}") from error
+            mode = info.st_mode
+            if stat.S_ISLNK(mode):
+                kind = "symlink"
+            elif stat.S_ISDIR(mode):
+                kind = "dir"
+            elif stat.S_ISREG(mode):
+                kind = "file"
+            else:
+                kind = "other"
+            rows.append({
+                "path": rel,
+                "type": kind,
+                "dev": int(info.st_dev),
+                "ino": int(info.st_ino),
+                "size": int(info.st_size),
+                "mtime_ns": int(info.st_mtime_ns),
+                "nlink": int(info.st_nlink),
+            })
+            if kind == "dir":
+                stack.append(rel)
+    rows.sort(key=lambda item: item["path"])
+    return rows
+
+
+def load(path):
+    with open(path, encoding="utf-8") as stream:
+        document = json.load(stream)
+    if (not isinstance(document, dict)
+            or document.get("schema") != "ferun.scenario-one.fixture-manifest/v1"
+            or not isinstance(document.get("entries"), list)
+            or not isinstance(document.get("root_dev"), int)
+            or not isinstance(document.get("root_ino"), int)):
+        raise SystemExit(f"invalid or unbound fixture manifest: {path!r}")
+    return document
+
+
+def main(argv):
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command", required=True)
+    snap = sub.add_parser("snapshot")
+    snap.add_argument("--root", required=True)
+    snap.add_argument("--out", required=True)
+    snap.add_argument("--label", required=True)
+    snap.add_argument("--require-path", action="append", default=[])
+    diff = sub.add_parser("diff")
+    diff.add_argument("--before", required=True)
+    diff.add_argument("--after", required=True)
+    diff.add_argument("--out", required=True)
+    diff.add_argument("--require-path", action="append", default=[])
+    args = parser.parse_args(argv)
+
+    def missing_required(rows, required):
+        present = {row["path"] for row in rows}
+        missing = []
+        for item in required:
+            prefix = item.rstrip("/")
+            if item not in present and not any(
+                    path.startswith(prefix + "/") for path in present):
+                missing.append(item)
+        return sorted(set(missing))
+
+    if args.command == "snapshot":
+        root = os.path.realpath(args.root)
+        if root != args.root or not os.path.isdir(root) or os.path.islink(args.root):
+            raise SystemExit(f"manifest root is not an exact real directory: {args.root!r}")
+        rows = entries(root)
+        if not rows:
+            raise SystemExit("fixture manifest is empty; an empty root cannot prove integrity")
+        root_info = os.stat(root)
+        if {row["dev"] for row in rows} != {int(root_info.st_dev)}:
+            raise SystemExit("fixture manifest entries are not bound to the root device")
+        missing = missing_required(rows, args.require_path)
+        if missing:
+            raise SystemExit(f"fixture manifest missing required paths: {missing}")
+        payload = {
+            "schema": "ferun.scenario-one.fixture-manifest/v1",
+            "version": 1,
+            "label": args.label,
+            "root": root,
+            "root_dev": int(root_info.st_dev),
+            "root_ino": int(root_info.st_ino),
+            "entry_count": len(rows),
+            "entries": rows,
+            "required_paths": sorted(set(args.require_path)),
+            "required_paths_present": True,
+            "empty_manifest": False,
+            "follows_symlinks": False,
+            "fields": ["path", "type", "dev", "ino", "size", "mtime_ns", "nlink"],
+        }
+        with open(args.out, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+        return 0
+
+    before = load(args.before)
+    after = load(args.after)
+    left = {row["path"]: row for row in before["entries"]}
+    right = {row["path"]: row for row in after["entries"]}
+    if not left or not right:
+        raise SystemExit("fixture manifest diff has an empty side; refusing to pass")
+    if (before.get("root_dev"), before.get("root_ino")) != (
+            after.get("root_dev"), after.get("root_ino")):
+        raise SystemExit("fixture manifest root identity changed")
+    before_root_dev = before.get("root_dev")
+    after_root_dev = after.get("root_dev")
+    right_devs = {row.get("dev") for row in right.values()}
+    if right_devs != {after_root_dev}:
+        raise SystemExit("fixture manifest entries are not bound to one device")
+    missing_before = missing_required(
+        list(left.values()), list(before.get("required_paths") or [])
+    )
+    missing_after = missing_required(
+        list(right.values()), list(after.get("required_paths") or [])
+    )
+    missing_now = missing_required(list(right.values()), args.require_path)
+    if missing_before or missing_after or missing_now:
+        raise SystemExit(
+            "fixture manifest required paths missing: "
+            f"{missing_before + missing_after + missing_now}"
+        )
+    fields = ("type", "dev", "ino", "size", "mtime_ns", "nlink")
+    added = sorted(set(right) - set(left))
+    removed = sorted(set(left) - set(right))
+    changed = []
+    for path in sorted(set(left) & set(right)):
+        delta = {
+            field: [left[path].get(field), right[path].get(field)]
+            for field in fields
+            if left[path].get(field) != right[path].get(field)
+        }
+        if delta:
+            changed.append({"path": path, "changes": delta})
+    equal = not added and not removed and not changed
+    payload = {
+        "schema": "ferun.scenario-one.fixture-manifest-diff/v1",
+        "version": 1,
+        "before": os.path.abspath(args.before),
+        "after": os.path.abspath(args.after),
+        "before_label": before.get("label"),
+        "after_label": after.get("label"),
+        "root_dev": before_root_dev,
+        "entry_devices": sorted(right_devs),
+        "required_paths": sorted(set(args.require_path)),
+        "empty_side": False,
+        "before_entry_count": len(left),
+        "after_entry_count": len(right),
+        "equal": equal,
+        "added": added[:500],
+        "removed": removed[:500],
+        "changed": changed[:500],
+        "added_count": len(added),
+        "removed_count": len(removed),
+        "changed_count": len(changed),
+        "fields": list(fields),
+        "follows_symlinks": False,
+    }
+    with open(args.out, "w", encoding="utf-8") as stream:
+        json.dump(payload, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+    return 0 if equal else 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
+PY
+)"
+
 stat_size() { stat -f '%z' "$1"; }
 free_mib() { df -kP "$1" | awk 'NR==2 {printf "%d", $4 / 1024}'; }
-used_kib() { df -kP "$1" | awk 'NR==2 {print $3}'; }
+df_used_stable() {
+  local path="$1" label="$2" expected_device="${3:-${ACCOUNTING_EXPECTED_DEVICE:-}}"
+  local expected_st_dev="${4:-${ACCOUNTING_EXPECTED_ST_DEV:-}}"
+  local out="$REPORT_DIR/df/sample-$label.json"
+  local args=(--path "$path" --out "$out" --label "$label"
+    --max-reads "${DF_MAX_READS:-12}" --interval-ms "${DF_INTERVAL_MS:-50}")
+  if [ -n "$expected_device" ]; then args+=(--expected-device "$expected_device"); fi
+  if [ -n "$expected_st_dev" ]; then args+=(--expected-st-dev "$expected_st_dev"); fi
+  if ! "$PYTHON" -c "$DF_SAMPLE_PY" "${args[@]}" \
+    > "$RAW_DIR/logs/df-sample-$label.stdout.json" \
+    2> "$RAW_DIR/logs/df-sample-$label.log"; then
+    note "df sample $label did not stabilize on the expected device; fail-closed"
+    return 3
+  fi
+  "$PYTHON" - "$out" "$REPORT_DIR/df/samples.jsonl" <<'PY'
+import json, sys
+payload = json.load(open(sys.argv[1], encoding="utf-8"))
+with open(sys.argv[2], "a", encoding="utf-8") as stream:
+    stream.write(json.dumps(payload, sort_keys=True) + "\n")
+print(payload["used_kib"])
+PY
+}
+used_kib() { df_used_stable "$1" "${2:-used-kib}" "${3:-}" "${4:-}"; }
+
+verify_apfs_volume() {
+  local label="$1" attach_log="$2" out evidence
+  shift 2
+  out="$REPORT_DIR/volumes/$label.json"
+  mkdir -p "$REPORT_DIR/volumes"
+  local probe_arg=()
+  [ "${VOLUME_PROBE:-1}" = "1" ] && probe_arg=(--probe)
+  if ! evidence="$("$PYTHON" -c "$VOLUME_VERIFY_PY" "$@" \
+    --label "$label" --attach-log "$attach_log" --out "$out" "${probe_arg[@]}" \
+    2> "$RAW_DIR/logs/volume-$label.log")"; then
+    cat "$RAW_DIR/logs/volume-$label.log" >&2 || true
+    fail_arm "disposable APFS volume $label failed attach/device/ownership/index verification; no benchmark state was written"
+  fi
+  printf '%s\n' "$evidence" > "$RAW_DIR/logs/volume-$label.stdout.json"
+  VOLUME_BINDING="$("$PYTHON" -c 'import json,sys; doc=json.load(sys.stdin); b=doc["saved_binding"]; print(doc["source_device"], "%s:%s" % (b["dev"], b["ino"]))' <<< "$evidence")" ||
+    fail_arm "missing saved $label binding"
+  ACCOUNTING_EXPECTED_DEVICE="${VOLUME_BINDING%% *}"
+  ACCOUNTING_EXPECTED_ST_DEV="${VOLUME_BINDING#* }"
+  ACCOUNTING_EXPECTED_ST_DEV="${ACCOUNTING_EXPECTED_ST_DEV%%:*}"
+  log "verified disposable APFS $label device=$ACCOUNTING_EXPECTED_DEVICE st_dev=$ACCOUNTING_EXPECTED_ST_DEV owner=$(id -u)"
+}
+
+fixture_manifest_snapshot() {
+  local root="$1" out="$2" label="$3"
+  shift 3
+  local require_args=()
+  local item
+  for item in "$@"; do
+    require_args+=(--require-path "$item")
+  done
+  mkdir -p "$(dirname "$out")"
+  "$PYTHON" -c "$FIXTURE_MANIFEST_PY" snapshot \
+    --root "$root" --out "$out" --label "$label" "${require_args[@]}" \
+    > "$RAW_DIR/logs/fixture-manifest-$label.stdout.json" \
+    2> "$RAW_DIR/logs/fixture-manifest-$label.log" ||
+    fail_arm "fixture nofollow manifest snapshot failed for $label"
+}
+
+fixture_path_identities() {
+  local label="$1" phase="$2"
+  shift 2
+  [ "$#" -gt 0 ] ||
+    fail_arm "fixture path identity snapshot $label/$phase received no paths"
+  local out="$REPORT_DIR/manifests/fixture-paths-$label-$phase.json"
+  "$PYTHON" - "$out" "$@" <<'PY'
+import json, os, stat, sys
+out = sys.argv[1]
+paths = sys.argv[2:]
+rows = []
+for path in paths:
+    if not path:
+        raise SystemExit("empty fixture path")
+    canonical = os.path.realpath(path)
+    if canonical != path:
+        raise SystemExit(f"fixture path is not canonical: {path!r} -> {canonical!r}")
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        raise SystemExit(f"fixture path is not a real directory: {path!r}")
+    rows.append({
+        "path": path,
+        "dev": int(info.st_dev),
+        "ino": int(info.st_ino),
+        "mode": int(info.st_mode),
+        "nlink": int(info.st_nlink),
+        "mtime_ns": int(info.st_mtime_ns),
+    })
+rows.sort(key=lambda item: item["path"])
+payload = {
+    "schema": "ferun.scenario-one.fixture-paths/v1",
+    "path_count": len(rows),
+    "nonempty": bool(rows),
+    "entries": rows,
+    "follows_symlinks": False,
+}
+with open(out, "w", encoding="utf-8") as stream:
+    json.dump(payload, stream, indent=2, sort_keys=True)
+    stream.write("\n")
+PY
+}
+
+fixture_paths_guard_begin() {
+  local label="$1" home="$2" tmp="$3" cargo_home="$4" target="$5" build="$6"
+  shift 6
+  FIXTURE_PATH_GUARD_ACTIVE=0
+  FIXTURE_PATH_GUARD_LABEL="$label"
+  FIXTURE_HOSTED_HOME="$home"
+  FIXTURE_HOSTED_TMP="$tmp"
+  FIXTURE_HOSTED_CARGO_HOME="$cargo_home"
+  FIXTURE_HOSTED_TARGET="$target"
+  FIXTURE_HOSTED_BUILD="$build"
+  FIXTURE_PATH_GUARD_ARGS=(
+    --path "$FIXTURE_MOUNT" "${FIXTURE_BINDING#* }" "$FIXTURE_MOUNT" required
+    --path "$FIXTURE_MOUNT" "${FIXTURE_BINDING#* }" "$home" create
+    --path "$FIXTURE_MOUNT" "${FIXTURE_BINDING#* }" "$tmp" create
+    --path "$REAL_HOME" "$FIXTURE_REAL_HOME_ID" "$cargo_home" create
+    --path "$RUNNER_TEMP_REAL" "$FIXTURE_RUNNER_TEMP_ID" "$target" create
+    --path "$RUNNER_TEMP_REAL" "$FIXTURE_RUNNER_TEMP_ID" "$build" create
+    --path "$REAL_HOME" "$FIXTURE_REAL_HOME_ID" "$A_SRC" required
+    --path "$RUNNER_TEMP_REAL" "$FIXTURE_RUNNER_TEMP_ID" "$REPORT_DIR" required
+    --path "$RUNNER_TEMP_REAL" "$FIXTURE_RUNNER_TEMP_ID" "$REPORT_DIR/manifests" required
+  )
+  local extra
+  for extra in "$@"; do
+    FIXTURE_PATH_GUARD_ARGS+=(--path "$RUNNER_TEMP_REAL" "$FIXTURE_RUNNER_TEMP_ID" "$extra" create)
+  done
+  FIXTURE_PATH_GUARD_BEFORE="$REPORT_DIR/manifests/fixture-paths-$label-guard-before.json"
+  FIXTURE_PATH_GUARD_AFTER="$REPORT_DIR/manifests/fixture-paths-$label-guard-after.json"
+  FIXTURE_PATH_GUARD_RESULT="$REPORT_DIR/manifests/fixture-paths-guard-$label.json"
+  FIXTURE_PATH_GUARD_BASELINE="$(fixture_paths_snapshot --create-dirs)" ||
+    fail_arm "unsafe required write path for fixture $label; refusing fixture launch"
+  printf '%s\n' "$FIXTURE_PATH_GUARD_BASELINE" > "$FIXTURE_PATH_GUARD_BEFORE" ||
+    fail_arm "could not persist fixture $label paths"
+  FIXTURE_PATH_GUARD_ACTIVE=1
+}
+
+fixture_paths_snapshot() {
+  check_fixture_volume || return 1
+  "$PYTHON" -c "$VOLUME_VERIFY_PY" --action fixture-paths --mount "$FIXTURE_MOUNT" \
+    --measured-dev "$MEASUREMENT_ST_DEV" --exclude "$MOUNT" --exclude "$MEASURED_HOME" \
+    --exclude "${MAINTENANCE_INPUTS%/*}" \
+    "${FIXTURE_PATH_GUARD_ARGS[@]}" "$@"
+}
+
+fixture_paths_guard_check() {
+  [ "${FIXTURE_PATH_GUARD_ACTIVE:-0}" = "1" ] || return 1
+  local current
+  current="$(fixture_paths_snapshot)" || return 1
+  "$PYTHON" -c 'import json,sys
+def keys(doc):
+    return [(row["path"], row["dev"], row["ino"]) for row in json.loads(doc)["entries"]]
+before, after = map(keys, sys.argv[1:])
+raise SystemExit(0 if before and before == after else "fixture write directory identity changed")
+' "$FIXTURE_PATH_GUARD_BASELINE" "$current" || return 1
+  printf '%s\n' "$current"
+}
+
+fixture_paths_guard_end() {
+  [ "${FIXTURE_PATH_GUARD_ACTIVE:-0}" = "1" ] ||
+    fail_arm "fixture path guard end called without a successful begin"
+  local current
+  current="$(fixture_paths_guard_check)" ||
+    fail_arm "fixture $FIXTURE_PATH_GUARD_LABEL write paths changed during execution"
+  printf '%s\n' "$current" > "$FIXTURE_PATH_GUARD_AFTER" ||
+    fail_arm "could not persist fixture $FIXTURE_PATH_GUARD_LABEL paths"
+  "$PYTHON" - "$FIXTURE_PATH_GUARD_RESULT" "$FIXTURE_PATH_GUARD_LABEL" \
+    "$FIXTURE_PATH_GUARD_BEFORE" "$FIXTURE_PATH_GUARD_AFTER" <<'PY'
+import json, sys
+(out, label, before_path, after_path) = sys.argv[1:]
+try:
+    before = json.load(open(before_path, encoding="utf-8"))
+    after = json.load(open(after_path, encoding="utf-8"))
+except (OSError, ValueError) as error:
+    before = after = {"entries": [], "error": str(error)}
+def identities(document):
+    if not isinstance(document, dict) or document.get("nonempty") is not True:
+        return []
+    return [
+        (item.get("path"), item.get("dev"), item.get("ino"))
+        for item in (document.get("entries") or [])
+        if isinstance(item, dict)
+    ]
+
+before_ids = identities(before)
+after_ids = identities(after)
+equal = bool(before_ids) and before_ids == after_ids
+payload = {
+    "schema": "ferun.scenario-one.fixture-paths-guard/v1",
+    "label": label,
+    "ok": equal,
+    "identity_equal": equal,
+    "before": before_path,
+    "after": after_path,
+    "entries": before.get("entries") if isinstance(before, dict) else None,
+    "error": (
+        before.get("error") if isinstance(before, dict) else None
+    ),
+}
+with open(out, "w", encoding="utf-8") as stream:
+    json.dump(payload, stream, indent=2, sort_keys=True)
+    stream.write("\n")
+raise SystemExit(0 if equal else 3)
+PY
+  FIXTURE_PATH_GUARD_ACTIVE=0
+}
+
+check_fixture_volume() {
+  [ -n "$FIXTURE_BINDING" ] && [ -n "$FIXTURE_ST_DEV" ] &&
+    [ -n "$MEASUREMENT_ST_DEV" ] && [ "$FIXTURE_ST_DEV" != "$MEASUREMENT_ST_DEV" ] || return 1
+  "$PYTHON" -c "$VOLUME_VERIFY_PY" "${FIXTURE_VOLUME_ARGS[@]}" --action check --binding "$FIXTURE_BINDING"
+}
+
+fixture_integrity_begin() {
+  local label="$1"
+  shift
+  FIXTURE_INTEGRITY_ACTIVE=0
+  FIXTURE_INTEGRITY_LABEL="$label"
+  FIXTURE_INTEGRITY_DF_BEFORE=""
+  FIXTURE_INTEGRITY_DF_AFTER=""
+  check_fixture_volume || fail_arm "fixture integrity $label has no saved fixture APFS binding"
+  FIXTURE_INTEGRITY_PATHS=("$FIXTURE_MOUNT" "$@")
+  FIXTURE_INTEGRITY_BEFORE="$REPORT_DIR/manifests/fixture-integrity-$label-before.json"
+  FIXTURE_INTEGRITY_AFTER="$REPORT_DIR/manifests/fixture-integrity-$label-after.json"
+  FIXTURE_INTEGRITY_DIFF="$REPORT_DIR/manifests/fixture-integrity-$label-diff.json"
+  FIXTURE_INTEGRITY_RESULT="$REPORT_DIR/manifests/fixture-integrity-$label.json"
+  FIXTURE_INTEGRITY_DF_BEFORE="$(df_used_stable "$MOUNT" "fixture-integrity-$label-before" "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
+  fixture_manifest_snapshot "$MOUNT" "$FIXTURE_INTEGRITY_BEFORE" "$label-before" \
+    .metadata_never_index .fseventsd/no_log
+  fixture_path_identities "$label" before "${FIXTURE_INTEGRITY_PATHS[@]}"
+  FIXTURE_INTEGRITY_PATHS_BEFORE="$REPORT_DIR/manifests/fixture-paths-$label-before.json"
+  FIXTURE_INTEGRITY_PATHS_AFTER="$REPORT_DIR/manifests/fixture-paths-$label-after.json"
+  FIXTURE_INTEGRITY_ACTIVE=1
+}
+
+fixture_integrity_end() {
+  [ "${FIXTURE_INTEGRITY_ACTIVE:-0}" = "1" ] ||
+    fail_arm "fixture integrity end called without a successful begin"
+  local df_after manifest_rc=0 df_ok=false manifest_ok=false
+  check_fixture_volume || fail_arm "fixture integrity $FIXTURE_INTEGRITY_LABEL lost its fixture APFS binding"
+  df_after="$(df_used_stable "$MOUNT" "fixture-integrity-$FIXTURE_INTEGRITY_LABEL-after" "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
+  fixture_path_identities "$FIXTURE_INTEGRITY_LABEL" after "${FIXTURE_INTEGRITY_PATHS[@]}"
+  fixture_manifest_snapshot "$MOUNT" "$FIXTURE_INTEGRITY_AFTER" \
+    "$FIXTURE_INTEGRITY_LABEL-after" .metadata_never_index .fseventsd/no_log
+  local require_args=()
+  local required
+  for required in .metadata_never_index .fseventsd/no_log; do
+    require_args+=(--require-path "$required")
+  done
+  if "$PYTHON" -c "$FIXTURE_MANIFEST_PY" diff \
+    --before "$FIXTURE_INTEGRITY_BEFORE" --after "$FIXTURE_INTEGRITY_AFTER" \
+    --out "$FIXTURE_INTEGRITY_DIFF" "${require_args[@]}" \
+    > "$RAW_DIR/logs/fixture-manifest-diff-$FIXTURE_INTEGRITY_LABEL.stdout.json" \
+    2> "$RAW_DIR/logs/fixture-manifest-diff-$FIXTURE_INTEGRITY_LABEL.log"; then
+    manifest_ok=true
+  else
+    manifest_rc=$?
+  fi
+  FIXTURE_INTEGRITY_DF_AFTER="$df_after"
+  [ "$FIXTURE_INTEGRITY_DF_BEFORE" = "$df_after" ] && df_ok=true
+  "$PYTHON" - "$FIXTURE_INTEGRITY_RESULT" "$FIXTURE_INTEGRITY_LABEL" \
+    "$FIXTURE_INTEGRITY_DF_BEFORE" "$df_after" "$df_ok" "$manifest_ok" \
+    "$manifest_rc" "$FIXTURE_INTEGRITY_DIFF" "$FIXTURE_INTEGRITY_BEFORE" \
+    "$FIXTURE_INTEGRITY_AFTER" "$MOUNT" "$FIXTURE_MOUNT" \
+    "$MEASUREMENT_ST_DEV" "$FIXTURE_ST_DEV" \
+    "$FIXTURE_INTEGRITY_PATHS_BEFORE" "$FIXTURE_INTEGRITY_PATHS_AFTER" <<'PY'
+import json, sys
+(out, label, before, after, df_ok, manifest_ok, manifest_rc, diff_path,
+ before_path, after_path, measured_mount, fixture_mount, measured_st,
+ fixture_st, paths_before, paths_after) = sys.argv[1:]
+try:
+    left = json.load(open(paths_before, encoding="utf-8"))
+    right = json.load(open(paths_after, encoding="utf-8"))
+except (OSError, ValueError) as error:
+    left = right = {"entries": [], "error": str(error)}
+def path_ids(document):
+    if not isinstance(document, dict) or document.get("nonempty") is not True:
+        return []
+    return [
+        (item.get("path"), item.get("dev"), item.get("ino"))
+        for item in (document.get("entries") or [])
+        if isinstance(item, dict)
+    ]
+
+left_ids = path_ids(left)
+right_ids = path_ids(right)
+identity_ok = bool(left_ids) and left_ids == right_ids
+payload = {
+    "schema": "ferun.scenario-one.fixture-integrity/v1",
+    "label": label,
+    "ok": df_ok == "true" and manifest_ok == "true" and identity_ok,
+    "df_equal": df_ok == "true",
+    "manifest_equal": manifest_ok == "true",
+    "fixture_paths_identity_equal": identity_ok,
+    "fixture_paths_nonempty": bool(
+        isinstance(left, dict) and isinstance(right, dict)
+        and left.get("nonempty") is True and right.get("nonempty") is True
+    ),
+    "fixture_paths_before": paths_before,
+    "fixture_paths_after": paths_after,
+    "fixture_paths_error": (
+        left.get("error") if isinstance(left, dict) else None
+    ),
+    "manifest_diff_rc": int(manifest_rc),
+    "measured_used_kib_before": int(before),
+    "measured_used_kib_after": int(after),
+    "measured_used_kib_delta": int(after) - int(before),
+    "manifest_before": before_path,
+    "manifest_after": after_path,
+    "manifest_diff": diff_path,
+    "diff_persisted": manifest_ok != "true",
+    "measured_mount": measured_mount,
+    "fixture_mount": fixture_mount,
+    "measured_st_dev": int(measured_st),
+    "fixture_st_dev": int(fixture_st),
+    "separate_devices": int(measured_st) != int(fixture_st),
+    "follows_symlinks": False,
+    "fields": ["path", "type", "dev", "ino", "size", "mtime_ns", "nlink"],
+}
+with open(out, "w", encoding="utf-8") as stream:
+    json.dump(payload, stream, indent=2, sort_keys=True)
+    stream.write("\n")
+PY
+  FIXTURE_INTEGRITY_ACTIVE=0
+  local identity_ok
+  identity_ok="$("$PYTHON" -c 'import json,sys; print(str(json.load(open(sys.argv[1]))["fixture_paths_identity_equal"]).lower())' "$FIXTURE_INTEGRITY_RESULT" 2>/dev/null || echo false)"
+  if [ "$df_ok" != "true" ] || [ "$manifest_ok" != "true" ] ||
+    [ "$identity_ok" != "true" ]; then
+    fail_arm "fixture integrity $FIXTURE_INTEGRITY_LABEL failed: df_equal=$df_ok manifest_equal=$manifest_ok fixture_paths_identity_equal=$identity_ok measured=$FIXTURE_INTEGRITY_DF_BEFORE->$df_after KiB; diff retained at $FIXTURE_INTEGRITY_DIFF"
+  fi
+}
 du_kib() { if [ -d "$1" ]; then du -sk "$1" 2>/dev/null | awk '{print $1}'; else printf '0'; fi; }
 now_ms() { "$PYTHON" -c 'import time; print(time.time_ns() // 1_000_000)'; }
 preflight_remaining_seconds() {
@@ -4100,7 +6013,19 @@ run_before_preflight_reserve() {
 run_hosted_test_process() {
   local test="$1"
   shift
+  fixture_paths_guard_check >/dev/null || return 1
+  if [ "${HOME:-}" != "$FIXTURE_HOSTED_HOME" ] ||
+    [ "${CARGO_HOME:-}" != "$FIXTURE_HOSTED_CARGO_HOME" ] ||
+    [ "${CARGO_TARGET_DIR:-}" != "$FIXTURE_HOSTED_TARGET" ] ||
+    [ "${TMPDIR:-}" != "$FIXTURE_HOSTED_TMP" ] || [ "${TMP:-}" != "$FIXTURE_HOSTED_TMP" ] ||
+    [ "${TEMP:-}" != "$FIXTURE_HOSTED_TMP" ]; then
+    printf '%s\n' 'hosted fixture environment does not match its saved write paths' >&2
+    return 1
+  fi
   cd "$A_SRC" || return 1
+  export FERUN_HOSTED_TEST_VOLUME="$FIXTURE_MOUNT"
+  export CARGO_BUILD_BUILD_DIR="$FIXTURE_HOSTED_BUILD"
+  unset CARGO_BUILD_DIR
   if [ -n "${FERUN_HOSTED_BINARY_OVERRIDE:-}" ]; then
     # Narrow fixture-only seam: the real verified binary still executes; the
     # override only records its exact stdout for the negative control.
@@ -4109,16 +6034,22 @@ run_hosted_test_process() {
     export FERUN_HOSTED_BINARY="$FERUN_BIN"
   fi
   export FERUN_HOSTED_SOURCE_ROOT="$A_SRC"
+  local argv=()
   if [ -n "$FERUN_HOSTED_TEST_DIR" ]; then
     local binary="$FERUN_HOSTED_TEST_DIR/$test"
     if [ ! -f "$binary" ] || [ ! -x "$binary" ]; then
       printf 'hosted test executable is missing or not executable: %s\n' "$binary" >&2
       return 127
     fi
-    run_before_preflight_reserve "$binary" "$@"
+    argv=("$binary" "$@")
   else
-    run_before_preflight_reserve "$STOCK_CARGO" test --locked --test "$test" -- "$@"
+    argv=("$STOCK_CARGO" test --locked --test "$test" -- "$@")
   fi
+  if [ -n "${FERUN_HOSTED_ARGV_OUT:-}" ]; then
+    "$PYTHON" -c 'import json,sys; open(sys.argv[1],"w",encoding="utf-8").write(json.dumps(sys.argv[2:], sort_keys=True)+"\n")' \
+      "$FERUN_HOSTED_ARGV_OUT" "${argv[@]}"
+  fi
+  run_before_preflight_reserve "${argv[@]}"
 }
 
 emit() {
@@ -5447,28 +7378,42 @@ fail_arm() {
   exit 1
 }
 
-cleanup_mount() {
-  if mount | grep -F " on $MOUNT " >/dev/null 2>&1; then
-    hdiutil detach "$MOUNT" >/dev/null 2>&1 ||
-      hdiutil detach -force "$MOUNT" >/dev/null 2>&1 || true
-  fi
+create_apfs_volume() {
+  local label="$1" size="$2" volname="$3" setup leaf parent_id empty_id image_id attach_log
+  setup="$("$PYTHON" -c "$VOLUME_VERIFY_PY" --action prepare --mount "$BASE")" ||
+    fail_arm "cannot allocate a private $label volume directory"
+  read -r leaf parent_id empty_id <<< "$setup"
+  VOLUME_MOUNT="$BASE/$leaf/apfs"
+  VOLUME_IMAGE="$BASE/$leaf/$label.sparseimage"
+  VOLUME_ARGS=(--mount "$VOLUME_MOUNT" --image "$VOLUME_IMAGE" --parent-id "$parent_id" --empty-id "$empty_id")
+  attach_log="$RAW_DIR/logs/$label-attach.plist"
+  image_id="$(run_before_preflight_reserve "$PYTHON" -c "$VOLUME_VERIFY_PY" "${VOLUME_ARGS[@]}" \
+    --action create --size "$size" --volname "$volname" 2> "$RAW_DIR/logs/$label-image.log")" ||
+    fail_arm "could not create the private $label APFS image"
+  VOLUME_ARGS+=(--image-id "$image_id")
+  run_before_preflight_reserve "$PYTHON" -c "$VOLUME_VERIFY_PY" "${VOLUME_ARGS[@]}" --action attach \
+    > "$attach_log" 2>> "$RAW_DIR/logs/$label-image.log" ||
+    fail_arm "could not attach the private $label APFS image; leaving it untouched"
+  verify_apfs_volume "$label" "$attach_log" "${VOLUME_ARGS[@]}"
+}
+
+detach_verified_mount() {
+  local binding="$1"
+  shift
+  [ -n "$binding" ] || return 0
+  "$PYTHON" -c "$VOLUME_VERIFY_PY" "$@" --action detach --binding "$binding" || {
+    log "warning: private image retained; no forced or path-only detach fallback"
+    return 1
   }
+}
 
 cleanup_image() {
-  cleanup_mount
-  rm -f "$IMAGE"
+  detach_verified_mount "$MEASUREMENT_BINDING" ${MEASUREMENT_VOLUME_ARGS[@]+"${MEASUREMENT_VOLUME_ARGS[@]}"}
 }
 
 # shellcheck disable=SC2329  # invoked from the EXIT trap
 fixture_cleanup() {
-  if [ -n "$FIXTURE_MOUNT" ] &&
-    mount | grep -F " on $FIXTURE_MOUNT " >/dev/null 2>&1; then
-    hdiutil detach "$FIXTURE_MOUNT" >/dev/null 2>&1 ||
-      hdiutil detach -force "$FIXTURE_MOUNT" >/dev/null 2>&1 || true
-  fi
-  if [ -n "$FIXTURE_IMAGE" ]; then
-    rm -f "$FIXTURE_IMAGE"
-  fi
+  detach_verified_mount "$FIXTURE_BINDING" ${FIXTURE_VOLUME_ARGS[@]+"${FIXTURE_VOLUME_ARGS[@]}"}
 }
 
 # shellcheck disable=SC2329  # invoked from the EXIT trap
@@ -5570,6 +7515,16 @@ manifest_deltas = [
     if isinstance(x, dict)
     and x.get("schema") == "ferun.scenario-one.manifest-delta/v1"
 ]
+fixture_integrity = [
+    x for x in load_many("manifests")
+    if isinstance(x, dict)
+    and x.get("schema") == "ferun.scenario-one.fixture-integrity/v1"
+]
+volume_verifications = [
+    x for x in load_many("volumes")
+    if isinstance(x, dict)
+    and x.get("schema") == "ferun.scenario-one.volume-verification/v1"
+]
 
 def checkpoint_delta(record):
     before = record.get("used_kib_before")
@@ -5592,31 +7547,57 @@ gcs_by_index = {
 }
 donor_record = next((item for item in gcs if item.get("index") == "donor"), None)
 
-def df_used(name):
-    # Fallback for blocked runs: read the raw checkpoint when df-summary.json
-    # was never written.  Column 3 of `df -kP` is Used KiB.
-    try:
-        lines = [
-            line for line in (report_dir / "df" / name).read_text(
-                encoding="utf-8"
-            ).splitlines() if line.strip()
-        ]
-        return int(lines[1].split()[2])
-    except Exception:
-        return None
+df_sampling_failures = []
 
-post_fetch = (df_summary or {}).get("post_fetch_used_kib")
-if not isinstance(post_fetch, int):
-    post_fetch = df_used("post-fetch.txt")
-final_used = (df_summary or {}).get("final_used_kib")
-if not isinstance(final_used, int):
-    final_used = df_used("final.txt")
-baseline_used = (df_summary or {}).get("baseline_pre_install_fetch_used_kib")
-if not isinstance(baseline_used, int):
-    baseline_used = df_used("baseline-pre-install-fetch.txt")
-setup_used = (df_summary or {}).get("post_setup_pre_fetch_used_kib")
-if not isinstance(setup_used, int):
-    setup_used = df_used("post-setup-pre-fetch.txt")
+def stable_df(label, summary_key):
+    path = report_dir / "df" / f"sample-{label}.json"
+    failure = {"label": label, "path": str(path)}
+    try:
+        sample = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as error:
+        failure["error"] = f"stable sample record unreadable: {error}"
+        df_sampling_failures.append(failure)
+        return None
+    if not isinstance(sample, dict):
+        failure["error"] = "stable sample record is not an object"
+        df_sampling_failures.append(failure)
+        return None
+    samples = sample.get("samples_used_kib")
+    used = sample.get("used_kib")
+    drift = sample.get("drift_kib")
+    if (sample.get("schema") != "ferun.scenario-one.df-sample/v1"
+            or sample.get("ok") is not True
+            or sample.get("stable") is not True
+            or not isinstance(samples, list) or len(samples) < 2
+            or any(type(item) is not int or item < 0 for item in samples)
+            or type(used) is not int or used < 0
+            or type(sample.get("read_count")) is not int
+            or sample["read_count"] < len(samples)
+            or type(drift) is not int
+            or drift != max(samples) - min(samples)
+            or used != samples[-1]):
+        failure["error"] = "sample record is missing, unstable, or inconsistent"
+        failure["record"] = sample
+        df_sampling_failures.append(failure)
+        return None
+    summary_value = (df_summary or {}).get(summary_key)
+    if isinstance(summary_value, int) and summary_value != used:
+        failure["error"] = (
+            f"df-summary {summary_key}={summary_value} != stable sample {used}"
+        )
+        failure["record"] = sample
+        df_sampling_failures.append(failure)
+        return None
+    return used
+
+post_fetch = stable_df("post-fetch", "post_fetch_used_kib")
+final_used = stable_df("final", "final_used_kib")
+baseline_used = stable_df(
+    "baseline-pre-install-fetch", "baseline_pre_install_fetch_used_kib"
+)
+setup_used = stable_df(
+    "post-setup-pre-fetch", "post_setup_pre_fetch_used_kib"
+)
 
 def worktree_endpoint(index):
     gc_record = gcs_by_index.get(index)
@@ -5928,6 +7909,24 @@ payload = {
     ],
     "gc": gcs,
     "manifests": manifest_deltas,
+    "fixture_integrity": fixture_integrity,
+    "volume_verification": volume_verifications,
+    "df_sampling": (df_summary or {}).get("df_sampling"),
+    "df_sampling_failures": df_sampling_failures,
+    "df_sampling_stable_only": not df_sampling_failures,
+    "post_kickstart_loose_decisions": [
+        {
+            "index": item.get("index"),
+            "path": item.get("loose_object_decisions_path"),
+            "decision_count": item.get("loose_object_decision_count"),
+            "unresolved_decision_count": (
+                item.get("loose_object_unresolved_decision_count")
+            ),
+            "unresolved_gc_issues": item.get("unresolved_gc_issues"),
+            "decisions": item.get("loose_object_decisions"),
+        }
+        for item in gcs
+    ],
     "timeline": timeline,
     "notes": notes,
 }
@@ -6371,8 +8370,8 @@ finish() {
     fi
   fi
   write_report "$rc"
-  fixture_cleanup
-  cleanup_image
+  fixture_cleanup || true
+  cleanup_image || true
   exit "$rc"
 }
 trap finish EXIT
@@ -6380,8 +8379,11 @@ trap finish EXIT
 #
 # Host and image.
 #
-cleanup_image
-mkdir -p "$BASE" "$REPORT_DIR" "$LOGS" "$RAW_DIR/logs" "$HOST_BUILD" "$MOUNT"
+mkdir -p "$BASE" "$REPORT_DIR" "$LOGS" "$RAW_DIR/logs" "$HOST_BUILD"
+FIXTURE_RUNNER_TEMP_ID="$("$PYTHON" -c "$VOLUME_VERIFY_PY" --action directory-id --mount "$RUNNER_TEMP_REAL")" ||
+  fail_arm "could not bind host runner temp directory"
+FIXTURE_REAL_HOME_ID="$("$PYTHON" -c "$VOLUME_VERIFY_PY" --action directory-id --mount "$REAL_HOME")" ||
+  fail_arm "could not bind host HOME directory"
 
 {
   echo "arm=$ARM"
@@ -6480,29 +8482,30 @@ payload = {
 open(out, "w", encoding="utf-8").write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
 PY
 
-hdiutil create -quiet -type SPARSE -size "$IMAGE_SIZE" -fs APFS \
-  -volname "FerunScenarioOne" "$IMAGE" > "$RAW_DIR/logs/image.log" 2>&1 ||
-  fail_arm "hdiutil create failed"
-hdiutil attach -nobrowse -mountpoint "$MOUNT" "$IMAGE" \
-  >> "$RAW_DIR/logs/image.log" 2>&1 || fail_arm "hdiutil attach failed"
-mount | grep -F " on $MOUNT " >/dev/null 2>&1 ||
-  fail_arm "APFS image did not mount at $MOUNT"
+create_apfs_volume measurement "$IMAGE_SIZE" FerunScenarioOne
+MEASUREMENT_VOLUME_ARGS=("${VOLUME_ARGS[@]}")
+MEASUREMENT_BINDING="$VOLUME_BINDING"
+MOUNT="$VOLUME_MOUNT"
+MEASURED_CARGO_HOME="$MOUNT/home/.cargo"
+MEASURED_TMP="$MOUNT/home/tmp"
+GIT_ROOT="$MOUNT/leptos"
+GIT_DIR="$GIT_ROOT/repo.git"
+MEASUREMENT_DEVICE="$ACCOUNTING_EXPECTED_DEVICE"
+MEASUREMENT_ST_DEV="$ACCOUNTING_EXPECTED_ST_DEV"
 diskutil info "$MOUNT" > "$RAW_DIR/logs/diskutil.log" 2>&1 || true
 FILESYSTEM="$(diskutil info "$MOUNT" 2>/dev/null | awk -F: '/File System Personality/ {gsub(/^ +/, "", $2); print $2}' | head -n 1)"
 case "$FILESYSTEM" in APFS*) ;; *) block "mounted filesystem is not APFS: ${FILESYSTEM:-unknown}" ;; esac
-printf 'ferun scenario one cow probe\n' > "$MOUNT/.cow-probe"
-if cp -c "$MOUNT/.cow-probe" "$MOUNT/.cow-clone" >/dev/null 2>&1; then
+if "$PYTHON" -c "$VOLUME_VERIFY_PY" "${MEASUREMENT_VOLUME_ARGS[@]}" \
+  --action clone-probe --binding "$MEASUREMENT_BINDING"; then
   CLONE_PROBE="yes"
-  rm -f "$MOUNT/.cow-clone"
 else
   CLONE_PROBE="no"
 fi
-rm -f "$MOUNT/.cow-probe"
 [ "$CLONE_PROBE" = "yes" ] || block "APFS clonefile probe failed"
 MOUNT_FREE_MIB="$(free_mib "$MOUNT")"
 log "mounted $MOUNT filesystem=$FILESYSTEM free=$MOUNT_FREE_MIB MiB"
 df -kP "$MOUNT" > "$REPORT_DIR/df/baseline-pre-install-fetch.txt"
-BASELINE_USED_KIB="$(used_kib "$MOUNT")"
+BASELINE_USED_KIB="$(df_used_stable "$MOUNT" baseline-pre-install-fetch "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
 log "baseline pre-install/fetch df used KiB: $BASELINE_USED_KIB"
 
 mkdir -p "$MEASURED_HOME" "$MEASURED_CARGO_HOME" "$MEASURED_TMP" \
@@ -6982,7 +8985,7 @@ create_worktree() {
     # hook runner can prove a same-repository donor with a CACHEDIR.TAG.
     write_maintenance_inputs "$GIT_ROOT/wt-0" "$GIT_ROOT/wt-0/target" \
       "$BASE/maintenance/audit-donor.json"
-    before="$(used_kib "$MOUNT")"
+    before="$(df_used_stable "$MOUNT" "worktree-add-$index-$ARM-before" "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
     df -kP "$MOUNT" > "$REPORT_DIR/df/worktree-add-$index-before.txt"
     : > "$hook_stderr"
     : > "$hook_stdout"
@@ -6993,7 +8996,7 @@ create_worktree() {
       fail_arm "could not add linked worktree wt-$index just-in-time"
     fi
     [ -d "$wt" ] || fail_arm "linked worktree wt-$index was not created"
-    after="$(used_kib "$MOUNT")"
+    after="$(df_used_stable "$MOUNT" "worktree-add-$index-$ARM-after" "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
     df -kP "$MOUNT" > "$REPORT_DIR/df/worktree-add-$index-after.txt"
     "$PYTHON" -c "$HOOK_EVIDENCE_PY" \
       --stderr "$hook_stderr" --recipient "$wt" --donor "$GIT_ROOT/wt-0" \
@@ -7021,7 +9024,7 @@ create_worktree() {
     return 0
   fi
   if [ "$measure" = "post-fetch" ]; then
-    before="$(used_kib "$MOUNT")"
+    before="$(df_used_stable "$MOUNT" "worktree-add-$index-$ARM-before" "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
     df -kP "$MOUNT" > "$REPORT_DIR/df/worktree-add-$index-before.txt"
   fi
   if ! git_measured --git-dir="$GIT_DIR" worktree add --quiet --detach \
@@ -7030,7 +9033,7 @@ create_worktree() {
   fi
   [ -d "$wt" ] || fail_arm "linked worktree wt-$index was not created"
   if [ "$measure" = "post-fetch" ]; then
-    after="$(used_kib "$MOUNT")"
+    after="$(df_used_stable "$MOUNT" "worktree-add-$index-$ARM-after" "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
     WORKTREE_ADD_KIB[index]=$((after - before))
     df -kP "$MOUNT" > "$REPORT_DIR/df/worktree-add-$index-after.txt"
     emit worktree_add "index=$index" \
@@ -7111,7 +9114,7 @@ enter_measured_env() {
     unset "$name"
   done
   for assignment in "${measured_export[@]}"; do
-    export "$assignment"
+    export "${assignment?}"
   done
 }
 
@@ -7164,7 +9167,7 @@ cat "$RAW_DIR/logs/measured-env.log"
 # through N-1 are added just-in-time after post-fetch and only their commit
 # boundary is subtracted into the build-only headline.
 df -kP "$MOUNT" > "$REPORT_DIR/df/post-setup-pre-fetch.txt"
-POST_SETUP_PRE_FETCH_USED_KIB="$(used_kib "$MOUNT")"
+POST_SETUP_PRE_FETCH_USED_KIB="$(df_used_stable "$MOUNT" post-setup-pre-fetch "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
 emit post_setup_pre_fetch_df "used_kib=$POST_SETUP_PRE_FETCH_USED_KIB" "mount=$MOUNT"
 log "post-setup pre-fetch df used KiB: $POST_SETUP_PRE_FETCH_USED_KIB"
 
@@ -7217,7 +9220,7 @@ emit prefetch "host_triple=$STOCK_HOST_TRIPLE" \
   "windows_only_crate=$WINDOWS_ONLY_CRATE"
 
 df -kP "$MOUNT" > "$REPORT_DIR/df/post-fetch.txt"
-POST_FETCH_USED_KIB="$(used_kib "$MOUNT")"
+POST_FETCH_USED_KIB="$(df_used_stable "$MOUNT" post-fetch "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
 emit post_fetch_df "used_kib=$POST_FETCH_USED_KIB" "mount=$MOUNT"
 log "post-fetch df used KiB (before $WORKTREES builds): $POST_FETCH_USED_KIB"
 
@@ -7240,7 +9243,7 @@ run_metadata() {
   local raw_err="$RAW_DIR/logs/metadata-$index.log"
   local out="$REPORT_DIR/builds/package-index-$index.json"
   local before after rc sha cargo_version
-  before="$(used_kib "$MOUNT")"
+  before="$(df_used_stable "$MOUNT" "metadata-$index-$ARM-before" "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
   df -kP "$MOUNT" > "$REPORT_DIR/df/metadata-$index-before.txt"
   set +e
   ( cd "$worktree" && "${measured_env[@]}" "$MEASURED_CARGO" \
@@ -7249,7 +9252,7 @@ run_metadata() {
     > "$raw_out" 2> "$raw_err"
   rc=$?
   set -e
-  after="$(used_kib "$MOUNT")"
+  after="$(df_used_stable "$MOUNT" "metadata-$index-$ARM-after" "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
   df -kP "$MOUNT" > "$REPORT_DIR/df/metadata-$index-after.txt"
   METADATA_DELTA_KIB=$((after - before))
   if [ "$rc" -ne 0 ]; then
@@ -7495,11 +9498,18 @@ PY
 
 loose_object_diagnostic() {
   local target="$1" worktree="$2" index="$3" package_index="$4"
-  local build_jsonl="$5" out="$6"
+  local build_jsonl="$5" out="$6" phase="${7:-pre-kickstart}"
+  local previous="${8:-}" audit="${9:-}" seed="${10:-}"
+  local args=(
+    --target "$target" --worktree "$worktree" --index "$index"
+    --package-index "$package_index" --build-jsonl "$build_jsonl"
+    --out "$out" --phase "$phase"
+  )
+  [ -n "$previous" ] && args+=(--previous "$previous")
+  [ -n "$audit" ] && args+=(--audit "$audit")
+  [ -n "$seed" ] && args+=(--seed "$seed")
   PREFLIGHT_COMMAND_CAP_SECONDS=20 run_before_preflight_reserve "$PYTHON" -c "$LOOSE_DIAGNOSTIC_PY" \
-    --target "$target" --worktree "$worktree" --index "$index" \
-    --package-index "$package_index" --build-jsonl "$build_jsonl" \
-    --out "$out"
+    "${args[@]}"
 }
 
 record_gc_evidence() {
@@ -7726,6 +9736,154 @@ PY
   fi
 }
 
+# Attach the post-kickstart loose decisions to the already validated GC
+# record.  The nested array is path-target-relative and carries the exact
+# required fields; an unavailable or unmatched join is reported as an explicit
+# unresolved GC issue, never synthesized into a removal or admission.
+record_post_kickstart_decisions() {
+  local index="$1" worktree="$2" diagnostic="$3"
+  local record="$REPORT_DIR/gc/gc-$index.json"
+  "$PYTHON" - "$record" "$diagnostic" "$index" "$worktree" <<'PY'
+import json
+import os
+import sys
+
+record_path, diagnostic_path, index, worktree = sys.argv[1:]
+try:
+    with open(record_path, encoding="utf-8") as stream:
+        record = json.load(stream)
+except (OSError, ValueError) as error:
+    raise SystemExit(f"GC record unavailable for post-kickstart join: {error}")
+try:
+    with open(diagnostic_path, encoding="utf-8") as stream:
+        diagnostic = json.load(stream)
+except (OSError, ValueError) as error:
+    diagnostic = {
+        "diagnostic_unavailable": True,
+        "unavailable_reason": str(error),
+        "loose_object_decisions": [],
+        "decision_count": 0,
+        "unresolved_decision_count": 1,
+    }
+decisions = diagnostic.get("loose_object_decisions")
+if not isinstance(decisions, list):
+    decisions = []
+required = {
+    "target_root", "path", "layout", "dev", "ino", "nlink",
+    "status", "reason_code", "reason",
+}
+problems = []
+for position, item in enumerate(decisions, 1):
+    if not isinstance(item, dict):
+        problems.append(f"loose decision {position} is not an object")
+        continue
+    if not required.issubset(item):
+        problems.append(
+            f"loose decision {position} is missing required fields: "
+            f"{sorted(required - set(item))}"
+        )
+        continue
+    if (not isinstance(item.get("path"), str)
+            or os.path.isabs(item["path"])
+            or ".." in item["path"].split("/")):
+        problems.append(
+            f"loose decision {position} path is not target-relative: "
+            f"{item.get('path')!r}"
+        )
+    if not isinstance(item.get("target_root"), str) or not os.path.isabs(
+            item["target_root"]):
+        problems.append(
+            f"loose decision {position} target_root is not absolute"
+        )
+record["loose_object_decisions"] = decisions
+if isinstance(record.get("loose_object_diagnostic"), dict):
+    record["loose_object_diagnostic"]["loose_object_decisions"] = decisions
+    record["loose_object_diagnostic"]["loose_object_decision_count"] = len(
+        decisions
+    )
+record["loose_object_decisions_path"] = (
+    os.path.abspath(diagnostic_path)
+)
+record["loose_object_decision_count"] = len(decisions)
+record["loose_object_decision_path_basis"] = "relative-to-target-root"
+record["loose_object_unresolved_decision_count"] = sum(
+    1 for item in decisions
+    if isinstance(item, dict) and item.get("status") == "unresolved"
+)
+record["loose_object_decisions_by_status"] = dict(sorted({
+    status: sum(
+        1 for item in decisions
+        if isinstance(item, dict) and item.get("status") == status
+    )
+    for status in {item.get("status") for item in decisions
+                   if isinstance(item, dict)}
+}.items()))
+record["post_kickstart_loose_diagnostic"] = {
+    "path": os.path.abspath(diagnostic_path),
+    "schema": diagnostic.get("schema"),
+    "phase": diagnostic.get("phase"),
+    "after_kickstart": diagnostic.get("after_kickstart"),
+    "candidate_count": diagnostic.get("candidate_count"),
+    "decision_count": diagnostic.get("decision_count"),
+    "unresolved_decision_count": diagnostic.get("unresolved_decision_count"),
+    "decision_counts_by_status": diagnostic.get("decision_counts_by_status"),
+    "loose_join_evidence": diagnostic.get("loose_join_evidence"),
+    "diagnostic_unavailable": bool(
+        diagnostic.get("diagnostic_unavailable")
+    ),
+    "unavailable_reason": diagnostic.get("unavailable_reason"),
+    "used_as_final_df": diagnostic.get("used_as_final_df"),
+    "logical_only": diagnostic.get("logical_only"),
+}
+issues = []
+for item in decisions:
+    if isinstance(item, dict) and item.get("status") == "unresolved":
+        issues.append({
+            "target_root": item.get("target_root"),
+            "path": item.get("path"),
+            "status": item.get("status"),
+            "reason_code": item.get("reason_code"),
+            "reason": item.get("reason"),
+        })
+join_info = diagnostic.get("loose_join_evidence") or {}
+previous_available = join_info.get("previous_available")
+evidence_count = (
+    int(join_info.get("previous_candidate_count") or 0)
+    + int(join_info.get("post_candidate_count") or 0)
+)
+unavailable = bool(diagnostic.get("diagnostic_unavailable"))
+if unavailable or previous_available is False or (
+        evidence_count > 0 and not decisions):
+    reason = diagnostic.get("unavailable_reason") or (
+        "post-kickstart scanner produced no decisions for observed candidates"
+        if evidence_count > 0
+        else "post-kickstart scanner evidence is unavailable"
+    )
+    issues.append({
+        "target_root": record.get("target"),
+        "path": None,
+        "status": "unresolved",
+        "reason_code": "post_kickstart_evidence_unavailable",
+        "reason": reason,
+    })
+record["unresolved_gc_issues"] = issues
+record["unresolved_gc_issue_count"] = len(issues)
+record["unresolved_gc_issue_note"] = (
+    "unmatched post-kickstart evidence is reported here as an explicit "
+    "unresolved GC issue; it is never converted into a fake removal, "
+    "admission, or zero proof"
+)
+if problems:
+    record["loose_object_decision_problems"] = problems
+try:
+    with open(record_path, "w", encoding="utf-8") as stream:
+        json.dump(record, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+except OSError as error:
+    raise SystemExit(f"cannot persist post-kickstart decisions: {error}")
+PY
+}
+
 # The only scheduler mutation is the product receipt's own
 # `launchctl kickstart gui/<uid>/<label>`.  No direct maintain call, no
 # alternate job, and no fallback exist.
@@ -7759,7 +9917,7 @@ run_maintenance() {
   # hourly job.  Point it at this completed tuple immediately before the run.
   write_maintenance_inputs "$worktree" "$target" "$audit"
 
-  used_before="$(used_kib "$MOUNT")"
+  used_before="$(df_used_stable "$MOUNT" "maintenance-$index-$ARM-before" "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
   df -kP "$MOUNT" > "$REPORT_DIR/df/gc-$index-before.txt"
 
   if ! observed="$("$PYTHON" -c "$LAUNCHD_RUN_PY" run "$INSTALL_SERVICE_TARGET" "$index" \
@@ -7769,7 +9927,7 @@ run_maintenance() {
     block "launchd maintenance in wt-$index did not prove a new idle zero-exit run; no direct maintain fallback"
   fi
   read -r before_runs after_runs before_pid after_pid before_size after_size <<< "$observed"
-  used_after="$(used_kib "$MOUNT")"
+  used_after="$(df_used_stable "$MOUNT" "maintenance-$index-$ARM-after" "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
   delta=$((used_after - used_before))
   df -kP "$MOUNT" > "$REPORT_DIR/df/gc-$index-after.txt"
 
@@ -7966,7 +10124,7 @@ for ((i = 0; i < WORKTREES; i++)); do
     manifest_this_build=1
     if manifest_snapshot "$i" before "$WT"; then manifest_before_ok=1; fi
   fi
-  used_before="$(used_kib "$MOUNT")"
+  used_before="$(df_used_stable "$MOUNT" "build-$i-$ARM-before" "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
   df_before="$(df -kP "$MOUNT")"
   printf '%s\n' "$df_before" > "$REPORT_DIR/df/build-$i-before.txt"
   emit build_start "index=$i" "worktree=$WT" "used_kib=$used_before" "seed_mode=$seed_mode"
@@ -7989,7 +10147,7 @@ for ((i = 0; i < WORKTREES; i++)); do
       note "manifest delta skipped for arm=$ARM wt-$i: before_ok=$manifest_before_ok after_ok=$manifest_after_ok"
     fi
   fi
-  used_after="$(used_kib "$MOUNT")"
+  used_after="$(df_used_stable "$MOUNT" "build-$i-$ARM-after" "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
   df -kP "$MOUNT" > "$REPORT_DIR/df/build-$i-after.txt"
   parse_build_json "$RAW_DIR/logs/build-$i.jsonl" \
     "$REPORT_DIR/builds/build-$i.json" "$i" "$WT" "$build_rc" "$elapsed_ms" \
@@ -8255,6 +10413,54 @@ PY
     fi
     run_maintenance "$WT/target" "$BASE/maintenance/audit-$i.json" "$WT" "$i" \
       "$loose_diagnostic_path"
+    # Re-run the same inert scanner after the installed launchctl kickstart.
+    # The decisions join survivors to this exact worktree/unit, Cargo Fresh or
+    # rebuilt state, and member-seed admission only when that evidence exists.
+    post_loose_diagnostic_path="$REPORT_DIR/builds/loose-diagnostic-$i-post.json"
+    post_loose_rc=0
+    loose_object_diagnostic "$WT/target" "$WT" "$i" \
+      "$REPORT_DIR/builds/package-index-$i.json" \
+      "$RAW_DIR/logs/build-$i.jsonl" "$post_loose_diagnostic_path" \
+      "post-kickstart" "$loose_diagnostic_path" \
+      "$BASE/maintenance/audit-$i.json" "$REPORT_DIR/seed/seed-$i.json" \
+      > "$RAW_DIR/logs/loose-diagnostic-$i-post.stdout.json" \
+      2> "$RAW_DIR/logs/loose-diagnostic-$i-post.log" || post_loose_rc=$?
+    if [ "$post_loose_rc" -ne 0 ] && [ ! -f "$post_loose_diagnostic_path" ]; then
+      "$PYTHON" - "$post_loose_diagnostic_path" "$i" "$WT" "$ARM" \
+        "post-kickstart diagnostic exited $post_loose_rc" <<'PY'
+import json, sys, time
+out, index, worktree, arm, reason = sys.argv[1:]
+payload = {
+    "schema": "ferun.scenario-one.loose-diagnostic/v1",
+    "unavailable": True,
+    "diagnostic_unavailable": True,
+    "unavailable_reason": reason,
+    "diagnostic_only": True,
+    "not_used_as_df": True,
+    "logical_only": True,
+    "physical_reclaim_measured": False,
+    "before_kickstart": False,
+    "after_kickstart": True,
+    "phase": "post-launchctl-kickstart",
+    "index": int(index),
+    "worktree": worktree,
+    "arm": arm,
+    "candidate_count": None,
+    "loose_object_decisions": [],
+    "decision_count": 0,
+    "unresolved_decision_count": 1,
+    "unresolved_reasons": {"post_kickstart_evidence_unavailable": 1},
+    "generated_unix_ms": int(time.time() * 1000),
+}
+with open(out, "w", encoding="utf-8") as stream:
+    json.dump(payload, stream, indent=2, sort_keys=True)
+    stream.write("\n")
+PY
+    fi
+    record_post_kickstart_decisions "$i" "$WT" "$post_loose_diagnostic_path"
+    if [ "$post_loose_rc" -ne 0 ]; then
+      note "wt-$i post-kickstart loose diagnostic exited $post_loose_rc; explicit unresolved GC issue retained, no removal claim"
+    fi
   fi
 done
 
@@ -8302,7 +10508,7 @@ if [ -d "$MEASURED_CARGO_HOME/targets" ]; then
 fi
 
 df -kP "$MOUNT" > "$REPORT_DIR/df/final.txt"
-FINAL_USED_KIB="$(used_kib "$MOUNT")"
+FINAL_USED_KIB="$(df_used_stable "$MOUNT" final "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
 BASELINE_TO_FINAL_GROWTH_KIB=$((FINAL_USED_KIB - BASELINE_USED_KIB))
 POST_FETCH_TO_FINAL_GROWTH_KIB=$((FINAL_USED_KIB - POST_FETCH_USED_KIB))
 emit final_df "used_kib=$FINAL_USED_KIB" "mount=$MOUNT" \
@@ -8319,32 +10525,30 @@ write_measured_state
 # cannot enter the build-only headline; the measured mount is checked before
 # and after fixture execution.
 preflight_fixture_volume() {
-  FIXTURE_BASE="$BASE/preflight-fixture"
-  FIXTURE_MOUNT="$FIXTURE_BASE/apfs"
-  FIXTURE_IMAGE="$FIXTURE_BASE/fixture.sparseimage"
-  fixture_cleanup
-  mkdir -p "$FIXTURE_BASE" "$FIXTURE_MOUNT"
-  local host_free fixture_fs
+  [ -z "$FIXTURE_BINDING" ] || fail_arm "refusing to remount or replace a bound fixture volume"
+  local host_free
   host_free="$(free_mib "$REAL_HOME")"
   if [ "$host_free" -lt "$MIN_FIXTURE_HOST_FREE_MIB" ]; then
     fail_arm "host free ${host_free} MiB < ${MIN_FIXTURE_HOST_FREE_MIB} MiB for the preflight fixture APFS volume"
   fi
-  run_before_preflight_reserve hdiutil create -quiet -type SPARSE -size "$FIXTURE_IMAGE_SIZE" -fs APFS \
-    -volname "FerunScenarioPreflightFixture" "$FIXTURE_IMAGE" \
-    > "$RAW_DIR/logs/preflight-fixture-volume.log" 2>&1 ||
-    fail_arm "could not create the preflight fixture APFS image"
-  run_before_preflight_reserve hdiutil attach -nobrowse -mountpoint "$FIXTURE_MOUNT" "$FIXTURE_IMAGE" \
-    >> "$RAW_DIR/logs/preflight-fixture-volume.log" 2>&1 ||
-    fail_arm "could not attach the preflight fixture APFS image"
-  mount | grep -F " on $FIXTURE_MOUNT " >/dev/null 2>&1 ||
-    fail_arm "preflight fixture APFS image did not mount at $FIXTURE_MOUNT"
-  fixture_fs="$(run_before_preflight_reserve diskutil info "$FIXTURE_MOUNT" 2>/dev/null |
-    awk -F: '/File System Personality/ {gsub(/^ +/, "", $2); print $2}' |
-    head -n 1)"
-  case "$fixture_fs" in
-    APFS*) ;;
-    *) fail_arm "preflight fixture volume is not APFS: ${fixture_fs:-unknown}" ;;
-  esac
+  create_apfs_volume fixture "$FIXTURE_IMAGE_SIZE" FerunScenarioPreflightFixture
+  FIXTURE_MOUNT="$VOLUME_MOUNT"
+  FIXTURE_VOLUME_ARGS=("${VOLUME_ARGS[@]}")
+  FIXTURE_BINDING="$VOLUME_BINDING"
+  FIXTURE_ST_DEV="$ACCOUNTING_EXPECTED_ST_DEV"
+  local measured_st fixture_st home_st
+  measured_st="$MEASUREMENT_ST_DEV"
+  fixture_st="$FIXTURE_ST_DEV"
+  home_st="$(stat -f '%d' "$REAL_HOME")"
+  [ -n "$measured_st" ] && [ -n "$fixture_st" ] &&
+    [ "$measured_st" != "$fixture_st" ] &&
+    [ "$measured_st" != "$home_st" ] && [ "$fixture_st" != "$home_st" ] ||
+    fail_arm "measurement/fixture/system st_dev identities are not separate: measured=$measured_st fixture=$fixture_st system=$home_st"
+  # Explicit measurement arguments remain authoritative; restore the default
+  # accounting identity so no later implicit df sample can silently target the
+  # fixture volume.
+  ACCOUNTING_EXPECTED_DEVICE="$MEASUREMENT_DEVICE"
+  ACCOUNTING_EXPECTED_ST_DEV="$MEASUREMENT_ST_DEV"
 }
 
 # Hosted loose-object GC regression from the checked-out B commit. Runs on the
@@ -8375,8 +10579,9 @@ run_hosted_gc_loose_fixture() {
     FIXTURE_GC_LOOSE_CARGO_HOME="$REAL_HOME/.cargo"
     FIXTURE_GC_LOOSE_TARGET="${SCENARIO_FIXTURE_TARGET_DIR:-$HOST_BUILD/fixture-test-target}/$HOSTED_GC_LOOSE_TEST"
     FIXTURE_GC_LOOSE_TMP="$FIXTURE_GC_LOOSE_HOME/tmp"
-    mkdir -p "$FIXTURE_GC_LOOSE_HOME" "$FIXTURE_GC_LOOSE_CARGO_HOME" \
-      "$FIXTURE_GC_LOOSE_TARGET" "$FIXTURE_GC_LOOSE_TMP"
+    fixture_paths_guard_begin "gc-loose-$ARM" \
+      "$FIXTURE_GC_LOOSE_HOME" "$FIXTURE_GC_LOOSE_TMP" "$FIXTURE_GC_LOOSE_CARGO_HOME" \
+      "$FIXTURE_GC_LOOSE_TARGET" "$FIXTURE_GC_LOOSE_TARGET"
     FIXTURE_GC_LOOSE_START_MS="$(now_ms)"
     set +e
     (
@@ -8392,6 +10597,7 @@ run_hosted_gc_loose_fixture() {
     ) > "$REPORT_DIR/fixture-gc-loose.stdout.log" 2> "$REPORT_DIR/fixture-gc-loose.stderr.log"
     FIXTURE_GC_LOOSE_RC=$?
     set -e
+    fixture_paths_guard_end
     FIXTURE_GC_LOOSE_END_MS="$(now_ms)"
     FIXTURE_GC_LOOSE_ELAPSED_MS=$((FIXTURE_GC_LOOSE_END_MS - FIXTURE_GC_LOOSE_START_MS))
     FIXTURE_GC_LOOSE_SUMMARY="$(run_before_preflight_reserve "$PYTHON" - "$REPORT_DIR/fixture-gc-loose.stdout.log" \
@@ -8532,7 +10738,11 @@ PY
 # Ferun-members fixtures do.  The caller must opt in by observing
 # GITHUB_ACTIONS=true; the harness sets it explicitly.  Success requires one
 # exact `test <case> ... ok` line, exactly one `1 passed; 0 failed` summary,
-# no environment-skip literal, and zero error lines.
+# no environment-skip literal, and zero error lines.  The same fixture phase
+# then runs the supplied A3 parent-Cargo-target case exactly once with
+# `--ignored --exact <case> --nocapture`; it additionally requires the exact
+# FERUN_HOSTED_MAINTENANCE_ENV_EVIDENCE marker.  Both cases are exact filters,
+# so the old one-case gate cannot accidentally include the new ignored test.
 run_hosted_maintenance_fixture() {
   local status="not_run"
   local reason=""
@@ -8545,6 +10755,19 @@ run_hosted_maintenance_fixture() {
   local summary_lines="0"
   local skip_lines="0"
   local error_lines="0"
+  local parent_ok="false"
+  local parent_reason=""
+  local parent_rc=""
+  local parent_elapsed_ms=""
+  local parent_result_word="none"
+  local parent_passed="0"
+  local parent_failed="0"
+  local parent_ok_lines="0"
+  local parent_summary_lines="0"
+  local parent_skip_lines="0"
+  local parent_error_lines="0"
+  local parent_marker_lines="0"
+  local tmp=""
   local test_path="$A_SRC/tests/${HOSTED_MAINTENANCE_TEST}.rs"
   if [ ! -f "$test_path" ]; then
     reason="tests/${HOSTED_MAINTENANCE_TEST}.rs is absent from the checked-out B commit $(git -C "$A_SRC" rev-parse HEAD 2>/dev/null || true); hosted maintenance regression not run"
@@ -8558,7 +10781,7 @@ run_hosted_maintenance_fixture() {
     local stdout="$REPORT_DIR/fixture-maintenance.stdout.log"
     local stderr="$REPORT_DIR/fixture-maintenance.stderr.log"
     local start_ms end_ms summary
-    mkdir -p "$home" "$cargo_home" "$target" "$tmp"
+    fixture_paths_guard_begin "maintenance-$ARM" "$home" "$tmp" "$cargo_home" "$target" "$target"
     start_ms="$(now_ms)"
     set +e
     (
@@ -8568,11 +10791,13 @@ run_hosted_maintenance_fixture() {
       export HOME="$home" CARGO_HOME="$cargo_home"
       export TMPDIR="$tmp" TMP="$tmp" TEMP="$tmp"
       export CARGO_TARGET_DIR="$target"
+      export FERUN_HOSTED_ARGV_OUT="$REPORT_DIR/fixture-maintenance.argv.json"
       run_hosted_test_process "$HOSTED_MAINTENANCE_TEST" \
-        "$HOSTED_MAINTENANCE_CASE" --ignored --nocapture
+        --ignored --exact "$HOSTED_MAINTENANCE_CASE" --nocapture
     ) > "$stdout" 2> "$stderr"
     rc=$?
     set -e
+    fixture_paths_guard_check >/dev/null || fail_arm "maintenance fixture write paths changed before A3"
     end_ms="$(now_ms)"
     elapsed_ms=$((end_ms - start_ms))
     summary="$(run_before_preflight_reserve "$PYTHON" - "$stdout" "$stderr" "$HOSTED_MAINTENANCE_CASE" \
@@ -8634,6 +10859,97 @@ PY
       reason="${HOSTED_MAINTENANCE_TEST} did not produce exactly one passing case (result=${result_word}, passed=${passed}, failed=${failed}, ok_lines=${ok_lines}, summaries=${summary_lines}, GITHUB_ACTIONS skip lines=${skip_lines}, error lines=${error_lines}); proof unsupported"
       note "${HOSTED_MAINTENANCE_TEST} did not meet the exact one-case success contract; raw output retained, no proof claimed."
     fi
+    # A3: run the exact supplied case once in this same fixture phase, on the
+    # same disposable APFS volume and with the same measured environment.  The
+    # verified shared artifact must contain the case; a zero-test filter result
+    # is not a pass.
+    local parent_stdout="$REPORT_DIR/fixture-maintenance-parent-paths.stdout.log"
+    local parent_stderr="$REPORT_DIR/fixture-maintenance-parent-paths.stderr.log"
+    local parent_rc parent_elapsed_ms parent_result_word="none"
+    local parent_passed="0" parent_failed="0" parent_ok_lines="0"
+    local parent_summary_lines="0" parent_skip_lines="0" parent_error_lines="0"
+    local parent_summary parent_ok=false
+    local parent_start_ms parent_end_ms
+    parent_start_ms="$(now_ms)"
+    set +e
+    (
+      enter_measured_env
+      export GITHUB_ACTIONS=true
+      export FERUN_TEST_CARGO="$STOCK_CARGO"
+      export HOME="$home" CARGO_HOME="$cargo_home"
+      export TMPDIR="$tmp" TMP="$tmp" TEMP="$tmp"
+      export CARGO_TARGET_DIR="$target"
+      export FERUN_HOSTED_ARGV_OUT="$REPORT_DIR/fixture-maintenance-parent-paths.argv.json"
+      run_hosted_test_process "$HOSTED_MAINTENANCE_TEST" \
+        --ignored --exact "$HOSTED_MAINTENANCE_PARENT_PATHS_CASE" --nocapture
+    ) > "$parent_stdout" 2> "$parent_stderr"
+    parent_rc=$?
+    set -e
+    fixture_paths_guard_end
+    parent_end_ms="$(now_ms)"
+    parent_elapsed_ms=$((parent_end_ms - parent_start_ms))
+    parent_summary="$(run_before_preflight_reserve "$PYTHON" - "$parent_stdout" "$parent_stderr" \
+      "$HOSTED_MAINTENANCE_PARENT_PATHS_CASE" "$HOSTED_MAINTENANCE_SKIP" \
+      "$HOSTED_MAINTENANCE_ENV_EVIDENCE_MARKER" <<'PY'
+import re, sys
+stdout_path, stderr_path, case, skip_text, evidence_marker = sys.argv[1:6]
+raw = ""
+for path in (stdout_path, stderr_path):
+    try:
+        raw += open(path, encoding="utf-8", errors="replace").read() + "\n"
+    except OSError:
+        pass
+lines = raw.splitlines()
+ok_lines = sum(
+    1 for line in lines
+    if re.fullmatch(r"test " + re.escape(case) + r" \.\.\. ok", line)
+)
+marker_lines = sum(
+    1 for line in lines if line.strip() == evidence_marker
+)
+summaries = [
+    {"result": match.group(1).lower(), "passed": int(match.group(2)),
+     "failed": int(match.group(3))}
+    for match in (
+        re.match(
+            r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed"
+            r"(?:; (\d+) ignored)?",
+            line,
+        )
+        for line in lines
+    )
+    if match is not None
+]
+skip_lines = raw.count(skip_text) if skip_text else 0
+error_lines = sum(
+    1 for line in lines if re.match(r"^\s*error(\[|:)", line)
+)
+summary = summaries[-1] if summaries else {
+    "result": "none", "passed": 0, "failed": 0,
+}
+print(f"{summary['result']} {summary['passed']} {summary['failed']} "
+      f"{ok_lines} {len(summaries)} {skip_lines} {error_lines} {marker_lines}")
+PY
+)"
+    read -r parent_result_word parent_passed parent_failed parent_ok_lines \
+      parent_summary_lines parent_skip_lines parent_error_lines \
+      parent_marker_lines <<< "$parent_summary"
+    if [ "$parent_rc" -eq 0 ] \
+      && [ "$parent_result_word" = "ok" ] \
+      && [ "$parent_passed" -eq 1 ] 2>/dev/null \
+      && [ "$parent_failed" -eq 0 ] 2>/dev/null \
+      && [ "$parent_ok_lines" -eq 1 ] 2>/dev/null \
+      && [ "$parent_marker_lines" -eq 1 ] 2>/dev/null \
+      && [ "$parent_summary_lines" -eq 1 ] 2>/dev/null \
+      && [ "$parent_skip_lines" -eq 0 ] 2>/dev/null \
+      && [ "$parent_error_lines" -eq 0 ] 2>/dev/null; then
+      parent_ok=true
+      parent_reason=""
+      note "${HOSTED_MAINTENANCE_PARENT_PATHS_CASE} passed once in ${parent_elapsed_ms} ms (exact ok lines=1, passed=1, failed=0); A3 proof recorded."
+    else
+      parent_reason="${HOSTED_MAINTENANCE_PARENT_PATHS_CASE} did not produce exactly one passing case with the exact environment marker (result=${parent_result_word}, passed=${parent_passed}, failed=${parent_failed}, ok_lines=${parent_ok_lines}, summaries=${parent_summary_lines}, skip lines=${parent_skip_lines}, error lines=${parent_error_lines}, marker lines=${parent_marker_lines}); A3 proof unsupported"
+      note "${HOSTED_MAINTENANCE_PARENT_PATHS_CASE} did not meet the exact-one-case A3 contract; raw output retained, no proof claimed."
+    fi
   fi
 
   run_before_preflight_reserve "$PYTHON" - "$REPORT_DIR/fixture-maintenance.json" "$status" "$reason" \
@@ -8642,18 +10958,111 @@ PY
     "$skip_lines" "$error_lines" "$REPORT_DIR/fixture-maintenance.stdout.log" \
     "$REPORT_DIR/fixture-maintenance.stderr.log" "$A_SRC" \
     "$(git -C "$A_SRC" rev-parse HEAD 2>/dev/null || true)" "$STOCK_CARGO" \
-    "$HOSTED_MAINTENANCE_SKIP" <<'PY'
+    "$HOSTED_MAINTENANCE_SKIP" "$parent_ok" "$parent_rc" \
+    "$parent_elapsed_ms" "$parent_result_word" "$parent_passed" \
+    "$parent_failed" "$parent_ok_lines" "$parent_summary_lines" \
+    "$parent_skip_lines" "$parent_error_lines" "$parent_marker_lines" \
+    "$REPORT_DIR/fixture-maintenance-parent-paths.stdout.log" \
+    "$REPORT_DIR/fixture-maintenance-parent-paths.stderr.log" \
+    "$HOSTED_MAINTENANCE_PARENT_PATHS_CASE" \
+    "$HOSTED_MAINTENANCE_ENV_EVIDENCE_MARKER" "$parent_reason" \
+    "$REPORT_DIR/fixture-maintenance.argv.json" \
+    "$REPORT_DIR/fixture-maintenance-parent-paths.argv.json" \
+    "$FERUN_BIN" "$A_SRC" "$tmp" "$STOCK_CARGO" "$FERUN_B_COMMIT" <<'PY'
 import json, os, sys
 (out, status, reason, rc, elapsed, test_name, case, result_word, passed,
  failed, ok_lines, summary_lines, skip_lines, error_lines, stdout_path,
- stderr_path, a_src, a_head, cargo, skip_text) = sys.argv[1:]
+ stderr_path, a_src, a_head, cargo, skip_text, parent_ok, parent_rc,
+ parent_elapsed, parent_result, parent_passed, parent_failed,
+ parent_ok_lines, parent_summary_lines, parent_skip_lines,
+ parent_error_lines, parent_marker_lines, parent_stdout, parent_stderr,
+ parent_case, parent_evidence_marker, parent_reason, original_argv_path,
+ parent_argv_path, runtime_binary, runtime_source_root,
+ runtime_tmpdir, runtime_cargo, runtime_commit) = sys.argv[1:]
+def load_argv(path):
+    try:
+        with open(path, encoding="utf-8") as stream:
+            value = json.load(stream)
+        return value if isinstance(value, list) and value else None
+    except (OSError, ValueError):
+        return None
 payload = {
     "schema": "ferun.scenario-one.hosted-maintenance/v1",
     "status": status,
     "reason": reason or None,
     "proof_supported": status == "passed",
+    "original_proof_supported": status == "passed",
+    "a3_proof_supported": parent_ok == "true",
+    "all_required_proofs_supported": (
+        status == "passed" and parent_ok == "true"
+    ),
     "test_name": test_name,
     "test_case": case,
+    "actual_argv": load_argv(original_argv_path),
+    "actual_argv_path": original_argv_path,
+    "parent_paths": {
+        "test_case": parent_case,
+        "status": (
+            "passed" if parent_ok == "true"
+            else "failed" if str(parent_rc) != "0"
+            else "not_run"
+        ),
+        "reason": parent_reason or None,
+        "proof_supported": parent_ok == "true",
+        "independent_of_original": True,
+        "actual_argv": load_argv(parent_argv_path),
+        "actual_argv_path": parent_argv_path,
+        "exit_code": int(parent_rc) if str(parent_rc).lstrip("-").isdigit() else None,
+        "elapsed_ms": (
+            int(parent_elapsed) if str(parent_elapsed).isdigit() else None
+        ),
+        "result": parent_result,
+        "tests_passed": (
+            int(parent_passed) if str(parent_passed).isdigit() else 0
+        ),
+        "tests_failed": (
+            int(parent_failed) if str(parent_failed).isdigit() else 0
+        ),
+        "exact_ok_lines": (
+            int(parent_ok_lines) if str(parent_ok_lines).isdigit() else 0
+        ),
+        "result_summary_lines": (
+            int(parent_summary_lines)
+            if str(parent_summary_lines).isdigit() else 0
+        ),
+        "github_actions_skip_lines": (
+            int(parent_skip_lines) if str(parent_skip_lines).isdigit() else 0
+        ),
+        "error_lines": (
+            int(parent_error_lines) if str(parent_error_lines).isdigit() else 0
+        ),
+        "marker_lines": (
+            int(parent_marker_lines) if str(parent_marker_lines).isdigit() else 0
+        ),
+        "evidence_marker": parent_evidence_marker,
+        "runtime_binary": runtime_binary,
+        "runtime_binary_exists": os.path.isfile(runtime_binary),
+        "runtime_source_root": runtime_source_root,
+        "runtime_source_root_exists": os.path.isdir(runtime_source_root),
+        "runtime_tmpdir": runtime_tmpdir,
+        "runtime_tmpdir_exists": os.path.isdir(runtime_tmpdir),
+        "runtime_cargo": runtime_cargo,
+        "runtime_cargo_exists": os.path.isfile(runtime_cargo),
+        "runtime_commit": runtime_commit,
+        "exactly_one_pass": parent_ok == "true",
+        "exact_1_pass_plus_marker": (
+            parent_ok == "true"
+            and str(parent_marker_lines) == "1"
+        ),
+        "stdout_path": parent_stdout,
+        "stderr_path": parent_stderr,
+        "stdout_exists": os.path.isfile(parent_stdout),
+        "stderr_exists": os.path.isfile(parent_stderr),
+        "command": [
+            "cargo", "test", "--locked", "--test", test_name,
+            "--", "--ignored", "--exact", parent_case, "--nocapture",
+        ],
+    },
     "result": result_word,
     "exit_code": int(rc) if str(rc).lstrip("-").isdigit() else None,
     "elapsed_ms": int(elapsed) if str(elapsed).isdigit() else None,
@@ -8670,7 +11079,7 @@ payload = {
     "github_actions_skip_literal": skip_text,
     "command": [
         "cargo", "test", "--locked", "--test", test_name,
-        "--", case, "--ignored", "--nocapture",
+        "--", "--ignored", "--exact", case, "--nocapture",
     ],
     "environment_additions": [
         "GITHUB_ACTIONS", "FERUN_TEST_CARGO",
@@ -8695,9 +11104,10 @@ payload = {
 with open(out, "w", encoding="utf-8") as stream:
     stream.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
 PY
-  if [ "$status" = "failed" ] || [ "$status" = "not_run" ]; then
+  if [ "$status" = "failed" ] || [ "$status" = "not_run" ] ||
+    [ "$parent_ok" != "true" ]; then
     tail -n 160 "$REPORT_DIR/fixture-maintenance.stderr.log" 2>/dev/null || true
-    fail_arm "${HOSTED_MAINTENANCE_TEST} fixture ${status}: ${reason}; benchmark evidence retained"
+    fail_arm "hosted maintenance proofs not both supported: original=${status}: ${reason:-none}; A3=${parent_ok}: ${parent_reason:-none}; benchmark evidence retained"
   fi
 }
 
@@ -8748,8 +11158,9 @@ run_hosted_gc_modern_fixture() {
     FIXTURE_GC_MODERN_CARGO_HOME="$REAL_HOME/.cargo"
     FIXTURE_GC_MODERN_TARGET="${SCENARIO_FIXTURE_TARGET_DIR:-$HOST_BUILD/fixture-test-target}/$HOSTED_GC_MODERN_TEST"
     FIXTURE_GC_MODERN_TMP="$FIXTURE_GC_MODERN_HOME/tmp"
-    mkdir -p "$FIXTURE_GC_MODERN_HOME" "$FIXTURE_GC_MODERN_CARGO_HOME" \
-      "$FIXTURE_GC_MODERN_TARGET" "$FIXTURE_GC_MODERN_TMP"
+    fixture_paths_guard_begin "gc-modern-$ARM" \
+      "$FIXTURE_GC_MODERN_HOME" "$FIXTURE_GC_MODERN_TMP" "$FIXTURE_GC_MODERN_CARGO_HOME" \
+      "$FIXTURE_GC_MODERN_TARGET" "$FIXTURE_GC_MODERN_TARGET"
     mkdir -m 700 "$FIXTURE_GC_MODERN_IMMEDIATE_DIR" ||
       fail_arm "cannot create fresh private modern GC evidence directory"
     (
@@ -8807,6 +11218,7 @@ SH
     ) > "$REPORT_DIR/fixture-gc-modern.stdout.log" 2> "$FIXTURE_GC_MODERN_STDERR"
     FIXTURE_GC_MODERN_RC=$?
     set -e
+    fixture_paths_guard_end
     FIXTURE_GC_MODERN_END_MS="$(now_ms)"
     FIXTURE_GC_MODERN_ELAPSED_MS=$((FIXTURE_GC_MODERN_END_MS - FIXTURE_GC_MODERN_START_MS))
     fixture_kept_rc=0
@@ -9355,6 +11767,58 @@ payload = {
         "reconciled per worktree."
     ),
 }
+samples = []
+samples_path = os.path.join(os.path.dirname(out), "df", "samples.jsonl")
+try:
+    with open(samples_path, encoding="utf-8") as stream:
+        for line in stream:
+            if line.strip():
+                samples.append(json.loads(line))
+except (OSError, ValueError) as error:
+    payload["df_sampling_error"] = str(error)
+hook_endpoints = []
+seed_dir = os.path.join(os.path.dirname(out), "seed")
+try:
+    for name in sorted(os.listdir(seed_dir)):
+        if not (name.startswith("hook-evidence-") and name.endswith(".json")):
+            continue
+        with open(os.path.join(seed_dir, name), encoding="utf-8") as stream:
+            evidence = json.load(stream)
+        for phase in ("before_df", "after_df"):
+            value = evidence.get(phase)
+            if isinstance(value, dict):
+                hook_endpoints.append({
+                    "phase": phase,
+                    "index": evidence.get("index"),
+                    "samples_used_kib": value.get("samples_used_kib"),
+                    "used_kib": value.get("used_kib"),
+                    "read_count": value.get("read_count"),
+                    "drift_kib": value.get("drift_kib"),
+                })
+except OSError:
+    pass
+payload["df_sampling"] = {
+    "schema": "ferun.scenario-one.df-sampling/v1",
+    "samples": samples,
+    "sample_count": len(samples),
+    "read_count": sum(int(item.get("read_count") or 0) for item in samples),
+    "drift_peak_to_peak_kib": {
+        item.get("label"): item.get("drift_kib") for item in samples
+    },
+    "max_drift_kib": max(
+        (int(item.get("drift_kib") or 0) for item in samples), default=0
+    ),
+    "synced_before_every_sample_series": all(
+        item.get("synced_before_sampling") is True for item in samples
+    ),
+    "hook_marker_endpoints": hook_endpoints,
+    "hook_marker_endpoints_included": bool(hook_endpoints),
+    "note": (
+        "raw df samples, read counts and peak-to-peak drift are retained "
+        "separately; hook before_df/after_df marker endpoints are included "
+        "verbatim and are never substituted for local accounting"
+    ),
+}
 open(out, "w", encoding="utf-8").write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
 PY
 
@@ -9435,15 +11899,13 @@ fi
 # and a host target; the test fixture itself creates its disposable HOME,
 # CARGO_HOME and workspace on the separate APFS volume.
 run_hosted_seed_env_fixture() {
-  FIXTURE_BASE="$BASE/fixture"
-  FIXTURE_MOUNT="$FIXTURE_BASE/apfs"
-  FIXTURE_IMAGE="$FIXTURE_BASE/fixture.sparseimage"
+  [ -n "$FIXTURE_BINDING" ] || preflight_fixture_volume
+  check_fixture_volume || fail_arm "seed-env fixture volume binding did not revalidate"
   FIXTURE_HOME="$FIXTURE_MOUNT/hosted-seed-env-home"
   FIXTURE_CARGO_HOME="$REAL_HOME/.cargo"
   FIXTURE_COMPILE_TARGET="${SCENARIO_FIXTURE_TARGET_DIR:-$HOST_BUILD/fixture-test-target}"
   FIXTURE_TARGET="$FIXTURE_COMPILE_TARGET/hosted_seed_env"
   FIXTURE_TMP="$FIXTURE_HOME/tmp"
-  mkdir -p "$FIXTURE_BASE" "$FIXTURE_MOUNT" "$REPORT_DIR/fixture"
   fixture_status="not_run"
   fixture_reason=""
   fixture_rc=""
@@ -9462,28 +11924,25 @@ run_hosted_seed_env_fixture() {
   if [ ! -f "$fixture_test" ]; then
     fail_arm "tests/hosted_seed_env.rs is absent from the B build commit $fixture_head; no seed/Fresh/LLDB fixture result is claimed"
   fi
-  if ! mount | grep -F " on $FIXTURE_MOUNT " >/dev/null 2>&1; then
-    preflight_fixture_volume
-  fi
   fixture_volume_ok=1
-  mkdir -p "$FIXTURE_HOME" "$FIXTURE_CARGO_HOME" "$FIXTURE_TARGET" "$FIXTURE_TMP"
+  fixture_paths_guard_begin "seed-env-$ARM" "$FIXTURE_HOME" "$FIXTURE_TMP" \
+    "$FIXTURE_CARGO_HOME" "$FIXTURE_TARGET" "$FIXTURE_TARGET" "$REPORT_DIR/fixture"
   if [ "$fixture_volume_ok" -eq 1 ]; then
-      printf 'fixture cow probe\n' > "$FIXTURE_MOUNT/.cow-probe"
-      if cp -c "$FIXTURE_MOUNT/.cow-probe" "$FIXTURE_MOUNT/.cow-clone" >/dev/null 2>&1; then
+      if "$PYTHON" -c "$VOLUME_VERIFY_PY" "${FIXTURE_VOLUME_ARGS[@]}" \
+        --action clone-probe --binding "$FIXTURE_BINDING"; then
         fixture_clone="yes"
-        rm -f "$FIXTURE_MOUNT/.cow-clone"
       else
         fixture_clone="no"
       fi
-      rm -f "$FIXTURE_MOUNT/.cow-probe"
       if [ "$fixture_clone" != "yes" ]; then
         fixture_reason="separate fixture APFS volume failed the clonefile probe"
       else
         # The benchmark final df is already captured above.  This fixture runs
         # on its own APFS volume and its own HOME/CARGO_HOME/TMPDIR/target; the
-        # measured mount is only observed around the child to record that it
-        # did not change.  A non-zero observation is reported, not a new gate.
-        fixture_measured_used_before="$(used_kib "$MOUNT")"
+        # measured mount is observed and manifest-fingerprinted around the
+        # child.  Equal df without an identical nofollow manifest is not a pass.
+        fixture_integrity_begin "seed-env-$ARM" "$FIXTURE_HOME" "$FIXTURE_TMP"
+        fixture_measured_used_before="$FIXTURE_INTEGRITY_DF_BEFORE"
         fixture_start_ms="$(now_ms)"
         set +e
         (
@@ -9497,9 +11956,11 @@ run_hosted_seed_env_fixture() {
         ) > "$REPORT_DIR/fixture/stdout.log" 2> "$REPORT_DIR/fixture/stderr.log"
         fixture_rc=$?
         set -e
+        fixture_paths_guard_check >/dev/null || fail_arm "seed-env fixture write paths changed during execution"
         fixture_end_ms="$(now_ms)"
         fixture_elapsed_ms=$((fixture_end_ms - fixture_start_ms))
-        fixture_measured_used_after="$(used_kib "$MOUNT")"
+        fixture_integrity_end
+        fixture_measured_used_after="$FIXTURE_INTEGRITY_DF_AFTER"
         fixture_measured_df_delta=$((fixture_measured_used_after - fixture_measured_used_before))
         fixture_parse_json="$REPORT_DIR/fixture/test-result.json"
         fixture_test_result="$(run_before_preflight_reserve "$PYTHON" - "$REPORT_DIR/fixture/stdout.log" \
@@ -9599,6 +12060,7 @@ PY
   if [ "$fixture_status" = "not_run" ]; then
     note "fixture not run: ${fixture_reason:-unknown reason}; direct alternative: dispatch the same fixture on a dedicated larger-headroom runner; no fixture result is claimed here."
   fi
+  fixture_paths_guard_end
   if [ "$fixture_measured_df_delta" -ne 0 ]; then
     note "fixture measured-mount df changed by $fixture_measured_df_delta KiB during the fixture child; recorded evidence; this is asserted separately outside the measured APFS."
   fi
@@ -9714,19 +12176,21 @@ PY
 # runs hosted_gc_modern in every Ferun cell and keeps its split seed/loose or
 # modern/maintenance fixture responsibilities.
 if [ "$PREFLIGHT" = "0" ] && [ "$ferun_arm" -eq 1 ]; then
-  formal_fixture_measured_apfs_before="$(used_kib "$MOUNT")"
   if [ "$ARM" = "ferun-members" ]; then
     run_hosted_seed_env_fixture
   elif [ -z "$FIXTURE_MOUNT" ] ||
     ! mount | grep -F " on $FIXTURE_MOUNT " >/dev/null 2>&1; then
     preflight_fixture_volume
   fi
+  fixture_integrity_begin "formal-$ARM"
+  formal_fixture_measured_apfs_before="$FIXTURE_INTEGRITY_DF_BEFORE"
   run_hosted_gc_modern_fixture formal
   run_hosted_gc_loose_fixture
   if [ "$ARM" = "ferun-members" ]; then
     run_hosted_maintenance_fixture
   fi
-  formal_fixture_measured_apfs_after="$(used_kib "$MOUNT")"
+  fixture_integrity_end
+  formal_fixture_measured_apfs_after="$FIXTURE_INTEGRITY_DF_AFTER"
   [ "$formal_fixture_measured_apfs_before" = "$formal_fixture_measured_apfs_after" ] ||
     fail_arm "formal hosted fixtures changed the measured APFS by $((formal_fixture_measured_apfs_after - formal_fixture_measured_apfs_before)) KiB after final df; fixtures must stay outside the measured volume"
   run_hosted_gc_modern_negative_control formal
@@ -9758,17 +12222,6 @@ if [ "$PREFLIGHT" = "1" ]; then
     modern_fixture_required=true
   fi
   preflight_fixtures_required=false
-  if [ "$require_seed" = "true" ] || [ "$require_loose_fixture" = "true" ] ||
-    [ "$modern_fixture_required" = "true" ]; then
-    preflight_fixtures_required=true
-    # The seed fixture creates its own dedicated volume; do not create a
-    # redundant first volume only to overwrite FIXTURE_MOUNT in that function.
-    if [ "$require_seed" != "true" ]; then
-      preflight_fixture_budget_required "fixture volume" 90
-      preflight_fixture_volume
-    fi
-    preflight_measured_apfs_before="$(used_kib "$MOUNT")"
-  fi
   if [ "$require_seed" = "true" ]; then
     preflight_fixture_budget_required "hosted_seed_env" 120
     rm -f "$REPORT_DIR/fixture.json"
@@ -9778,6 +12231,20 @@ if [ "$PREFLIGHT" = "1" ]; then
       tail -n 160 "$REPORT_DIR/fixture/stderr.log" || true
       fail_arm "hosted_seed_env preflight fixture evidence not passed (status=$seed_status); no skip is a pass"
     fi
+  fi
+  if [ "$require_loose_fixture" = "true" ] ||
+    [ "$modern_fixture_required" = "true" ] ||
+    [ "$require_modern" = "true" ]; then
+    preflight_fixtures_required=true
+    # The seed fixture creates its own dedicated volume; otherwise create the
+    # fixture volume before the shared integrity window begins.
+    if [ -z "$FIXTURE_MOUNT" ] ||
+      ! mount | grep -F " on $FIXTURE_MOUNT " >/dev/null 2>&1; then
+      preflight_fixture_budget_required "fixture volume" 90
+      preflight_fixture_volume
+    fi
+    fixture_integrity_begin "preflight-$ARM"
+    preflight_measured_apfs_before="$FIXTURE_INTEGRITY_DF_BEFORE"
   fi
   if [ "$require_loose_fixture" = "true" ]; then
     preflight_fixture_budget_required "hosted_gc_loose" 90
@@ -9810,7 +12277,8 @@ if [ "$PREFLIGHT" = "1" ]; then
     fi
   fi
   if [ "$preflight_fixtures_required" = "true" ]; then
-    preflight_measured_apfs_after="$(used_kib "$MOUNT")"
+    fixture_integrity_end
+    preflight_measured_apfs_after="$FIXTURE_INTEGRITY_DF_AFTER"
     [ "$preflight_measured_apfs_before" = "$preflight_measured_apfs_after" ] ||
       fail_arm "preflight hosted fixtures changed the measured APFS by $((preflight_measured_apfs_after - preflight_measured_apfs_before)) KiB after final df; fixtures must stay outside the measured volume"
   fi
