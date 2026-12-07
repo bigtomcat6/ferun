@@ -690,24 +690,333 @@ fn unit_loose_objects(
     objects
 }
 
+#[test]
+fn frame_has_location_matches_real_rust_1_100_1_backtrace_and_rejects_lookalikes() {
+    // Verbatim frames 15-17 from run 47786309111
+    // `report/fixture-gc-loose.stderr.log`.
+    const REAL_BACKTRACE: &str = "\
+  15:        0x10271976b - core[481d7fce215bc918]::panicking::panic_fmt
+                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/panicking.rs:80:14
+  16:        0x1026dc244 - dep[cc1f4577f37d7fcb]::marker
+                               at /Users/runner/work/_temp/scenario-one/ferun-members/preflight-fixture/apfs/ferun-hosted-gc-loose-UbmgXR/workspace/dep/src/lib.rs:4:9
+  17:        0x1026dbc73 - loose_app[a734e030e7d57caf]::main
+                               at /Users/runner/work/_temp/scenario-one/ferun-members/preflight-fixture/apfs/ferun-hosted-gc-loose-UbmgXR/workspace/app/src/main.rs:3:20";
+    const DEP_SOURCE: &str = "/Users/runner/work/_temp/scenario-one/ferun-members/preflight-fixture/apfs/ferun-hosted-gc-loose-UbmgXR/workspace/dep/src/lib.rs";
+    let source = Path::new(DEP_SOURCE);
+    let frame_with = |symbol: &str, location: Option<&str>| {
+        let mut text = format!("  16:        0x1026dc244 - {symbol}\n");
+        if let Some(location) = location {
+            text.push_str("                               at ");
+            text.push_str(location);
+            text.push('\n');
+        }
+        text
+    };
+    let matching = format!("{DEP_SOURCE}:4:9");
+
+    assert!(
+        frame_has_location(REAL_BACKTRACE, "dep::marker", source, 4),
+        "real Rust 1.100.1 dependency frame must match"
+    );
+    assert!(
+        frame_has_location(
+            &frame_with("dep::marker", Some(&matching)),
+            "dep::marker",
+            source,
+            4
+        ),
+        "legacy unhashed symbol must match"
+    );
+    assert!(
+        frame_has_location(
+            &frame_with("dep::marker::h0123456789abcdef", Some(&matching)),
+            "dep::marker",
+            source,
+            4
+        ),
+        "legacy hashed symbol must match"
+    );
+    assert!(
+        frame_has_location(
+            &frame_with("dep[cc1f4577f37d7fcb]::marker", Some(&matching)),
+            "dep::marker",
+            source,
+            4
+        ),
+        "Rust 1.100.1 bracketed hash must match"
+    );
+    let old_format = format!(
+        "  16: dep::marker\n\
+                                     at {DEP_SOURCE}:4:9\n"
+    );
+    assert!(
+        frame_has_location(&old_format, "dep::marker", source, 4),
+        "legacy address-free frame format must match"
+    );
+    for location in [
+        format!("{DEP_SOURCE}:4"),
+        format!("{DEP_SOURCE}:4:1"),
+        format!("{DEP_SOURCE}:4:90"),
+    ] {
+        assert!(
+            frame_has_location(
+                &frame_with("dep[cc1f4577f37d7fcb]::marker", Some(&location)),
+                "dep::marker",
+                source,
+                4
+            ),
+            "line-only and column forms must match at line 4: {location}"
+        );
+    }
+
+    for symbol in [
+        "xdep[cc1f4577f37d7fcb]::marker",
+        "dep[cc1f4577f37d7fcb]::marker_other",
+        "dep[cc1f4577f37d7fcb]::marker::other",
+        "dep[]::marker",
+        "dep[xyz]::marker",
+        "dep[CC1F4577F37D7FCB]::marker",
+        "dep::marker::h",
+        "dep::marker::hzz",
+        "dep::marker_other",
+        "prefix dep[cc1f4577f37d7fcb]::marker",
+    ] {
+        assert!(
+            !frame_has_location(
+                &frame_with(symbol, Some(&matching)),
+                "dep::marker",
+                source,
+                4
+            ),
+            "lookalike frame {symbol:?} must not match"
+        );
+    }
+
+    assert!(
+        !frame_has_location(&frame_with("dep::marker", None), "dep::marker", source, 4),
+        "a frame without an `at` line must not match"
+    );
+    for location in [
+        format!("{DEP_SOURCE}:40"),
+        format!("{DEP_SOURCE}:40:9"),
+        format!("{DEP_SOURCE}:14:9"),
+        format!("{DEP_SOURCE}:04:9"),
+        format!("{DEP_SOURCE}:4:"),
+        format!("{DEP_SOURCE}:4:x"),
+    ] {
+        assert!(
+            !frame_has_location(
+                &frame_with("dep[cc1f4577f37d7fcb]::marker", Some(&location)),
+                "dep::marker",
+                source,
+                4
+            ),
+            "wrong or malformed line boundary must not match: {location}"
+        );
+    }
+    for location in [
+        "workspace/dep/src/lib.rs:4:9".to_owned(),
+        "/tmp/workspace/dep/src/lib.rs:4:9".to_owned(),
+        format!("{DEP_SOURCE}x:4:9"),
+        format!(
+            "{}/workspace/dep/src/lib.rs:4:9",
+            Path::new(DEP_SOURCE).parent().unwrap().display()
+        ),
+    ] {
+        assert!(
+            !frame_has_location(
+                &frame_with("dep[cc1f4577f37d7fcb]::marker", Some(&location)),
+                "dep::marker",
+                source,
+                4
+            ),
+            "relative, suffix, or wrong source path must not match: {location}"
+        );
+    }
+    assert!(
+        !frame_has_location(
+            &frame_with("loose_app[a734e030e7d57caf]::main", Some(&matching)),
+            "dep::marker",
+            source,
+            4
+        ),
+        "an arbitrary frame carrying the right source must not match"
+    );
+    let neighboring = format!(
+        "  16:        0x1026dc244 - dep[cc1f4577f37d7fcb]::marker\n\
+         17:        0x1026dbc73 - loose_app[a734e030e7d57caf]::main\n\
+                                     at {DEP_SOURCE}:4:9\n"
+    );
+    assert!(
+        !frame_has_location(&neighboring, "dep::marker", source, 4),
+        "a neighboring frame's location must not be attributed to dep::marker"
+    );
+    let inline =
+        format!("  16:        0x1026dc244 - dep[cc1f4577f37d7fcb]::marker {DEP_SOURCE}:4:9\n");
+    assert!(
+        !frame_has_location(&inline, "dep::marker", source, 4),
+        "the location must be on an `at` line, not the frame header"
+    );
+    let unnumbered = format!(
+        "dep[cc1f4577f37d7fcb]::marker\n\
+                                     at {DEP_SOURCE}:4:9\n"
+    );
+    assert!(
+        !frame_has_location(&unnumbered, "dep::marker", source, 4),
+        "the symbol must be on a numbered frame"
+    );
+
+    let temp = tempfile::tempdir().expect("create canonical-path fixture");
+    let real_dir = temp.path().join("real");
+    fs::create_dir_all(real_dir.join("dep/src")).expect("create real source dirs");
+    let real_source = real_dir.join("dep/src/lib.rs");
+    fs::write(&real_source, "").expect("write real source");
+    let alias_dir = temp.path().join("alias");
+    std::os::unix::fs::symlink(&real_dir, &alias_dir).expect("create path alias");
+    let alias_location = format!("{}:4:9", alias_dir.join("dep/src/lib.rs").display());
+    assert!(
+        frame_has_location(
+            &frame_with("dep[cc1f4577f37d7fcb]::marker", Some(&alias_location)),
+            "dep::marker",
+            &real_source,
+            4
+        ),
+        "canonical-equivalent paths (macOS /private aliases) must match when observable"
+    );
+}
+
 fn frame_has_location(text: &str, symbol: &str, file: &Path, line: usize) -> bool {
-    let location = format!("{}:{}", file.display(), line);
+    if !file.is_absolute() {
+        return false;
+    }
     let lines: Vec<&str> = text.lines().collect();
-    for (index, text_line) in lines.iter().enumerate() {
-        if !text_line.contains(symbol) {
+    for (index, header) in lines.iter().enumerate() {
+        let Some(frame_symbol) = numbered_frame_symbol(header) else {
+            continue;
+        };
+        if !frame_symbol_matches(frame_symbol, symbol) {
             continue;
         }
-        if text_line.contains(&location) {
-            return true;
-        }
-        if let Some(next) = lines.get(index + 1)
-            && next.trim_start().starts_with("at ")
-            && next.contains(&location)
-        {
-            return true;
+        for continuation in &lines[index + 1..] {
+            if is_numbered_frame(continuation) {
+                break;
+            }
+            let Some(location) = continuation.trim_start().strip_prefix("at ") else {
+                continue;
+            };
+            if at_line_matches(location, file, line) {
+                return true;
+            }
         }
     }
     false
+}
+
+fn is_numbered_frame(line: &str) -> bool {
+    line.trim_start()
+        .split_once(':')
+        .is_some_and(|(number, _)| is_ascii_digits(number))
+}
+
+/// Return the demangled symbol of a numbered backtrace frame. Rust 1.100.1
+/// prepends an address (`  16:        0x... - symbol`); older formats may omit
+/// it, so accept both but still require the frame number.
+fn numbered_frame_symbol(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let (number, rest) = trimmed.split_once(':')?;
+    if !is_ascii_digits(number) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let symbol = match rest.strip_prefix("0x") {
+        Some(rest) => {
+            let (address, symbol) = rest.split_once(" - ")?;
+            if address.is_empty() || !address.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return None;
+            }
+            symbol
+        }
+        None => rest,
+    };
+    let symbol = symbol.trim();
+    (!symbol.is_empty()).then_some(symbol)
+}
+
+/// Accept only the exact demangled name, with the legacy optional `::h<hex>`
+/// suffix or Rust 1.100.1's `crate[<hex>]::item` spelling. Lookalikes such as
+/// `xdep`, `marker_other`, empty hashes, and non-hex hashes stay rejected.
+fn frame_symbol_matches(actual: &str, expected: &str) -> bool {
+    if symbol_matches_with_legacy_hash(actual, expected) {
+        return true;
+    }
+    let Some((crate_name, expected_rest)) = expected.split_once("::") else {
+        return false;
+    };
+    let Some(rest) = actual.strip_prefix(crate_name) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix('[') else {
+        return false;
+    };
+    let Some((hash, actual_rest)) = rest.split_once("]::") else {
+        return false;
+    };
+    is_lower_hex(hash) && symbol_matches_with_legacy_hash(actual_rest, expected_rest)
+}
+
+fn symbol_matches_with_legacy_hash(actual: &str, expected: &str) -> bool {
+    actual == expected
+        || actual
+            .strip_prefix(expected)
+            .and_then(|suffix| suffix.strip_prefix("::h"))
+            .is_some_and(is_lower_hex)
+}
+
+/// Match only an `at` continuation line and only the exact absolute source
+/// path and line. A trailing column is optional; the line itself must be a
+/// complete decimal (so `:4` does not match `:40`). Canonicalization is used
+/// only when both paths exist, covering macOS `/private` aliases.
+fn at_line_matches(location: &str, file: &Path, line: usize) -> bool {
+    let location = location.trim();
+    let expected_line = line.to_string();
+    let Some((before_last, last)) = location.rsplit_once(':') else {
+        return false;
+    };
+    if last == expected_line && source_path_matches(before_last, file) {
+        return true;
+    }
+    if !is_ascii_digits(last) {
+        return false;
+    }
+    let Some((path, line_text)) = before_last.rsplit_once(':') else {
+        return false;
+    };
+    line_text == expected_line && source_path_matches(path, file)
+}
+
+fn source_path_matches(observed: &str, expected: &Path) -> bool {
+    let observed = Path::new(observed);
+    if !observed.is_absolute() || !expected.is_absolute() {
+        return false;
+    }
+    if observed == expected {
+        return true;
+    }
+    match (fs::canonicalize(observed), fs::canonicalize(expected)) {
+        (Ok(observed), Ok(expected)) => observed == expected,
+        _ => false,
+    }
+}
+
+fn is_ascii_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn is_lower_hex(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn run_lldb(lldb: &str, binary: &Path, script: &str) -> Output {
