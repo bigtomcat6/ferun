@@ -861,15 +861,32 @@ fn require_pinned_cargo(
             format!("cannot run Cargo {} --version: {error}", cargo.display()),
         )
     })?;
-    let version = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    validate_pinned_cargo_output(
+        &output.stdout,
+        &output.stderr,
+        output.status.success(),
+        output.status,
+    )
+}
+
+/// Validate the exact Cargo identity line used by package inventory planning.
+/// The caller supplies the already-captured stdout/stderr and exit status; this
+/// keeps the genuine hosted sample test on the same production path as the real
+/// probe without spawning a fake Cargo.
+fn validate_pinned_cargo_output(
+    stdout: &[u8],
+    stderr: &[u8],
+    success: bool,
+    status: impl std::fmt::Display,
+) -> Result<(), PlanError> {
+    let version = String::from_utf8_lossy(stdout);
+    let stderr = String::from_utf8_lossy(stderr);
     let expected = format!("cargo {MODERN_CARGO_VERSION} ");
-    if !output.status.success() || !version.starts_with(&expected) {
+    if !success || !version.starts_with(&expected) {
         return Err(PlanError::new(
             "metadata",
             format!(
-                "package inventory requires cargo {MODERN_CARGO_VERSION}; observed status {}, stdout {:?}, stderr {:?}",
-                output.status,
+                "package inventory requires cargo {MODERN_CARGO_VERSION}; observed status {status}, stdout {:?}, stderr {:?}",
                 version.trim(),
                 stderr.trim()
             ),
@@ -5267,6 +5284,10 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/hosted-output/macos-26.6.1/cargo-metadata.json"
     ));
+    const HOSTED_CARGO_VERSION: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/hosted-output/macos-26.6.1/cargo-version.txt"
+    ));
 
     fn set_test_mtime(path: &Path, nanos: i128) {
         let time = time_from_ns(nanos).expect("representable test mtime");
@@ -5315,6 +5336,27 @@ crate/src/lib.rs:
         assert!(parse_rustc_dep_info(disagreeing).is_err());
         let missing_phony = b"a: one\n";
         assert!(parse_rustc_dep_info(missing_phony).is_err());
+    }
+
+    #[test]
+    fn pinned_cargo_validator_accepts_actual_hosted_cargo_version() {
+        validate_pinned_cargo_output(HOSTED_CARGO_VERSION.as_bytes(), b"", true, "exit 0")
+            .unwrap_or_else(|error| {
+                panic!(
+                    "actual hosted cargo --version sample was refused: {error}\nobserved output: {HOSTED_CARGO_VERSION:?}"
+                )
+            });
+        let error =
+            validate_pinned_cargo_output(HOSTED_CARGO_VERSION.as_bytes(), b"", false, "exit 1")
+                .expect_err("a failed cargo probe must still be refused with the observed values");
+        assert!(
+            error.to_string().contains("observed status exit 1"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains(HOSTED_CARGO_VERSION.trim()),
+            "{error}"
+        );
     }
 
     #[test]

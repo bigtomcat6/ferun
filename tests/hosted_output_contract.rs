@@ -212,6 +212,7 @@ fn hosted_output_samples_are_unedited_genuine_captures_and_are_referenced() {
             "src/seed/member_trial.rs",
             "macos-26.6.1/cargo-metadata.json",
         ),
+        ("src/seed/member_trial.rs", "macos-26.6.1/cargo-version.txt"),
         ("src/seed/entry.rs", "macos-26.6.1/cargo-metadata.json"),
         (
             "tests/build_space_manager.rs",
@@ -240,9 +241,10 @@ fn static_job_and_agents_rule_cover_the_parser_contract() {
     for required in [
         "static-output-fixtures:",
         "name: static-output-fixtures",
-        "cargo test --locked --test hosted_command_env --test hosted_output_contract",
+        "static-output-parsers-macos:",
+        "run-hosted-output-parser-tests.sh",
         "for script in .github/scripts/*.sh; do",
-        "needs: static-output-fixtures",
+        "static-output-parsers-macos",
     ] {
         assert!(
             workflow.contains(required),
@@ -262,12 +264,58 @@ fn static_job_and_agents_rule_cover_the_parser_contract() {
         "static parser job must not add a pull_request_target or secret surface"
     );
 
+    let attributes = read(".gitattributes");
+    assert!(
+        attributes.contains("tests/fixtures/hosted-output/** -text"),
+        ".gitattributes must disable text/EOL conversion for hosted-output fixtures"
+    );
+
+    let capture = read(".github/workflows/hosted-output-capture.yml");
+    for required in [
+        "hosted-output-capture",
+        "feat/v0.1-compression-parity",
+        "capture-hosted-output-linux.sh",
+        "workflow_dispatch:",
+        "contents: read",
+    ] {
+        assert!(
+            capture.contains(required),
+            "hosted capture workflow is missing {required:?}"
+        );
+    }
+    let capture_code: String = capture
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !capture_code.contains("pull_request_target") && !capture_code.contains("secrets."),
+        "hosted capture workflow must stay read-only and secret-free"
+    );
+    for line in capture.lines() {
+        if let Some(rest) = line.trim_start().strip_prefix("uses: ") {
+            let revision = rest
+                .split_once('@')
+                .unwrap_or_else(|| panic!("capture action is not pinned: {line}"))
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap_or_default();
+            assert_eq!(
+                revision.len(),
+                40,
+                "capture action must use a full commit SHA: {line}"
+            );
+        }
+    }
+
     let agents = read("AGENTS.md");
     for required in [
         "genuine sample",
         "tests/fixtures/hosted-output/",
         "observed output",
         "static-output-fixtures",
+        "hosted sample collector",
     ] {
         assert!(
             agents.contains(required),

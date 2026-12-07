@@ -37,5 +37,7 @@ comparison failure must print the **observed output** (or the observed
 line/value) and the expected value. If a required platform sample is missing,
 add or extend a read-only hosted sample collector; never fabricate output and
 never run `ferun install`, `ferun seed`, `ferun maintain`, `--apply`, or a
-scheduler to obtain a sample. The `static-output-fixtures` verify job and
+scheduler to obtain a sample. The `static-output-fixtures` and `static-output-parsers-macos` verify jobs,
+`.github/scripts/run-hosted-output-parser-tests.sh`, and
 `cargo test --locked --test hosted_output_contract` enforce this contract.
+Fixtures are pinned as non-text in `.gitattributes`.
