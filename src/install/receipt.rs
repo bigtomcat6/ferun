@@ -5,6 +5,8 @@
 //! bytes and verifies ownership before undoing any pending changes.
 
 use super::git_hook::ChainedHook;
+#[cfg(target_os = "macos")]
+use super::inputs;
 use super::scheduler::{
     NonRegistration, Platform, SYSTEMD_WANTS_DIR, SchedulerFile, SchedulerLink,
 };
@@ -18,6 +20,9 @@ use std::path::{Path, PathBuf};
 pub const SCHEMA: &str = "ferun.install.receipt/v1";
 /// Receipt file name inside the Ferun state directory.
 pub const RECEIPT_FILE_NAME: &str = "install-receipt.json";
+/// Hard cap for the small launchd JSON receipt.
+#[cfg(target_os = "macos")]
+const MAX_RECEIPT_BYTES: u64 = 1024 * 1024;
 
 /// Exact managed hook evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,8 +319,8 @@ impl std::fmt::Display for ReceiptError {
 impl std::error::Error for ReceiptError {}
 
 /// Read a completed receipt if it exists. A pending receipt is refused.
-pub fn load(path: &Path) -> Result<Option<InstallReceipt>, ReceiptError> {
-    load_including_pending(path, false)
+pub fn load(path: &Path, platform: Platform) -> Result<Option<InstallReceipt>, ReceiptError> {
+    load_including_pending(path, false, platform)
 }
 
 /// Read a receipt, optionally accepting a pending one so uninstall can roll a
@@ -323,6 +328,7 @@ pub fn load(path: &Path) -> Result<Option<InstallReceipt>, ReceiptError> {
 pub fn load_including_pending(
     path: &Path,
     allow_pending: bool,
+    platform: Platform,
 ) -> Result<Option<InstallReceipt>, ReceiptError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -345,10 +351,7 @@ pub fn load_including_pending(
             });
         }
     }
-    let bytes = fs::read(path).map_err(|source| ReceiptError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let bytes = read_bytes(path, platform)?;
     let receipt: InstallReceipt =
         serde_json::from_slice(&bytes).map_err(|error| ReceiptError::Parse {
             path: path.to_path_buf(),
@@ -361,6 +364,32 @@ pub fn load_including_pending(
         });
     }
     Ok(Some(receipt))
+}
+
+fn read_bytes(path: &Path, platform: Platform) -> Result<Vec<u8>, ReceiptError> {
+    #[cfg(target_os = "macos")]
+    if platform == Platform::Launchd {
+        let (resolved, bytes) =
+            inputs::read_owned_file(path, MAX_RECEIPT_BYTES).map_err(|error| {
+                ReceiptError::Invalid(format!(
+                    "receipt {} is not an owned, stable regular file: {error}",
+                    path.display()
+                ))
+            })?;
+        if resolved != path {
+            return Err(ReceiptError::Invalid(format!(
+                "receipt {} resolves to {}; refusing an aliased receipt",
+                path.display(),
+                resolved.display()
+            )));
+        }
+        return Ok(bytes);
+    }
+    let _ = platform;
+    fs::read(path).map_err(|source| ReceiptError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Borrowed request identity used for idempotence checks.

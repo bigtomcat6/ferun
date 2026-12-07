@@ -841,6 +841,36 @@ fn explicit_unvalidated_native_scheduler_installs_only_hook_profile_and_receipt(
 }
 
 #[test]
+fn systemd_receipt_supports_symlinked_state_home() {
+    let mut fixture = Fixture::new("symlinked-state-home", false, false);
+    let real = fixture.root.join("real-state-home");
+    let alias = fixture.root.join("state-home");
+    fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    fixture.state_dir = alias.join("ferun");
+    let mut options = fixture.options();
+    options.platform = Platform::SystemdUser;
+    let mut scheduler = FakeScheduler {
+        non_registration: Some(SchedulerRefusal {
+            platform: options.platform,
+            reason: NonRegistration::UnvalidatedNativeScheduler,
+        }),
+        ..FakeScheduler::default()
+    };
+    assert!(install_with(&options, &mut scheduler).unwrap().changed);
+    assert!(!install_with(&options, &mut scheduler).unwrap().changed);
+    #[cfg(target_os = "linux")]
+    {
+        assert!(
+            uninstall_with(&fixture.uninstall_options(), &mut scheduler)
+                .unwrap()
+                .removed
+        );
+        assert!(!fixture.receipt_path().exists());
+    }
+}
+
+#[test]
 fn partial_receipt_claiming_scheduler_files_or_launchd_fails_closed() {
     let fixture = Fixture::new("partial-tamper", false, false);
     let mut options = fixture.options();

@@ -5,8 +5,8 @@
 #![cfg(target_os = "macos")]
 
 use ferun::install::{
-    InstallEnvironment, InstallOptions, Platform, Scheduler, SchedulerError, SchedulerFile,
-    UninstallOptions, install_with_environment, uninstall_with,
+    InstallEnvironment, InstallOptions, LaunchdOrphan, Platform, Scheduler, SchedulerError,
+    SchedulerFile, UninstallOptions, install_with_environment, uninstall_with,
 };
 use std::cell::{Cell, RefCell};
 use std::fs;
@@ -24,6 +24,10 @@ struct FakeScheduler {
     on_unregister: Option<Box<dyn FnOnce()>>,
     unverifiable_live_job: bool,
     fail_reload: bool,
+    preflight_unregistration_calls: Rc<Cell<usize>>,
+    preflight_unregistration_error: Option<&'static str>,
+    on_preflight_unregistration: Option<Box<dyn FnOnce()>>,
+    launchd_orphans: Vec<LaunchdOrphan>,
 }
 
 impl Scheduler for FakeScheduler {
@@ -33,6 +37,22 @@ impl Scheduler for FakeScheduler {
         _environment: &InstallEnvironment,
     ) -> Result<(), SchedulerError> {
         match self.prepare_error {
+            Some(message) => Err(SchedulerError(message.to_owned())),
+            None => Ok(()),
+        }
+    }
+
+    fn preflight_unregistration(
+        &mut self,
+        _platform: Platform,
+        _files: &[SchedulerFile],
+    ) -> Result<(), SchedulerError> {
+        self.preflight_unregistration_calls
+            .set(self.preflight_unregistration_calls.get() + 1);
+        if let Some(callback) = self.on_preflight_unregistration.take() {
+            callback();
+        }
+        match self.preflight_unregistration_error {
             Some(message) => Err(SchedulerError(message.to_owned())),
             None => Ok(()),
         }
@@ -102,6 +122,13 @@ impl Scheduler for FakeScheduler {
     fn verify_launchd_absent(&mut self, _files: &[SchedulerFile]) -> Result<(), SchedulerError> {
         self.events.borrow_mut().push("verify_absent".into());
         Ok(())
+    }
+
+    fn inspect_launchd_orphans(
+        &mut self,
+        _home: &Path,
+    ) -> Result<Vec<LaunchdOrphan>, SchedulerError> {
+        Ok(self.launchd_orphans.clone())
     }
 }
 
@@ -382,6 +409,309 @@ fn plist_carries_only_the_allowlisted_environment_and_owned_logs() {
     assert_eq!(report.receipt, fixture.receipt_path());
 }
 
+fn sweep(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    let mut out = Vec::new();
+    fn walk(root: &Path, path: &Path, out: &mut Vec<(PathBuf, Option<Vec<u8>>)>) {
+        for entry in fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            let child = entry.path();
+            let relative = child.strip_prefix(root).unwrap().to_path_buf();
+            let metadata = fs::symlink_metadata(&child).unwrap();
+            if metadata.is_dir() {
+                out.push((relative, None));
+                walk(root, &child, out);
+            } else {
+                out.push((relative, Some(fs::read(&child).unwrap())));
+            }
+        }
+    }
+    walk(root, root, &mut out);
+    out.sort();
+    out
+}
+
+fn orphan_candidate(fixture: &Fixture, nonce: &str) -> LaunchdOrphan {
+    let path = fixture
+        .home
+        .join("Library/LaunchAgents")
+        .join(format!("io.github.ferun.maintenance.{nonce}.plist"));
+    fs::write(&path, b"unrecorded candidate bytes are never parsed").unwrap();
+    LaunchdOrphan {
+        path,
+        target: format!(
+            "gui/{}/io.github.ferun.maintenance.{nonce}",
+            effective_uid()
+        ),
+        status: "file owner=501 mode=644 nlink=1; launchctl print exited Some(0)".to_owned(),
+    }
+}
+
+#[test]
+fn case_a_valid_receipt_preflights_then_removes_only_the_exact_owned_paths() {
+    let fixture = Fixture::new();
+    let mut scheduler = FakeScheduler::default();
+    let report =
+        install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment())
+            .unwrap();
+    let stdout = report.scheduler.stdout_path.unwrap();
+    let stderr = report.scheduler.stderr_path.unwrap();
+    let removed = uninstall_with(&fixture.uninstall_options(), &mut scheduler).unwrap();
+    assert!(removed.removed);
+    assert_eq!(scheduler.preflight_unregistration_calls.get(), 1);
+    assert!(
+        scheduler
+            .events
+            .borrow()
+            .iter()
+            .any(|event| event == "unregister:Launchd:1")
+    );
+    for path in [fixture.plist_path(), stdout, stderr, fixture.receipt_path()] {
+        assert!(!path.exists(), "{} must be removed", path.display());
+    }
+}
+
+#[test]
+fn case_b_missing_recorded_plist_is_never_recreated_and_owned_logs_receipt_are_removed() {
+    let fixture = Fixture::new();
+    let mut scheduler = FakeScheduler::default();
+    let report =
+        install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment())
+            .unwrap();
+    let stdout = report.scheduler.stdout_path.unwrap();
+    let stderr = report.scheduler.stderr_path.unwrap();
+    fs::remove_file(fixture.plist_path()).unwrap();
+    let removed = uninstall_with(&fixture.uninstall_options(), &mut scheduler).unwrap();
+    assert!(removed.removed);
+    assert!(
+        !fixture.plist_path().exists(),
+        "the missing plist is not recreated"
+    );
+    assert!(!stdout.exists() && !stderr.exists());
+    assert!(!fixture.receipt_path().exists());
+    assert!(
+        scheduler
+            .events
+            .borrow()
+            .iter()
+            .any(|event| event == "unregister:Launchd:1"),
+        "the exact recorded label is still offered for stop"
+    );
+}
+
+#[test]
+fn case_c_present_drift_refuses_every_stop_and_delete() {
+    let fixture = Fixture::new();
+    let mut scheduler = FakeScheduler::default();
+    install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment()).unwrap();
+    let plist = fixture.plist_path();
+    fs::write(&plist, b"user edit").unwrap();
+    scheduler.preflight_unregistration_error = Some(
+        "launchd plist /fixture/io.github.ferun.maintenance.plist sha256: expected aa, actual bb; nothing was stopped or removed; manual: launchctl bootout 'gui/501/io.github.ferun.maintenance.12345678123456781234567812345678'; rm -f -- '/fixture/io.github.ferun.maintenance.plist'",
+    );
+    let before = sweep(&fixture.root);
+    let error = uninstall_with(&fixture.uninstall_options(), &mut scheduler).unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("sha256: expected aa, actual bb"), "{text}");
+    assert!(text.contains("nothing was stopped or removed"), "{text}");
+    assert!(text.contains("manual: launchctl bootout"), "{text}");
+    assert!(text.contains("rm -f --"), "{text}");
+    assert_eq!(sweep(&fixture.root), before, "drift must change nothing");
+    assert!(
+        !scheduler
+            .events
+            .borrow()
+            .iter()
+            .any(|event| event.starts_with("unregister:")),
+        "no stop is attempted after present drift"
+    );
+}
+
+#[test]
+fn case_d_missing_or_damaged_receipt_reports_candidates_without_touching_them() {
+    for variant in [
+        "missing", "invalid", "symlink", "writable", "location", "uid", "nonce",
+    ] {
+        let mut fixture = Fixture::new();
+        let home = fixture.root.join("home's $data");
+        fs::rename(&fixture.home, &home).unwrap();
+        fixture.home = home;
+        let mut scheduler = FakeScheduler::default();
+        install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment())
+            .unwrap();
+        let candidate = orphan_candidate(&fixture, "abcdefabcdefabcdefabcdefabcdefab");
+        let receipt_path = fixture.receipt_path();
+        match variant {
+            "missing" => fs::remove_file(&receipt_path).unwrap(),
+            "invalid" => fs::write(&receipt_path, b"{ not json").unwrap(),
+            "symlink" => {
+                let foreign = fixture.root.join("foreign-receipt.json");
+                fs::copy(&receipt_path, &foreign).unwrap();
+                fs::remove_file(&receipt_path).unwrap();
+                std::os::unix::fs::symlink(&foreign, &receipt_path).unwrap();
+            }
+            "writable" => {
+                fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o666)).unwrap();
+            }
+            "location" | "uid" | "nonce" => {
+                let mut edited = receipt(&receipt_path);
+                let file = &mut edited["scheduler"]["files"][0];
+                match variant {
+                    "location" => {
+                        edited["profile"]["path"] =
+                            serde_json::json!(fixture.root.join("other.toml"));
+                    }
+                    "uid" => {
+                        let target = file["launchd_evidence"]["service_target"].as_str().unwrap();
+                        let label = target.rsplit_once('/').unwrap().1;
+                        file["launchd_evidence"]["service_target"] =
+                            serde_json::json!(format!("gui/{}/{label}", effective_uid() + 1));
+                    }
+                    "nonce" => file["launchd_nonce"] = serde_json::json!("not-a-nonce"),
+                    _ => unreachable!(),
+                }
+                fs::write(&receipt_path, serde_json::to_vec(&edited).unwrap()).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        scheduler.launchd_orphans = vec![candidate.clone()];
+        scheduler.events.borrow_mut().clear();
+        let before = sweep(&fixture.root);
+        let error = uninstall_with(&fixture.uninstall_options(), &mut scheduler).unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains(&candidate.path.display().to_string()),
+            "{variant}: {text}"
+        );
+        assert!(
+            text.contains("nothing was stopped or removed"),
+            "{variant}: {text}"
+        );
+        let expected_command = format!(
+            "manual: launchctl bootout '{}'; rm -f -- '{}/home'\\''s $data/Library/LaunchAgents/{}'",
+            candidate.target,
+            fixture.root.display(),
+            candidate.path.file_name().unwrap().to_str().unwrap(),
+        );
+        assert!(text.contains(&expected_command), "{variant}: {text}");
+        assert!(text.contains(&candidate.status), "{variant}: {text}");
+        assert_eq!(
+            scheduler.preflight_unregistration_calls.get(),
+            0,
+            "{variant}"
+        );
+        assert!(
+            scheduler.events.borrow().is_empty(),
+            "{variant}: no stop or reload"
+        );
+        assert_eq!(sweep(&fixture.root), before, "{variant}: no changes");
+        assert!(candidate.path.exists());
+    }
+}
+
+#[test]
+fn untrusted_receipt_after_load_is_report_only_before_stop_or_cleanup() {
+    let fixture = Fixture::new();
+    let mut scheduler = FakeScheduler::default();
+    let report =
+        install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment())
+            .unwrap();
+    let stdout = report.scheduler.stdout_path.unwrap();
+    let stderr = report.scheduler.stderr_path.unwrap();
+    let candidate = orphan_candidate(&fixture, "abcdefabcdefabcdefabcdefabcdefab");
+    scheduler.launchd_orphans = vec![candidate.clone()];
+    let receipt_path = fixture.receipt_path();
+    scheduler.on_preflight_unregistration = Some(Box::new(move || {
+        fs::write(&receipt_path, b"{ damaged after load").unwrap();
+    }));
+
+    let error = uninstall_with(&fixture.uninstall_options(), &mut scheduler).unwrap_err();
+    let text = error.to_string();
+    assert!(
+        text.contains("install receipt is untrusted")
+            || text.contains("install receipt is invalid")
+            || text.contains("changed before stop or cleanup"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&candidate.path.display().to_string()),
+        "{text}"
+    );
+    assert!(text.contains("nothing was stopped or removed"), "{text}");
+    assert!(
+        !scheduler
+            .events
+            .borrow()
+            .iter()
+            .any(|event| event.starts_with("unregister:")),
+        "no stop is attempted after the receipt became untrusted"
+    );
+    assert!(fixture.plist_path().exists());
+    assert!(stdout.exists() && stderr.exists());
+}
+
+#[test]
+fn case_e_unrecorded_prefix_plists_are_reported_untouched() {
+    let fixture = Fixture::new();
+    let mut scheduler = FakeScheduler::default();
+    let installed =
+        install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment())
+            .unwrap();
+    let candidate = orphan_candidate(&fixture, "abcdefabcdefabcdefabcdefabcdefab");
+    let target = installed.scheduler.service_target.as_deref().unwrap();
+    let same_nonce = orphan_candidate(&fixture, target.rsplit_once('.').unwrap().1);
+    scheduler.launchd_orphans = vec![candidate.clone(), same_nonce.clone()];
+    scheduler.events.borrow_mut().clear();
+    let removed = uninstall_with(&fixture.uninstall_options(), &mut scheduler).unwrap();
+    assert!(removed.removed);
+    let json = serde_json::to_value(&removed).unwrap();
+    assert_eq!(
+        json["launchd_untouched"],
+        serde_json::json!([{"path": candidate.path, "status": candidate.status}]),
+    );
+    for path in [candidate.path, same_nonce.path] {
+        assert_eq!(
+            fs::read(path).unwrap(),
+            b"unrecorded candidate bytes are never parsed"
+        );
+    }
+    assert_eq!(
+        scheduler.events.borrow().as_slice(),
+        ["unregister:Launchd:1", "reload:Launchd"]
+    );
+    assert!(!fixture.plist_path().exists());
+    assert!(!fixture.receipt_path().exists());
+}
+
+#[test]
+fn pending_live_receipt_uses_the_exact_recorded_label_and_recovers() {
+    let fixture = Fixture::new();
+    let mut scheduler = FakeScheduler::default();
+    install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment()).unwrap();
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.receipt_path()).unwrap()).unwrap();
+    value["pending"] = serde_json::Value::Bool(true);
+    value["scheduler"]["registered"] = serde_json::Value::Bool(false);
+    fs::write(
+        fixture.receipt_path(),
+        serde_json::to_vec_pretty(&value).unwrap(),
+    )
+    .unwrap();
+    scheduler.events.borrow_mut().clear();
+    let removed = uninstall_with(&fixture.uninstall_options(), &mut scheduler).unwrap();
+    assert!(removed.removed);
+    assert!(removed.recovered_pending);
+    assert_eq!(
+        scheduler.events.borrow().as_slice(),
+        &[
+            "unregister:Launchd:1".to_owned(),
+            "reload:Launchd".to_owned()
+        ],
+        "a pending launchd receipt still stops only its exact recorded label"
+    );
+    assert!(!fixture.plist_path().exists());
+    assert!(!fixture.receipt_path().exists());
+}
+
 fn effective_uid() -> u32 {
     unsafe extern "C" {
         fn geteuid() -> u32;
@@ -471,11 +801,15 @@ fn repeat_install_refuses_an_unknown_live_identity_without_re_registering_or_boo
     let receipt = fs::read(fixture.receipt_path()).unwrap();
 
     scheduler.verify_live_error = Some(
-        "launchd live identity differs from the receipt or cannot be verified; refusing to touch it",
+        "launchd plist /fixture/io.github.ferun.maintenance.plist sha256: expected 00, actual 11; refusing to touch it",
     );
     let error =
         install_with_environment(&fixture.options(), &mut scheduler, &fixture.environment())
             .unwrap_err();
+    assert!(
+        error.to_string().contains("sha256: expected 00, actual 11"),
+        "{error}"
+    );
     assert!(
         error.to_string().contains("refusing to touch it"),
         "{error}"

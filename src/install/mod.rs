@@ -27,8 +27,8 @@ pub use maintenance::{
 };
 pub use receipt::ReceiptError;
 pub use scheduler::{
-    NonRegistration, Platform, RegistrationState, Scheduler, SchedulerError, SchedulerFile,
-    SchedulerLink, SchedulerRefusal,
+    LaunchdOrphan, NonRegistration, Platform, RegistrationState, Scheduler, SchedulerError,
+    SchedulerFile, SchedulerLink, SchedulerRefusal,
 };
 
 use git_hook::{ChainedHook, HookSpec};
@@ -213,6 +213,17 @@ pub struct UninstallReport {
     pub hook_sha256: Option<String>,
     pub scheduler: Option<SchedulerEvidence>,
     pub profile_path: Option<PathBuf>,
+    /// Unrecorded launchd plists reported but never adopted, stopped, or
+    /// removed by this uninstall.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub launchd_untouched: Vec<UntouchedLaunchdDefinition>,
+}
+
+/// Status-only evidence for an unrelated launchd candidate.
+#[derive(Debug, Clone, Serialize)]
+pub struct UntouchedLaunchdDefinition {
+    pub path: PathBuf,
+    pub status: String,
 }
 
 /// Isolated process environment observed at install time.
@@ -282,7 +293,7 @@ pub fn install_with_environment(
     scheduler.preflight(options.platform)?;
     MaintenanceInputs::load(&options.inputs)?;
     let receipt_path = receipt_path(&options.state_dir);
-    let existing = receipt::load(&receipt_path)?;
+    let existing = receipt::load(&receipt_path, options.platform)?;
 
     if let Some(existing) = existing {
         if existing.launchd_cleanup_started {
@@ -497,7 +508,20 @@ pub fn uninstall_with(
 ) -> Result<UninstallReport, InstallError> {
     validate_uninstall_options(options)?;
     let path = receipt_path(&options.state_dir);
-    let Some(mut receipt) = receipt::load_including_pending(&path, true)? else {
+    // Pick the trust policy from the host, not from an unverified receipt.
+    let loaded = receipt::load_including_pending(&path, true, Platform::host())
+        .map_err(|error| untrusted_receipt_error(scheduler, &options.home, error.into()))?;
+    let Some(mut receipt) = loaded else {
+        #[cfg(target_os = "macos")]
+        {
+            let orphans = scheduler.inspect_launchd_orphans(&options.home)?;
+            if !orphans.is_empty() {
+                return Err(InstallError::Drift(unavailable_receipt_report(
+                    "no install receipt is present; nothing was stopped or removed without one",
+                    &orphans,
+                )));
+            }
+        }
         return Ok(UninstallReport {
             schema: UNINSTALL_SCHEMA,
             action: "uninstall",
@@ -509,11 +533,17 @@ pub fn uninstall_with(
             hook_sha256: None,
             scheduler: None,
             profile_path: None,
+            launchd_untouched: Vec::new(),
         });
     };
 
-    validate_receipt_locations(&receipt, options)?;
+    validate_receipt_locations(&receipt, options)
+        .map_err(|error| untrusted_receipt_error(scheduler, &options.home, error))?;
     scheduler.preflight(receipt.platform)?;
+    // Read-only launchd attestation before the first mutation: a present but
+    // drifted plist refuses every stop and delete with exact manual guidance.
+    scheduler.preflight_unregistration(receipt.platform, &receipt.scheduler.files)?;
+    let launchd_untouched = launchd_untouched(scheduler, &receipt, &options.home)?;
 
     // Classify every owned artifact before the first mutation. Missing files
     // are accepted only when they are the result of an earlier interrupted
@@ -648,10 +678,21 @@ pub fn uninstall_with(
         None
     };
 
+    // The primary receipt must still be the same owned, private, no-follow,
+    // digest-valid receipt at the registered location before any stop or
+    // cleanup. A receipt that became unreadable/unowned/damaged goes only to
+    // the report-only orphan path.
+    #[cfg(target_os = "macos")]
+    if receipt.platform == Platform::Launchd {
+        recheck_primary_receipt(&path, &receipt, options, scheduler)?;
+    }
     if receipt.launchd_cleanup_started {
         scheduler.verify_launchd_absent(&receipt.scheduler.files)?;
     } else if receipt.scheduler.registered
-        || receipt.pending && (!remove_scheduler.is_empty() || !log_presence.is_empty())
+        || receipt.pending
+            && (!remove_scheduler.is_empty()
+                || !log_presence.is_empty()
+                || receipt.platform == Platform::Launchd)
     {
         // A crash may have occurred during registration. For launchd logs,
         // require exact absence even if the definition has since disappeared.
@@ -746,6 +787,24 @@ pub fn uninstall_with(
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    if receipt.platform == Platform::Launchd {
+        match receipt::load_including_pending(&path, true, receipt.platform)? {
+            Some(current) if current == receipt => {}
+            Some(_) => {
+                return Err(InstallError::Drift(format!(
+                    "launchd receipt {} changed before removal; refusing to unlink it",
+                    path.display()
+                )));
+            }
+            None => {
+                return Err(InstallError::Drift(format!(
+                    "launchd receipt {} disappeared before removal; refusing to guess",
+                    path.display()
+                )));
+            }
+        }
+    }
     remove_file(&path)?;
 
     Ok(UninstallReport {
@@ -765,7 +824,109 @@ pub fn uninstall_with(
             None,
         )),
         profile_path: receipt.profile.map(|profile| profile.path),
+        launchd_untouched,
     })
+}
+
+fn untrusted_receipt_error(
+    scheduler: &mut dyn Scheduler,
+    home: &Path,
+    error: InstallError,
+) -> InstallError {
+    #[cfg(target_os = "macos")]
+    {
+        match scheduler.inspect_launchd_orphans(home) {
+            Ok(orphans) if orphans.is_empty() => error,
+            Ok(orphans) => InstallError::Drift(unavailable_receipt_report(
+                &format!(
+                    "the install receipt is invalid, so nothing was stopped or removed: {error}"
+                ),
+                &orphans,
+            )),
+            Err(inspect_error) => InstallError::Drift(format!(
+                "the install receipt is untrusted ({error}); launchd candidate inspection failed: \
+                 {inspect_error}; nothing was stopped or removed"
+            )),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (scheduler, home);
+        error
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn recheck_primary_receipt(
+    path: &Path,
+    receipt: &InstallReceipt,
+    options: &UninstallOptions,
+    scheduler: &mut dyn Scheduler,
+) -> Result<(), InstallError> {
+    let checked = match receipt::load_including_pending(path, true, receipt.platform) {
+        Ok(Some(current)) if &current == receipt => validate_receipt_locations(&current, options),
+        Ok(_) => Err(ReceiptError::Invalid(
+            "receipt changed or disappeared before stop or cleanup".to_owned(),
+        )
+        .into()),
+        Err(error) => Err(error.into()),
+    };
+    checked.map_err(|error| untrusted_receipt_error(scheduler, &options.home, error))
+}
+
+#[cfg(target_os = "macos")]
+fn unavailable_receipt_report(summary: &str, orphans: &[LaunchdOrphan]) -> String {
+    let mut report = format!(
+        "{summary}; {} unrecorded launchd candidate(s) remain",
+        orphans.len()
+    );
+    for orphan in orphans {
+        report.push_str(&format!("\n- {}: {}", orphan.path.display(), orphan.status));
+        report.push_str(&format!(
+            "\n  manual: launchctl bootout {}; rm -f -- {}",
+            shell_quote(Path::new(orphan.target.as_str())),
+            shell_quote(&orphan.path)
+        ));
+    }
+    report
+}
+
+fn launchd_untouched(
+    scheduler: &mut dyn Scheduler,
+    receipt: &InstallReceipt,
+    home: &Path,
+) -> Result<Vec<UntouchedLaunchdDefinition>, InstallError> {
+    if receipt.platform != Platform::Launchd {
+        return Ok(Vec::new());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Verified launchd receipts have exactly one definition.
+        let recorded = &receipt.scheduler.files[0];
+        let target = scheduler::launchd_service_target(recorded.launchd_nonce())?;
+        let mut untouched = scheduler
+            .inspect_launchd_orphans(home)?
+            .into_iter()
+            .filter(|orphan| orphan.path != recorded.path && orphan.target != target)
+            .map(|orphan| UntouchedLaunchdDefinition {
+                path: orphan.path,
+                status: orphan.status,
+            })
+            .collect::<Vec<_>>();
+        untouched.sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(untouched)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (scheduler, home);
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn shell_quote(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 fn maintenance_argv(options: &InstallOptions) -> Vec<String> {
@@ -1360,7 +1521,7 @@ fn remove_owned_launchd_log(log: &LaunchdLog, state_dir: &Path) -> Result<(), In
 fn mark_launchd_cleanup(path: &Path, receipt: &mut InstallReceipt) -> Result<(), InstallError> {
     validate_launchd_directory(path.parent().expect("receipt parent"), false)?;
     if inputs::trusted_path(path, false)? != path
-        || receipt::load_including_pending(path, true)?.as_ref() != Some(receipt)
+        || receipt::load_including_pending(path, true, receipt.platform)?.as_ref() != Some(receipt)
     {
         return Err(InstallError::Drift(
             "launchd receipt changed before cleanup; refusing to replace it".to_owned(),
@@ -1708,7 +1869,7 @@ fn verify_installed_drift(
         }
     }
     for file in &receipt.scheduler.files {
-        if receipt.scheduler.non_registration.is_none() {
+        if receipt.scheduler.non_registration.is_none() && receipt.platform != Platform::Launchd {
             let current = read_regular(&file.path)?.ok_or_else(|| {
                 InstallError::Drift(format!(
                     "owned scheduler definition {} is missing",

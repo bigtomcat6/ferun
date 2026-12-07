@@ -141,6 +141,17 @@ pub struct SchedulerLink {
     pub inode: u64,
 }
 
+/// One unrecorded launchd plist found while no primary receipt can authorize
+/// cleanup. It is reported, never adopted, stopped, or removed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchdOrphan {
+    pub path: PathBuf,
+    /// Exact `gui/<uid>/<label>` derived only from a valid receipt-nonce file
+    /// name. The file body is never parsed.
+    pub target: String,
+    pub status: String,
+}
+
 /// What the last registration call actually owns.
 ///
 /// The installer must never infer progress from `registration_attempted`.
@@ -316,6 +327,17 @@ pub trait Scheduler {
         Ok(())
     }
 
+    /// Read-only uninstall preflight: confirm every recorded scheduler leaf is
+    /// either the exact receipt-owned artifact or absent before any stop or
+    /// delete is attempted.
+    fn preflight_unregistration(
+        &mut self,
+        _platform: Platform,
+        _files: &[SchedulerFile],
+    ) -> Result<(), SchedulerError> {
+        Ok(())
+    }
+
     /// Check that the receipt still describes a live registration.
     fn verify_live(
         &mut self,
@@ -396,6 +418,16 @@ pub trait Scheduler {
     /// Reconfirm exact absence when retrying launchd cleanup, without bootout.
     fn verify_launchd_absent(&mut self, _files: &[SchedulerFile]) -> Result<(), SchedulerError> {
         Err(SchedulerError("cannot verify launchd absence".into()))
+    }
+
+    /// Report unrecorded launchd plist candidates without adopting or touching
+    /// them. Used only when no valid primary receipt can authorize cleanup and
+    /// to report unrelated candidates beside a successful cleanup.
+    fn inspect_launchd_orphans(
+        &mut self,
+        _home: &Path,
+    ) -> Result<Vec<LaunchdOrphan>, SchedulerError> {
+        Ok(Vec::new())
     }
 
     /// Reload native definitions after files were removed.
@@ -972,6 +1004,8 @@ fn quote_windows_argument(value: &str) -> String {
 pub struct SystemScheduler {
     #[cfg(target_os = "macos")]
     launchd_diagnostics: Option<launchd::Diagnostics>,
+    #[cfg(target_os = "macos")]
+    launchd_registration: RegistrationState,
     #[cfg(target_os = "linux")]
     systemd_registration: RegistrationState,
 }
@@ -1048,6 +1082,19 @@ impl Scheduler for SystemScheduler {
         Ok(())
     }
 
+    fn preflight_unregistration(
+        &mut self,
+        platform: Platform,
+        files: &[SchedulerFile],
+    ) -> Result<(), SchedulerError> {
+        #[cfg(target_os = "macos")]
+        if platform == Platform::Launchd {
+            return launchd::preflight_unregistration(files);
+        }
+        let _ = (platform, files);
+        Ok(())
+    }
+
     fn non_registration(&self, platform: Platform) -> Option<SchedulerRefusal> {
         match platform {
             Platform::Launchd => None,
@@ -1076,11 +1123,17 @@ impl Scheduler for SystemScheduler {
         if platform == Platform::SystemdUser {
             self.systemd_registration = RegistrationState::NotOwned;
         }
+        #[cfg(target_os = "macos")]
+        if platform == Platform::Launchd {
+            self.launchd_registration = RegistrationState::NotOwned;
+        }
         self.preflight(platform)?;
         #[cfg(target_os = "macos")]
         if platform == Platform::Launchd {
-            launchd::register(files, self.launchd_diagnostics.take().as_ref())?;
-            return Ok(Vec::new());
+            let (state, result) =
+                launchd::register(files, self.launchd_diagnostics.take().as_ref());
+            self.launchd_registration = state;
+            return result.map(|_| Vec::new());
         }
         #[cfg(target_os = "linux")]
         if platform == Platform::SystemdUser {
@@ -1168,6 +1221,10 @@ impl Scheduler for SystemScheduler {
         files: &[SchedulerFile],
         links: &[SchedulerLink],
     ) -> Result<(), SchedulerError> {
+        #[cfg(target_os = "macos")]
+        if platform == Platform::Launchd {
+            return launchd::verify_absent(files);
+        }
         let _ = platform;
         #[cfg(target_os = "linux")]
         if platform == Platform::SystemdUser {
@@ -1186,7 +1243,11 @@ impl Scheduler for SystemScheduler {
         {
             self.systemd_registration
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            self.launchd_registration
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             RegistrationState::Attempted
         }
@@ -1194,7 +1255,15 @@ impl Scheduler for SystemScheduler {
 
     #[cfg(target_os = "macos")]
     fn verify_launchd_absent(&mut self, files: &[SchedulerFile]) -> Result<(), SchedulerError> {
-        launchd::verify_absent(files)
+        launchd::verify_launchd_absent(files)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn inspect_launchd_orphans(
+        &mut self,
+        home: &Path,
+    ) -> Result<Vec<LaunchdOrphan>, SchedulerError> {
+        launchd::inspect_launchd_orphans(home)
     }
 
     fn reload(

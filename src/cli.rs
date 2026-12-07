@@ -784,30 +784,47 @@ fn run_uninstall(args: &Args) -> ExitCode {
         }
     };
     match crate::install::uninstall(&options) {
-        Ok(report) => {
-            if args.json {
-                match serde_json::to_string_pretty(&report) {
-                    Ok(text) => println!("{text}"),
-                    Err(error) => {
-                        eprintln!("ferun uninstall: cannot serialize report: {error}");
-                        return ExitCode::from(1);
-                    }
-                }
-            } else if report.removed {
-                println!("ferun uninstall: removed owned install artifacts");
-                if let Some(hook) = &report.hook_path {
-                    println!("git hook: {}", hook.display());
-                }
-            } else {
-                println!("ferun uninstall: no install receipt; nothing to remove");
+        Ok(report) => match uninstall_stdout(&report, args.json) {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
             }
-            ExitCode::SUCCESS
-        }
+            Err(error) => {
+                eprintln!("ferun uninstall: cannot serialize report: {error}");
+                ExitCode::from(1)
+            }
+        },
         Err(error) => {
             eprintln!("ferun uninstall: {error}");
             ExitCode::from(1)
         }
     }
+}
+
+fn uninstall_stdout(
+    report: &crate::install::UninstallReport,
+    json: bool,
+) -> Result<String, serde_json::Error> {
+    if json {
+        return serde_json::to_string_pretty(report);
+    }
+    let mut text = if report.removed {
+        "ferun uninstall: removed owned install artifacts".to_owned()
+    } else {
+        "ferun uninstall: no install receipt; nothing to remove".to_owned()
+    };
+    if report.removed
+        && let Some(hook) = &report.hook_path
+    {
+        text.push_str(&format!("\ngit hook: {}", hook.display()));
+    }
+    if !report.launchd_untouched.is_empty() {
+        text.push_str("\nlaunchd definitions left untouched:");
+        for orphan in &report.launchd_untouched {
+            text.push_str(&format!("\n  {}: {}", orphan.path.display(), orphan.status));
+        }
+    }
+    Ok(text)
 }
 
 fn run_hook_seed(args: &Args) -> ExitCode {
@@ -1192,6 +1209,44 @@ fn _assert_report_type(_: &CommandReport) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn case_e_uninstall_stdout_is_json_only_or_human_untouched_status() {
+        use crate::install::{UNINSTALL_SCHEMA, UninstallReport, UntouchedLaunchdDefinition};
+
+        let report = UninstallReport {
+            schema: UNINSTALL_SCHEMA,
+            action: "uninstall",
+            removed: true,
+            recovered_pending: false,
+            receipt: "install-receipt.json".into(),
+            argv: None,
+            hook_path: None,
+            hook_sha256: None,
+            scheduler: None,
+            profile_path: None,
+            launchd_untouched: vec![UntouchedLaunchdDefinition {
+                path: "other.plist".into(),
+                status: "launchctl print exited Some(0)".into(),
+            }],
+        };
+        let json: serde_json::Value =
+            serde_json::from_str(&uninstall_stdout(&report, true).unwrap())
+                .expect("all stdout must be one JSON value");
+        assert_eq!(json["schema"], "ferun.uninstall/v1");
+        assert_eq!(
+            json["launchd_untouched"],
+            serde_json::json!([{"path": "other.plist", "status": "launchctl print exited Some(0)"}]),
+        );
+        let human = uninstall_stdout(&report, false).unwrap();
+        assert_eq!(
+            human.lines().skip(1).collect::<Vec<_>>(),
+            [
+                "launchd definitions left untouched:",
+                "  other.plist: launchctl print exited Some(0)",
+            ]
+        );
+    }
 
     fn parse_args(values: &[&str]) -> Result<ParseOutcome, String> {
         parse(values.iter().map(OsString::from))

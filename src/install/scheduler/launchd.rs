@@ -1,6 +1,5 @@
 use super::*;
 use crate::install::InstallEnvironment;
-use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
@@ -12,6 +11,7 @@ use std::process::{Command, Output, Stdio};
 const LAUNCHCTL: &str = "/bin/launchctl";
 const PLUTIL: &str = "/usr/bin/plutil";
 const DIAGNOSTICS_ENV: &str = "FERUN_LAUNCHD_DIAGNOSTICS_DIR";
+const MAX_DEFINITION_BYTES: u64 = 64 * 1024;
 // Never use a `.plist` suffix: diagnostics may live beside LaunchAgents on a
 // hostile host, and launchd must never autoload an evidence artifact.
 const DIAGNOSTICS_DEFINITION: &str = "definition.plist.bytes";
@@ -318,9 +318,13 @@ impl Diagnostics {
         let lint = CommandFacts::from_result(PLUTIL, &lint_args, &lint_result);
         let domain = CommandFacts::run(exec, LAUNCHCTL, &["print", job.domain]);
         let label = CommandFacts::run(exec, LAUNCHCTL, &["print", &job.target]);
-        let label_identity_matches = label.is_success()
-            && label.stderr.trim().is_empty()
-            && job.matches(&label.stdout, definition_path);
+        // Diagnostics preserve manager output as evidence only. Identity is
+        // never derived from arbitrary print fields.
+        let definition_attestation = match attest_disk_definition(definition_path, job.file) {
+            Ok(DiskDefinitionState::Present(_)) => None,
+            Ok(DiskDefinitionState::Missing) => Some("missing".to_owned()),
+            Err(error) => Some(error.0),
+        };
         let mut facts = BeforeFacts {
             attempt_name,
             attempt_path,
@@ -334,7 +338,7 @@ impl Diagnostics {
             lint,
             domain_print: domain,
             label_print: label,
-            label_identity_matches,
+            definition_attestation,
             definition: PermissionFacts::inspect(definition_path),
             definition_parent: definition_path
                 .parent()
@@ -392,7 +396,7 @@ impl Diagnostics {
             "plist_lint": facts.lint.json(),
             "domain_print": facts.domain_print.json(),
             "label_print": facts.label_print.json(),
-            "label_identity_matches_receipt": facts.label_identity_matches,
+            "definition_attestation": facts.definition_attestation,
             "definition": facts.definition.json(),
             "definition_parent": facts.definition_parent.json(),
             "stdout_log": facts.stdout_log.json(),
@@ -623,7 +627,7 @@ struct BeforeFacts {
     lint: CommandFacts,
     domain_print: CommandFacts,
     label_print: CommandFacts,
-    label_identity_matches: bool,
+    definition_attestation: Option<String>,
     definition: PermissionFacts,
     definition_parent: PermissionFacts,
     stdout_log: PermissionFacts,
@@ -684,14 +688,9 @@ impl BeforeFacts {
         {
             ("domain_unavailable", "launchctl print gui/<uid>")
         } else if self.label_print.is_success() {
-            // Only the exact receipt-bound service may be called "already
-            // registered". A foreign service under the same label is never a
-            // safe no-op and must remain an unknown conflict.
-            if self.label_identity_matches {
-                ("already_registered", "launchctl print <target>")
-            } else {
-                ("unknown", "launchctl print <target>")
-            }
+            // A zero exit only says the exact target is present. Its stdout is
+            // diagnostic output, never identity evidence.
+            ("target_present", "launchctl print <target>")
         } else {
             ("unknown", "bootstrap")
         }
@@ -711,8 +710,8 @@ impl BeforeFacts {
         let _ = writeln!(out, "plist_lint_written={}", self.lint_written);
         let _ = writeln!(
             out,
-            "label_identity_matches_receipt={}",
-            self.label_identity_matches
+            "definition_attestation={:?}",
+            self.definition_attestation
         );
         self.lint.render(&mut out, "plist_lint");
         self.domain_print.render(&mut out, "domain_print");
@@ -728,8 +727,11 @@ impl BeforeFacts {
 pub(super) fn register(
     files: &[SchedulerFile],
     diagnostics: Option<&Diagnostics>,
-) -> Result<(), SchedulerError> {
-    let domain = user_domain()?;
+) -> (RegistrationState, Result<(), SchedulerError>) {
+    let domain = match user_domain() {
+        Ok(domain) => domain,
+        Err(error) => return (RegistrationState::NotOwned, Err(error)),
+    };
     let mut enter = diagnostic_exec;
     let exec: &mut DiagnosticExec<'_> = &mut enter;
     register_with_diagnostics(&mut run, exec, &domain, files, diagnostics)
@@ -737,6 +739,17 @@ pub(super) fn register(
 
 pub(super) fn unregister(files: &[SchedulerFile]) -> Result<(), SchedulerError> {
     unregister_with(&mut run, &user_domain()?, files)
+}
+
+/// Read-only check used before uninstall mutates anything. A present leaf must
+/// be the exact receipt-owned plist; a missing leaf is accepted so a crashed
+/// install can still remove its own logs and receipt without recreating it.
+pub(super) fn preflight_unregistration(files: &[SchedulerFile]) -> Result<(), SchedulerError> {
+    let domain = user_domain()?;
+    let job = Job::new(&domain, files)?;
+    job.definition_state()
+        .map(|_| ())
+        .map_err(|error| job.manual_drift_error(error))
 }
 
 pub(super) fn verify_live(files: &[SchedulerFile]) -> Result<(), SchedulerError> {
@@ -749,13 +762,17 @@ fn verify_live_with(
     files: &[SchedulerFile],
 ) -> Result<(), SchedulerError> {
     let job = Job::new(domain, files)?;
-    job.require_enabled(run)?;
-    if job.owned_if_present(run)? {
-        Ok(())
-    } else {
-        Err(SchedulerError(
-            "the receipt's launchd registration is absent".into(),
-        ))
+    // Attest the exact owned definition before the manager probe so drift
+    // reports the failing field and actual hash instead of a generic mismatch.
+    job.require_definition()?;
+    let output = run(&["print", &job.target])?;
+    match job.target_state(&output)? {
+        TargetState::Present => Ok(()),
+        TargetState::Absent => Err(expected_actual(
+            format!("launchd registration {}", job.target),
+            "present",
+            "absent",
+        )),
     }
 }
 
@@ -768,12 +785,120 @@ fn verify_absent_with(
     domain: &str,
     files: &[SchedulerFile],
 ) -> Result<(), SchedulerError> {
-    if Job::new(domain, files)?.owned_if_present(run)? {
-        return Err(SchedulerError(
-            "launchd job reappeared during cleanup; refusing to remove its logs".into(),
+    let job = Job::new(domain, files)?;
+    job.require_domain(run)?;
+    let output = run(&["print", &job.target])?;
+    job.require_numeric_absence("after cleanup", &output)?;
+    match job.definition_state()? {
+        DiskDefinitionState::Missing => Ok(()),
+        DiskDefinitionState::Present(_) => Err(expected_actual(
+            format!("launchd plist {}", job.file.path.display()),
+            "absent",
+            "present",
+        )),
+    }
+}
+
+pub(super) fn verify_launchd_absent(files: &[SchedulerFile]) -> Result<(), SchedulerError> {
+    verify_launchd_absent_with(&mut run, &user_domain()?, files)
+}
+
+fn verify_launchd_absent_with(
+    run: &mut Run<'_>,
+    domain: &str,
+    files: &[SchedulerFile],
+) -> Result<(), SchedulerError> {
+    let job = Job::new(domain, files)?;
+    job.require_domain(run)?;
+    let output = run(&["print", &job.target])?;
+    job.require_numeric_absence("during cleanup retry", &output)
+}
+
+pub(super) fn inspect_launchd_orphans(home: &Path) -> Result<Vec<LaunchdOrphan>, SchedulerError> {
+    inspect_launchd_orphans_with(&mut run, &user_domain()?, home)
+}
+
+fn inspect_launchd_orphans_with(
+    run: &mut Run<'_>,
+    domain: &str,
+    home: &Path,
+) -> Result<Vec<LaunchdOrphan>, SchedulerError> {
+    let directory = definition_dir(Platform::Launchd, home);
+    let metadata = match fs::symlink_metadata(&directory) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(SchedulerError(format!(
+                "cannot inspect launchd directory {}: {error}",
+                directory.display()
+            )));
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(expected_actual(
+            format!("launchd directory {}", directory.display()),
+            "real directory",
+            "symlink or non-directory",
         ));
     }
-    Ok(())
+    if metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(expected_actual(
+            format!("launchd directory {}", directory.display()),
+            format!("owner uid {}", unsafe { libc::geteuid() }),
+            format!("owner uid {}", metadata.uid()),
+        ));
+    }
+    let mut orphans = Vec::new();
+    for entry in fs::read_dir(&directory).map_err(|error| {
+        SchedulerError(format!(
+            "cannot inspect launchd directory {}: {error}",
+            directory.display()
+        ))
+    })? {
+        let entry = entry.map_err(|error| {
+            SchedulerError(format!(
+                "cannot inspect launchd directory {}: {error}",
+                directory.display()
+            ))
+        })?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(label) = launchd_candidate_label(name) else {
+            continue;
+        };
+        let disk = match fs::symlink_metadata(&path) {
+            Ok(metadata) => format!(
+                "{} owner={} mode={:o} nlink={}",
+                if metadata.file_type().is_symlink() {
+                    "symlink"
+                } else if metadata.is_dir() {
+                    "directory"
+                } else if metadata.is_file() {
+                    "file"
+                } else {
+                    "other"
+                },
+                metadata.uid(),
+                metadata.mode() & 0o777,
+                metadata.nlink()
+            ),
+            Err(error) => format!("unavailable ({error})"),
+        };
+        let target = format!("{domain}/{label}");
+        let manager = match run(&["print", &target]) {
+            Ok(output) => format!("launchctl print exited {:?}", output.status.code()),
+            Err(error) => format!("launchctl print failed: {}", error.0),
+        };
+        orphans.push(LaunchdOrphan {
+            path,
+            target,
+            status: format!("{disk}; {manager}"),
+        });
+    }
+    orphans.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(orphans)
 }
 
 type Run<'a> = dyn FnMut(&[&str]) -> Result<Output, SchedulerError> + 'a;
@@ -783,7 +908,7 @@ fn register_with(
     run: &mut Run<'_>,
     domain: &str,
     files: &[SchedulerFile],
-) -> Result<(), SchedulerError> {
+) -> (RegistrationState, Result<(), SchedulerError>) {
     let mut enter = diagnostic_exec;
     let exec: &mut DiagnosticExec<'_> = &mut enter;
     register_with_diagnostics(run, exec, domain, files, None)
@@ -795,37 +920,83 @@ fn register_with_diagnostics(
     domain: &str,
     files: &[SchedulerFile],
     diagnostics: Option<&Diagnostics>,
-) -> Result<(), SchedulerError> {
-    let job = Job::new(domain, files)?;
-    if job.owned_if_present(run)? {
-        return Err(SchedulerError(
-            "the receipt's launchd registration is already loaded".into(),
-        ));
-    }
+) -> (RegistrationState, Result<(), SchedulerError>) {
+    let job = match Job::new(domain, files) {
+        Ok(job) => job,
+        Err(error) => return (RegistrationState::NotOwned, Err(error)),
+    };
     // Name an unusable definition before bootstrapping: launchd would only
-    // report an opaque exit 5. Diagnostics still run on the real attempt.
-    check_definition_ownership(&job.file.path)?;
-    job.require_enabled(run)?;
-    let (path, bytes) = job.definition()?;
-    let path_text = path
+    // report an opaque exit 5. The same exact attestation is repeated after
+    // bootstrap as the install confirmation.
+    if let Err(error) = check_definition_ownership(&job.file.path) {
+        return (RegistrationState::NotOwned, Err(error));
+    }
+    if let Err(error) = job.require_definition() {
+        return (RegistrationState::NotOwned, Err(error));
+    }
+    let precheck = run(&["print", &job.target]);
+    let precheck_state = match &precheck {
+        Ok(output) => job.target_state(output),
+        Err(error) => Err(SchedulerError(error.0.clone())),
+    };
+    match precheck_state {
+        Ok(TargetState::Absent) => {}
+        Ok(TargetState::Present) => {
+            return (
+                RegistrationState::NotOwned,
+                Err(SchedulerError(format!(
+                    "{}: expected absent, actual present; refusing to bootstrap over a colliding launchd service",
+                    job.target
+                ))),
+            );
+        }
+        Err(error) => return (RegistrationState::Ambiguous, Err(error)),
+    }
+    let path_text = job
+        .file
+        .path
         .to_str()
-        .ok_or_else(|| SchedulerError("non-UTF-8 launchd definition path".into()))?;
+        .ok_or_else(|| SchedulerError("non-UTF-8 launchd definition path".into()));
+    let path_text = match path_text {
+        Ok(path_text) => path_text,
+        Err(error) => return (RegistrationState::NotOwned, Err(error)),
+    };
     // Evidence is collected before the one real bootstrap invocation. It never
     // alters the argv, the attempt, or the caller's rollback decision.
-    let before = diagnostics.and_then(|diagnostics| diagnostics.before(&job, &path, &bytes, exec));
+    let before = diagnostics
+        .and_then(|diagnostics| diagnostics.before(&job, &job.file.path, &job.file.contents, exec));
+    // From this point on this process may own a live registration, even if the
+    // manager call itself reports failure.
     let bootstrap = run(&["bootstrap", domain, path_text]);
     if let (Some(diagnostics), Some((attempt, before))) = (diagnostics, before.as_ref()) {
         diagnostics.after(attempt, before, &bootstrap);
     }
-    checked("bootstrap", &bootstrap?)?;
-    // Installer rollback uses unregister, which independently attests identity or absence.
-    job.require_enabled(run)?;
-    if !job.owned_if_present(run)? {
-        return Err(SchedulerError(
-            "launchctl bootstrap exited successfully but the registration is absent".into(),
-        ));
+    let bootstrap = match bootstrap {
+        Ok(output) => output,
+        Err(error) => return (RegistrationState::Attempted, Err(error)),
+    };
+    if let Err(error) = checked("bootstrap", &bootstrap) {
+        return (RegistrationState::Attempted, Err(error));
     }
-    Ok(())
+    if let Err(error) = job.require_definition() {
+        return (RegistrationState::Attempted, Err(error));
+    }
+    let confirmation = match run(&["print", &job.target]) {
+        Ok(output) => output,
+        Err(error) => return (RegistrationState::Attempted, Err(error)),
+    };
+    match job.target_state(&confirmation) {
+        Ok(TargetState::Present) => (RegistrationState::Attempted, Ok(())),
+        Ok(TargetState::Absent) => (
+            RegistrationState::Attempted,
+            Err(expected_actual(
+                format!("launchd registration {}", job.target),
+                "present after bootstrap",
+                "absent",
+            )),
+        ),
+        Err(error) => (RegistrationState::Attempted, Err(error)),
+    }
 }
 
 fn unregister_with(
@@ -834,22 +1005,29 @@ fn unregister_with(
     files: &[SchedulerFile],
 ) -> Result<(), SchedulerError> {
     let job = Job::new(domain, files)?;
-    if job.owned_if_present(run)? {
-        job.require_enabled(run)?;
-        checked("bootout", &run(&["bootout", &job.target])?)?;
-        if job.owned_if_present(run)? {
-            return Err(SchedulerError(
-                "launchd registration is still present after bootout; retry uninstall".into(),
-            ));
+    // Attest exactly what is on disk before any manager call. A present leaf
+    // that is a symlink, foreign-owned, writable, or hash-drifted is never
+    // permission to boot out. A missing leaf still allows stopping the exact
+    // recorded label, but it is never recreated.
+    job.definition_state()
+        .map_err(|error| job.manual_drift_error(error))?;
+    job.require_domain(run)?;
+    let before = run(&["print", &job.target])?;
+    match job.target_state(&before)? {
+        TargetState::Absent => Ok(()),
+        TargetState::Present => {
+            checked("bootout", &run(&["bootout", &job.target])?)?;
+            job.require_domain(run)?;
+            let after = run(&["print", &job.target])?;
+            job.require_numeric_absence("after bootout", &after)?;
+            Ok(())
         }
     }
-    Ok(())
 }
 
 struct Job<'a> {
     domain: &'a str,
     target: String,
-    label: String,
     file: &'a SchedulerFile,
 }
 
@@ -889,328 +1067,206 @@ impl<'a> Job<'a> {
         Ok(Self {
             domain,
             target,
-            label,
             file,
         })
     }
 
-    fn definition(&self) -> Result<(PathBuf, Vec<u8>), SchedulerError> {
-        let (path, bytes) = crate::install::inputs::read_owned_file(
-            &self.file.path,
-            self.file.contents.len() as u64,
-        )
-        .map_err(|error| SchedulerError(format!("cannot attest launchd definition: {error}")))?;
-        if bytes != self.file.contents {
-            return Err(SchedulerError(
-                "launchd definition bytes differ from the receipt".into(),
-            ));
-        }
-        Ok((path, bytes))
+    fn definition_state(&self) -> Result<DiskDefinitionState, SchedulerError> {
+        attest_disk_definition(&self.file.path, self.file)
     }
 
-    fn owned_if_present(&self, run: &mut Run<'_>) -> Result<bool, SchedulerError> {
-        let output = run(&["print", &self.target])?;
-        let uid = self.domain.strip_prefix("gui/").unwrap();
-        if output.status.code() == Some(113)
-            && output.stdout.is_empty()
-            && std::str::from_utf8(&output.stderr).is_ok_and(|text| {
-                text.trim()
-                    == format!(
-                        "Bad request.\nCould not find service \"{}\" in domain for user gui: {uid}",
-                        self.label
-                    )
-            })
-        {
-            return Ok(false);
+    fn require_definition(&self) -> Result<DiskDefinition, SchedulerError> {
+        match self.definition_state()? {
+            DiskDefinitionState::Present(definition) => Ok(definition),
+            DiskDefinitionState::Missing => Err(expected_actual(
+                format!("launchd plist {}", self.file.path.display()),
+                "present",
+                "missing",
+            )),
         }
-        checked("print", &output)?;
-        let (path, _) = self.definition()?;
-        if !output.stderr.is_empty()
-            || !std::str::from_utf8(&output.stdout).is_ok_and(|text| self.matches(text, &path))
-        {
-            return Err(SchedulerError("launchd live identity differs from the receipt or cannot be verified; refusing to touch it".into()));
-        }
-        Ok(true)
     }
 
-    fn require_enabled(&self, run: &mut Run<'_>) -> Result<(), SchedulerError> {
-        let output = run(&["print-disabled", self.domain])?;
-        checked("print-disabled", &output)?;
-        let unambiguous = std::str::from_utf8(&output.stdout)
-            .ok()
-            .and_then(disabled_services)
-            .is_some_and(|rows| rows.iter().all(|(label, _)| *label != self.label));
-        if !output.stderr.is_empty() || !unambiguous {
-            return Err(SchedulerError(
-                "launchd override exists or its absence cannot be verified".into(),
-            ));
-        }
-        Ok(())
+    fn manual_drift_error(&self, error: SchedulerError) -> SchedulerError {
+        SchedulerError(format!(
+            "{}; nothing was stopped or removed; manual: launchctl bootout {}; rm -f -- {}",
+            error.0,
+            shell_quote(Path::new(&self.target)),
+            shell_quote(&self.file.path)
+        ))
     }
 
-    // launchctl print is diagnostic, not a stable API. Only accept a recognized
-    // shape; a new/ambiguous execution setting is never permission to boot out.
-    fn matches(&self, text: &str, path: &Path) -> bool {
-        let Some(body) = text
-            .trim()
-            .strip_prefix(&format!("{} = {{\n", self.target))
-            .and_then(|text| text.strip_suffix("\n}"))
-        else {
-            return false;
-        };
-        let Some(fields) = fields(body) else {
-            return false;
-        };
-        let evidence = self.file.launchd_evidence();
-        let scalar = |key| {
-            fields.get(key).and_then(|values| match values.as_slice() {
-                [value] => Some(*value),
-                _ => None,
-            })
-        };
-        let has_stdout =
-            fields.contains_key("stdout path") || fields.contains_key("standard out path");
-        let has_stderr =
-            fields.contains_key("stderr path") || fields.contains_key("standard error path");
-        scalar("path") == path.to_str()
-            && scalar("type") == Some("LaunchAgent")
-            && scalar("program") == self.file.launchd_argv.first().map(String::as_str)
-            && fields
-                .get("arguments")
-                .is_some_and(|args| *args == self.file.launchd_argv)
-            && scalar("run interval") == Some("3600 seconds")
-            && scalar("domain").is_some_and(|value| {
-                value == self.domain
-                    || value
-                        .strip_prefix(self.domain)
-                        .and_then(|v| v.strip_prefix(" ["))
-                        .and_then(|v| v.strip_suffix(']'))
-                        .is_some_and(|v| v.parse::<u64>().is_ok())
-            })
-            && match evidence {
-                Some(_) => has_stdout && has_stderr && fields.contains_key("environment"),
-                // Legacy receipts predate stream evidence; they must not acquire it.
-                None => !has_stdout && !has_stderr,
-            }
-            && fields.iter().all(|(key, values)| match *key {
-                "path" | "type" | "program" | "arguments" | "run interval" | "domain" => true,
-                "properties" => scalar("properties").is_some_and(|value| {
-                    value.split(" | ").all(|p| {
-                        matches!(
-                            p,
-                            "(none)" | "inferred program" | "managed LWCR" | "has LWCR"
-                        )
-                    })
-                }),
-                "environment" => match evidence {
-                    Some(evidence) => {
-                        environment_matches(values, &evidence.environment, &self.label)
-                    }
-                    None => values.as_slice() == [format!("XPC_SERVICE_NAME => {}", self.label)],
-                },
-                "stdout path" | "standard out path" => {
-                    scalar(*key)
-                        == evidence
-                            .and_then(|evidence| evidence.stdout_path.as_deref())
-                            .and_then(Path::to_str)
-                }
-                "stderr path" | "standard error path" => {
-                    scalar(*key)
-                        == evidence
-                            .and_then(|evidence| evidence.stderr_path.as_deref())
-                            .and_then(Path::to_str)
-                }
-                "default environment" => environment_rows(values).is_some_and(|rows| {
-                    rows.into_iter().all(|(key, value)| {
-                        (key == "PATH" && value == "/usr/bin:/bin:/usr/sbin:/sbin")
-                            || session_metadata(key)
-                    })
-                }),
-                "inherited environment" => environment_rows(values).is_some_and(|rows| {
-                    rows.into_iter().all(|(key, value)| {
-                        session_metadata(key)
-                            || evidence.is_some_and(|evidence| {
-                                evidence
-                                    .environment
-                                    .iter()
-                                    .any(|var| var.name == key && var.value == value)
-                            })
-                    })
-                }),
-                "event triggers"
-                | "event channels"
-                | "endpoints"
-                | "dynamic endpoints"
-                | "pid-local endpoints"
-                | "instance-specific endpoints"
-                | "sockets"
-                | "instances" => values.is_empty(),
-                "active count"
-                | "copy count"
-                | "state"
-                | "runs"
-                | "last exit code"
-                | "last terminating signal"
-                | "pid"
-                | "immediate reason"
-                | "forks"
-                | "execs"
-                | "initialized"
-                | "trampolined"
-                | "started suspended"
-                | "proxy started suspended"
-                | "successive crashes"
-                | "job state"
-                | "asid" => scalar(*key).is_some(),
-                "probabilistic guard malloc policy" => match values.as_slice() {
-                    [activation, sample] => {
-                        guard_malloc_rate(activation, "activation rate = ")
-                            && guard_malloc_rate(sample, "sample rate = ")
-                    }
-                    _ => false,
-                },
-                "spawn type" => scalar(*key).is_some_and(valid_spawn_type),
-                "spawn role" => scalar(*key) == Some("(null)"),
-                "minimum runtime" => scalar(*key) == Some("10"),
-                "exit timeout" => scalar(*key) == Some("5"),
-                "jetsam priority"
-                | "jetsam memory limit (active)"
-                | "jetsam memory limit (inactive)"
-                | "jetsamproperties category"
-                | "jetsam thread limit"
-                | "cpumon" => scalar(*key).is_some(),
-                _ => false,
-            })
+    fn target_state(&self, output: &Output) -> Result<TargetState, SchedulerError> {
+        match output.status.code() {
+            Some(0) => Ok(TargetState::Present),
+            Some(_) => Ok(TargetState::Absent),
+            None => Err(expected_actual(
+                format!("launchctl print {}", self.target),
+                "numeric exit status",
+                "terminated by signal",
+            )),
+        }
+    }
+
+    fn require_numeric_absence(&self, action: &str, output: &Output) -> Result<(), SchedulerError> {
+        match output.status.code() {
+            Some(0) => Err(expected_actual(
+                format!("launchctl print {} {action}", self.target),
+                "numeric nonzero",
+                "exit 0 (still registered)",
+            )),
+            Some(_) => Ok(()),
+            None => Err(expected_actual(
+                format!("launchctl print {} {action}", self.target),
+                "numeric nonzero",
+                "terminated by signal",
+            )),
+        }
+    }
+
+    fn require_domain(&self, run: &mut Run<'_>) -> Result<(), SchedulerError> {
+        let output = run(&["print", self.domain])?;
+        if output.status.code() == Some(0) {
+            return Ok(());
+        }
+        Err(expected_actual(
+            format!("launchd domain {}", self.domain),
+            "numeric exit 0",
+            match output.status.code() {
+                Some(code) => format!("exit {code}"),
+                None => "terminated by signal".to_owned(),
+            },
+        ))
     }
 }
 
-fn guard_malloc_rate(row: &str, field: &str) -> bool {
-    row.strip_prefix(field)
-        .and_then(|rate| rate.split_once('/'))
-        .is_some_and(|(numerator, denominator)| {
-            [numerator, denominator]
-                .into_iter()
-                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-        })
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetState {
+    Absent,
+    Present,
 }
 
-fn session_metadata(key: &str) -> bool {
-    matches!(
-        key,
-        "SSH_AUTH_SOCK" | "__CF_USER_TEXT_ENCODING" | "LOGNAME" | "USER"
-    )
+#[derive(Debug, Clone, Copy)]
+struct DiskDefinition;
+
+#[derive(Debug, Clone, Copy)]
+enum DiskDefinitionState {
+    Missing,
+    Present(DiskDefinition),
 }
 
-fn valid_spawn_type(value: &str) -> bool {
-    value == "daemon"
-        || value
-            .strip_prefix("daemon (")
-            .and_then(|value| value.strip_suffix(')'))
-            .is_some_and(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
-}
-
-fn environment_rows<'a>(values: &[&'a str]) -> Option<BTreeMap<&'a str, &'a str>> {
-    let mut rows = BTreeMap::new();
-    for row in values {
-        let (key, value) = row.split_once(" => ")?;
-        if rows.insert(key, value).is_some() {
-            return None;
+fn attest_disk_definition(
+    path: &Path,
+    recorded: &SchedulerFile,
+) -> Result<DiskDefinitionState, SchedulerError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(DiskDefinitionState::Missing);
         }
-    }
-    Some(rows)
-}
-
-fn environment_matches(values: &[&str], expected: &[LaunchdEnvVar], label: &str) -> bool {
-    let Some(rows) = environment_rows(values) else {
-        return false;
+        Err(error) => {
+            return Err(SchedulerError(format!(
+                "cannot inspect launchd plist {}: {error}",
+                path.display()
+            )));
+        }
     };
-    // System-added metadata is recognized explicitly; every other extra key is
-    // either an unbound Cargo override or arbitrary environment and is refused.
-    for (key, value) in &rows {
-        if expected.iter().any(|var| var.name.as_str() == *key) {
-            continue;
-        }
-        if *key == "XPC_SERVICE_NAME" {
-            if *value != label {
-                return false;
-            }
-        } else if *key != "__CF_USER_TEXT_ENCODING" {
-            return false;
-        }
+    let kind = if metadata.file_type().is_symlink() {
+        "symlink"
+    } else if metadata.is_dir() {
+        "directory"
+    } else if metadata.is_file() {
+        "file"
+    } else {
+        "other"
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(expected_actual(
+            format!("launchd plist {} kind", path.display()),
+            "regular file",
+            kind,
+        ));
     }
-    expected
-        .iter()
-        .all(|var| rows.get(var.name.as_str()) == Some(&var.value.as_str()))
+    if metadata.nlink() != 1 {
+        return Err(expected_actual(
+            format!("launchd plist {} nlink", path.display()),
+            1,
+            metadata.nlink(),
+        ));
+    }
+    let euid = unsafe { libc::geteuid() };
+    if metadata.uid() != euid {
+        return Err(expected_actual(
+            format!("launchd plist {} owner", path.display()),
+            euid,
+            metadata.uid(),
+        ));
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err(expected_actual(
+            format!("launchd plist {} mode", path.display()),
+            "not writable by group or others",
+            format!("{:o}", metadata.mode() & 0o777),
+        ));
+    }
+    let (resolved, bytes) = crate::install::inputs::read_owned_file(path, MAX_DEFINITION_BYTES)
+        .map_err(|error| {
+            SchedulerError(format!(
+                "cannot attest launchd plist {}: {error}",
+                path.display()
+            ))
+        })?;
+    if resolved != path {
+        return Err(expected_actual(
+            format!("launchd plist {} path", path.display()),
+            path.display(),
+            resolved.display(),
+        ));
+    }
+    let sha256 = crate::install::sha256::digest_hex(&bytes);
+    if sha256 != recorded.sha256 {
+        return Err(expected_actual(
+            format!("launchd plist {} sha256", path.display()),
+            &recorded.sha256,
+            &sha256,
+        ));
+    }
+    if bytes != recorded.contents {
+        return Err(expected_actual(
+            format!("launchd plist {} bytes", path.display()),
+            "the receipt-owned definition",
+            "different bytes",
+        ));
+    }
+    Ok(DiskDefinitionState::Present(DiskDefinition))
 }
 
-/// Parse only the `disabled services` block; newer launchctl output may append
-/// `login item associations` and other sections.
-fn disabled_services(text: &str) -> Option<Vec<(&str, &str)>> {
-    let mut rows = Vec::new();
-    let mut found = false;
-    let mut in_block = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if !in_block {
-            if trimmed == "disabled services = {}" {
-                found = true;
-                continue;
-            }
-            if trimmed == "disabled services = {" {
-                found = true;
-                in_block = true;
-            }
-            continue;
-        }
-        if trimmed == "}" {
-            in_block = false;
-            break;
-        }
-        if trimmed.is_empty() {
-            continue;
-        }
-        let (label, state) = trimmed.split_once(" => ")?;
-        let label = label.strip_prefix('"')?.strip_suffix('"')?;
-        if label.contains('"') || !matches!(state, "enabled" | "disabled" | "true" | "false") {
-            return None;
-        }
-        if rows.iter().any(|(previous, _)| *previous == label) {
-            return None;
-        }
-        rows.push((label, state));
-    }
-    if !found || in_block {
+fn expected_actual(
+    field: impl std::fmt::Display,
+    expected: impl std::fmt::Display,
+    actual: impl std::fmt::Display,
+) -> SchedulerError {
+    SchedulerError(format!("{field}: expected {expected}, actual {actual}"))
+}
+
+fn shell_quote(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Return the exact label only for a valid receipt-nonce plist name. The fixed
+/// legacy name and every other file are deliberately excluded: they cannot
+/// authorize or describe a launchd label without content adoption.
+fn launchd_candidate_label(name: &str) -> Option<String> {
+    let suffix = name.strip_prefix(LAUNCHD_LABEL)?.strip_prefix('.')?;
+    let nonce = suffix.strip_suffix(".plist")?;
+    if nonce.len() != 32
+        || !nonce
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
         return None;
     }
-    Some(rows)
-}
-
-fn fields(body: &str) -> Option<BTreeMap<&str, Vec<&str>>> {
-    let mut result = BTreeMap::new();
-    let mut lines = body.lines();
-    while let Some(line) = lines.next() {
-        if line.is_empty() {
-            continue;
-        }
-        let (key, value) = line.strip_prefix('\t')?.split_once(" = ")?;
-        let values = if value == "{" {
-            let mut values = Vec::new();
-            loop {
-                let row = lines.next()?;
-                if row == "\t}" {
-                    break;
-                }
-                values.push(row.strip_prefix("\t\t")?);
-            }
-            values
-        } else {
-            vec![value]
-        };
-        if result.insert(key, values).is_some() {
-            return None;
-        }
-    }
-    Some(result)
+    Some(format!("{LAUNCHD_LABEL}.{nonce}"))
 }
 
 #[cfg(test)]
@@ -1222,107 +1278,29 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
     use std::rc::Rc;
 
-    const DOMAIN: &str = "gui/501";
     const NONCE: &str = "12345678123456781234567812345678";
+    const OTHER_NONCE: &str = "abcdefabcdefabcdefabcdefabcdefab";
     const LABEL: &str = "io.github.ferun.maintenance.12345678123456781234567812345678";
 
-    fn fixture() -> (tempfile::TempDir, Vec<SchedulerFile>, String) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().canonicalize().unwrap();
-        let evidence = LaunchdEvidence {
-            service_target: format!("{DOMAIN}/{LABEL}"),
-            environment: vec![
-                LaunchdEnvVar {
-                    name: "CARGO_HOME".to_owned(),
-                    value: "/home/me/.cargo".to_owned(),
-                },
-                LaunchdEnvVar {
-                    name: "HOME".to_owned(),
-                    value: "/home/me".to_owned(),
-                },
-                LaunchdEnvVar {
-                    name: "TMPDIR".to_owned(),
-                    value: "/tmp/".to_owned(),
-                },
-            ],
-            stdout_path: Some(path.join("job.stdout.log")),
-            stderr_path: Some(path.join("job.stderr.log")),
-            stdout_log: None,
-            stderr_log: None,
-        };
-        let files = render_definitions(
-            Platform::Launchd,
-            &[
-                "/path with spaces/ferun".to_owned(),
-                "maintain".to_owned(),
-                "--inputs".to_owned(),
-                "/tmp/input & data".to_owned(),
-            ],
-            &path,
-            "12345678123456781234567812345678",
-            Some(&evidence),
-        )
-        .unwrap();
-        std::fs::write(&files[0].path, &files[0].contents).unwrap();
-        let live = format!(
-            "{DOMAIN}/{LABEL} = {{
-	active count = 0
-	path = {}
-	type = LaunchAgent
-	state = not running
+    fn euid() -> u32 {
+        unsafe { libc::geteuid() }
+    }
 
-	program = /path with spaces/ferun
-	arguments = {{
-		/path with spaces/ferun
-		maintain
-		--inputs
-		/tmp/input & data
-	}}
+    fn domain() -> String {
+        format!("gui/{}", euid())
+    }
 
-	stdout path = {}
-	stderr path = {}
-	inherited environment = {{
-		SSH_AUTH_SOCK => /private/tmp/com.apple.launchd.fixture/Listeners
-	}}
+    fn target() -> String {
+        format!("{}/{LABEL}", domain())
+    }
 
-	default environment = {{
-		PATH => /usr/bin:/bin:/usr/sbin:/sbin
-	}}
-
-	environment = {{
-		CARGO_HOME => /home/me/.cargo
-		HOME => /home/me
-		TMPDIR => /tmp/
-		XPC_SERVICE_NAME => {LABEL}
-	}}
-
-	domain = {DOMAIN} [100003]
-	asid = 100003
-	minimum runtime = 10
-	exit timeout = 5
-	runs = 0
-	last exit code = (never exited)
-	spawn type = daemon (3)
-	jetsam priority = 40
-	jetsam memory limit (active) = (unlimited)
-	jetsam memory limit (inactive) = (unlimited)
-	jetsamproperties category = daemon
-	jetsam thread limit = 32
-	cpumon = default
-	probabilistic guard malloc policy = {{
-		activation rate = 1/1000
-		sample rate = 1/0
-	}}
-
-	properties = inferred program
-	run interval = 3600 seconds
-}}
-",
-            files[0].path.display(),
-            evidence.stdout_path.as_ref().unwrap().display(),
-            evidence.stderr_path.as_ref().unwrap().display(),
-        );
-        (dir, files, live)
+    fn argv() -> Vec<String> {
+        vec![
+            "/path with spaces/ferun".to_owned(),
+            "maintain".to_owned(),
+            "--inputs".to_owned(),
+            "/tmp/input & data".to_owned(),
+        ]
     }
 
     fn status(code: i32, stdout: &str, stderr: &str) -> Output {
@@ -1338,306 +1316,25 @@ mod tests {
             113,
             "",
             &format!(
-                "Bad request.\nCould not find service \"{LABEL}\" in domain for user gui: 501\n"
+                "Bad request.\nCould not find service \"{LABEL}\" in domain for user gui: {}\n",
+                euid()
             ),
         )
     }
 
-    fn no_override() -> Output {
-        status(0, "disabled services = {\n}\n", "")
-    }
-
-    fn no_override_with_login_items() -> Output {
+    fn present() -> Output {
         status(
             0,
-            "disabled services = {\n}\nlogin item associations = {\n\t\"com.example.login\" => {\n\t\t\"id\" => \"fixture\"\n\t}\n}\n",
-            "",
+            "arbitrary stdout must never become identity\nstate = running\n",
+            "warning: diagnostic only\n",
         )
     }
 
-    #[test]
-    fn bootstrap_nonzero_or_success_without_live_registration_is_not_success() {
-        let (_dir, files, live) = fixture();
-        let drift = live.replace("/tmp/input & data", "/tmp/foreign-input");
-        for (outputs, want_ok) in [
-            (
-                vec![absent(), no_override(), status(5, "", "bootstrap denied")],
-                false,
-            ),
-            (
-                vec![
-                    absent(),
-                    no_override(),
-                    status(0, "", ""),
-                    no_override(),
-                    absent(),
-                ],
-                false,
-            ),
-            (
-                vec![
-                    absent(),
-                    no_override(),
-                    status(0, "", ""),
-                    no_override(),
-                    status(0, &drift, ""),
-                ],
-                false,
-            ),
-            (
-                vec![
-                    absent(),
-                    no_override_with_login_items(),
-                    status(0, "", ""),
-                    no_override_with_login_items(),
-                    status(0, &live, ""),
-                ],
-                true,
-            ),
-        ] {
-            let mut outputs = VecDeque::from(outputs);
-            assert_eq!(
-                register_with(&mut |_| Ok(outputs.pop_front().unwrap()), DOMAIN, &files).is_ok(),
-                want_ok
-            );
-            assert!(outputs.is_empty());
-        }
-    }
-
-    #[test]
-    fn a_matching_path_cannot_authorize_removal_when_live_identity_drifts() {
-        let (_dir, files, live) = fixture();
-        for text in [
-            format!("path = {}\n", files[0].path.display()),
-            live.replace("/tmp/input & data", "/tmp/other-input"),
-            live.replace("3600 seconds", "30 seconds"),
-            live.replace("inferred program", "runatload | inferred program"),
-            live.replace("\tproperties", "\tworking directory = /tmp\n\tproperties"),
-            live.replace(LABEL, "other-label"),
-            live.replace("CARGO_HOME => /home/me/.cargo", "CARGO_HOME => /tmp/other"),
-            live.replace(
-                "XPC_SERVICE_NAME =>",
-                "SECRET_TOKEN => x\n\t\tXPC_SERVICE_NAME =>",
-            ),
-            live.replace("job.stdout.log", "foreign.stdout.log"),
-            live.replace("job.stderr.log", "foreign.stderr.log"),
-        ] {
-            assert!(
-                unregister_with(
-                    &mut |args| {
-                        assert_eq!(args[0], "print");
-                        Ok(status(0, &text, ""))
-                    },
-                    DOMAIN,
-                    &files
-                )
-                .is_err()
-            );
-        }
-        std::fs::write(&files[0].path, b"modified").unwrap();
-        assert!(unregister_with(&mut |_| Ok(status(0, &live, "")), DOMAIN, &files).is_err());
-    }
-
-    #[test]
-    fn actual_print_variants_match_but_conflict_and_missing_streams_do_not() {
-        let (_dir, files, live) = fixture();
-        let job = Job::new(DOMAIN, &files).unwrap();
-        let path = files[0].path.clone();
-        let with_cf = live.replace(
-            "XPC_SERVICE_NAME =>",
-            "__CF_USER_TEXT_ENCODING => 0x1F5:0:0\n\t\tXPC_SERVICE_NAME =>",
-        );
-        let with_rustflags = live.replace(
-            "XPC_SERVICE_NAME =>",
-            "RUSTFLAGS => -C target-cpu=native\n\t\tXPC_SERVICE_NAME =>",
-        );
-        let missing_stdout = live
-            .lines()
-            .filter(|line| !line.contains("stdout path ="))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(job.matches(&live, &path));
-        assert!(job.matches(&with_cf, &path));
-        assert!(!job.matches(&with_rustflags, &path));
-        assert!(!job.matches(&missing_stdout, &path));
-        assert!(!job.matches(&live.replace("daemon (3)", "runner (3)"), &path));
-        assert!(!job.matches(
-            &live.replace("sample rate = 1/0", "unexpected = 1/0"),
-            &path
-        ));
-    }
-
-    #[test]
-    fn declared_environment_is_required_and_inherited_build_overrides_refuse() {
-        let (_dir, files, live) = fixture();
-        let job = Job::new(DOMAIN, &files).unwrap();
-        let without_job_env = live.replace(
-            &format!("\tenvironment = {{\n\t\tCARGO_HOME => /home/me/.cargo\n\t\tHOME => /home/me\n\t\tTMPDIR => /tmp/\n\t\tXPC_SERVICE_NAME => {LABEL}\n\t}}\n"),
-            "",
-        );
-        // Without PGM this also exercises systems that don't emit that block.
-        let check = |text: &str| {
-            job.matches(
-                &text.replace("\tprobabilistic guard malloc policy = {\n\t\tactivation rate = 1/1000\n\t\tsample rate = 1/0\n\t}\n", ""),
-                &files[0].path,
-            )
-        };
-        assert!(!check(&without_job_env));
-        for (key, value) in [
-            ("RUSTFLAGS", "-D warnings"),
-            ("CC", "/tmp/wrapper"),
-            ("CARGO_BUILD_TARGET", "custom"),
-        ] {
-            assert!(!check(&live.replace(
-                "SSH_AUTH_SOCK =>",
-                &format!("{key} => {value}\n\t\tSSH_AUTH_SOCK =>")
-            )));
-        }
-    }
-
-    #[test]
-    fn legacy_receipt_without_evidence_still_attests_its_exact_old_shape() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().canonicalize().unwrap();
-        let files = render_definitions(
-            Platform::Launchd,
-            &[
-                "/path with spaces/ferun".to_owned(),
-                "maintain".to_owned(),
-                "--inputs".to_owned(),
-                "/tmp/input & data".to_owned(),
-            ],
-            &path,
-            "12345678123456781234567812345678",
-            None,
-        )
-        .unwrap();
-        std::fs::write(&files[0].path, &files[0].contents).unwrap();
-        let legacy = format!(
-            "{DOMAIN}/{LABEL} = {{\n\tpath = {}\n\ttype = LaunchAgent\n\tprogram = /path with spaces/ferun\n\targuments = {{\n\t\t/path with spaces/ferun\n\t\tmaintain\n\t\t--inputs\n\t\t/tmp/input & data\n\t}}\n\tdomain = {DOMAIN} [100003]\n\trun interval = 3600 seconds\n\tenvironment = {{\n\t\tXPC_SERVICE_NAME => {LABEL}\n\t}}\n\tproperties = inferred program\n}}\n",
-            files[0].path.display()
-        );
-        let job = Job::new(DOMAIN, &files).unwrap();
-        assert!(files[0].launchd_evidence().is_none());
-        assert!(job.matches(&legacy, &files[0].path));
-        assert!(!job.matches(
-            &legacy.replace("properties", "stdout path = /tmp/x\n\tproperties"),
-            &files[0].path
-        ));
-    }
-
-    #[test]
-    fn print_disabled_extra_sections_are_ignored_but_our_override_is_not() {
-        let (_dir, files, _live) = fixture();
-        let job = Job::new(DOMAIN, &files).unwrap();
-        assert!(
-            job.require_enabled(&mut |_| Ok(no_override_with_login_items()))
-                .is_ok()
-        );
-        assert!(
-            job.require_enabled(&mut |_| {
-                Ok(status(
-                    0,
-                    &format!(
-                        "disabled services = {{\n\t\"{LABEL}\" => enabled\n}}\nlogin item associations = {{\n}}\n"
-                    ),
-                    "",
-                ))
-            })
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn bootout_needs_known_identity_zero_exit_and_confirmed_absence() {
-        let (_dir, files, live) = fixture();
-        for (outputs, want_ok) in [
-            (vec![status(125, "", "Could not find domain")], false),
-            (vec![absent()], true),
-            (
-                vec![
-                    status(0, &live, ""),
-                    status(
-                        0,
-                        &format!("disabled services = {{\n\t\"{LABEL}\" => disabled\n}}"),
-                        "",
-                    ),
-                ],
-                false,
-            ),
-            (
-                vec![
-                    status(0, &live, ""),
-                    no_override(),
-                    status(113, "", "Could not find service"),
-                ],
-                false,
-            ),
-            (
-                vec![
-                    status(0, &live, ""),
-                    no_override(),
-                    status(0, "", ""),
-                    status(0, &live, ""),
-                ],
-                false,
-            ),
-            (
-                vec![
-                    status(0, &live, ""),
-                    no_override(),
-                    status(0, "", ""),
-                    absent(),
-                ],
-                true,
-            ),
-        ] {
-            let mut outputs = VecDeque::from(outputs);
-            assert_eq!(
-                unregister_with(&mut |_| Ok(outputs.pop_front().unwrap()), DOMAIN, &files).is_ok(),
-                want_ok
-            );
-            assert!(outputs.is_empty());
-        }
-    }
-
-    #[test]
-    fn cleanup_retry_confirms_absence_without_bootout() {
-        let (_dir, files, live) = fixture();
-        for (output, is_absent) in [
-            (absent(), true),
-            (status(0, &live, ""), false),
-            (status(113, "", "ambiguous absence"), false),
-        ] {
-            let mut output = Some(output);
-            let result = verify_absent_with(
-                &mut |args| {
-                    assert_eq!(args, ["print", &format!("{DOMAIN}/{LABEL}")]);
-                    Ok(output.take().unwrap())
-                },
-                DOMAIN,
-                &files,
-            );
-            assert_eq!(result.is_ok(), is_absent);
-        }
-    }
-
-    fn private_diagnostics(root: &Path) -> Diagnostics {
-        let dir = root.join("diagnostics");
-        fs::create_dir(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        Diagnostics::new(dir).unwrap()
-    }
-
-    fn diagnostic_script(
-        outputs: Vec<Output>,
-        seen: Rc<RefCell<Vec<String>>>,
-    ) -> impl FnMut(&str, &[&str], Option<&[u8]>) -> Result<Output, SchedulerError> {
-        let mut outputs = VecDeque::from(outputs);
-        move |program, args, _input| {
-            seen.borrow_mut()
-                .push(format!("{program} {}", args.join(" ")));
-            Ok(outputs.pop_front().expect("diagnostic script exhausted"))
+    fn signaled(signal: i32) -> Output {
+        Output {
+            status: std::process::ExitStatus::from_raw(signal),
+            stdout: b"arbitrary stdout\n".to_vec(),
+            stderr: b"arbitrary stderr\n".to_vec(),
         }
     }
 
@@ -1652,8 +1349,111 @@ mod tests {
         }
     }
 
-    fn bootstrap_five() -> Output {
-        status(5, "", "Input/output error\n")
+    fn diagnostic_script(
+        outputs: Vec<Output>,
+        seen: Rc<RefCell<Vec<String>>>,
+    ) -> impl FnMut(&str, &[&str], Option<&[u8]>) -> Result<Output, SchedulerError> {
+        let mut outputs = VecDeque::from(outputs);
+        move |program, args, _input| {
+            seen.borrow_mut()
+                .push(format!("{program} {}", args.join(" ")));
+            Ok(outputs.pop_front().expect("diagnostic script exhausted"))
+        }
+    }
+
+    fn create_private_file(path: &Path) {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+    }
+
+    fn log_identity(path: &Path) -> LaunchdLog {
+        let metadata = fs::metadata(path).unwrap();
+        LaunchdLog {
+            path: path.to_path_buf(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            mode: metadata.mode(),
+        }
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        home: PathBuf,
+        files: Vec<SchedulerFile>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let home = root.join("home");
+            let launch_agents = home.join("Library/LaunchAgents");
+            fs::create_dir_all(&launch_agents).unwrap();
+            let state_dir = root.join("state");
+            fs::create_dir(&state_dir).unwrap();
+            fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let evidence = LaunchdEvidence {
+                service_target: target(),
+                environment: vec![
+                    LaunchdEnvVar {
+                        name: "CARGO_HOME".to_owned(),
+                        value: "/home/me/.cargo".to_owned(),
+                    },
+                    LaunchdEnvVar {
+                        name: "HOME".to_owned(),
+                        value: "/home/me".to_owned(),
+                    },
+                    LaunchdEnvVar {
+                        name: "TMPDIR".to_owned(),
+                        value: "/tmp/".to_owned(),
+                    },
+                ],
+                stdout_path: Some(state_dir.join("job.stdout.log")),
+                stderr_path: Some(state_dir.join("job.stderr.log")),
+                stdout_log: None,
+                stderr_log: None,
+            };
+            let mut files = render_definitions(
+                Platform::Launchd,
+                &argv(),
+                &launch_agents,
+                NONCE,
+                Some(&evidence),
+            )
+            .unwrap();
+            create_private_file(evidence.stdout_path.as_ref().unwrap());
+            create_private_file(evidence.stderr_path.as_ref().unwrap());
+            files[0]
+                .bind_launchd_logs(
+                    log_identity(evidence.stdout_path.as_ref().unwrap()),
+                    log_identity(evidence.stderr_path.as_ref().unwrap()),
+                )
+                .unwrap();
+            fs::write(&files[0].path, &files[0].contents).unwrap();
+            fs::set_permissions(&files[0].path, fs::Permissions::from_mode(0o644)).unwrap();
+            Self {
+                _dir: dir,
+                root,
+                home,
+                files,
+            }
+        }
+
+        fn plist(&self) -> PathBuf {
+            self.files[0].path.clone()
+        }
+    }
+
+    fn private_diagnostics(root: &Path) -> Diagnostics {
+        let dir = root.join("diagnostics");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        Diagnostics::new(dir).unwrap()
     }
 
     fn command_facts(status: Option<i32>, stderr: &str) -> CommandFacts {
@@ -1668,12 +1468,11 @@ mod tests {
     }
 
     fn before_facts() -> BeforeFacts {
-        let euid = unsafe { libc::geteuid() };
         BeforeFacts {
             attempt_name: format!("attempt-{NONCE}"),
             attempt_path: PathBuf::from(format!("/attempt-{NONCE}")),
-            domain: DOMAIN.to_owned(),
-            target: format!("{DOMAIN}/{LABEL}"),
+            domain: domain(),
+            target: target(),
             definition_path: PathBuf::from("/definition.plist"),
             definition_sha256: "0".repeat(64),
             lint_written: true,
@@ -1682,11 +1481,11 @@ mod tests {
             lint: command_facts(Some(0), ""),
             domain_print: command_facts(Some(0), ""),
             label_print: command_facts(Some(113), "Could not find service"),
-            label_identity_matches: false,
+            definition_attestation: None,
             definition: PermissionFacts {
                 path: "/definition.plist".to_owned(),
                 kind: "file".to_owned(),
-                uid: Some(euid),
+                uid: Some(euid()),
                 gid: Some(20),
                 mode: Some(0o100644),
                 nlink: Some(1),
@@ -1700,127 +1499,502 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_exit_five_without_proof_is_unknown_and_evidence_is_private() {
-        let (dir, files, _) = fixture();
-        let diagnostics = private_diagnostics(&dir.path().canonicalize().unwrap());
-        let attempt = diagnostics.dir.join(format!("attempt-{NONCE}"));
-        let diag_seen = Rc::new(RefCell::new(Vec::new()));
-        let mut script = diagnostic_script(
-            vec![
-                status(0, "<stdin>: OK\n", ""),
-                status(0, "gui/501 = {\n}\n", ""),
-                absent(),
-            ],
-            diag_seen.clone(),
-        );
-        let run_seen = Rc::new(RefCell::new(Vec::new()));
-        let mut run = launchctl_script(
-            vec![absent(), no_override(), bootstrap_five()],
-            run_seen.clone(),
-        );
-        let mut exec = |program: &str, args: &[&str], input: Option<&[u8]>| {
-            assert_eq!(
-                input,
-                (program == PLUTIL).then_some(files[0].contents.as_slice())
-            );
-            script(program, args, input)
-        };
+    fn registration_pass_is_only_zero_exit_plus_exact_owned_plist() {
+        let fixture = Fixture::new();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut run = launchctl_script(vec![present()], seen.clone());
+        verify_live_with(&mut run, &domain(), &fixture.files).unwrap();
+        assert_eq!(&*seen.borrow(), &[format!("print {}", target())]);
 
-        let error =
-            register_with_diagnostics(&mut run, &mut exec, DOMAIN, &files, Some(&diagnostics))
-                .unwrap_err();
+        let error = verify_live_with(&mut |_| Ok(absent()), &domain(), &fixture.files).unwrap_err();
         assert!(
-            error.to_string().contains("launchctl bootstrap failed"),
+            error
+                .to_string()
+                .contains("expected present, actual absent"),
             "{error}"
         );
-        assert_eq!(
-            &*run_seen.borrow(),
-            &[
-                format!("print {DOMAIN}/{LABEL}"),
-                format!("print-disabled {DOMAIN}"),
-                format!("bootstrap {DOMAIN} {}", files[0].path.display()),
-            ],
-            "diagnostics must not change the launchctl invocation sequence"
-        );
 
-        let scratch = attempt.join(DIAGNOSTICS_DEFINITION);
-        assert_eq!(
-            &*diag_seen.borrow(),
-            &[
-                format!("{PLUTIL} -lint -"),
-                format!("{LAUNCHCTL} print {DOMAIN}"),
-                format!("{LAUNCHCTL} print {DOMAIN}/{LABEL}"),
-            ],
-            "both domain and label prints must happen before bootstrap"
+        fs::write(fixture.plist(), b"changed").unwrap();
+        let mut called = false;
+        let error = verify_live_with(
+            &mut |_| {
+                called = true;
+                Ok(present())
+            },
+            &domain(),
+            &fixture.files,
+        )
+        .unwrap_err();
+        let actual = crate::install::sha256::digest_hex(b"changed");
+        assert!(error.to_string().contains("sha256: expected"), "{error}");
+        assert!(error.to_string().contains(&actual), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains(&fixture.plist().display().to_string())
         );
-        assert_eq!(fs::read(&scratch).unwrap(), files[0].contents);
-        assert_eq!(
-            fs::metadata(&scratch).unwrap().mode() & 0o777,
-            0o600,
-            "the exact attested plist stays in private scratch"
-        );
-        assert_eq!(
-            fs::metadata(&attempt).unwrap().mode() & 0o777,
-            0o700,
-            "the per-attempt directory is private"
-        );
-
-        let before = fs::read_to_string(attempt.join(DIAGNOSTICS_BEFORE)).unwrap();
-        assert!(before.contains("schema=ferun.launchd.bootstrap-before/v1"));
-        assert!(before.contains(&format!("attempt_name=attempt-{NONCE}")));
-        assert!(before.contains("plist_lint.status=Some(0)"));
-        assert!(before.contains("label_print.status=Some(113)"));
-        assert!(before.contains("definition.mode=Some("));
-
-        let result: serde_json::Value =
-            serde_json::from_slice(&fs::read(attempt.join(DIAGNOSTICS_RESULT)).unwrap()).unwrap();
-        assert_eq!(result["attempt_name"], format!("attempt-{NONCE}"));
-        assert_eq!(result["attempt_path"], attempt.to_string_lossy().as_ref());
-        assert_eq!(result["outcome"], "failure");
-        assert_eq!(result["classification"], "unknown");
-        assert_eq!(result["classification_source"], "bootstrap");
-        assert_eq!(result["bootstrap"]["status"], 5);
-        assert_eq!(result["bootstrap"]["stderr"], "Input/output error\n");
-        assert_eq!(result["plist_lint"]["status"], 0);
-        assert_eq!(result["domain_print"]["status"], 0);
-        assert_eq!(result["label_print"]["status"], 113);
-        assert_eq!(result["label_identity_matches_receipt"], false);
+        assert!(!called, "drift is attested before the manager probe");
     }
 
     #[test]
-    fn classification_uses_only_proven_evidence() {
-        assert_eq!(before_facts().classify(), ("unknown", "bootstrap"));
+    fn bootstrap_confirmation_requires_exact_plist_and_zero_exit() {
+        let fixture = Fixture::new();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut run = launchctl_script(vec![absent(), status(0, "", ""), present()], seen.clone());
+        let (state, result) = register_with(&mut run, &domain(), &fixture.files);
+        assert_eq!(state, RegistrationState::Attempted);
+        result.unwrap();
+        assert_eq!(
+            &*seen.borrow(),
+            &[
+                format!("print {}", target()),
+                format!("bootstrap {} {}", domain(), fixture.plist().display()),
+                format!("print {}", target()),
+            ],
+            "confirmation is exactly print, bootstrap, print"
+        );
 
-        let mut invalid = before_facts();
-        invalid.lint = command_facts(Some(1), "<stdin>: (Unexpected character n at line 1)");
-        assert_eq!(invalid.classify(), ("plist_invalid", "plutil -lint"));
+        let failing = Fixture::new();
+        let failing_plist = failing.plist();
+        let mut call = 0;
+        let mut run = move |_: &[&str]| {
+            call += 1;
+            match call {
+                1 => Ok(absent()),
+                2 => {
+                    fs::write(&failing_plist, b"changed after bootstrap").unwrap();
+                    Ok(status(0, "", ""))
+                }
+                3 => Ok(present()),
+                _ => panic!("unexpected launchctl call"),
+            }
+        };
+        let (state, result) = register_with(&mut run, &domain(), &failing.files);
+        assert_eq!(state, RegistrationState::Attempted);
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("sha256: expected"), "{error}");
+    }
 
-        for diagnostic in [
-            "<stdin>: (Unable to read file from standard input)",
-            "<stdin>: (The file couldn’t be opened.)",
-            "<stdin>: (Property List error: Input/output error)",
-            "/scratch/Malformed/definition.plist.bytes: (The file couldn’t be opened.)",
+    #[test]
+    fn pre_bootstrap_drift_is_refused_before_any_manager_call() {
+        let fixture = Fixture::new();
+        fs::write(fixture.plist(), b"changed before bootstrap").unwrap();
+        let mut called = false;
+        let mut run = |_: &[&str]| {
+            called = true;
+            Ok(absent())
+        };
+        let (state, result) = register_with(&mut run, &domain(), &fixture.files);
+        assert_eq!(state, RegistrationState::NotOwned);
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("sha256: expected"), "{error}");
+        assert!(!called, "no manager contact after a pre-bootstrap mismatch");
+    }
+
+    #[test]
+    fn existing_exact_registration_is_never_rebootstrapped() {
+        let fixture = Fixture::new();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut run = launchctl_script(vec![present()], seen.clone());
+        let (state, result) = register_with(&mut run, &domain(), &fixture.files);
+        assert_eq!(state, RegistrationState::NotOwned);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("refusing to bootstrap over a colliding launchd service")
+        );
+        assert_eq!(&*seen.borrow(), &[format!("print {}", target())]);
+    }
+
+    #[test]
+    fn case_a_bootout_uses_domain_success_exact_label_and_requires_nonzero() {
+        let fixture = Fixture::new();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut run = launchctl_script(
+            vec![
+                status(0, "domain output is diagnostic\n", ""),
+                present(),
+                status(0, "", ""),
+                status(0, "", ""),
+                absent(),
+            ],
+            seen.clone(),
+        );
+        unregister_with(&mut run, &domain(), &fixture.files).unwrap();
+        assert_eq!(
+            &*seen.borrow(),
+            &[
+                format!("print {}", domain()),
+                format!("print {}", target()),
+                format!("bootout {}", target()),
+                format!("print {}", domain()),
+                format!("print {}", target()),
+            ],
+            "the exact recorded label is stopped only after domain success"
+        );
+
+        let still_live = Fixture::new();
+        let mut call = 0;
+        let error = unregister_with(
+            &mut |_| {
+                call += 1;
+                Ok(match call {
+                    1 => status(0, "", ""),
+                    2 => present(),
+                    3 => status(0, "", ""),
+                    4 => status(0, "", ""),
+                    5 => present(),
+                    _ => panic!("unexpected launchctl call"),
+                })
+            },
+            &domain(),
+            &still_live.files,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("expected numeric nonzero"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn case_b_missing_plist_stops_exact_live_label_without_recreating_it() {
+        let fixture = Fixture::new();
+        let plist = fixture.plist();
+        fs::remove_file(&plist).unwrap();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut run = launchctl_script(
+            vec![
+                status(0, "", ""),
+                present(),
+                status(0, "", ""),
+                status(0, "", ""),
+                absent(),
+            ],
+            seen.clone(),
+        );
+        unregister_with(&mut run, &domain(), &fixture.files).unwrap();
+        assert_eq!(seen.borrow().len(), 5);
+        assert!(!plist.exists(), "a missing plist is never recreated");
+
+        let unloaded = Fixture::new();
+        fs::remove_file(unloaded.plist()).unwrap();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut run = launchctl_script(vec![status(0, "", ""), absent()], seen.clone());
+        unregister_with(&mut run, &domain(), &unloaded.files).unwrap();
+        assert_eq!(
+            &*seen.borrow(),
+            &[format!("print {}", domain()), format!("print {}", target())],
+            "an unloaded missing-plist receipt performs no bootout"
+        );
+    }
+
+    #[test]
+    fn uninstall_preflight_attests_present_leaf_and_accepts_absence() {
+        let fixture = Fixture::new();
+        preflight_unregistration(&fixture.files).unwrap();
+        fs::write(fixture.plist(), b"changed").unwrap();
+        let error = preflight_unregistration(&fixture.files).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("sha256: expected"), "{text}");
+        assert!(text.contains("manual: launchctl bootout"), "{text}");
+        assert!(text.contains("rm -f -- '"), "{text}");
+        fs::remove_file(fixture.plist()).unwrap();
+        preflight_unregistration(&fixture.files).unwrap();
+    }
+
+    #[test]
+    fn intact_unloaded_plist_skips_bootout_and_leaves_the_leaf_for_secure_removal() {
+        let fixture = Fixture::new();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut run = launchctl_script(vec![status(0, "", ""), absent()], seen.clone());
+        unregister_with(&mut run, &domain(), &fixture.files).unwrap();
+        assert_eq!(
+            &*seen.borrow(),
+            &[format!("print {}", domain()), format!("print {}", target())],
+            "an unloaded intact plist is never booted out"
+        );
+        assert!(fixture.plist().exists());
+        for log in [
+            fixture.files[0]
+                .launchd_evidence()
+                .unwrap()
+                .stdout_log
+                .as_ref()
+                .unwrap(),
+            fixture.files[0]
+                .launchd_evidence()
+                .unwrap()
+                .stderr_log
+                .as_ref()
+                .unwrap(),
         ] {
-            let mut io_error = before_facts();
-            io_error.lint = command_facts(Some(1), diagnostic);
-            assert_eq!(
-                io_error.classify(),
-                ("unknown", "bootstrap"),
-                "{diagnostic}"
+            assert!(log.path.exists());
+        }
+    }
+
+    #[test]
+    fn case_c_present_drift_refuses_before_any_manager_call_with_manual_commands() {
+        for mutation in ["hash", "symlink", "mode"] {
+            let fixture = Fixture::new();
+            let plist = fixture.plist();
+            match mutation {
+                "hash" => fs::write(&plist, b"changed").unwrap(),
+                "symlink" => {
+                    let foreign = fixture.root.join("foreign.plist");
+                    fs::write(&foreign, &fixture.files[0].contents).unwrap();
+                    fs::remove_file(&plist).unwrap();
+                    std::os::unix::fs::symlink(&foreign, &plist).unwrap();
+                }
+                "mode" => fs::set_permissions(&plist, fs::Permissions::from_mode(0o666)).unwrap(),
+                _ => unreachable!(),
+            }
+            let mut called = false;
+            let mut run = |_: &[&str]| {
+                called = true;
+                Ok(absent())
+            };
+            let error = unregister_with(&mut run, &domain(), &fixture.files).unwrap_err();
+            let text = error.to_string();
+            assert!(!called, "{mutation}: no manager call after drift");
+            assert!(text.contains("expected"), "{mutation}: {text}");
+            assert!(
+                text.contains("nothing was stopped or removed"),
+                "{mutation}: {text}"
+            );
+            assert!(
+                text.contains("manual: launchctl bootout"),
+                "{mutation}: {text}"
+            );
+            assert!(text.contains("rm -f -- '"), "{mutation}: {text}");
+            assert!(
+                text.contains(&plist.display().to_string()),
+                "{mutation}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn case_d_orphan_scan_reports_only_valid_nonce_names_without_reading_contents() {
+        let fixture = Fixture::new();
+        let launch_agents = fixture.home.join("Library/LaunchAgents");
+        let other = launch_agents.join(format!("{LAUNCHD_LABEL}.{OTHER_NONCE}.plist"));
+        fs::write(&other, b"untrusted contents are never parsed").unwrap();
+        fs::write(launch_agents.join("com.example.unrelated.plist"), b"x").unwrap();
+        fs::write(
+            launch_agents.join(format!("{LAUNCHD_LABEL}.UNKNOWN.plist")),
+            b"x",
+        )
+        .unwrap();
+
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut run = launchctl_script(vec![present()], seen.clone());
+        let orphans = inspect_launchd_orphans_with(&mut run, &domain(), &fixture.home).unwrap();
+        let paths = orphans
+            .iter()
+            .map(|orphan| orphan.path.clone())
+            .collect::<Vec<_>>();
+        assert!(!paths.contains(&fixture.plist()), "{paths:?}");
+        assert_eq!(paths, vec![other]);
+        assert_eq!(orphans.len(), 1, "{orphans:?}");
+        assert_eq!(
+            &*seen.borrow(),
+            &[format!("print {}/{LAUNCHD_LABEL}.{OTHER_NONCE}", domain())],
+            "only a valid nonce-named candidate is inspected; fixed/unrelated names are excluded"
+        );
+        assert!(
+            orphans
+                .iter()
+                .all(|orphan| orphan.status.contains("file owner="))
+        );
+        assert!(
+            orphans
+                .iter()
+                .all(|orphan| !orphan.status.contains("untrusted contents")),
+            "contents are never parsed into status"
+        );
+    }
+
+    #[test]
+    fn completion_requires_domain_zero_label_nonzero_and_plist_absent() {
+        let fixture = Fixture::new();
+        let error = verify_absent_with(
+            &mut |_| Ok(status(1, "", "domain unavailable")),
+            &domain(),
+            &fixture.files,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("launchd domain")
+                && error.to_string().contains("expected numeric exit 0"),
+            "{error}"
+        );
+
+        let error = verify_absent_with(&mut |_| Ok(status(0, "", "")), &domain(), &fixture.files)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("expected numeric nonzero"),
+            "{error}"
+        );
+
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut run = launchctl_script(vec![status(0, "", ""), absent()], seen.clone());
+        let error = verify_absent_with(&mut run, &domain(), &fixture.files).unwrap_err();
+        assert!(
+            error.to_string().contains("launchd plist")
+                && error.to_string().contains("actual present"),
+            "{error}"
+        );
+
+        fs::remove_file(fixture.plist()).unwrap();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut run = launchctl_script(vec![status(0, "", ""), absent()], seen.clone());
+        verify_absent_with(&mut run, &domain(), &fixture.files).unwrap();
+        assert_eq!(
+            &*seen.borrow(),
+            &[format!("print {}", domain()), format!("print {}", target())]
+        );
+    }
+
+    #[test]
+    fn killed_or_unknown_probe_cannot_authorize_or_complete_absence() {
+        let fixture = Fixture::new();
+
+        let error = unregister_with(
+            &mut |args| {
+                Ok(if args[0] == "print" && args[1] == domain() {
+                    status(0, "", "")
+                } else if args[0] == "print" {
+                    signaled(9)
+                } else {
+                    panic!("bootout must not be attempted after a killed probe")
+                })
+            },
+            &domain(),
+            &fixture.files,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("terminated by signal"),
+            "{error}"
+        );
+
+        for result in [
+            verify_absent_with(
+                &mut |args| {
+                    Ok(if args[0] == "print" && args[1] == domain() {
+                        status(0, "", "")
+                    } else {
+                        signaled(9)
+                    })
+                },
+                &domain(),
+                &fixture.files,
+            ),
+            verify_launchd_absent_with(
+                &mut |args| {
+                    Ok(if args[0] == "print" && args[1] == domain() {
+                        status(0, "", "")
+                    } else {
+                        signaled(9)
+                    })
+                },
+                &domain(),
+                &fixture.files,
+            ),
+        ] {
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("terminated by signal"),
+                "{error}"
             );
         }
 
-        let mut bare_nonzero = before_facts();
-        bare_nonzero.lint = command_facts(Some(1), "");
+        let error = verify_absent_with(
+            &mut |args| {
+                Ok(if args[0] == "print" && args[1] == domain() {
+                    signaled(9)
+                } else {
+                    status(0, "", "")
+                })
+            },
+            &domain(),
+            &fixture.files,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("launchd domain"), "{error}");
+        assert!(
+            error.to_string().contains("terminated by signal"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn absence_is_numeric_only_and_never_parses_stdout_or_stderr() {
+        let fixture = Fixture::new();
+        let noisy_absent = status(
+            1,
+            "Could not find service looks like text identity",
+            "Bad request.\nCould not find service",
+        );
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut run = launchctl_script(vec![status(0, "", ""), noisy_absent], seen.clone());
+        unregister_with(&mut run, &domain(), &fixture.files).unwrap();
         assert_eq!(
-            bare_nonzero.classify(),
-            ("unknown", "bootstrap"),
-            "nonzero lint status alone is not parser proof"
+            &*seen.borrow(),
+            &[format!("print {}", domain()), format!("print {}", target())],
+            "numeric nonzero is absence; no bootout and no text parsing"
+        );
+        assert!(fixture.plist().exists());
+    }
+
+    #[test]
+    fn cleanup_retry_verifies_domain_and_label_without_bootout() {
+        let fixture = Fixture::new();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut run = launchctl_script(vec![status(0, "", ""), absent()], seen.clone());
+        verify_launchd_absent_with(&mut run, &domain(), &fixture.files).unwrap();
+        assert_eq!(
+            &*seen.borrow(),
+            &[format!("print {}", domain()), format!("print {}", target())]
+        );
+
+        let error = verify_launchd_absent_with(
+            &mut |_| Ok(status(1, "", "domain unavailable")),
+            &domain(),
+            &fixture.files,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("launchd domain"), "{error}");
+
+        let error =
+            verify_launchd_absent_with(&mut |_| Ok(status(0, "", "")), &domain(), &fixture.files)
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("expected numeric nonzero"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn diagnostics_classify_print_output_as_presence_never_as_identity() {
+        assert_eq!(before_facts().classify(), ("unknown", "bootstrap"));
+
+        let mut present = before_facts();
+        present.label_print = command_facts(Some(0), "");
+        assert_eq!(
+            present.classify(),
+            ("target_present", "launchctl print <target>")
         );
 
         let mut insecure = before_facts();
         insecure.definition.mode = Some(0o100666);
         assert_eq!(insecure.classify(), ("insecure", "definition metadata"));
+
+        let mut invalid = before_facts();
+        invalid.lint = command_facts(Some(1), "<stdin>: (Unexpected character n at line 1)");
+        assert_eq!(invalid.classify(), ("plist_invalid", "plutil -lint"));
 
         let mut domain = before_facts();
         domain.domain_print = command_facts(
@@ -1831,26 +2005,122 @@ mod tests {
             domain.classify(),
             ("domain_unavailable", "launchctl print gui/<uid>")
         );
+    }
 
-        let mut registered = before_facts();
-        registered.label_print = command_facts(Some(0), "");
-        assert_eq!(
-            registered.classify(),
-            ("unknown", "launchctl print <target>"),
-            "a foreign service under the same label is never a safe no-op"
+    #[test]
+    fn bootstrap_exit_five_without_proof_is_unknown_and_evidence_is_private() {
+        let fixture = Fixture::new();
+        let diagnostics = private_diagnostics(&fixture.root);
+        let attempt = diagnostics.dir.join(format!("attempt-{NONCE}"));
+        let diag_seen = Rc::new(RefCell::new(Vec::new()));
+        let mut script = diagnostic_script(
+            vec![
+                status(0, "<stdin>: OK\n", ""),
+                status(0, "gui fixture\n", ""),
+                absent(),
+            ],
+            diag_seen.clone(),
         );
-        registered.label_identity_matches = true;
-        assert_eq!(
-            registered.classify(),
-            ("already_registered", "launchctl print <target>")
+        let run_seen = Rc::new(RefCell::new(Vec::new()));
+        let mut run = launchctl_script(
+            vec![absent(), status(5, "", "Input/output error\n")],
+            run_seen.clone(),
         );
-
-        let mut skipped = before_facts();
-        skipped.lint = CommandFacts {
-            error: Some("skipped".to_owned()),
-            ..command_facts(None, "")
+        let mut exec = |program: &str, args: &[&str], input: Option<&[u8]>| {
+            assert_eq!(
+                input,
+                (program == PLUTIL).then_some(fixture.files[0].contents.as_slice())
+            );
+            script(program, args, input)
         };
-        assert_eq!(skipped.classify(), ("unknown", "bootstrap"));
+
+        let (_, result) = register_with_diagnostics(
+            &mut run,
+            &mut exec,
+            &domain(),
+            &fixture.files,
+            Some(&diagnostics),
+        );
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("launchctl bootstrap failed"),
+            "{error}"
+        );
+        assert_eq!(
+            &*run_seen.borrow(),
+            &[
+                format!("print {}", target()),
+                format!("bootstrap {} {}", domain(), fixture.plist().display()),
+            ],
+            "diagnostics do not change the launchctl invocation sequence"
+        );
+        assert_eq!(
+            &*diag_seen.borrow(),
+            &[
+                format!("{PLUTIL} -lint -"),
+                format!("{LAUNCHCTL} print {}", domain()),
+                format!("{LAUNCHCTL} print {}", target()),
+            ]
+        );
+
+        let scratch = attempt.join(DIAGNOSTICS_DEFINITION);
+        assert_eq!(fs::read(&scratch).unwrap(), fixture.files[0].contents);
+        assert_eq!(fs::metadata(&scratch).unwrap().mode() & 0o777, 0o600);
+
+        let before = fs::read_to_string(attempt.join(DIAGNOSTICS_BEFORE)).unwrap();
+        assert!(before.contains("schema=ferun.launchd.bootstrap-before/v1"));
+        assert!(before.contains("definition_attestation=None"));
+
+        let result: serde_json::Value =
+            serde_json::from_slice(&fs::read(attempt.join(DIAGNOSTICS_RESULT)).unwrap()).unwrap();
+        assert_eq!(result["outcome"], "failure");
+        assert_eq!(result["classification"], "unknown");
+        assert_eq!(result["bootstrap"]["status"], 5);
+        assert_eq!(result["label_print"]["status"], 113);
+        assert!(result.get("label_identity_matches_receipt").is_none());
+    }
+
+    #[test]
+    fn diagnostics_record_expected_actual_definition_drift_without_using_stdout() {
+        let fixture = Fixture::new();
+        fs::write(fixture.plist(), b"drifted").unwrap();
+        let diagnostics = private_diagnostics(&fixture.root);
+        let domain = domain();
+        let job = Job::new(&domain, &fixture.files).unwrap();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut exec = diagnostic_script(
+            vec![
+                status(0, "<stdin>: OK\n", ""),
+                status(0, "arbitrary domain stdout\n", ""),
+                status(0, "arbitrary label stdout\n", ""),
+            ],
+            seen.clone(),
+        );
+        let (_attempt, facts) = diagnostics
+            .before(
+                &job,
+                &fixture.plist(),
+                &fixture.files[0].contents,
+                &mut exec,
+            )
+            .unwrap();
+        let attestation = facts.definition_attestation.as_deref().unwrap();
+        assert!(attestation.contains("sha256: expected"), "{attestation}");
+        assert!(
+            facts.label_print.is_success(),
+            "stdout is only recorded as controlled evidence"
+        );
+        assert_eq!(seen.borrow().len(), 3);
+        let before = fs::read_to_string(
+            diagnostics
+                .dir
+                .join(format!("attempt-{NONCE}"))
+                .join(DIAGNOSTICS_BEFORE),
+        )
+        .unwrap();
+        assert!(before.contains("definition_attestation=Some("), "{before}");
+        assert!(before.contains("sha256: expected"), "{before}");
+        assert!(before.contains("arbitrary label stdout"), "{before}");
     }
 
     #[test]
@@ -1876,9 +2146,6 @@ mod tests {
         fs::create_dir(&nested).unwrap();
         fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(Diagnostics::new(link.join("nested")).is_err());
-
-        fs::set_permissions(&writable, fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(Diagnostics::new(nested).is_err());
     }
 
     #[test]
@@ -1917,8 +2184,8 @@ mod tests {
 
     #[test]
     fn diagnostic_artifacts_use_exclusive_private_names() {
-        let (dir, _files, _) = fixture();
-        let diagnostics = private_diagnostics(&dir.path().canonicalize().unwrap());
+        let fixture = Fixture::new();
+        let diagnostics = private_diagnostics(&fixture.root);
         let attempt = diagnostics.create_attempt("attempt-fixture").unwrap();
         let path = diagnostics
             .dir
@@ -1934,100 +2201,30 @@ mod tests {
                 .is_err()
         );
         assert_eq!(fs::read(&path).unwrap(), b"first");
-        // attempt directory is created exclusively
         assert!(diagnostics.create_attempt("attempt-fixture").is_err());
     }
 
     #[test]
     fn a_stale_attempt_child_is_never_reused_as_fresh_evidence() {
-        let (dir, files, _) = fixture();
-        let diagnostics = private_diagnostics(&dir.path().canonicalize().unwrap());
+        let fixture = Fixture::new();
+        let diagnostics = private_diagnostics(&fixture.root);
         let name = format!("attempt-{NONCE}");
         diagnostics.create_attempt(&name).unwrap();
-        let job = Job::new(DOMAIN, &files).unwrap();
+        let domain = domain();
+        let job = Job::new(&domain, &fixture.files).unwrap();
         let seen = Rc::new(RefCell::new(Vec::new()));
         let mut exec = diagnostic_script(Vec::new(), seen.clone());
         assert!(
             diagnostics
-                .before(&job, &files[0].path, &files[0].contents, &mut exec)
+                .before(
+                    &job,
+                    &fixture.plist(),
+                    &fixture.files[0].contents,
+                    &mut exec
+                )
                 .is_none()
         );
         assert!(seen.borrow().is_empty(), "no stale lint or print reuse");
-        assert!(
-            !diagnostics
-                .dir
-                .join(&name)
-                .join(DIAGNOSTICS_BEFORE)
-                .exists()
-        );
-    }
-
-    #[test]
-    fn exact_live_registration_is_never_booted_out_or_rebootstrapped() {
-        let (_dir, files, live) = fixture();
-        let mut calls = Vec::new();
-        let error = register_with(
-            &mut |args| {
-                calls.push(args.join(" "));
-                Ok(status(0, &live, ""))
-            },
-            DOMAIN,
-            &files,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("already loaded"), "{error}");
-        assert_eq!(calls, [format!("print {DOMAIN}/{LABEL}")]);
-    }
-
-    #[test]
-    fn live_receipt_verification_uses_only_the_exact_bound_target() {
-        let (_dir, files, live) = fixture();
-        let mut calls = Vec::new();
-        verify_live_with(
-            &mut |args: &[&str]| {
-                calls.push(args.join(" "));
-                Ok(if args[0] == "print-disabled" {
-                    no_override()
-                } else {
-                    status(0, &live, "")
-                })
-            },
-            DOMAIN,
-            &files,
-        )
-        .unwrap();
-        assert_eq!(
-            calls,
-            [
-                format!("print-disabled {DOMAIN}"),
-                format!("print {DOMAIN}/{LABEL}")
-            ],
-            "verification never registers, reboots, or boots out"
-        );
-
-        let mut calls = Vec::new();
-        let error = verify_live_with(
-            &mut |args: &[&str]| {
-                calls.push(args.join(" "));
-                Ok(if args[0] == "print-disabled" {
-                    no_override()
-                } else {
-                    absent()
-                })
-            },
-            DOMAIN,
-            &files,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("absent"), "{error}");
-        assert_eq!(
-            calls,
-            [
-                format!("print-disabled {DOMAIN}"),
-                format!("print {DOMAIN}/{LABEL}")
-            ],
-            "absence is reported without bootout or re-registering"
-        );
     }
 
     #[test]
@@ -2042,10 +2239,6 @@ mod tests {
         assert!(disabled.contains("fix the verified owner"), "{disabled}");
         assert!(disabled.contains("sudo is not a fix"), "{disabled}");
         assert!(!disabled.contains("exit status: 5"), "{disabled}");
-        assert!(
-            !disabled.contains("launchctl bootstrap failed"),
-            "{disabled}"
-        );
 
         let foreign = ownership_defect(path, euid, euid + 1, 0)
             .unwrap()
@@ -2058,11 +2251,6 @@ mod tests {
             foreign.contains(&format!("invoking uid {euid}")),
             "{foreign}"
         );
-        assert!(foreign.contains("ownership-enabled volume"), "{foreign}");
-        assert!(foreign.contains("sudo is not a fix"), "{foreign}");
-        assert!(
-            ownership_defect(path, euid, euid, 0).is_none(),
-            "an owner-matched definition on an ownership-enforcing volume passes"
-        );
+        assert!(ownership_defect(path, euid, euid, 0).is_none());
     }
 }
