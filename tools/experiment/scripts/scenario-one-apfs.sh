@@ -4036,7 +4036,10 @@ HOSTED_MAINTENANCE_SKIP="skipping: set GITHUB_ACTIONS=true to run the hosted mai
 HOSTED_GC_MODERN_EVIDENCE_MARKER="FERUN_HOSTED_GC_EVIDENCE action=evict-incremental status=evicted"
 # Exact succeeded assertion from the pinned `hosted_gc_loose` test.  Both the
 # deleted object count and audit row count must be positive; the marker alone
-# is not proof.
+# is not proof.  The exact case also contains the separate deleted-.o LLDB
+# source-line probe and the full call-stack source-line regression, so it is
+# selected by name rather than by any ignored-test default.
+HOSTED_GC_LOOSE_CASE="ordinary_cli_gc_apply_prunes_embedded_loose_object"
 HOSTED_GC_LOOSE_EVIDENCE_MARKER="FERUN_HOSTED_LOOSE_EVIDENCE action=remove-loose-object status=evicted"
 # Exact APFS df assertion emitted by the pinned `hosted_gc_modern` test.  The
 # direction spelling is `up` (lowercase) in tests/hosted_gc_modern.rs.
@@ -10788,7 +10791,9 @@ preflight_fixture_volume() {
 # same dedicated fixture APFS volume as hosted_seed_env, after the benchmark
 # final df, with the same absolute stock Cargo and isolated environment,
 # inheriting GITHUB_ACTIONS from the caller. The exact command is
-# `cargo test --locked --test hosted_gc_loose -- --ignored --nocapture`.
+# `cargo test --locked --test hosted_gc_loose -- --ignored --exact
+# ordinary_cli_gc_apply_prunes_embedded_loose_object --nocapture`; that case
+# contains the separate deleted-.o LLDB probe and full call-stack regression.
 # Evidence failure sets the arm failed; reports are retained by the EXIT trap.
 run_hosted_gc_loose_fixture() {
   local FIXTURE_GC_LOOSE_STATUS="not_run"
@@ -10826,7 +10831,8 @@ run_hosted_gc_loose_fixture() {
       export TMPDIR="$FIXTURE_GC_LOOSE_TMP" TMP="$FIXTURE_GC_LOOSE_TMP"
       export TEMP="$FIXTURE_GC_LOOSE_TMP"
       export CARGO_TARGET_DIR="$FIXTURE_GC_LOOSE_TARGET"
-      run_hosted_test_process "$HOSTED_GC_LOOSE_TEST" --ignored --nocapture
+      run_hosted_test_process "$HOSTED_GC_LOOSE_TEST" \
+        --ignored --exact "$HOSTED_GC_LOOSE_CASE" --nocapture
     ) > "$REPORT_DIR/fixture-gc-loose.stdout.log" 2> "$REPORT_DIR/fixture-gc-loose.stderr.log"
     FIXTURE_GC_LOOSE_RC=$?
     set -e
@@ -10834,7 +10840,8 @@ run_hosted_gc_loose_fixture() {
     FIXTURE_GC_LOOSE_END_MS="$(now_ms)"
     FIXTURE_GC_LOOSE_ELAPSED_MS=$((FIXTURE_GC_LOOSE_END_MS - FIXTURE_GC_LOOSE_START_MS))
     FIXTURE_GC_LOOSE_SUMMARY="$(run_before_preflight_reserve "$PYTHON" - "$REPORT_DIR/fixture-gc-loose.stdout.log" \
-      "$REPORT_DIR/fixture-gc-loose.stderr.log" "$HOSTED_GC_LOOSE_EVIDENCE_MARKER" <<'PY'
+      "$REPORT_DIR/fixture-gc-loose.stderr.log" "$HOSTED_GC_LOOSE_EVIDENCE_MARKER" \
+      "$HOSTED_GC_LOOSE_CASE" <<'PY'
 import re, sys
 raw = ""
 for path in sys.argv[1:3]:
@@ -10843,6 +10850,7 @@ for path in sys.argv[1:3]:
     except Exception:
         pass
 marker = sys.argv[3] if len(sys.argv) > 3 else ""
+case = sys.argv[4] if len(sys.argv) > 4 else ""
 summary = None
 for match in re.finditer(
     r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed(?:; (\d+) ignored)?",
@@ -10854,6 +10862,12 @@ for match in re.finditer(
         "failed": int(match.group(3)),
         "ignored": int(match.group(4)) if match.group(4) else 0,
     }
+case_statuses = {}
+for match in re.finditer(
+    r"^test (\S+) \.\.\. (ok|FAILED|ignored)\s*$", raw, re.MULTILINE
+):
+    case_statuses[match.group(1)] = match.group(2)
+exact_case_ok = bool(case) and case_statuses.get(case) == "ok"
 evidence = [
     (int(match.group(1)), int(match.group(2)))
     for match in re.finditer(
@@ -10863,23 +10877,27 @@ evidence = [
 ] if marker else []
 positive = any(deleted > 0 and rows > 0 for deleted, rows in evidence)
 if summary is None:
-    print("none 0 0 0 0 0 0 false")
+    print("none 0 0 0 0 0 0 false false")
 else:
     print(f"{summary['result']} {summary['passed']} {summary['failed']} "
           f"{summary['ignored']} {len(evidence)} {sum(d for d, _ in evidence)} "
-          f"{sum(r for _, r in evidence)} {str(positive).lower()}")
+          f"{sum(r for _, r in evidence)} {str(positive).lower()} "
+          f"{str(exact_case_ok).lower()}")
 PY
     )"
     read -r FIXTURE_GC_LOOSE_RESULT_WORD FIXTURE_GC_LOOSE_PASSED \
       FIXTURE_GC_LOOSE_FAILED FIXTURE_GC_LOOSE_IGNORED \
       FIXTURE_GC_LOOSE_EVIDENCE_COUNT FIXTURE_GC_LOOSE_DELETED_TOTAL \
       FIXTURE_GC_LOOSE_AUDIT_ROWS_TOTAL FIXTURE_GC_LOOSE_POSITIVE_EVIDENCE \
+      FIXTURE_GC_LOOSE_EXACT_CASE_OK \
       <<< "$FIXTURE_GC_LOOSE_SUMMARY"
     if [ "$FIXTURE_GC_LOOSE_RC" -eq 0 ] \
         && [ "$FIXTURE_GC_LOOSE_RESULT_WORD" = "ok" ] \
-        && [ "$FIXTURE_GC_LOOSE_PASSED" -gt 0 ] 2>/dev/null \
+        && [ "$FIXTURE_GC_LOOSE_PASSED" -eq 1 ] 2>/dev/null \
         && [ "$FIXTURE_GC_LOOSE_FAILED" -eq 0 ] 2>/dev/null \
+        && [ "$FIXTURE_GC_LOOSE_IGNORED" -eq 0 ] 2>/dev/null \
         && [ "$FIXTURE_GC_LOOSE_POSITIVE_EVIDENCE" = "true" ] \
+        && [ "$FIXTURE_GC_LOOSE_EXACT_CASE_OK" = "true" ] \
         && [ "$FIXTURE_GC_LOOSE_DELETED_TOTAL" -gt 0 ] 2>/dev/null \
         && [ "$FIXTURE_GC_LOOSE_AUDIT_ROWS_TOTAL" -gt 0 ] 2>/dev/null; then
       FIXTURE_GC_LOOSE_STATUS="passed"
@@ -10906,20 +10924,24 @@ PY
   "$FIXTURE_GC_LOOSE_IGNORED" "$FIXTURE_GC_LOOSE_EVIDENCE_COUNT" \
   "$FIXTURE_GC_LOOSE_DELETED_TOTAL" "$FIXTURE_GC_LOOSE_AUDIT_ROWS_TOTAL" \
   "$HOSTED_GC_LOOSE_EVIDENCE_MARKER" "$FIXTURE_GC_LOOSE_POSITIVE_EVIDENCE" \
+  "$HOSTED_GC_LOOSE_CASE" "$FIXTURE_GC_LOOSE_EXACT_CASE_OK" \
   "$A_SRC" <<'PY'
 import json, os, sys
 (out, status, reason, rc, elapsed, test_name, passed, failed, ignored,
  evidence_count, deleted_total, audit_rows_total, evidence_marker,
- positive_evidence, a_src) = sys.argv[1:]
+ positive_evidence, test_case, exact_case_ok, a_src) = sys.argv[1:]
 positive_evidence = str(positive_evidence).lower() == "true"
+exact_case_ok = str(exact_case_ok).lower() == "true"
 payload = {
     "schema": "ferun.scenario-one.fixture-gc-loose/v1",
     "status": status,
     "reason": reason or None,
     "proof_supported": (
-        status == "passed" and positive_evidence
+        status == "passed" and positive_evidence and exact_case_ok
     ),
     "test_name": test_name,
+    "test_case": test_case,
+    "exact_case_ok": exact_case_ok,
     "exit_code": int(rc) if str(rc).lstrip("-").isdigit() else None,
     "elapsed_ms": int(elapsed) if str(elapsed).isdigit() else None,
     "tests_passed": int(passed) if str(passed).isdigit() else 0,
@@ -10938,7 +10960,7 @@ payload = {
     "positive_loose_object_evidence": positive_evidence,
     "command": [
         "cargo", "test", "--locked", "--test", test_name,
-        "--", "--ignored", "--nocapture",
+        "--", "--ignored", "--exact", test_case, "--nocapture",
     ],
     "environment_reused_from_measured": True,
     "environment_additions": ["FERUN_HOSTED_TEST_VOLUME", "FERUN_TEST_CARGO"],
@@ -10949,10 +10971,13 @@ payload = {
         "Hosted loose-object GC regression from the checked-out B commit. "
         "Runs outside the measured volume after the benchmark final df on the "
         "dedicated fixture volume with absolute stock Cargo. Proof is "
-        "supported only by a real passing ignored test emitting the exact "
+        "supported only by the exact ignored ordinary_cli_gc_apply_prunes_"
+        "embedded_loose_object case passing and emitting the exact "
         "FERUN_HOSTED_LOOSE_EVIDENCE action=remove-loose-object status=evicted "
-        "marker with positive deleted and audit_rows; otherwise status is "
-        "failed/not_run and the arm must fail while reports are retained."
+        "marker with positive deleted and audit_rows; that case contains the "
+        "separate deleted-.o LLDB source-line probe and full call-stack "
+        "regression. Otherwise status is failed/not_run and the arm must fail "
+        "while reports are retained."
     ),
 }
 with open(out, "w", encoding="utf-8") as stream:

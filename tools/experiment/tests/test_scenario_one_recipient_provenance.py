@@ -160,6 +160,23 @@ class RecipientProvenanceSelectionTests(unittest.TestCase):
             self.assertIn("pinned source drift", str(caught.exception))
 
 
+class LooseObjectRegressionWiringTests(unittest.TestCase):
+    def test_deleted_o_lldb_and_call_stack_case_is_selected_exactly(self):
+        text = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn(
+            'HOSTED_GC_LOOSE_CASE="ordinary_cli_gc_apply_prunes_embedded_loose_object"',
+            text,
+        )
+        start = text.index("run_hosted_gc_loose_fixture() {")
+        body = text[start:text.index("\nrun_hosted_maintenance_fixture() {", start)]
+        self.assertIn(
+            '--ignored --exact "$HOSTED_GC_LOOSE_CASE" --nocapture', body
+        )
+        self.assertIn("exact_case_ok", body)
+        self.assertIn("deleted-.o LLDB", body)
+        self.assertIn("call-stack", body)
+
+
 class RecipientProvenanceOutcomeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
