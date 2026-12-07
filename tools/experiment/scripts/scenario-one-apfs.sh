@@ -93,14 +93,17 @@
 # sources are counted separately; an id is never classified by path prefix.
 #
 # Workflow: .github/workflows/experiment.yml exposes scenario one through the
-# permanent `scenario_one` dispatch opt-in.  Preflight (2 worktrees, tracked
-# fixture) gates the formal A matrix (5 worktrees, pinned Leptos), and the
-# controller pins the public B maintain commit at launch.  A temporary exact-
-# branch push trigger (feat/v0.1-experiment-harness) is active for the
-# reviewed PR5 deployment only.
+# permanent `scenario_one` dispatch opt-in.  One dedicated macos-26-intel
+# compile job builds the exact PR4 Ferun binary and hosted regression test
+# executables once with a host-scoped fetch; preflight (2 worktrees, tracked
+# fixture) gates the formal A matrix (5 worktrees, pinned Leptos).  The
+# controller pins the public B maintain commit at launch.  The temporary exact-
+# branch push trigger (feat/v0.1-experiment-harness) is active for the reviewed
+# PR5 deployment; explicit dispatch remains available.
 #
 # Usage: scenario-one-apfs.sh <stock|fork|ferun|ferun-members>
 #        scenario-one-apfs.sh --gc-evidence [--out FILE] AUDIT REPORT TARGET
+#        scenario-one-apfs.sh --hosted-artifact-verify DIR SHA256 CSV
 #        scenario-one-apfs.sh --fork-asset-verify URL SHA256 ARCHIVE
 #
 # Optional environment:
@@ -109,6 +112,12 @@
 #   SCENARIO_FIXTURE_DIR=DIR     tracked fixture directory (fixture source)
 #   SCENARIO_PREFLIGHT=0|1       preflight evidence requirements
 #   SCENARIO_FIXTURE_TARGET_DIR  host target reused by hosted GC fixture tests
+#   FERUN_HOSTED_BINARY          verified absolute compiled Ferun executable
+#   FERUN_HOSTED_BINARY_SHA256   expected digest from the compile producer
+#   FERUN_HOSTED_COMMIT          exact B commit the binary/test artifacts came from
+#   FERUN_HOSTED_TEST_DIR        verified absolute compiled test executables
+#   SCENARIO_HOSTED_SOURCE       checked-out B source cwd matching the tests
+#   SCENARIO_ALLOW_LOCAL_BUILD=1 explicit direct manual build fallback only
 #
 # `--gc-evidence` is the inert, preflight parser seam for the same scoped GC
 # report/audit rules used by the benchmark.  It needs no RUNNER_TEMP, mounts,
@@ -1265,7 +1274,7 @@ def options(argv):
         index += 2
     for key in (
         "stderr", "recipient", "donor", "before-git", "after-git",
-        "mode", "index", "profile-pin",
+        "mode", "index", "profile-pin", "cargo-home",
     ):
         if key not in values:
             raise SystemExit(f"missing --{key}")
@@ -1322,9 +1331,25 @@ def main(argv):
     mode = values["mode"]
     index = int(values["index"])
     profile_pin = values["profile-pin"]
+    expected_cargo_home = values["cargo-home"]
+    if not os.path.isabs(expected_cargo_home):
+        raise SystemExit("--cargo-home must be an absolute path")
+    expected_cargo_home = os.path.realpath(expected_cargo_home)
 
     if evidence.get("schema") != SCHEMA:
         errors.append(f"schema {evidence.get('schema')!r} != {SCHEMA!r}")
+    reported_cargo_home = evidence.get("effective_cargo_home")
+    if not isinstance(reported_cargo_home, str):
+        errors.append("effective_cargo_home is absent or not a string")
+    elif reported_cargo_home != expected_cargo_home:
+        errors.append(
+            f"effective_cargo_home {reported_cargo_home!r} "
+            f"!= canonical measured CARGO_HOME {expected_cargo_home!r}"
+        )
+    elif os.path.realpath(reported_cargo_home) != reported_cargo_home:
+        errors.append(
+            f"effective_cargo_home {reported_cargo_home!r} is not canonical"
+        )
     reported_worktree = evidence.get("worktree")
     reported_donor = evidence.get("donor")
     if not isinstance(reported_worktree, str) or (
@@ -1457,8 +1482,11 @@ def main(argv):
         "mode": mode,
         "recipient": recipient,
         "donor": donor,
+        "effective_cargo_home": reported_cargo_home,
+        "expected_effective_cargo_home": expected_cargo_home,
         "hook_evidence_schema": evidence.get("schema"),
         "hook_evidence_prefix": PREFIX.strip(),
+        "hook_diagnostics": diagnostics[:8],
         "used_before_kib": used_before,
         "used_after_kib": used_after,
         "before_git_kib": before_git,
@@ -1576,6 +1604,8 @@ def main(argv):
             ),
             "no_op_seed": regular_files == 0,
             "install_profile_sha256": profile_pin,
+            "effective_cargo_home": reported_cargo_home,
+            "expected_effective_cargo_home": expected_cargo_home,
             "raw_stderr_path": os.path.abspath(values["stderr"]),
             "raw_stdout_path": None,
             "raw_stdout_preserved": False,
@@ -1818,9 +1848,9 @@ fi
 ARM="${1:-}"
 case "$ARM" in
   stock|fork|ferun|ferun-members) ;;
-  # Inert test seam handled after the fork helpers are defined; it never
-  # mounts, installs, or touches the runner state.
-  --fork-asset-verify) ;;
+  # Inert test seams handled after the fork helpers are defined; they never
+  # mount, install, or touch the runner state.
+  --fork-asset-verify|--hosted-artifact-verify) ;;
   *)
     echo "usage: $0 <stock|fork|ferun|ferun-members>" >&2
     exit 2
@@ -2014,6 +2044,130 @@ fork_block() {
   exit 1
 }
 
+# Inert verifier for the compile job's published artifact.  The expected
+# digests come from the producer job output, not from the uploaded checksum
+# file, so a replaced artifact cannot describe itself as valid.  Consumers run
+# this before any executable is placed on PATH or handed to the harness.
+hosted_artifact_verify() {
+  if [ "$#" -ne 3 ]; then
+    echo "usage: $0 --hosted-artifact-verify DIR FERUN_SHA256 TEST_SHA256_CSV" >&2
+    return 2
+  fi
+  "$PYTHON" - "$1" "$2" "$3" <<'PY'
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+
+SHA256 = re.compile(r"^[0-9a-f]{64}$")
+EXPECTED_TEST_NAMES = (
+    "hosted_seed_env",
+    "hosted_gc_modern",
+    "hosted_gc_loose",
+    "hosted_maintenance",
+    "hosted_seed_platforms",
+)
+
+
+def digest(path):
+    sha = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            sha.update(chunk)
+    return sha.hexdigest()
+
+
+def executable(path):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and os.access(path, os.X_OK)
+
+
+def main(root, expected_ferun, expected_tests):
+    errors = []
+    ferun = os.path.join(root, "ferun")
+    actual_ferun = None
+    if not os.path.isabs(root):
+        errors.append(f"artifact root is not absolute: {root!r}")
+    if not SHA256.fullmatch(expected_ferun or ""):
+        errors.append("producer Ferun digest is missing or not 64 lowercase hex")
+    elif not executable(ferun):
+        errors.append(f"published Ferun is missing or not executable: {ferun}")
+    else:
+        actual_ferun = digest(ferun)
+        if actual_ferun != expected_ferun:
+            errors.append(
+                f"published Ferun digest {actual_ferun} != producer {expected_ferun}"
+            )
+    expected_by_name = {}
+    for entry in filter(None, (expected_tests or "").split(",")):
+        name, separator, expected = entry.partition("=")
+        if not separator or not name or "/" in name or name in (".", ".."):
+            errors.append(f"invalid test digest entry: {entry!r}")
+            continue
+        if name in expected_by_name:
+            errors.append(f"duplicate test digest entry: {name}")
+            continue
+        if not SHA256.fullmatch(expected):
+            errors.append(f"{name} digest is not 64 lowercase hex")
+            continue
+        expected_by_name[name] = expected
+    expected_names = set(EXPECTED_TEST_NAMES)
+    missing = sorted(expected_names - set(expected_by_name))
+    extra = sorted(set(expected_by_name) - expected_names)
+    if missing:
+        errors.append(f"producer test digest allowlist is missing: {missing}")
+    if extra:
+        errors.append(f"producer test digest allowlist has unexpected entries: {extra}")
+    if len(expected_by_name) != len(EXPECTED_TEST_NAMES):
+        errors.append(
+            "producer test digest allowlist must contain exactly "
+            f"{len(EXPECTED_TEST_NAMES)} executables"
+        )
+    tests = {}
+    for name in EXPECTED_TEST_NAMES:
+        expected = expected_by_name.get(name)
+        if expected is None:
+            continue
+        path = os.path.join(root, name)
+        if not executable(path):
+            errors.append(f"published {name} is missing or not executable: {path}")
+            continue
+        actual = digest(path)
+        if actual != expected:
+            errors.append(f"published {name} digest {actual} != producer {expected}")
+        tests[name] = {"sha256": actual, "path": path}
+    payload = {
+        "schema": "ferun.scenario-one.hosted-artifact-verification/v1",
+        "ok": not errors,
+        "errors": errors,
+        "root": root,
+        "ferun": {"path": ferun, "sha256": actual_ferun},
+        "tests": tests,
+    }
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    sys.stdout.write(text)
+    if errors:
+        for error in errors:
+            print(error, file=sys.stderr)
+        return 3
+    return 0
+
+
+raise SystemExit(main(*sys.argv[1:]))
+PY
+}
+
+if [ "${1:-}" = "--hosted-artifact-verify" ]; then
+  shift
+  hosted_artifact_verify "$@"
+  exit $?
+fi
+
 if [ "${1:-}" = "--fork-asset-verify" ]; then
   shift
   [ "$#" -eq 3 ] || {
@@ -2087,12 +2241,36 @@ MAINTENANCE_INPUTS="$BASE/maintenance/inputs.json"
 WORKTREE_SEED_KIB=()
 ferun_arm=0
 FERUN_BIN=""
+# Hosted compile job output.  When these are supplied the harness runs the
+# already-built binary and hosted test executables directly; it must not fall
+# back to a per-cell `cargo build`/`cargo test` rebuild.  A direct manual run
+# may explicitly opt into the old local build with SCENARIO_ALLOW_LOCAL_BUILD=1.
+FERUN_HOSTED_BINARY="${FERUN_HOSTED_BINARY:-}"
+FERUN_HOSTED_BINARY_SHA256="${FERUN_HOSTED_BINARY_SHA256:-}"
+FERUN_HOSTED_COMMIT="${FERUN_HOSTED_COMMIT:-}"
+FERUN_HOSTED_TEST_DIR="${FERUN_HOSTED_TEST_DIR:-}"
+SCENARIO_HOSTED_SOURCE="${SCENARIO_HOSTED_SOURCE:-}"
+SCENARIO_ALLOW_LOCAL_BUILD="${SCENARIO_ALLOW_LOCAL_BUILD:-0}"
+case "$SCENARIO_ALLOW_LOCAL_BUILD" in
+  0|1) ;;
+  *)
+    echo "SCENARIO_ALLOW_LOCAL_BUILD must be 0 or 1, got: $SCENARIO_ALLOW_LOCAL_BUILD" >&2
+    exit 2
+    ;;
+esac
+if [ -n "$FERUN_HOSTED_BINARY" ] || [ -n "$FERUN_HOSTED_TEST_DIR" ]; then
+  if [ -z "$FERUN_HOSTED_BINARY" ] || [ -z "$FERUN_HOSTED_TEST_DIR" ]; then
+    echo "FERUN_HOSTED_BINARY and FERUN_HOSTED_TEST_DIR must be supplied together" >&2
+    exit 2
+  fi
+fi
 FORK_CARGO=""
 STOCK_CARGO=""
 STOCK_RUSTC=""
 STOCK_RUSTDOC=""
 STOCK_BIN=""
 STOCK_RUSTC_VERSION=""
+STOCK_HOST_TRIPLE=""
 STOCK_CARGO_VERSION=""
 FORK_VERSION=""
 FORK_ARCH=""
@@ -2665,6 +2843,28 @@ used_kib() { df -kP "$1" | awk 'NR==2 {print $3}'; }
 du_kib() { if [ -d "$1" ]; then du -sk "$1" 2>/dev/null | awk '{print $1}'; else printf '0'; fi; }
 now_ms() { "$PYTHON" -c 'import time; print(time.time_ns() // 1_000_000)'; }
 
+# Run one hosted regression with the exact checked-out B source as cwd.  The
+# hosted compile job distributes the test executables; the normal path never
+# invokes Cargo here.  SCENARIO_ALLOW_LOCAL_BUILD=1 is the explicit direct
+# manual fallback, never a silent reaction to a missing download.
+run_hosted_test_process() {
+  local test="$1"
+  shift
+  cd "$A_SRC" || return 1
+  export FERUN_HOSTED_BINARY="$FERUN_BIN"
+  export FERUN_HOSTED_SOURCE_ROOT="$A_SRC"
+  if [ -n "$FERUN_HOSTED_TEST_DIR" ]; then
+    local binary="$FERUN_HOSTED_TEST_DIR/$test"
+    if [ ! -f "$binary" ] || [ ! -x "$binary" ]; then
+      printf 'hosted test executable is missing or not executable: %s\n' "$binary" >&2
+      return 127
+    fi
+    "$binary" "$@"
+  else
+    "$STOCK_CARGO" test --locked --test "$test" -- "$@"
+  fi
+}
+
 emit() {
   local event="$1"
   shift
@@ -2867,10 +3067,17 @@ PY
 # Git used after install must see only the measured HOME's global config and
 # the installed hooksPath.  No repository-local, system, or ambient config is
 # read for worktree adds or maintenance bookkeeping.
+#
+# The same sanitized measured Cargo environment is handed to Git so the
+# installed post-worktree hook and the measured builds genuinely agree on
+# CARGO_HOME, CI, the incremental mode, compiler paths, profile flags and
+# PATH.  Git still gets its own isolated HOME/config trio; no host Cargo
+# variable is inherited from the runner.
 git_measured() {
-  env HOME="$MEASURED_HOME" XDG_CONFIG_HOME="$MEASURED_HOME/.config" \
+  env "${measured_env[@]}" \
+    XDG_CONFIG_HOME="$MEASURED_HOME/.config" \
     GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$MEASURED_HOME/.gitconfig" \
-    GIT_TERMINAL_PROMPT=0 PATH="$MEASURED_PATH" /usr/bin/git "$@"
+    GIT_TERMINAL_PROMPT=0 /usr/bin/git "$@"
 }
 
 # The only Ferun install path in this harness.  It runs the pinned product in
@@ -5053,22 +5260,29 @@ stock_cargo_arch="$(lipo -archs "$STOCK_CARGO" 2>/dev/null || file "$STOCK_CARGO
 stock_rustc_arch="$(lipo -archs "$STOCK_RUSTC" 2>/dev/null || file "$STOCK_RUSTC")"
 STOCK_CARGO_VERSION="$("$STOCK_CARGO" --version 2>&1)"
 STOCK_RUSTC_VERSION="$("$STOCK_RUSTC" -vV 2>&1)"
+STOCK_HOST_TRIPLE="$(printf '%s\n' "$STOCK_RUSTC_VERSION" |
+  awk -F': ' '/^host: / {print $2}' | head -n 1)"
 case "$stock_cargo_arch" in *x86_64*) ;; *) block "stock cargo is not Intel: $stock_cargo_arch" ;; esac
 case "$stock_rustc_arch" in *x86_64*) ;; *) block "stock rustc is not Intel: $stock_rustc_arch" ;; esac
 case "$STOCK_CARGO_VERSION" in *"1.100.1"*) ;; *) block "stock cargo is not 1.100.1: $STOCK_CARGO_VERSION" ;; esac
 case "$STOCK_RUSTC_VERSION" in *"1.100.1"*) ;; *) block "stock rustc is not 1.100.1: $STOCK_RUSTC_VERSION" ;; esac
-case "$STOCK_RUSTC_VERSION" in *"host: x86_64-apple-darwin"*) ;; *) block "stock rustc host is not x86_64-apple-darwin" ;; esac
+case "$STOCK_HOST_TRIPLE" in
+  x86_64-apple-darwin) ;;
+  *) block "stock rustc host triple is not x86_64-apple-darwin: ${STOCK_HOST_TRIPLE:-missing}" ;;
+esac
 log "stock cargo: $STOCK_CARGO_VERSION"
-log "stock rustc host: $(printf '%s\n' "$STOCK_RUSTC_VERSION" | awk -F': ' '/^host:/ {print $2}')"
+log "stock rustc host: $STOCK_HOST_TRIPLE"
 
 "$PYTHON" - "$REPORT_DIR/toolchain.json" "$STOCK_CARGO" "$STOCK_RUSTC" \
   "$stock_cargo_sha" "$stock_rustc_sha" "$stock_cargo_arch" "$stock_rustc_arch" \
-  "$STOCK_CARGO_VERSION" "$STOCK_RUSTC_VERSION" "$RUST_VERSION" <<'PY'
+  "$STOCK_CARGO_VERSION" "$STOCK_RUSTC_VERSION" "$STOCK_HOST_TRIPLE" \
+  "$RUST_VERSION" <<'PY'
 import json, sys
 out = sys.argv[1]
 keys = ["stock_cargo_path", "stock_rustc_path", "stock_cargo_sha256",
         "stock_rustc_sha256", "stock_cargo_arch", "stock_rustc_arch",
-        "stock_cargo_version", "stock_rustc_version", "rust_version"]
+        "stock_cargo_version", "stock_rustc_version", "stock_host_triple",
+        "rust_version"]
 payload = dict(zip(keys, sys.argv[2:]))
 payload["schema"] = "ferun.scenario-one.toolchain/v1"
 open(out, "w", encoding="utf-8").write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
@@ -5196,8 +5410,51 @@ case "$ARM" in ferun|ferun-members)
   esac
   printf '%s' "$FERUN_B_COMMIT" | grep -Eq '^[0-9a-f]{40}$' ||
     block "FERUN_B_COMMIT is not a 40-hex commit: $FERUN_B_COMMIT"
-  A_SRC="$HOST_BUILD/ferun-b"
-  FERUN_BIN="$HOST_BUILD/target/debug/ferun"
+  HOSTED_BINARY_REUSED=0
+  if [ -n "$FERUN_HOSTED_BINARY" ]; then
+    HOSTED_BINARY_REUSED=1
+    [ -n "$SCENARIO_HOSTED_SOURCE" ] ||
+      block "SCENARIO_HOSTED_SOURCE is required with a hosted Ferun binary so the compiled hosted test executables and their checked-out source cwd agree"
+    A_SRC="$SCENARIO_HOSTED_SOURCE"
+    case "$A_SRC" in
+      /*) ;;
+      *) block "SCENARIO_HOSTED_SOURCE is not absolute: $A_SRC" ;;
+    esac
+    case "$A_SRC" in
+      /|/Applications|/Library|/System|/Users|/Volumes|/private|/tmp|/var)
+        block "refusing unsafe SCENARIO_HOSTED_SOURCE checkout target: $A_SRC" ;;
+    esac
+    if [ "$A_SRC" = "$REAL_HOME" ] ||
+       { [ -n "${GITHUB_WORKSPACE:-}" ] && [ "$A_SRC" = "$GITHUB_WORKSPACE" ]; }; then
+      block "refusing unsafe SCENARIO_HOSTED_SOURCE checkout target: $A_SRC"
+    fi
+    case "$FERUN_HOSTED_BINARY" in
+      /*) ;;
+      *) block "FERUN_HOSTED_BINARY is not absolute: $FERUN_HOSTED_BINARY" ;;
+    esac
+    FERUN_BIN="$(cd "$(dirname "$FERUN_HOSTED_BINARY")" && pwd -P)/$(basename "$FERUN_HOSTED_BINARY")"
+    [ -f "$FERUN_BIN" ] && [ -x "$FERUN_BIN" ] ||
+      block "FERUN_HOSTED_BINARY is not an executable regular file: $FERUN_BIN"
+    if [ -n "$FERUN_HOSTED_BINARY_SHA256" ]; then
+      hosted_sha="$(sha256_file "$FERUN_BIN")"
+      [ "$hosted_sha" = "$FERUN_HOSTED_BINARY_SHA256" ] ||
+        block "FERUN_HOSTED_BINARY SHA-256 mismatch: $hosted_sha != $FERUN_HOSTED_BINARY_SHA256"
+    fi
+    if [ -n "$FERUN_HOSTED_COMMIT" ] && [ "$FERUN_HOSTED_COMMIT" != "$FERUN_B_COMMIT" ]; then
+      block "FERUN_HOSTED_COMMIT $FERUN_HOSTED_COMMIT != pinned B $FERUN_B_COMMIT"
+    fi
+    case "$FERUN_HOSTED_TEST_DIR" in
+      /*) ;;
+      *) block "FERUN_HOSTED_TEST_DIR is not absolute: $FERUN_HOSTED_TEST_DIR" ;;
+    esac
+    [ -d "$FERUN_HOSTED_TEST_DIR" ] ||
+      block "FERUN_HOSTED_TEST_DIR is not a directory: $FERUN_HOSTED_TEST_DIR"
+  else
+    [ "$SCENARIO_ALLOW_LOCAL_BUILD" = "1" ] ||
+      block "no hosted Ferun binary supplied; set FERUN_HOSTED_BINARY/FERUN_HOSTED_TEST_DIR (normal hosted path) or explicitly SCENARIO_ALLOW_LOCAL_BUILD=1 for a direct manual build"
+    A_SRC="$HOST_BUILD/ferun-b"
+    FERUN_BIN="$HOST_BUILD/target/debug/ferun"
+  fi
   rm -rf "$A_SRC"
   mkdir -p "$A_SRC"
   b_prep_rc=0
@@ -5228,33 +5485,35 @@ case "$ARM" in ferun|ferun-members)
   [ "$A_HEAD" = "$FERUN_B_COMMIT" ] ||
     block "Ferun B checked-out HEAD $A_HEAD != pinned $FERUN_B_COMMIT"
   b_build_rc=0
-  set +e
-  (
-    cd "$A_SRC" || exit 1
-    env -u RUSTC_BOOTSTRAP -u RUSTUP_HOME -u RUSTUP_TOOLCHAIN \
-      -u RUSTFLAGS -u RUSTC_WRAPPER -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET \
-      -u FERUN_HOSTED_TRIAL \
-      HOME="$REAL_HOME" CARGO_HOME="$HOST_BUILD/cargo-home" \
-      CARGO_TARGET_DIR="$HOST_BUILD/target" CARGO_TERM_COLOR=never \
-      PATH="$STOCK_BIN:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin" \
-      RUSTC="$STOCK_RUSTC" RUSTDOC="$STOCK_RUSTDOC" \
-      "$STOCK_CARGO" build --locked
-  ) >> "$RAW_DIR/logs/ferun-build.log" 2>&1
-  b_build_rc=$?
-  set -e
-  if [ "$b_build_rc" -ne 0 ]; then
-    tail -n 120 "$RAW_DIR/logs/ferun-build.log" || true
-    block "Ferun B build failed (exit $b_build_rc)"
+  if [ "$HOSTED_BINARY_REUSED" -eq 0 ]; then
+    set +e
+    (
+      cd "$A_SRC" || exit 1
+      env -u RUSTC_BOOTSTRAP -u RUSTUP_HOME -u RUSTUP_TOOLCHAIN \
+        -u RUSTFLAGS -u RUSTC_WRAPPER -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET \
+        -u FERUN_HOSTED_TRIAL \
+        HOME="$REAL_HOME" CARGO_HOME="$HOST_BUILD/cargo-home" \
+        CARGO_TARGET_DIR="$HOST_BUILD/target" CARGO_TERM_COLOR=never \
+        PATH="$STOCK_BIN:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin" \
+        RUSTC="$STOCK_RUSTC" RUSTDOC="$STOCK_RUSTDOC" \
+        "$STOCK_CARGO" build --locked
+    ) >> "$RAW_DIR/logs/ferun-build.log" 2>&1
+    b_build_rc=$?
+    set -e
+    if [ "$b_build_rc" -ne 0 ]; then
+      tail -n 120 "$RAW_DIR/logs/ferun-build.log" || true
+      block "Ferun B build failed (exit $b_build_rc)"
+    fi
+    [ -f "$FERUN_BIN" ] && [ -x "$FERUN_BIN" ] ||
+      block "Ferun B build did not produce an executable $FERUN_BIN"
+    FERUN_BIN="$(cd "$(dirname "$FERUN_BIN")" && pwd -P)/$(basename "$FERUN_BIN")"
+    case "$FERUN_BIN" in
+      /*) ;;
+      *) block "Ferun binary path is not absolute: $FERUN_BIN" ;;
+    esac
+    [ -f "$FERUN_BIN" ] && [ -x "$FERUN_BIN" ] ||
+      block "Ferun binary is not an executable regular file: $FERUN_BIN"
   fi
-  [ -f "$FERUN_BIN" ] && [ -x "$FERUN_BIN" ] ||
-    block "Ferun B build did not produce an executable $FERUN_BIN"
-  FERUN_BIN="$(cd "$(dirname "$FERUN_BIN")" && pwd -P)/$(basename "$FERUN_BIN")"
-  case "$FERUN_BIN" in
-    /*) ;;
-    *) block "Ferun binary path is not absolute: $FERUN_BIN" ;;
-  esac
-  [ -f "$FERUN_BIN" ] && [ -x "$FERUN_BIN" ] ||
-    block "Ferun binary is not an executable regular file: $FERUN_BIN"
   # Every official and preflight Ferun run must use the exact B contract
   # `ABS_FERUN maintain --inputs ABS_FILE`.  There is deliberately no
   # gc fallback: probe the help surface once, before any build is measured, and
@@ -5290,10 +5549,11 @@ case "$ARM" in ferun|ferun-members)
     "$FERUN_A_COMMIT" "$FERUN_B_COMMIT" "$A_HEAD" "$A_SRC" "$FERUN_BIN" \
     "$ferun_sha" "$HOST_BUILD/cargo-home" "$HOST_BUILD/target" \
     "$STOCK_CARGO" "$STOCK_RUSTC" "$STOCK_RUSTDOC" "$b_build_rc" \
-    "$MAINTAIN_HELP" <<'PY'
-import json, sys
+    "$MAINTAIN_HELP" "$HOSTED_BINARY_REUSED" "$FERUN_HOSTED_BINARY_SHA256" <<'PY'
+import json, os, sys
 (out, repo, a_commit, b_commit, head, src, binary, sha, cargo_home, target,
- cargo, rustc, rustdoc, build_rc, maintain_help) = sys.argv[1:17]
+ cargo, rustc, rustdoc, build_rc, maintain_help, hosted_reused,
+ hosted_sha) = sys.argv[1:19]
 payload = {
     "schema": "ferun.scenario-one.ferun-build/v1",
     "repo": repo,
@@ -5305,10 +5565,14 @@ payload = {
     "commit_matches_pin": head == b_commit,
     "source_dir": src,
     "build_cwd": src,
-    "argv": ["cargo", "build", "--locked"],
+    "argv": [] if hosted_reused == "1" else ["cargo", "build", "--locked"],
     "hosted_trial_feature": False,
     "ferun_hosted_trial_env": False,
     "build_exit_code": int(build_rc),
+    "build_performed": hosted_reused == "0",
+    "hosted_binary_reused": hosted_reused == "1",
+    "hosted_binary_expected_sha256": hosted_sha or None,
+    "hosted_test_dir": os.environ.get("FERUN_HOSTED_TEST_DIR"),
     "binary": binary,
     "binary_absolute": binary.startswith("/"),
     "binary_executable": True,
@@ -5421,6 +5685,7 @@ create_worktree() {
       --stderr "$hook_stderr" --recipient "$wt" --donor "$GIT_ROOT/wt-0" \
       --before-git "$before" --after-git "$after" --mode "$hook_mode" \
       --index "$index" --profile-pin "$INSTALL_PROFILE_SHA256" \
+      --cargo-home "$cargo_canonical" \
       --out "$hook_evidence_out" --seed-out "$hook_seed_out" \
       > "$hook_stdout" 2> "$RAW_DIR/logs/worktree-add-$index.evidence.log" ||
       evidence_rc=$?
@@ -5485,24 +5750,22 @@ MEASURED_PATH="$STOCK_BIN:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin"
 # every measured Cargo/seed/GC/fixture invocation so CargoInvocation::observe
 # cannot reject the environment; the compiler is always the absolute stock
 # rustc below, never a rustup proxy.
-measured_env=(env)
+measured_unset=()
+measured_export=()
 if [ "$ARM" != "fork" ]; then
-  measured_env+=(-u RUSTC_BOOTSTRAP)
+  measured_unset+=(RUSTC_BOOTSTRAP)
 fi
-measured_env+=(
-  -u RUSTUP_HOME -u RUSTUP_TOOLCHAIN
-  -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u RUSTC_WRAPPER
-  -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET -u CARGO_BUILD_BUILD_DIR
-  -u SCCACHE_DIR -u SCCACHE_CACHE_SIZE
-  -u __CARGO_FORK_DEFAULTS_OPT_OUT
-  -u FERUN_HOSTED_TRIAL
+measured_unset+=(
+  RUSTUP_HOME RUSTUP_TOOLCHAIN
+  RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+  CARGO_BUILD_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+  CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTDOC
+  CARGO_TARGET_DIR CARGO_BUILD_TARGET CARGO_BUILD_BUILD_DIR
+  SCCACHE_DIR SCCACHE_CACHE_SIZE
+  __CARGO_FORK_DEFAULTS_OPT_OUT
+  FERUN_HOSTED_TRIAL
 )
-# Darwin /usr/bin/env only accepts options before the first assignment; an
-# option after `HOME=...` is treated as the executable name (exit 127).
-if [ "$INCREMENTAL_MODE" = "ci" ]; then
-  measured_env+=(-u CARGO_INCREMENTAL)
-fi
-measured_env+=(
+measured_export+=(
   HOME="$MEASURED_HOME"
   CARGO_HOME="$MEASURED_CARGO_HOME"
   TMPDIR="$MEASURED_TMP" TMP="$MEASURED_TMP" TEMP="$MEASURED_TMP"
@@ -5512,9 +5775,31 @@ measured_env+=(
   PATH="$MEASURED_PATH"
   RUSTC="$STOCK_RUSTC" RUSTDOC="$STOCK_RUSTDOC"
 )
-if [ "$INCREMENTAL_MODE" = "on" ]; then
-  measured_env+=(CARGO_INCREMENTAL=1)
+if [ "$INCREMENTAL_MODE" = "ci" ]; then
+  measured_unset+=(CARGO_INCREMENTAL)
 fi
+if [ "$INCREMENTAL_MODE" = "on" ]; then
+  measured_export+=(CARGO_INCREMENTAL=1)
+fi
+# Build the `env` form separately: Darwin /usr/bin/env only accepts options
+# before the first assignment; an option after `HOME=...` is treated as the
+# executable name (exit 127).  `enter_measured_env` is the same sanitized set
+# for in-process shell functions, avoiding an `env` exec of a function.
+measured_env=(env)
+for name in "${measured_unset[@]}"; do
+  measured_env+=(-u "$name")
+done
+measured_env+=("${measured_export[@]}")
+
+enter_measured_env() {
+  local name assignment
+  for name in "${measured_unset[@]}"; do
+    unset "$name"
+  done
+  for assignment in "${measured_export[@]}"; do
+    export "$assignment"
+  done
+}
 
 case "$ARM" in ferun|ferun-members) ferun_arm=1 ;; *) ferun_arm=0 ;; esac
 
@@ -5535,6 +5820,7 @@ case "$ARM" in ferun|ferun-members) ferun_install ;; esac
   echo "measured_home=$MEASURED_HOME"
   echo "measured_cargo_home=$MEASURED_CARGO_HOME"
   echo "rustc=$STOCK_RUSTC"
+  echo "rustc_host_triple=$STOCK_HOST_TRIPLE"
   echo "rustup_home=unset"
   echo "rustup_toolchain=unset"
   echo "cargo_build_build_dir=unset"
@@ -5570,12 +5856,51 @@ log "post-setup pre-fetch df used KiB: $POST_SETUP_PRE_FETCH_USED_KIB"
 
 # One dependency fetch, on the measured image, before the initial df.  The
 # same warm cache treatment applies to all four arms; builds do not carry
-# a target from anywhere except the installed hook's Ferun seed.
-if ! ( cd "$GIT_ROOT/wt-0" && "${measured_env[@]}" "$MEASURED_CARGO" fetch --locked ) \
+# a target from anywhere except the installed hook's Ferun seed.  The fetch is
+# scoped to the pinned compiler host triple so a Windows-only target dependency
+# stays out of the measured registry cache; preflight proves that literal
+# archive was not downloaded.
+WINDOWS_ONLY_CRATE="windows-link-0.2.1.crate"
+if ! ( cd "$GIT_ROOT/wt-0" &&
+       "${measured_env[@]}" "$MEASURED_CARGO" fetch --locked \
+         --target "$STOCK_HOST_TRIPLE" ) \
   > "$RAW_DIR/logs/prefetch.log" 2>&1; then
   tail -n 100 "$RAW_DIR/logs/prefetch.log" || true
-  block "cargo fetch --locked failed in the isolated CARGO_HOME"
+  block "cargo fetch --locked --target $STOCK_HOST_TRIPLE failed in the isolated CARGO_HOME"
 fi
+WINDOWS_ONLY_ARCHIVE="$(find "$MEASURED_CARGO_HOME/registry/cache" \
+  -type f -name "$WINDOWS_ONLY_CRATE" -print -quit 2>/dev/null || true)"
+WINDOWS_ONLY_CRATE_NOT_DOWNLOADED="true"
+if [ -n "$WINDOWS_ONLY_ARCHIVE" ]; then
+  WINDOWS_ONLY_CRATE_NOT_DOWNLOADED="false"
+fi
+"$PYTHON" - "$REPORT_DIR/prefetch.json" "$STOCK_HOST_TRIPLE" \
+  "$WINDOWS_ONLY_CRATE" "$WINDOWS_ONLY_ARCHIVE" \
+  "$WINDOWS_ONLY_CRATE_NOT_DOWNLOADED" "$WORKSPACE_SOURCE" <<'PY'
+import json, sys
+(out, host_triple, crate, archive, absent, source) = sys.argv[1:7]
+payload = {
+    "schema": "ferun.scenario-one.prefetch/v1",
+    "command": ["cargo", "fetch", "--locked", "--target", host_triple],
+    "host_triple": host_triple,
+    "host_scoped": True,
+    "workspace_source": source,
+    "windows_only_crate": crate,
+    "windows_only_archive_observed": archive or None,
+    "windows_only_crate_not_downloaded": absent == "true",
+}
+with open(out, "w", encoding="utf-8") as stream:
+    json.dump(payload, stream, indent=2, sort_keys=True)
+    stream.write("\n")
+PY
+if [ "$WINDOWS_ONLY_CRATE_NOT_DOWNLOADED" != "true" ] &&
+   [ "$WORKSPACE_SOURCE" = "fixture" ]; then
+  block "preflight host-scoped fetch downloaded $WINDOWS_ONLY_CRATE into the measured CARGO_HOME: $WINDOWS_ONLY_ARCHIVE"
+fi
+log "host-scoped prefetch host=$STOCK_HOST_TRIPLE windows_only_crate_not_downloaded=$WINDOWS_ONLY_CRATE_NOT_DOWNLOADED"
+emit prefetch "host_triple=$STOCK_HOST_TRIPLE" \
+  "windows_only_crate_not_downloaded=$WINDOWS_ONLY_CRATE_NOT_DOWNLOADED" \
+  "windows_only_crate=$WINDOWS_ONLY_CRATE"
 
 df -kP "$MOUNT" > "$REPORT_DIR/df/post-fetch.txt"
 POST_FETCH_USED_KIB="$(used_kib "$MOUNT")"
@@ -5605,7 +5930,8 @@ run_metadata() {
   df -kP "$MOUNT" > "$REPORT_DIR/df/metadata-$index-before.txt"
   set +e
   ( cd "$worktree" && "${measured_env[@]}" "$MEASURED_CARGO" \
-      metadata --locked --offline --format-version 1 ) \
+      metadata --locked --offline --filter-platform "$STOCK_HOST_TRIPLE" \
+      --format-version 1 ) \
     > "$raw_out" 2> "$raw_err"
   rc=$?
   set -e
@@ -5619,10 +5945,11 @@ run_metadata() {
   sha="$(sha256_file "$raw_out")"
   cargo_version="$(CARGO_FORK_AUTO_UPDATE=0 "$MEASURED_CARGO" --version 2>&1 || true)"
   "$PYTHON" - "$raw_out" "$out" "$worktree" "$index" "$rc" "$sha" \
-    "$MEASURED_CARGO" "$cargo_version" "$before" "$after" <<'PY'
+    "$MEASURED_CARGO" "$cargo_version" "$before" "$after" \
+    "$STOCK_HOST_TRIPLE" <<'PY'
 import hashlib, json, os, sys
 (raw_path, out, worktree, index, rc, sha, cargo, cargo_version,
- before, after) = sys.argv[1:11]
+ before, after, host_triple) = sys.argv[1:12]
 
 raw = open(raw_path, "rb").read()
 document = json.loads(raw)
@@ -5671,7 +5998,7 @@ payload = {
     "cargo": cargo,
     "cargo_version": cargo_version,
     "argv": ["cargo", "metadata", "--locked", "--offline",
-             "--format-version", "1"],
+             "--filter-platform", host_triple, "--format-version", "1"],
     "metadata_path": raw_path,
     "metadata_sha256": sha,
     "metadata_sha256_recomputed": hashlib.sha256(raw).hexdigest(),
@@ -6527,14 +6854,15 @@ run_hosted_gc_loose_fixture() {
     FIXTURE_GC_LOOSE_START_MS="$(now_ms)"
     set +e
     (
-      cd "$A_SRC" || exit 1
-      "${measured_env[@]}" \
-        FERUN_HOSTED_TEST_VOLUME="$FIXTURE_MOUNT" \
-        FERUN_TEST_CARGO="$STOCK_CARGO" \
-        HOME="$FIXTURE_GC_LOOSE_HOME" CARGO_HOME="$FIXTURE_GC_LOOSE_CARGO_HOME" \
-        TMPDIR="$FIXTURE_GC_LOOSE_TMP" TMP="$FIXTURE_GC_LOOSE_TMP" TEMP="$FIXTURE_GC_LOOSE_TMP" \
-        CARGO_TARGET_DIR="$FIXTURE_GC_LOOSE_TARGET" \
-        "$STOCK_CARGO" test --locked --test "$HOSTED_GC_LOOSE_TEST" -- --ignored --nocapture
+      enter_measured_env
+      export FERUN_HOSTED_TEST_VOLUME="$FIXTURE_MOUNT"
+      export FERUN_TEST_CARGO="$STOCK_CARGO"
+      export HOME="$FIXTURE_GC_LOOSE_HOME"
+      export CARGO_HOME="$FIXTURE_GC_LOOSE_CARGO_HOME"
+      export TMPDIR="$FIXTURE_GC_LOOSE_TMP" TMP="$FIXTURE_GC_LOOSE_TMP"
+      export TEMP="$FIXTURE_GC_LOOSE_TMP"
+      export CARGO_TARGET_DIR="$FIXTURE_GC_LOOSE_TARGET"
+      run_hosted_test_process "$HOSTED_GC_LOOSE_TEST" --ignored --nocapture
     ) > "$REPORT_DIR/fixture-gc-loose.stdout.log" 2> "$REPORT_DIR/fixture-gc-loose.stderr.log"
     FIXTURE_GC_LOOSE_RC=$?
     set -e
@@ -6708,15 +7036,14 @@ run_hosted_maintenance_fixture() {
     start_ms="$(now_ms)"
     set +e
     (
-      cd "$A_SRC" || exit 1
-      "${measured_env[@]}" \
-        GITHUB_ACTIONS=true \
-        FERUN_TEST_CARGO="$STOCK_CARGO" \
-        HOME="$home" CARGO_HOME="$cargo_home" \
-        TMPDIR="$tmp" TMP="$tmp" TEMP="$tmp" \
-        CARGO_TARGET_DIR="$target" \
-        "$STOCK_CARGO" test --locked --test "$HOSTED_MAINTENANCE_TEST" \
-          -- "$HOSTED_MAINTENANCE_CASE" --ignored --nocapture
+      enter_measured_env
+      export GITHUB_ACTIONS=true
+      export FERUN_TEST_CARGO="$STOCK_CARGO"
+      export HOME="$home" CARGO_HOME="$cargo_home"
+      export TMPDIR="$tmp" TMP="$tmp" TEMP="$tmp"
+      export CARGO_TARGET_DIR="$target"
+      run_hosted_test_process "$HOSTED_MAINTENANCE_TEST" \
+        "$HOSTED_MAINTENANCE_CASE" --ignored --nocapture
     ) > "$stdout" 2> "$stderr"
     rc=$?
     set -e
@@ -6890,15 +7217,15 @@ run_hosted_gc_modern_fixture() {
     FIXTURE_GC_MODERN_START_MS="$(now_ms)"
     set +e
     (
-      cd "$A_SRC" || exit 1
-      "${measured_env[@]}" \
-        FERUN_HOSTED_TEST_VOLUME="$FIXTURE_MOUNT" \
-        FERUN_TEST_CARGO="$STOCK_CARGO" \
-        HOME="$FIXTURE_GC_MODERN_HOME" \
-        CARGO_HOME="$FIXTURE_GC_MODERN_CARGO_HOME" \
-        TMPDIR="$FIXTURE_GC_MODERN_TMP" TMP="$FIXTURE_GC_MODERN_TMP" TEMP="$FIXTURE_GC_MODERN_TMP" \
-        CARGO_TARGET_DIR="$FIXTURE_GC_MODERN_TARGET" \
-        "$STOCK_CARGO" test --locked --test "$HOSTED_GC_MODERN_TEST" -- --ignored --nocapture
+      enter_measured_env
+      export FERUN_HOSTED_TEST_VOLUME="$FIXTURE_MOUNT"
+      export FERUN_TEST_CARGO="$STOCK_CARGO"
+      export HOME="$FIXTURE_GC_MODERN_HOME"
+      export CARGO_HOME="$FIXTURE_GC_MODERN_CARGO_HOME"
+      export TMPDIR="$FIXTURE_GC_MODERN_TMP" TMP="$FIXTURE_GC_MODERN_TMP"
+      export TEMP="$FIXTURE_GC_MODERN_TMP"
+      export CARGO_TARGET_DIR="$FIXTURE_GC_MODERN_TARGET"
+      run_hosted_test_process "$HOSTED_GC_MODERN_TEST" --ignored --nocapture
     ) > "$REPORT_DIR/fixture-gc-modern.stdout.log" 2> "$REPORT_DIR/fixture-gc-modern.stderr.log"
     FIXTURE_GC_MODERN_RC=$?
     set -e
@@ -7326,15 +7653,13 @@ run_hosted_seed_env_fixture() {
         fixture_start_ms="$(now_ms)"
         set +e
         (
-          cd "$A_SRC" || exit 1
-          "${measured_env[@]}" \
-            FERUN_HOSTED_TEST_VOLUME="$FIXTURE_MOUNT" \
-            FERUN_TEST_CARGO="$STOCK_CARGO" \
-            HOME="$FIXTURE_HOME" CARGO_HOME="$FIXTURE_CARGO_HOME" \
-            TMPDIR="$FIXTURE_TMP" TMP="$FIXTURE_TMP" TEMP="$FIXTURE_TMP" \
-            CARGO_TARGET_DIR="$FIXTURE_TARGET" \
-            "$STOCK_CARGO" test --locked \
-              --test hosted_seed_env -- --ignored --nocapture
+          enter_measured_env
+          export FERUN_HOSTED_TEST_VOLUME="$FIXTURE_MOUNT"
+          export FERUN_TEST_CARGO="$STOCK_CARGO"
+          export HOME="$FIXTURE_HOME" CARGO_HOME="$FIXTURE_CARGO_HOME"
+          export TMPDIR="$FIXTURE_TMP" TMP="$FIXTURE_TMP" TEMP="$FIXTURE_TMP"
+          export CARGO_TARGET_DIR="$FIXTURE_TARGET"
+          run_hosted_test_process hosted_seed_env --ignored --nocapture
         ) > "$REPORT_DIR/fixture/stdout.log" 2> "$REPORT_DIR/fixture/stderr.log"
         fixture_rc=$?
         set -e

@@ -883,7 +883,25 @@ class WorkflowSafetyTests(unittest.TestCase):
         self.assertNotIn("pull_request_target", self.code)
         self.assertNotIn("secrets.", self.code)
         self.assertNotIn("self-hosted", self.code.lower())
-        self.assertNotRegex(self.code, r"(?m)^  push:")
+        # Temporary reviewed activation: exactly one push trigger, and only on
+        # the exact public PR5 branch.  The controller removes it later.
+        push_blocks = re.findall(
+            r"(?m)^  push:\n((?:    [^\n]*\n)+)", self.code
+        )
+        self.assertEqual(len(push_blocks), 1, push_blocks)
+        for block in push_blocks:
+            self.assertIn(
+                "# TEMPORARY: exact public PR5 branch-only activation for scenario-one.",
+                self.text,
+            )
+            branches = [
+                line.strip()[2:].strip()
+                for line in block.splitlines()
+                if line.strip().startswith("- ")
+            ]
+            self.assertEqual(
+                branches, ["feat/v0.1-experiment-harness"], block
+            )
         self.assertIn("permissions:\n  contents: read", self.code)
         self.assertIn("pull_request:", self.code)
 
@@ -956,6 +974,88 @@ class WorkflowSafetyTests(unittest.TestCase):
         self.assertIn("--iterations \"$EXPECT_STEPS\"", self.text)
         self.assertIn("needs.plan.outputs.experiment_matrix", self.text)
         self.assertIn("needs.plan.outputs.regression_matrix", self.text)
+
+    def test_scenario_compile_job_is_the_only_ferun_hosted_build(self) -> None:
+        start = self.code.index("  scenario_compile:")
+        end = self.code.index("\n  scenario_preflight:", start)
+        compile_job = self.code[start:end]
+        self.assertIn("needs: [gate, static-script-checks]", compile_job)
+        self.assertIn("inputs.scenario_one == true", compile_job)
+        self.assertIn("runs-on: macos-26-intel", compile_job)
+        self.assertIn("PR4_PIN", compile_job)
+        self.assertIn('"$PR4_PIN"', compile_job)
+        self.assertIn("CARGO_NET_RETRY", compile_job)
+        self.assertIn("fetch --locked --target", compile_job)
+        self.assertNotIn("build --locked", compile_job)
+        self.assertIn("test --no-run --locked", compile_job)
+        self.assertIn(
+            "test_names=(\n            hosted_seed_env hosted_gc_modern hosted_gc_loose\n"
+            "            hosted_maintenance hosted_seed_platforms\n          )",
+            compile_job,
+        )
+        self.assertIn('if [ ! -f "tests/$test_name.rs" ]', compile_job)
+        self.assertIn("expected exactly one ordinary ferun bin artifact", compile_job)
+        self.assertIn('if name == "ferun" and "bin" in kinds', compile_job)
+        self.assertIn("ferun product artifact has non-product profile", compile_job)
+        self.assertIn("compiled hosted test executable(s) missing", compile_job)
+        self.assertIn("wanted_tests - set(harnesses)", compile_job)
+        self.assertEqual(
+            compile_job.count("Run hosted_seed_platforms once"), 1
+        )
+        self.assertIn(
+            "--exact installed_worktree_add_hook_seeds_with_windows_only_lock_uncached",
+            compile_job,
+        )
+        self.assertNotIn("--ignored", compile_job)
+        self.assertIn("FERUN_HOSTED_SEED_PLATFORMS=1", compile_job)
+        self.assertIn("FERUN_HOSTED_TEST_VOLUME", compile_job)
+        self.assertIn('FERUN_TEST_CARGO="$SCENARIO_CARGO"', compile_job)
+        self.assertIn("FERUN_HOSTED_BINARY", compile_job)
+        self.assertIn("FERUN_HOSTED_SOURCE_ROOT", compile_job)
+        self.assertIn("provision-macos.sh provision", compile_job)
+        self.assertIn("provision-macos.sh cleanup", compile_job)
+        self.assertIn("ferun_sha256", compile_job)
+        self.assertIn("test_sha256", compile_job)
+        self.assertIn(
+            "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+            compile_job,
+        )
+        self.assertNotIn("matrix:", compile_job)
+
+    def test_preflight_and_formal_consume_verified_shared_binaries(self) -> None:
+        for job_name, next_job in (
+            ("scenario_preflight", "\n  scenario_formal:"),
+            ("scenario_formal", "\n  regression:"),
+        ):
+            start = self.code.index(f"  {job_name}:")
+            end = self.code.index(next_job, start)
+            job = self.code[start:end]
+            with self.subTest(job=job_name):
+                self.assertIn("scenario_compile", job)
+                self.assertIn(
+                    "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+                    job,
+                )
+                self.assertIn("FERUN_HOSTED_BINARY", job)
+                self.assertIn("FERUN_HOSTED_TEST_DIR", job)
+                self.assertIn(
+                    "bash tools/experiment/scripts/scenario-one-apfs.sh",
+                    job,
+                )
+                self.assertNotIn(
+                    "python3 tools/experiment/scripts/scenario-one-apfs.sh",
+                    job,
+                )
+                self.assertNotIn("shasum -a 256 -c", job)
+                self.assertIn("FERUN_HOSTED_BINARY_SHA256", job)
+                self.assertIn("SCENARIO_HOSTED_SOURCE", job)
+                self.assertNotIn("cargo build", job)
+                self.assertNotIn("cargo test", job)
+
+    def test_preflight_keeps_the_ten_minute_job_bound(self) -> None:
+        start = self.code.index("  scenario_preflight:")
+        end = self.code.index("\n  scenario_formal:", start)
+        self.assertIn("timeout-minutes: 10", self.code[start:end])
 
     def test_actionlint_config_only_allowlists_xcode_27(self):
         config = (

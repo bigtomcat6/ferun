@@ -402,11 +402,12 @@ class ScenarioOneEnvironmentOrderTests(unittest.TestCase):
 
     def test_script_places_ci_unset_before_first_assignment(self):
         text = SCRIPT.read_text(encoding="utf-8")
-        start = text.index("measured_env=(env)")
-        first_assignment = text.index('HOME="$MEASURED_HOME"', start)
-        before_assignment = text[start:first_assignment]
-        self.assertIn("-u CARGO_INCREMENTAL", before_assignment)
-        self.assertIn("measured_env+=(CARGO_INCREMENTAL=1)", text)
+        start = text.index("measured_unset=()")
+        env_start = text.index("measured_env=(env)", start)
+        before_env = text[start:env_start]
+        self.assertIn("measured_unset+=(CARGO_INCREMENTAL)", before_env)
+        self.assertIn("measured_export+=(CARGO_INCREMENTAL=1)", text)
+        self.assertIn('measured_env+=(-u "$name")', text)
 
 
 class ScenarioOneMaintainProbeTests(unittest.TestCase):

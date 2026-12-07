@@ -356,10 +356,20 @@ class LaunchdWorkflowSafetyTests(unittest.TestCase):
         self.assertRegex(self.diagnostic, r"needs: static-script-checks")
         self.assertRegex(
             self.experiment,
-            r"scenario_preflight:\n(?:.*\n)*?    needs: \[gate, static-script-checks\]",
+            r"scenario_preflight:\n(?:.*\n)*?    needs: \[gate, static-script-checks, scenario_compile\]",
         )
         self.assertIn("pr4_pin: ${{ needs.gate.outputs.pr4_pin }}", self.experiment)
-        self.assertEqual(self.experiment.count("FERUN_B_COMMIT: ${{ needs.gate.outputs.pr4_pin }}"), 2)
+        self.assertIn("PR4_PIN: ${{ needs.gate.outputs.pr4_pin }}", self.experiment)
+        self.assertIn(
+            "FERUN_B_COMMIT: ${{ needs.scenario_compile.outputs.commit }}",
+            self.experiment,
+        )
+        self.assertEqual(
+            self.experiment.count(
+                "FERUN_B_COMMIT: ${{ needs.scenario_compile.outputs.commit }}"
+            ),
+            2,
+        )
         for workflow in (self.experiment, self.diagnostic):
             self.assertIn("469fcc0ae59427d4ac36605ff9e4e81d8fed9656", workflow)
 

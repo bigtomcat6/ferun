@@ -51,7 +51,8 @@
 
 # Safety: hosted runners only, read-only `contents`, pinned action SHAs, no
 # secrets, no `pull_request_target`, no self-hosted runners, and no push
-# trigger. Every job's first step prints runner/filesystem information, and
+# trigger outside the temporary exact public PR5 branch activation below.
+# Every job's first step prints runner/filesystem information, and
 # every shard's first harness step captures the full runner spec.
 
 name: experiment
@@ -97,6 +98,15 @@ on:
         type: string
         required: false
         default: ""
+  # TEMPORARY: exact public PR5 branch-only activation for scenario-one.  The
+  # permanent workflow_dispatch `scenario_one` opt-in stays available.  All
+  # pre-existing jobs remain dispatch/PR-only, so a push runs only the scenario
+  # compile, preflight, and its dependent formal matrix.  Remove this trigger
+  # together with the push-only gate/job conditions after the reviewed
+  # deployment.
+  push:
+    branches:
+      - feat/v0.1-experiment-harness
   pull_request:
     branches:
       - main
@@ -119,11 +129,12 @@ env:
   PYTHONHASHSEED: "0"
   CARGO_TERM_COLOR: never
   NO_COLOR: "1"
-  # Reviewed public PR4 B product: 560066f owns real SIGTERM coverage at both
-  # quarantine rename seams. Supersedes f1f9c74fd28184025665fdf00d88d615b71d560c
-  # and the earlier 469fcc0ae59427d4ac36605ff9e4e81d8fed9656 pin still used by
-  # the focused launchd diagnostic route.
-  SCENARIO_B_COMMIT_PIN: "560066fbb85f5b39a2305a01c39309ab88ab5f55"
+  # Reviewed public PR4 B head: 0cadd30 pins seed metadata platforms and owns
+  # the Windows-only lock installed-hook regression the hosted compile job runs.
+  # Supersedes 560066fbb85f5b39a2305a01c39309ab88ab5f55 and the earlier
+  # 469fcc0ae59427d4ac36605ff9e4e81d8fed9656 pin still used by the focused
+  # launchd diagnostic route.
+  SCENARIO_B_COMMIT_PIN: "0cadd30d48de5a97a4fd545587fb235002a6b807"
 
 jobs:
   gate:
@@ -132,6 +143,7 @@ jobs:
     outputs:
       pr4_pin: ${{ steps.scenario_pin.outputs.pr4_pin }}
     if: >-
+      github.event_name == 'push' ||
       github.event_name == 'pull_request' ||
       inputs.mode != 'smoke' ||
       inputs.scenario_one == true
@@ -173,6 +185,7 @@ jobs:
       - name: Require validated PR4 pin when scenario-one is requested
         id: scenario_pin
         if: >-
+          github.event_name == 'push' ||
           (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true)
         shell: bash
         env:
@@ -201,6 +214,7 @@ jobs:
     needs: gate
     if: >-
       needs.gate.result == 'success' &&
+      github.event_name == 'push' ||
       (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true)
     uses: ./.github/workflows/static-script-checks.yml
     with:
@@ -620,12 +634,353 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File tools/experiment/scripts/provision-windows.ps1 -Action cleanup
 
-  scenario_preflight:
-    name: scenario-one-preflight-${{ matrix.mode }}-${{ matrix.arm }}
+  scenario_compile:
+    name: scenario-compile
     needs: [gate, static-script-checks]
     if: >-
       needs.gate.result == 'success' &&
-      (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true)
+      ((github.event_name == 'push' && github.ref == 'refs/heads/feat/v0.1-experiment-harness') ||
+       (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true))
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    outputs:
+      artifact_name: ${{ steps.package.outputs.artifact_name }}
+      commit: ${{ steps.package.outputs.commit }}
+      ferun_sha256: ${{ steps.package.outputs.ferun_sha256 }}
+      test_sha256: ${{ steps.package.outputs.test_sha256 }}
+    env:
+      PR4_PIN: ${{ needs.gate.outputs.pr4_pin }}
+      FERUN_A_REPO: https://github.com/bigtomcat6/ferun.git
+      FERUN_A_COMMIT: "29935c11a77a5a111d9dd3f76de9b5da5cfc4005"
+      SCENARIO_HOSTED_SOURCE: ${{ github.workspace }}/.ferun-hosted-source
+      CARGO_NET_RETRY: "10"
+      CARGO_HTTP_TIMEOUT: "60"
+    steps:
+      - name: Runner info (first step)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "runner=${RUNNER_NAME:-unknown} os=${RUNNER_OS:-unknown} arch=${RUNNER_ARCH:-unknown} image=${ImageOS:-unknown}"
+          uname -a
+          sw_vers || true
+          sysctl -n hw.ncpu hw.memsize || true
+          df -kP /
+          df -kP "$RUNNER_TEMP"
+          test "$(uname -m)" = "x86_64"
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install exact measured Rust 1.100.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          cargo_bin="$(rustup which --toolchain 1.100.1 cargo)"
+          rustc_bin="$(rustup which --toolchain 1.100.1 rustc)"
+          "$cargo_bin" --version
+          rustc_version="$("$rustc_bin" -vV)"
+          printf '%s\n' "$rustc_version"
+          host="$(printf '%s\n' "$rustc_version" | awk -F': ' '/^host: / {print $2}')"
+          test "$host" = "x86_64-apple-darwin"
+          {
+            printf 'SCENARIO_CARGO=%s\n' "$cargo_bin"
+            printf 'SCENARIO_CARGO_DIR=%s\n' "$(dirname "$cargo_bin")"
+            printf 'SCENARIO_RUSTC=%s\n' "$rustc_bin"
+            printf 'SCENARIO_HOST_TRIPLE=%s\n' "$host"
+          } >>"$GITHUB_ENV"
+      - name: Fetch exact PR4 source once
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$PR4_PIN" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::scenario compile requires the exact 40-hex PR4 pin"
+            exit 1
+          fi
+          rm -rf "$SCENARIO_HOSTED_SOURCE"
+          git init --quiet "$SCENARIO_HOSTED_SOURCE"
+          git -C "$SCENARIO_HOSTED_SOURCE" remote add origin "$FERUN_A_REPO"
+          GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+            git -C "$SCENARIO_HOSTED_SOURCE" fetch --filter=blob:none --no-tags \
+              origin "$PR4_PIN" "$FERUN_A_COMMIT"
+          git -C "$SCENARIO_HOSTED_SOURCE" cat-file -e "$PR4_PIN^{commit}"
+          git -C "$SCENARIO_HOSTED_SOURCE" cat-file -e "$FERUN_A_COMMIT^{commit}"
+          git -C "$SCENARIO_HOSTED_SOURCE" merge-base --is-ancestor "$FERUN_A_COMMIT" "$PR4_PIN"
+          git -C "$SCENARIO_HOSTED_SOURCE" checkout --detach "$PR4_PIN"
+          test "$(git -C "$SCENARIO_HOSTED_SOURCE" rev-parse HEAD)" = "$PR4_PIN"
+      - name: Host-scoped fetch and compile the shared Ferun/test binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$SCENARIO_HOSTED_SOURCE"
+          artifact="$RUNNER_TEMP/scenario-one-hosted"
+          rm -rf "$artifact"
+          mkdir -p "$artifact"
+          rust_bin_dir="$(dirname "$SCENARIO_RUSTC")"
+          export PATH="$SCENARIO_CARGO_DIR:$rust_bin_dir:$PATH"
+          export CARGO_HOME="$RUNNER_TEMP/scenario-one-cargo-home"
+          export RUSTC="$SCENARIO_RUSTC"
+          export RUSTDOC="$rust_bin_dir/rustdoc"
+          unset RUSTC_BOOTSTRAP RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+          unset RUSTC_WRAPPER CARGO_BUILD_RUSTFLAGS
+          unset CARGO_TARGET_DIR CARGO_BUILD_TARGET CARGO_BUILD_BUILD_DIR
+          test_names=(
+            hosted_seed_env hosted_gc_modern hosted_gc_loose
+            hosted_maintenance hosted_seed_platforms
+          )
+          for test_name in "${test_names[@]}"; do
+            if [ ! -f "tests/$test_name.rs" ]; then
+              echo "::error::PR4 is missing required hosted test target tests/$test_name.rs"
+              exit 1
+            fi
+          done
+          test_args=()
+          for test_name in "${test_names[@]}"; do
+            test_args+=(--test "$test_name")
+          done
+          details="$RUNNER_TEMP/scenario-one-cargo-tests.jsonl"
+          build_rc=1
+          attempt=1
+          while [ "$attempt" -le 3 ]; do
+            build_rc=0
+            "$SCENARIO_CARGO" fetch --locked --target "$SCENARIO_HOST_TRIPLE" >&2 || build_rc=$?
+            if [ "$build_rc" -eq 0 ]; then
+              "$SCENARIO_CARGO" test --no-run --locked "${test_args[@]}" \
+                --message-format=json >"$details" || build_rc=$?
+            fi
+            if [ "$build_rc" -eq 0 ]; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::hosted compile failed after $attempt bounded attempts"
+              exit "$build_rc"
+            fi
+            echo "hosted compile attempt $attempt failed; retrying after $((attempt * 15))s"
+            sleep "$((attempt * 15))"
+            attempt=$((attempt + 1))
+          done
+          python3 - "$details" "$artifact" "${test_names[@]}" <<'PY'
+          import json, os, pathlib, shutil, sys
+          details, artifact = sys.argv[1:3]
+          wanted_tests = set(sys.argv[3:])
+          harnesses = {}
+          products = []
+          with open(details, encoding="utf-8") as stream:
+              for line in stream:
+                  try:
+                      event = json.loads(line)
+                  except json.JSONDecodeError:
+                      continue
+                  if event.get("reason") != "compiler-artifact":
+                      continue
+                  target = event.get("target") or {}
+                  executable = event.get("executable")
+                  if not executable:
+                      continue
+                  name = target.get("name")
+                  kinds = set(target.get("kind") or [])
+                  profile = event.get("profile") or {}
+                  if name == "ferun" and "bin" in kinds:
+                      products.append((executable, profile))
+                  elif "test" in kinds and name in wanted_tests:
+                      if profile.get("test") is not True:
+                          raise SystemExit(
+                              f"{name} harness does not use the test profile: {profile}"
+                          )
+                      harnesses[name] = executable
+          if len(products) != 1:
+              raise SystemExit(
+                  f"expected exactly one ordinary ferun bin artifact, found {len(products)}"
+              )
+          missing = sorted(wanted_tests - set(harnesses))
+          if missing:
+              raise SystemExit(f"compiled hosted test executable(s) missing: {missing}")
+          product, product_profile = products[0]
+          if product_profile.get("test") is not False:
+              raise SystemExit(
+                  f"ferun product artifact has non-product profile: {product_profile}"
+              )
+          if not (os.path.isfile(product) and os.access(product, os.X_OK)):
+              raise SystemExit(f"ferun product artifact is not executable: {product}")
+          shutil.copy2(product, pathlib.Path(artifact) / "ferun")
+          for name, executable in sorted(harnesses.items()):
+              if not (os.path.isfile(executable) and os.access(executable, os.X_OK)):
+                  raise SystemExit(f"{name} test artifact is not executable: {executable}")
+              shutil.copy2(executable, pathlib.Path(artifact) / name)
+          manifest = {
+              "product": {"name": "ferun", "profile": product_profile},
+              "tests": sorted(harnesses),
+          }
+          pathlib.Path(artifact, "hosted-artifacts.json").write_text(
+              json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+          PY
+          chmod 0755 "$artifact"/ferun "$artifact"/hosted_*
+          (
+            cd "$artifact"
+            shasum -a 256 ./* >"SHA256SUMS"
+          )
+      - name: Publish shared binary identities
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact="$RUNNER_TEMP/scenario-one-hosted"
+          test -f "$artifact/ferun"
+          test -x "$artifact/ferun"
+          test_digests=""
+          tests_present=""
+          for test_name in hosted_seed_env hosted_gc_modern hosted_gc_loose hosted_maintenance hosted_seed_platforms; do
+            binary="$artifact/$test_name"
+            if [ ! -f "$binary" ]; then
+              echo "::error::packaged hosted test executable is missing: $binary"
+              exit 1
+            fi
+            digest="$(shasum -a 256 "$binary" | awk '{print $1}')"
+            tests_present="${tests_present:+$tests_present,}$test_name"
+            test_digests="${test_digests:+$test_digests,}$test_name=$digest"
+          done
+          {
+            printf 'artifact_name=ferun-scenario-hosted-%s-%s\n' "${{ github.run_id }}" "${{ github.run_attempt }}"
+            printf 'commit=%s\n' "$PR4_PIN"
+            printf 'ferun_sha256=%s\n' "$(shasum -a 256 "$artifact/ferun" | awk '{print $1}')"
+            printf 'test_sha256=%s\n' "$test_digests"
+            printf 'hosted_tests=%s\n' "$tests_present"
+          } >>"$GITHUB_OUTPUT"
+      - name: Verify packaged hosted artifacts before use
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/scenario-one-hosted"
+          test -f "$root/ferun"
+          chmod 0755 "$root"/ferun "$root"/hosted_*
+          bash tools/experiment/scripts/scenario-one-apfs.sh \
+            --hosted-artifact-verify "$root" \
+            "${{ steps.package.outputs.ferun_sha256 }}" \
+            "${{ steps.package.outputs.test_sha256 }}" \
+            >"$RUNNER_TEMP/hosted-artifact-verification.json"
+      - name: Provision disposable APFS for hosted_seed_platforms
+        shell: bash
+        run: bash tools/experiment/scripts/provision-macos.sh provision
+      - name: Run hosted_seed_platforms once
+        id: hosted-seed-platforms
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact="$RUNNER_TEMP/scenario-one-hosted"
+          test_binary="$artifact/hosted_seed_platforms"
+          test_name="installed_worktree_add_hook_seeds_with_windows_only_lock_uncached"
+          : "${FERUN_EXPERIMENT_ROOT:?provisioned APFS root is missing}"
+          : "${SCENARIO_CARGO:?absolute Cargo 1.100.1 is missing}"
+          : "${SCENARIO_HOSTED_SOURCE:?runtime B source root is missing}"
+          cd "$SCENARIO_HOSTED_SOURCE"
+          test -x "$test_binary"
+          test -x "$artifact/ferun"
+          home="$RUNNER_TEMP/hosted-seed-platforms-home"
+          cargo_home="$home/.cargo"
+          tmp="$home/tmp"
+          mkdir -p "$home" "$cargo_home" "$tmp"
+          chmod 0700 "$home"
+          log="$artifact/hosted_seed_platforms.log"
+          export HOME="$home" CARGO_HOME="$cargo_home"
+          export TMPDIR="$tmp" TMP="$tmp" TEMP="$tmp"
+          export NO_COLOR=1 CARGO_TERM_COLOR=never
+          export FERUN_HOSTED_SEED_PLATFORMS=1
+          export FERUN_HOSTED_TEST_VOLUME="$FERUN_EXPERIMENT_ROOT"
+          export FERUN_TEST_CARGO="$SCENARIO_CARGO"
+          export FERUN_HOSTED_BINARY="$artifact/ferun"
+          export FERUN_HOSTED_BINARY_SHA256="${{ steps.package.outputs.ferun_sha256 }}"
+          hosted_source_root="$(cd "$SCENARIO_HOSTED_SOURCE" && pwd -P)"
+          export FERUN_HOSTED_SOURCE_ROOT="$hosted_source_root"
+          export GITHUB_ACTIONS=true
+          set +e
+          "$test_binary" \
+            --exact installed_worktree_add_hook_seeds_with_windows_only_lock_uncached \
+            --nocapture >"$log" 2>&1
+          rc=$?
+          set -e
+          if ! python3 - "$log" "$rc" "$test_name" "$artifact" <<'PY'
+          import json
+          import pathlib
+          import re
+          import sys
+
+          log_path, rc, case, artifact = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+          raw = open(log_path, encoding="utf-8", errors="replace").read()
+          lines = raw.splitlines()
+          ok_lines = [
+              line for line in lines
+              if line.strip() == f"test {case} ... ok"
+          ]
+          summaries = re.findall(
+              r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed"
+              r"(?:; (\d+) ignored)?",
+              raw,
+              re.MULTILINE,
+          )
+          passed = int(summaries[0][1]) if len(summaries) == 1 else 0
+          failed = int(summaries[0][2]) if len(summaries) == 1 else 1
+          ignored = int(summaries[0][3] or 0) if len(summaries) == 1 else 1
+          valid = (
+              rc == 0
+              and len(ok_lines) == 1
+              and len(summaries) == 1
+              and summaries[0][0] == "ok"
+              and passed == 1
+              and failed == 0
+              and ignored == 0
+              and any(
+                  line.startswith("hosted_seed_platforms: disposable fixture ")
+                  for line in lines
+              )
+              and "skipping:" not in raw
+          )
+          payload = {
+              "schema": "ferun.scenario-one.hosted-seed-platforms/v1",
+              "ok": valid,
+              "exit_code": rc,
+              "exact_ok_lines": len(ok_lines),
+              "result_lines": len(summaries),
+              "passed": passed,
+              "failed": failed,
+              "ignored": ignored,
+              "opt_in": "FERUN_HOSTED_SEED_PLATFORMS=1",
+              "zero_tests_is_failure": True,
+          }
+          text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+          pathlib.Path(artifact, "hosted_seed_platforms.json").write_text(
+              text, encoding="utf-8"
+          )
+          sys.stdout.write(text)
+          sys.exit(0 if valid else 3)
+          PY
+          then
+            tail -n 160 "$log" || true
+            echo "::error::hosted_seed_platforms must pass the exact case once, report a disposable fixture, and not skip"
+            exit 1
+          fi
+      - name: Clean up hosted_seed_platforms APFS
+        if: always()
+        shell: bash
+        run: bash tools/experiment/scripts/provision-macos.sh cleanup
+      - name: Upload shared hosted binaries and seed-platform evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ferun-scenario-hosted-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/scenario-one-hosted
+          if-no-files-found: warn
+          retention-days: 7
+
+  scenario_preflight:
+    name: scenario-one-preflight-${{ matrix.mode }}-${{ matrix.arm }}
+    needs: [gate, static-script-checks, scenario_compile]
+    if: >-
+      needs.gate.result == 'success' &&
+      needs.scenario_compile.result == 'success' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/feat/v0.1-experiment-harness') ||
+       (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true))
     runs-on: macos-26-intel
     # Hard bound: two JIT worktrees, tracked fixture, and one shared host
     # fixture Cargo target per cell.  A timeout fails the cell; it is not a pass.
@@ -642,6 +997,7 @@ jobs:
       FERUN_SCENARIO_INCREMENTAL: ${{ matrix.mode }}
       SCENARIO_WORKSPACE_SOURCE: fixture
       SCENARIO_WORKTREES: "2"
+      SCENARIO_ALLOW_LOCAL_BUILD: "0"
       SCENARIO_PREFLIGHT: "1"
       SCENARIO_PREFLIGHT_BUDGET_SECONDS: "600" # match timeout-minutes above
       SCENARIO_PREFLIGHT_RESERVE_SECONDS: "90" # uninstall, detach, report/upload
@@ -671,13 +1027,40 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - name: Download verified shared hosted binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.scenario_compile.outputs.artifact_name }}
+          path: ${{ runner.temp }}/scenario-one-hosted
+      - name: Verify shared hosted binary digests before use
+        shell: bash
+        env:
+          EXPECTED_FERUN_SHA256: ${{ needs.scenario_compile.outputs.ferun_sha256 }}
+          EXPECTED_TEST_SHA256: ${{ needs.scenario_compile.outputs.test_sha256 }}
+          EXPECTED_COMMIT: ${{ needs.scenario_compile.outputs.commit }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/scenario-one-hosted"
+          test -f "$root/ferun"
+          chmod 0755 "$root"/*
+          bash tools/experiment/scripts/scenario-one-apfs.sh \
+            --hosted-artifact-verify "$root" \
+            "$EXPECTED_FERUN_SHA256" "$EXPECTED_TEST_SHA256" \
+            >"$RUNNER_TEMP/hosted-artifact-verification.json"
+          {
+            printf 'FERUN_HOSTED_BINARY=%s\n' "$root/ferun"
+            printf 'FERUN_HOSTED_BINARY_SHA256=%s\n' "$EXPECTED_FERUN_SHA256"
+            printf 'FERUN_HOSTED_COMMIT=%s\n' "$EXPECTED_COMMIT"
+            printf 'FERUN_HOSTED_TEST_DIR=%s\n' "$root"
+            printf 'SCENARIO_HOSTED_SOURCE=%s\n' "$GITHUB_WORKSPACE/.ferun-hosted-source"
+          } >>"$GITHUB_ENV"
       - name: Run scenario-one preflight (2 worktrees, tracked fixture)
         id: scenario
         shell: bash
         env:
           ARM: ${{ matrix.arm }}
           SCENARIO_MODE: ${{ matrix.mode }}
-          FERUN_B_COMMIT: ${{ needs.gate.outputs.pr4_pin }}
+          FERUN_B_COMMIT: ${{ needs.scenario_compile.outputs.commit }}
           SCENARIO_FIXTURE_TARGET_DIR: ${{ runner.temp }}/scenario-one/shared-fixture-target
         run: |
           set +e
@@ -720,11 +1103,13 @@ jobs:
 
   scenario_formal:
     name: scenario-one-formal-${{ matrix.mode }}-${{ matrix.arm }}
-    needs: [gate, scenario_preflight]
+    needs: [gate, scenario_compile, scenario_preflight]
     if: >-
       needs.gate.result == 'success' &&
+      needs.scenario_compile.result == 'success' &&
       needs.scenario_preflight.result == 'success' &&
-      (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true)
+      ((github.event_name == 'push' && github.ref == 'refs/heads/feat/v0.1-experiment-harness') ||
+       (github.event_name == 'workflow_dispatch' && inputs.scenario_one == true))
     runs-on: macos-26-intel
     timeout-minutes: 360
     strategy:
@@ -739,6 +1124,7 @@ jobs:
       FERUN_SCENARIO_INCREMENTAL: ${{ matrix.mode }}
       SCENARIO_WORKSPACE_SOURCE: leptos
       SCENARIO_WORKTREES: "5"
+      SCENARIO_ALLOW_LOCAL_BUILD: "0"
       SCENARIO_PREFLIGHT: "0"
       SCENARIO_IMAGE_SIZE: 12g
       SCENARIO_MIN_HOST_FREE_MIB: "4096"
@@ -764,13 +1150,40 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - name: Download verified shared hosted binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.scenario_compile.outputs.artifact_name }}
+          path: ${{ runner.temp }}/scenario-one-hosted
+      - name: Verify shared hosted binary digests before use
+        shell: bash
+        env:
+          EXPECTED_FERUN_SHA256: ${{ needs.scenario_compile.outputs.ferun_sha256 }}
+          EXPECTED_TEST_SHA256: ${{ needs.scenario_compile.outputs.test_sha256 }}
+          EXPECTED_COMMIT: ${{ needs.scenario_compile.outputs.commit }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/scenario-one-hosted"
+          test -f "$root/ferun"
+          chmod 0755 "$root"/*
+          bash tools/experiment/scripts/scenario-one-apfs.sh \
+            --hosted-artifact-verify "$root" \
+            "$EXPECTED_FERUN_SHA256" "$EXPECTED_TEST_SHA256" \
+            >"$RUNNER_TEMP/hosted-artifact-verification.json"
+          {
+            printf 'FERUN_HOSTED_BINARY=%s\n' "$root/ferun"
+            printf 'FERUN_HOSTED_BINARY_SHA256=%s\n' "$EXPECTED_FERUN_SHA256"
+            printf 'FERUN_HOSTED_COMMIT=%s\n' "$EXPECTED_COMMIT"
+            printf 'FERUN_HOSTED_TEST_DIR=%s\n' "$root"
+            printf 'SCENARIO_HOSTED_SOURCE=%s\n' "$GITHUB_WORKSPACE/.ferun-hosted-source"
+          } >>"$GITHUB_ENV"
       - name: Run scenario-one formal A (5 worktrees, pinned Leptos)
         id: scenario
         shell: bash
         env:
           ARM: ${{ matrix.arm }}
           SCENARIO_MODE: ${{ matrix.mode }}
-          FERUN_B_COMMIT: ${{ needs.gate.outputs.pr4_pin }}
+          FERUN_B_COMMIT: ${{ needs.scenario_compile.outputs.commit }}
         run: |
           set +e
           start="$(date +%s)"

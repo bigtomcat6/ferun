@@ -299,6 +299,7 @@ class ScenarioInstallHookTests(unittest.TestCase):
         }
         evidence = {
             "schema": "ferun.hook.seed-evidence/v1",
+            "effective_cargo_home": str(self.cargo_home.resolve()),
             "worktree": str(self.worktree),
             "donor": str(donor),
             "used_before_kib": 110,
@@ -327,6 +328,7 @@ class ScenarioInstallHookTests(unittest.TestCase):
             "--mode", mode,
             "--index", str(index),
             "--profile-pin", PIN,
+            "--cargo-home", str(self.cargo_home.resolve()),
             "--out", str(self.root / "hook-accounting.json"),
             "--seed-out", str(self.root / "seed-record.json"),
         )
@@ -347,6 +349,25 @@ class ScenarioInstallHookTests(unittest.TestCase):
         self.assertEqual(seed["growth_kib"], 40)
         self.assertEqual(seed["worktree_delta_kib"], 10)
         self.assertEqual(seed["source"], "git-post-checkout-hook")
+
+    def test_hook_evidence_requires_exact_canonical_effective_cargo_home(self) -> None:
+        stderr, donor, _ = self._hook_fixture()
+        line = stderr.read_text()
+        payload = json.loads(line.split("FERUN_HOOK_SEED_EVIDENCE ", 1)[1])
+        payload.pop("effective_cargo_home")
+        stderr.write_text("FERUN_HOOK_SEED_EVIDENCE " + json.dumps(payload) + "\n")
+        result = self._verify_hook(stderr, donor)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("effective_cargo_home", result.stderr)
+
+        stderr, donor, _ = self._hook_fixture()
+        line = stderr.read_text()
+        payload = json.loads(line.split("FERUN_HOOK_SEED_EVIDENCE ", 1)[1])
+        payload["effective_cargo_home"] = str(self.cargo_home.parent / "other-cargo")
+        stderr.write_text("FERUN_HOOK_SEED_EVIDENCE " + json.dumps(payload) + "\n")
+        result = self._verify_hook(stderr, donor)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("effective_cargo_home", result.stderr)
 
     def test_missing_hook_evidence_is_not_a_silent_success(self) -> None:
         _, donor, _ = self._hook_fixture()
