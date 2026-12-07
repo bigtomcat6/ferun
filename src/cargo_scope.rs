@@ -2236,6 +2236,40 @@ mod tests {
             .with("HOME", home)
     }
 
+    /// Exercise include rejection at the parser seam so discovery and the
+    /// actual TOML table check run on every host, then prove the full scope
+    /// path still refuses: the include on Unix, the unavailable native stable
+    /// identity on Windows. Neither path may accept the configuration.
+    fn assert_include_config_refused(
+        ws: &Path,
+        environment: &EnvironmentSnapshot,
+        config_path: &Path,
+    ) {
+        let candidates = cargo_config_candidates(ws, environment).unwrap();
+        assert!(
+            candidates.iter().any(|candidate| candidate == config_path),
+            "config discovery missed {}: {candidates:?}",
+            config_path.display()
+        );
+        let error = reject_config_includes(&candidates).unwrap_err();
+        match error {
+            ScopeError::UnsupportedConfigInclude { path } => assert_eq!(path, config_path),
+            error => panic!(
+                "include parser must refuse {}: {error:?}",
+                config_path.display()
+            ),
+        }
+        match config_inputs(ws, environment, None, &default_file_stamp) {
+            Err(ScopeError::UnsupportedConfigInclude { path }) => assert_eq!(path, config_path),
+            Err(ScopeError::Io(error))
+                if cfg!(windows) && error.kind() == io::ErrorKind::Unsupported => {}
+            result => panic!(
+                "scope must still refuse config include at {}: {result:?}",
+                config_path.display()
+            ),
+        }
+    }
+
     #[test]
     fn config_include_is_refused_in_workspace_and_cargo_home_configs() {
         let dir = TempDir::new().unwrap();
@@ -2247,43 +2281,24 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         let environment = isolated_config_env(&cargo_home, &home);
 
-        fs::write(
-            ws.join(".cargo/config.toml"),
-            "include = [\"hidden.toml\"]\n",
-        )
-        .unwrap();
-        let error = config_inputs(&ws, &environment, None, &default_file_stamp).unwrap_err();
-        assert!(
-            matches!(error, ScopeError::UnsupportedConfigInclude { .. }),
-            "{error:?}"
-        );
+        let workspace_toml = ws.join(".cargo/config.toml");
+        fs::write(&workspace_toml, "include = [\"hidden.toml\"]\n").unwrap();
+        assert_include_config_refused(&ws, &environment, &workspace_toml);
 
-        fs::remove_file(ws.join(".cargo/config.toml")).unwrap();
-        fs::write(ws.join(".cargo/config"), "include = [\"hidden.toml\"]\n").unwrap();
-        let error = config_inputs(&ws, &environment, None, &default_file_stamp).unwrap_err();
-        assert!(
-            matches!(error, ScopeError::UnsupportedConfigInclude { .. }),
-            "{error:?}"
-        );
+        fs::remove_file(&workspace_toml).unwrap();
+        let workspace_config = ws.join(".cargo/config");
+        fs::write(&workspace_config, "include = [\"hidden.toml\"]\n").unwrap();
+        assert_include_config_refused(&ws, &environment, &workspace_config);
 
-        fs::remove_file(ws.join(".cargo/config")).unwrap();
-        fs::write(
-            cargo_home.join("config.toml"),
-            "include = [\"hidden.toml\"]\n",
-        )
-        .unwrap();
-        let error = config_inputs(&ws, &environment, None, &default_file_stamp).unwrap_err();
-        assert!(
-            matches!(error, ScopeError::UnsupportedConfigInclude { .. }),
-            "{error:?}"
-        );
-        fs::remove_file(cargo_home.join("config.toml")).unwrap();
-        fs::write(cargo_home.join("config"), "include = [\"./hidden\"]\n").unwrap();
-        let error = config_inputs(&ws, &environment, None, &default_file_stamp).unwrap_err();
-        assert!(
-            matches!(error, ScopeError::UnsupportedConfigInclude { .. }),
-            "{error:?}"
-        );
+        fs::remove_file(&workspace_config).unwrap();
+        let cargo_home_toml = cargo_home.join("config.toml");
+        fs::write(&cargo_home_toml, "include = [\"hidden.toml\"]\n").unwrap();
+        assert_include_config_refused(&ws, &environment, &cargo_home_toml);
+
+        fs::remove_file(&cargo_home_toml).unwrap();
+        let cargo_home_config = cargo_home.join("config");
+        fs::write(&cargo_home_config, "include = [\"./hidden\"]\n").unwrap();
+        assert_include_config_refused(&ws, &environment, &cargo_home_config);
     }
 
     #[test]
@@ -2295,13 +2310,29 @@ mod tests {
         fs::create_dir_all(ws.join(".cargo")).unwrap();
         fs::create_dir_all(&cargo_home).unwrap();
         fs::create_dir_all(&home).unwrap();
+        let config_path = ws.join(".cargo/config.toml");
         fs::write(
-            ws.join(".cargo/config.toml"),
+            &config_path,
             "[build]\nrustflags = [\"--cfg\", \"include\"]\n",
         )
         .unwrap();
         let environment = isolated_config_env(&cargo_home, &home);
-        config_inputs(&ws, &environment, None, &default_file_stamp).unwrap();
+        let candidates = cargo_config_candidates(&ws, &environment).unwrap();
+        assert!(
+            candidates.iter().any(|candidate| candidate == &config_path),
+            "config discovery missed {}: {candidates:?}",
+            config_path.display()
+        );
+        reject_config_includes(&candidates).unwrap();
+        match config_inputs(&ws, &environment, None, &default_file_stamp) {
+            Ok(_) => {}
+            Err(ScopeError::Io(error))
+                if cfg!(windows) && error.kind() == io::ErrorKind::Unsupported => {}
+            result => panic!(
+                "non-directive config must not be rejected at {}: {result:?}",
+                config_path.display()
+            ),
+        }
     }
 
     #[test]

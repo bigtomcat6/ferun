@@ -1197,6 +1197,17 @@ mod tests {
         parse(values.iter().map(OsString::from))
     }
 
+    /// An absolute fixture argument native to the test host. The parser only
+    /// accepts native paths, so Unix-style literals must not stand in for
+    /// Windows fixtures.
+    fn native_absolute(name: &str) -> String {
+        std::env::temp_dir()
+            .join(name)
+            .to_str()
+            .expect("test fixture path is valid UTF-8")
+            .to_owned()
+    }
+
     fn run_args(
         command: CommandKind,
         paths: Vec<PathBuf>,
@@ -1320,56 +1331,59 @@ mod tests {
 
     #[test]
     fn parses_ordinary_seed_surface() {
-        let ParseOutcome::Run(args) = parse_args(&[
-            "seed",
-            "/destination",
-            "--donor",
-            "/donor",
-            "--cargo",
-            "/cargo",
-        ])
-        .unwrap() else {
+        let destination = native_absolute("destination");
+        let donor = native_absolute("donor");
+        let cargo = native_absolute("cargo");
+        let ParseOutcome::Run(args) =
+            parse_args(&["seed", &destination, "--donor", &donor, "--cargo", &cargo]).unwrap()
+        else {
             panic!("expected run");
         };
         assert_eq!(args.command, CommandKind::Seed);
-        assert_eq!(args.paths, vec![PathBuf::from("/destination")]);
-        assert_eq!(args.donor, Some(PathBuf::from("/donor")));
-        assert_eq!(args.cargo, Some(PathBuf::from("/cargo")));
+        assert_eq!(args.paths, vec![PathBuf::from(&destination)]);
+        assert_eq!(args.donor, Some(PathBuf::from(&donor)));
+        assert_eq!(args.cargo, Some(PathBuf::from(&cargo)));
         assert!(!args.no_local_reuse);
 
+        let donor_equals = format!("--donor={donor}");
+        let cargo_equals = format!("--cargo={cargo}");
         let ParseOutcome::Run(args) = parse_args(&[
             "seed",
-            "/destination",
-            "--donor=/donor",
-            "--cargo=/cargo",
+            &destination,
+            &donor_equals,
+            &cargo_equals,
             "--no-local-reuse",
             "--json",
         ])
         .unwrap() else {
             panic!("expected run");
         };
+        assert_eq!(args.paths, vec![PathBuf::from(&destination)]);
+        assert_eq!(args.donor, Some(PathBuf::from(&donor)));
+        assert_eq!(args.cargo, Some(PathBuf::from(&cargo)));
         assert!(args.no_local_reuse);
         assert!(args.json);
     }
 
     #[test]
     fn parses_maintain_surface_and_help() {
+        let inputs = native_absolute("inputs.json");
+        let positional = native_absolute("path");
+        let cargo = native_absolute("cargo");
         let ParseOutcome::Run(args) =
-            parse_args(&["maintain", "--inputs", "/inputs.json", "--json"]).unwrap()
+            parse_args(&["maintain", "--inputs", &inputs, "--json"]).unwrap()
         else {
             panic!("expected run");
         };
         assert_eq!(args.command, CommandKind::Maintain);
-        assert_eq!(args.inputs, Some(PathBuf::from("/inputs.json")));
+        assert_eq!(args.inputs, Some(PathBuf::from(&inputs)));
         assert!(args.json);
 
         assert!(parse_args(&["maintain"]).is_err());
-        assert!(parse_args(&["maintain", "/path", "--inputs", "/inputs.json"]).is_err());
+        assert!(parse_args(&["maintain", &positional, "--inputs", &inputs]).is_err());
         assert!(parse_args(&["maintain", "--inputs", "relative.json"]).is_err());
-        assert!(parse_args(&["maintain", "--inputs", "/inputs.json", "--apply"]).is_err());
-        assert!(
-            parse_args(&["maintain", "--inputs", "/inputs.json", "--cargo", "/cargo"]).is_err()
-        );
+        assert!(parse_args(&["maintain", "--inputs", &inputs, "--apply"]).is_err());
+        assert!(parse_args(&["maintain", "--inputs", &inputs, "--cargo", &cargo]).is_err());
         assert!(USAGE.contains("ferun maintain --inputs FILE"), "{USAGE}");
         assert!(
             USAGE.contains("maintain Run one explicit GC plus dedupe"),
@@ -1379,13 +1393,16 @@ mod tests {
 
     #[test]
     fn parses_gc_trusted_producer_surface() {
+        let target = native_absolute("worktree/target");
+        let worktree = native_absolute("worktree");
+        let cargo = native_absolute("cargo");
         let ParseOutcome::Run(args) = parse_args(&[
             "gc",
-            "/worktree/target",
+            &target,
             "--worktree",
-            "/worktree",
+            &worktree,
             "--cargo",
-            "/cargo",
+            &cargo,
             "--apply",
             "--audit",
             "a.jsonl",
@@ -1397,9 +1414,9 @@ mod tests {
             panic!("expected run");
         };
         assert_eq!(args.command, CommandKind::Gc);
-        assert_eq!(args.paths, vec![PathBuf::from("/worktree/target")]);
-        assert_eq!(args.worktree, Some(PathBuf::from("/worktree")));
-        assert_eq!(args.cargo, Some(PathBuf::from("/cargo")));
+        assert_eq!(args.paths, vec![PathBuf::from(&target)]);
+        assert_eq!(args.worktree, Some(PathBuf::from(&worktree)));
+        assert_eq!(args.cargo, Some(PathBuf::from(&cargo)));
         assert!(args.apply);
         assert_eq!(args.audit, Some(PathBuf::from("a.jsonl")));
         assert_eq!(args.config, Some(PathBuf::from("c.toml")));
@@ -1663,14 +1680,17 @@ mod tests {
 
     #[test]
     fn parses_ordinary_install_and_uninstall_surface() {
+        let inputs = native_absolute("state/inputs.json");
+        let hook_root = native_absolute("state/hooks");
+        let cargo = native_absolute("bin/cargo");
         let ParseOutcome::Run(args) = parse_args(&[
             "install",
             "--inputs",
-            "/state/inputs.json",
+            &inputs,
             "--hook-root",
-            "/state/hooks",
+            &hook_root,
             "--cargo",
-            "/bin/cargo",
+            &cargo,
             "--no-local-reuse",
             "--no-slim-debuginfo",
             "--json",
@@ -1679,9 +1699,9 @@ mod tests {
             panic!("expected run");
         };
         assert_eq!(args.command, CommandKind::Install);
-        assert_eq!(args.inputs, Some(PathBuf::from("/state/inputs.json")));
-        assert_eq!(args.hook_root, Some(PathBuf::from("/state/hooks")));
-        assert_eq!(args.cargo, Some(PathBuf::from("/bin/cargo")));
+        assert_eq!(args.inputs, Some(PathBuf::from(&inputs)));
+        assert_eq!(args.hook_root, Some(PathBuf::from(&hook_root)));
+        assert_eq!(args.cargo, Some(PathBuf::from(&cargo)));
         assert!(args.no_local_reuse);
         assert!(args.no_slim_debuginfo);
         assert!(args.json);
@@ -1691,22 +1711,24 @@ mod tests {
         };
         assert_eq!(args.command, CommandKind::Uninstall);
         assert!(args.json);
-        assert!(parse_args(&["uninstall", "--cargo", "/bin/cargo"]).is_err());
+        assert!(parse_args(&["uninstall", "--cargo", &cargo]).is_err());
         assert!(parse_args(&["uninstall", "target"]).is_err());
 
+        let worktree = native_absolute("repo/wt");
         let ParseOutcome::Run(args) = parse_args(&[
             "hook-seed",
             "--inputs",
-            "/state/inputs.json",
+            &inputs,
             "--worktree",
-            "/repo/wt",
+            &worktree,
             "--no-local-reuse",
         ])
         .unwrap() else {
             panic!("expected run");
         };
         assert_eq!(args.command, CommandKind::HookSeed);
-        assert_eq!(args.worktree, Some(PathBuf::from("/repo/wt")));
+        assert_eq!(args.inputs, Some(PathBuf::from(&inputs)));
+        assert_eq!(args.worktree, Some(PathBuf::from(&worktree)));
         assert!(args.no_local_reuse);
     }
 

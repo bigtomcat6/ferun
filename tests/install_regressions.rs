@@ -8,11 +8,12 @@
 
 use ferun::install::{
     InstallError, InstallOptions, NonRegistration, Platform, RegistrationState, Scheduler,
-    SchedulerFile, SchedulerRefusal, UninstallOptions, install_with, uninstall_with,
+    SchedulerError, SchedulerFile, SchedulerLink, SchedulerRefusal, UninstallOptions, install_with,
+    uninstall_with,
 };
 use std::cell::RefCell;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use tempfile::TempDir;
@@ -69,6 +70,189 @@ impl Scheduler for FakeScheduler {
         Ok(())
     }
 
+    fn preflight_files(
+        &mut self,
+        platform: Platform,
+        files: &[SchedulerFile],
+    ) -> Result<(), SchedulerError> {
+        for file in files {
+            if fs::symlink_metadata(&file.path).is_ok() {
+                return Err(SchedulerError(format!(
+                    "refusing to adopt existing scheduler definition {}",
+                    file.path.display()
+                )));
+            }
+        }
+        if platform == Platform::SystemdUser
+            && let Some((path, _)) = systemd_link(files)
+            && let Some(parent) = path.parent()
+            && let Ok(metadata) = fs::symlink_metadata(parent)
+            && (metadata.file_type().is_symlink() || !metadata.is_dir())
+        {
+            return Err(SchedulerError(format!(
+                "systemd wants directory {} is not a real directory",
+                parent.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn register_bound(
+        &mut self,
+        platform: Platform,
+        files: &[SchedulerFile],
+    ) -> Result<Vec<SchedulerLink>, SchedulerError> {
+        self.register(platform, files)?;
+        if platform != Platform::SystemdUser {
+            return Ok(Vec::new());
+        }
+        let (path, target) = systemd_link(files).ok_or_else(|| {
+            SchedulerError("fake systemd registration requires a timer file".to_owned())
+        })?;
+        let parent = path.parent().expect("fake enable link has a parent");
+        fs::create_dir_all(parent).map_err(|error| {
+            SchedulerError(format!(
+                "cannot create fake systemd wants directory {}: {error}",
+                parent.display()
+            ))
+        })?;
+        std::os::unix::fs::symlink(&target, &path).map_err(|error| {
+            SchedulerError(format!(
+                "cannot publish fake systemd enable link {}: {error}",
+                path.display()
+            ))
+        })?;
+        Ok(vec![inspect_fake_link(&path, &target)?])
+    }
+
+    fn unregister_bound(
+        &mut self,
+        platform: Platform,
+        files: &[SchedulerFile],
+        links: &[SchedulerLink],
+    ) -> Result<(), SchedulerError> {
+        self.events
+            .borrow_mut()
+            .push(format!("unregister:{platform:?}:{}", files.len()));
+        if self.fail_unregister {
+            return Err(SchedulerError(
+                "fake scheduler could not establish absence".to_owned(),
+            ));
+        }
+        if platform != Platform::SystemdUser {
+            return Ok(());
+        }
+        let Some((path, target)) = systemd_link(files) else {
+            return Ok(());
+        };
+        if links.is_empty() {
+            return match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Ok(_) => Err(SchedulerError(format!(
+                    "fake systemd enable link {} appeared without a receipt-bound identity",
+                    path.display()
+                ))),
+                Err(error) => Err(SchedulerError(format!(
+                    "cannot inspect fake systemd enable link {}: {error}",
+                    path.display()
+                ))),
+            };
+        }
+        let expected = inspect_fake_link(&path, &target)?;
+        let [link] = links else {
+            return Err(SchedulerError(
+                "fake systemd receipt must bind exactly one enable link".to_owned(),
+            ));
+        };
+        if link != &expected {
+            return Err(SchedulerError(format!(
+                "fake systemd enable link {} does not match the receipt-owned identity",
+                path.display()
+            )));
+        }
+        fs::remove_file(&path).map_err(|error| {
+            SchedulerError(format!(
+                "cannot remove fake systemd enable link {}: {error}",
+                path.display()
+            ))
+        })?;
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Ok(_) => Err(SchedulerError(format!(
+                "fake systemd enable link {} reappeared during cleanup",
+                path.display()
+            ))),
+            Err(error) => Err(SchedulerError(format!(
+                "cannot prove fake systemd enable link {} is absent: {error}",
+                path.display()
+            ))),
+        }
+    }
+
+    fn verify_live_bound(
+        &mut self,
+        platform: Platform,
+        files: &[SchedulerFile],
+        links: &[SchedulerLink],
+    ) -> Result<(), SchedulerError> {
+        if platform != Platform::SystemdUser {
+            return Ok(());
+        }
+        for file in files {
+            let current = fs::read(&file.path).map_err(|error| {
+                SchedulerError(format!(
+                    "cannot read fake scheduler definition {}: {error}",
+                    file.path.display()
+                ))
+            })?;
+            if current != file.contents {
+                return Err(SchedulerError(format!(
+                    "fake scheduler definition {} changed after install",
+                    file.path.display()
+                )));
+            }
+        }
+        let (path, target) = systemd_link(files).ok_or_else(|| {
+            SchedulerError("fake registered scheduler has no timer file".to_owned())
+        })?;
+        let expected = inspect_fake_link(&path, &target)?;
+        if links.len() != 1 || links[0] != expected {
+            return Err(SchedulerError(format!(
+                "fake systemd enable link {} does not match the receipt-owned identity",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn verify_absent(
+        &mut self,
+        platform: Platform,
+        files: &[SchedulerFile],
+        _links: &[SchedulerLink],
+    ) -> Result<(), SchedulerError> {
+        if platform != Platform::SystemdUser {
+            return Ok(());
+        }
+        for file in files {
+            if fs::symlink_metadata(&file.path).is_ok() {
+                return Err(SchedulerError(format!(
+                    "fake scheduler definition {} is still present after removal",
+                    file.path.display()
+                )));
+            }
+        }
+        if let Some((path, _)) = systemd_link(files)
+            && fs::symlink_metadata(&path).is_ok()
+        {
+            return Err(SchedulerError(format!(
+                "fake systemd enable link {} reappeared during cleanup",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
     fn reload(
         &mut self,
         platform: Platform,
@@ -79,6 +263,56 @@ impl Scheduler for FakeScheduler {
             .push(format!("reload:{platform:?}"));
         Ok(())
     }
+}
+
+fn systemd_link(files: &[SchedulerFile]) -> Option<(PathBuf, PathBuf)> {
+    let timer = files.iter().find(|file| {
+        file.path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".timer"))
+    })?;
+    let name = timer.path.file_name()?;
+    let parent = timer.path.parent()?;
+    Some((
+        parent.join("timers.target.wants").join(name),
+        Path::new("..").join(name),
+    ))
+}
+
+fn inspect_fake_link(path: &Path, target: &Path) -> Result<SchedulerLink, SchedulerError> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        SchedulerError(format!(
+            "cannot inspect fake systemd enable link {}: {error}",
+            path.display()
+        ))
+    })?;
+    if !metadata.file_type().is_symlink() {
+        return Err(SchedulerError(format!(
+            "fake systemd path {} is not the owned enable symlink",
+            path.display()
+        )));
+    }
+    let actual = fs::read_link(path).map_err(|error| {
+        SchedulerError(format!(
+            "cannot read fake systemd enable link {}: {error}",
+            path.display()
+        ))
+    })?;
+    if actual != target {
+        return Err(SchedulerError(format!(
+            "fake systemd enable link {} points at {}, not {}",
+            path.display(),
+            actual.display(),
+            target.display()
+        )));
+    }
+    Ok(SchedulerLink {
+        path: path.to_path_buf(),
+        target: target.to_path_buf(),
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    })
 }
 
 struct Fixture {
@@ -235,18 +469,81 @@ impl Fixture {
         self.state_dir.join("install-receipt.json")
     }
 
-    fn scheduler_files(&self) -> Vec<PathBuf> {
-        let platform = Platform::host();
-        let dir = match platform {
+    fn receipt_value(&self) -> Option<serde_json::Value> {
+        let bytes = fs::read(self.receipt_path()).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn scheduler_dir(&self, platform: Platform) -> PathBuf {
+        match platform {
             Platform::Launchd => self.home.join("Library/LaunchAgents"),
             Platform::SystemdUser => self.home.join(".config/systemd/user"),
             Platform::WindowsTaskScheduler => self.home.join("AppData/Local/ferun/scheduler"),
+        }
+    }
+
+    /// Exact scheduler files currently owned by the receipt, or the on-disk
+    /// candidates before/after a transaction. The validated systemd backend
+    /// names its units from the receipt nonce, so fixed names cannot be used.
+    fn scheduler_files(&self) -> Vec<PathBuf> {
+        if let Some(receipt) = self.receipt_value() {
+            return receipt["scheduler"]["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|file| file["path"].as_str().map(PathBuf::from))
+                .collect();
+        }
+        let platform = Platform::host();
+        let dir = self.scheduler_dir(platform);
+        if platform != Platform::SystemdUser {
+            return platform
+                .definition_names()
+                .iter()
+                .map(|name| dir.join(name))
+                .collect();
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return Vec::new();
         };
-        platform
-            .definition_names()
-            .iter()
-            .map(|name| dir.join(name))
+        let mut files = entries
+            .map(|entry| entry.expect("scheduler directory entry").path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with("ferun-maintenance.")
+                            && (name.ends_with(".service") || name.ends_with(".timer"))
+                    })
+            })
+            .collect::<Vec<_>>();
+        files.sort();
+        files
+    }
+
+    fn existing_scheduler_files(&self) -> Vec<PathBuf> {
+        self.scheduler_files()
+            .into_iter()
+            .filter(|path| path.exists())
             .collect()
+    }
+
+    fn scheduler_links(&self) -> Vec<PathBuf> {
+        self.receipt_value()
+            .and_then(|receipt| {
+                receipt["scheduler"]["links"].as_array().map(|links| {
+                    links
+                        .iter()
+                        .filter_map(|link| link["path"].as_str().map(PathBuf::from))
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    fn systemd_wants_dir(&self) -> PathBuf {
+        self.scheduler_dir(Platform::SystemdUser)
+            .join("timers.target.wants")
     }
 }
 
@@ -374,13 +671,29 @@ fn install_is_real_idempotent_and_exactly_undoable() {
     );
 
     // Scheduler files exist and mention the exact argv.
-    for path in fixture.scheduler_files() {
+    let scheduler_files = fixture.scheduler_files();
+    let scheduler_links = fixture.scheduler_links();
+    for path in &scheduler_files {
         assert!(
             path.is_file(),
             "missing scheduler definition {}",
             path.display()
         );
-        assert!(!fs::read(&path).unwrap().is_empty());
+        assert!(!fs::read(path).unwrap().is_empty());
+    }
+    if Platform::host() == Platform::SystemdUser {
+        assert_eq!(scheduler_links.len(), 1);
+        let timer = scheduler_files
+            .iter()
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "timer")
+            })
+            .expect("installed systemd timer");
+        assert_eq!(
+            fs::read_link(&scheduler_links[0]).unwrap(),
+            Path::new("..").join(timer.file_name().unwrap())
+        );
     }
     // A newly created owned hooks directory forwards every standard repository
     // hook, so taking over core.hooksPath cannot disable unrelated hooks.
@@ -390,9 +703,8 @@ fn install_is_real_idempotent_and_exactly_undoable() {
         String::from_utf8_lossy(&fs::read(&forwarder).unwrap()).contains("hook_name='pre-commit'")
     );
     let timer_arg = fixture.inputs.to_string_lossy().into_owned();
-    let service = fs::read_to_string(&fixture.scheduler_files()[0]).unwrap_or_default();
-    let definitions = fixture
-        .scheduler_files()
+    let service = fs::read_to_string(&scheduler_files[0]).unwrap_or_default();
+    let definitions = scheduler_files
         .iter()
         .map(|path| String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned())
         .collect::<Vec<_>>()
@@ -414,7 +726,7 @@ fn install_is_real_idempotent_and_exactly_undoable() {
     assert!(machine["scheduler"]["registered"].as_bool().unwrap());
     assert_eq!(
         machine["scheduler"]["files"].as_array().unwrap().len(),
-        fixture.scheduler_files().len()
+        scheduler_files.len()
     );
     assert!(machine["profile"]["installed"].as_bool().unwrap());
 
@@ -431,11 +743,18 @@ fn install_is_real_idempotent_and_exactly_undoable() {
     assert!(!fixture.cargo_config().exists());
     assert!(!fixture.receipt_path().exists());
     assert_eq!(fixture.global_hooks_path(), None);
-    for path in fixture.scheduler_files() {
+    for path in &scheduler_files {
         assert!(
             !path.exists(),
             "scheduler file not removed: {}",
             path.display()
+        );
+    }
+    for link in &scheduler_links {
+        assert!(
+            !link.exists(),
+            "scheduler link not removed: {}",
+            link.display()
         );
     }
     assert!(
@@ -668,9 +987,11 @@ fn scheduler_registration_failure_rolls_the_whole_install_back() {
         before_hook(&before, &fixture)
     );
     assert_eq!(fixture.global_hooks_path(), None);
-    for path in fixture.scheduler_files() {
-        assert!(!path.exists());
-    }
+    assert!(
+        fixture.existing_scheduler_files().is_empty(),
+        "rolled-back install left scheduler definitions: {:?}",
+        fixture.existing_scheduler_files()
+    );
 }
 
 #[test]
@@ -684,7 +1005,10 @@ fn ambiguous_scheduler_rollback_keeps_pending_receipt_and_definitions() {
     let error = install_with(&fixture.options(), &mut scheduler).unwrap_err();
     assert!(error.to_string().contains("rollback incomplete"));
     assert!(fixture.receipt_path().is_file());
-    assert!(fixture.scheduler_files().iter().all(|path| path.is_file()));
+    let scheduler_files = fixture.scheduler_files();
+    assert!(!scheduler_files.is_empty());
+    assert!(scheduler_files.iter().all(|path| path.is_file()));
+    assert!(fixture.scheduler_links().is_empty());
     assert!(!fixture.hook_path().exists());
     scheduler.fail_unregister = false;
     assert!(
@@ -693,6 +1017,13 @@ fn ambiguous_scheduler_rollback_keeps_pending_receipt_and_definitions() {
             .recovered_pending
     );
     assert!(!fixture.receipt_path().exists());
+    for path in &scheduler_files {
+        assert!(
+            !path.exists(),
+            "scheduler definition survived recovery: {}",
+            path.display()
+        );
+    }
 }
 
 #[test]
@@ -715,7 +1046,11 @@ fn registration_not_owned_never_calls_unregister_and_removes_owned_files() {
         scheduler.events.borrow()
     );
     assert!(!fixture.receipt_path().exists());
-    assert!(fixture.scheduler_files().iter().all(|path| !path.exists()));
+    assert!(
+        fixture.existing_scheduler_files().is_empty(),
+        "unowned registration left scheduler definitions: {:?}",
+        fixture.existing_scheduler_files()
+    );
     assert!(!fixture.hook_path().exists());
     assert!(!fixture.cargo_config().exists());
     assert_eq!(fixture.global_hooks_path(), None);
@@ -744,7 +1079,10 @@ fn ambiguous_registration_retains_pending_receipt_and_all_artifacts() {
     let receipt: serde_json::Value =
         serde_json::from_slice(&fs::read(fixture.receipt_path()).unwrap()).unwrap();
     assert_eq!(receipt["pending"], true);
-    assert!(fixture.scheduler_files().iter().all(|path| path.is_file()));
+    let scheduler_files = fixture.scheduler_files();
+    assert!(!scheduler_files.is_empty());
+    assert!(scheduler_files.iter().all(|path| path.is_file()));
+    assert!(fixture.scheduler_links().is_empty());
     assert!(
         fixture.hook_path().is_file() && fixture.cargo_config().is_file(),
         "ambiguous rollback must retain the whole pending transaction"
@@ -782,16 +1120,30 @@ fn repository_local_hooks_path_cannot_redirect_the_user_level_install() {
 #[test]
 fn foreign_existing_scheduler_definition_is_refused_before_any_write() {
     let fixture = Fixture::new("foreign-scheduler", false, false);
-    let definition = fixture.scheduler_files().remove(0);
-    fs::create_dir_all(definition.parent().unwrap()).unwrap();
-    fs::write(&definition, b"foreign scheduler entry\n").unwrap();
+    let platform = Platform::host();
+    let foreign = if platform == Platform::SystemdUser {
+        // The validated backend derives unique unit names from the receipt
+        // nonce, so the pre-write path an alias can collide with is the fixed
+        // wants-directory identity used to publish the exact enable link.
+        fixture.systemd_wants_dir()
+    } else {
+        fixture.scheduler_files().remove(0)
+    };
+    fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+    fs::write(&foreign, b"foreign scheduler entry\n").unwrap();
     let before = sweep(&fixture.root);
     let mut scheduler = FakeScheduler::default();
     let error = install_with(&fixture.options(), &mut scheduler).unwrap_err();
-    assert!(matches!(error, InstallError::Invalid(_)), "{error}");
+    let refused_before_write = match platform {
+        Platform::Launchd => matches!(error, InstallError::Invalid(_)),
+        Platform::SystemdUser => matches!(error, InstallError::Scheduler(_)),
+        Platform::WindowsTaskScheduler => unreachable!("unix host"),
+    };
+    assert!(refused_before_write, "{error}");
     assert_eq!(sweep(&fixture.root), before);
     assert_eq!(fixture.global_hooks_path(), None);
     assert!(!fixture.receipt_path().exists());
+    assert!(scheduler.events.borrow().is_empty());
 }
 
 #[test]
@@ -834,8 +1186,9 @@ fn interrupted_uninstall_can_resume_without_discarding_owned_bytes() {
     // Simulate a partial uninstall that removed two owned files before it was
     // interrupted. Missing files are already-removed, not drift.
     fs::remove_file(fixture.hook_root.join("pre-commit")).unwrap();
-    let scheduler_file = fixture.scheduler_files().remove(0);
-    fs::remove_file(&scheduler_file).unwrap();
+    let scheduler_files = fixture.scheduler_files();
+    let scheduler_links = fixture.scheduler_links();
+    fs::remove_file(&scheduler_files[0]).unwrap();
 
     let removed = uninstall_with(&fixture.uninstall_options(), &mut scheduler).unwrap();
     assert!(removed.removed);
@@ -843,8 +1196,11 @@ fn interrupted_uninstall_can_resume_without_discarding_owned_bytes() {
     assert!(!fixture.cargo_config().exists());
     assert!(!fixture.receipt_path().exists());
     assert_eq!(fixture.global_hooks_path(), None);
-    for path in fixture.scheduler_files() {
+    for path in &scheduler_files {
         assert!(!path.exists());
+    }
+    for link in &scheduler_links {
+        assert!(!link.exists());
     }
 }
 

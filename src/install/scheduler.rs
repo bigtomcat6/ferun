@@ -1224,6 +1224,10 @@ mod tests {
         ]
     }
 
+    fn native_absolute(name: &str) -> PathBuf {
+        std::env::temp_dir().join(name)
+    }
+
     fn evidence() -> LaunchdEvidence {
         LaunchdEvidence {
             service_target: format!("gui/501/{LAUNCHD_LABEL}.12345678123456781234567812345678"),
@@ -1241,8 +1245,8 @@ mod tests {
                     value: "/tmp/".to_owned(),
                 },
             ],
-            stdout_path: Some(PathBuf::from("/state/job.stdout.log")),
-            stderr_path: Some(PathBuf::from("/state/job.stderr.log")),
+            stdout_path: Some(native_absolute("ferun-job.stdout.log")),
+            stderr_path: Some(native_absolute("ferun-job.stderr.log")),
             stdout_log: None,
             stderr_log: None,
         }
@@ -1271,10 +1275,12 @@ mod tests {
         assert!(text.contains("<integer>3600</integer>"));
         assert!(text.contains("<key>EnvironmentVariables</key>"));
         assert!(text.contains("<key>HOME</key>\n    <string>/home/me</string>"));
+        let stdout = evidence.stdout_path.as_ref().unwrap().to_string_lossy();
+        let stderr = evidence.stderr_path.as_ref().unwrap().to_string_lossy();
         assert!(text.contains("<key>StandardOutPath</key>"));
-        assert!(text.contains("/state/job.stdout.log"));
+        assert!(text.contains(&escape_xml(stdout.as_ref())), "{text}");
         assert!(text.contains("<key>StandardErrorPath</key>"));
-        assert!(text.contains("/state/job.stderr.log"));
+        assert!(text.contains(&escape_xml(stderr.as_ref())), "{text}");
         assert_eq!(files[0].launchd_evidence(), Some(&evidence));
         assert!(files[0].verify());
     }

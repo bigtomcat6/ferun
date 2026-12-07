@@ -6512,10 +6512,30 @@ mod tests {
         let (_dir, target, _config) = legacy_fixture(7);
         let inventory = inventory::discover(std::slice::from_ref(&target), &[]).unwrap();
         let profile = target.join("debug");
-        let identity = DirectoryIdentity::of_dir(&profile).unwrap();
+        let identity = match DirectoryIdentity::of_dir(&profile) {
+            Ok(identity) => identity,
+            Err(error) => {
+                // Windows' default identity seam fails closed as Unsupported.
+                // Keep the legacy hand-off refusal assertion meaningful with a
+                // non-matching sentinel rather than skipping the invariant.
+                assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
+                DirectoryIdentity {
+                    volume: u64::MAX,
+                    file_id: u128::MAX,
+                }
+            }
+        };
         let refusal =
             validate_fresh_held_inventory(&inventory.targets[0], &profile, identity).unwrap_err();
         assert_eq!(refusal.reason, RefusalReason::ScopeProofUnavailable);
+        assert_eq!(
+            refusal.detail,
+            format!(
+                "fresh target {} layout legacy is not modern; mixed, unknown, or legacy layouts are refused before planning",
+                target.display()
+            ),
+            "the rejection must be the legacy layout guard, not an unavailable identity lookup"
+        );
     }
 
     #[test]
