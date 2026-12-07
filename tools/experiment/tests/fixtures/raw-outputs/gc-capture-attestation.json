@@ -1,0 +1,71 @@
+{
+  "allowlisted_root_files": [
+    "gc-audit.jsonl"
+  ],
+  "audit_identity": {
+    "dev": 16777235,
+    "ino": 390,
+    "mode": 33152,
+    "mtime_ns": 1796640402988699957,
+    "nlink": 1,
+    "size": 3164
+  },
+  "audit_path": "/Users/runner/work/_temp/scenario-one/ferun/preflight-fixture/apfs/ferun-hosted-gc-modern-TX9VVL/gc-audit.jsonl",
+  "audit_row_count": 1,
+  "audit_sha256": "aa30f7dc604d0fa6e7df7a8f823fa76447703960574f8c82d48e93b8a52899f0",
+  "captured_unix": 1796640404.42929,
+  "errors": [],
+  "fixture_mount": "/Users/runner/work/_temp/scenario-one/ferun/preflight-fixture/apfs",
+  "fixture_root": "/Users/runner/work/_temp/scenario-one/ferun/preflight-fixture/apfs/ferun-hosted-gc-modern-TX9VVL",
+  "fixture_root_direct_child_of_mount": true,
+  "follows_symlinks": false,
+  "mount_identity": {
+    "dev": 16777235,
+    "ino": 2,
+    "mode": 16877,
+    "mtime_ns": 1796640401966672972,
+    "nlink": 6,
+    "size": 192
+  },
+  "report_capture_seam": "narrow fixture-only wrapper execs the same digest-verified Ferun binary and tees its exact stdout; no product report is fabricated",
+  "report_identity": {
+    "dev": 16777221,
+    "ino": 12887832714,
+    "mode": 33152,
+    "mtime_ns": 1796640403044873520,
+    "nlink": 1,
+    "size": 5593
+  },
+  "report_is_ferun_gc_apply": true,
+  "report_path": "/Users/runner/work/_temp/scenario-one/ferun/report/preflight-negative-control/fixture-gc-modern-report.json",
+  "report_sha256": "405aab07efa56ab4ceb389a82ec025ddc1d130889ba6c132146b665442dc6731",
+  "root_identity": {
+    "dev": 16777235,
+    "ino": 322,
+    "mode": 16877,
+    "mtime_ns": 1796640402957240789,
+    "nlink": 6,
+    "size": 192
+  },
+  "schema": "ferun.scenario-one.fixture-gc-modern-kept/v1",
+  "target": "/Users/runner/work/_temp/scenario-one/ferun/preflight-fixture/apfs/ferun-hosted-gc-modern-TX9VVL/workspace/target",
+  "target_identity": {
+    "dev": 16777235,
+    "ino": 333,
+    "mode": 16877,
+    "mtime_ns": 1796640402122064789,
+    "nlink": 4,
+    "size": 128
+  },
+  "trust_basis": "exact tempdir root printed by the pinned fixture; direct child of the dedicated fixture mount; only gc-audit.jsonl is read from it; report stdout capture is outside the root",
+  "valid": true,
+  "workspace": "/Users/runner/work/_temp/scenario-one/ferun/preflight-fixture/apfs/ferun-hosted-gc-modern-TX9VVL/workspace",
+  "workspace_identity": {
+    "dev": 16777235,
+    "ino": 324,
+    "mode": 16877,
+    "mtime_ns": 1796640402121983207,
+    "nlink": 6,
+    "size": 192
+  }
+}

@@ -1,0 +1,338 @@
+{
+  "schema": "ferun.parser-raw-outputs/v1",
+  "purpose": "Byte-exact hosted samples for the generic production parsers in experiment.ferun_cli, experiment.audit, and experiment.seed_cases. These are regression inputs, not a scenario replay and not a claim that the source runs passed.",
+  "capture_policy": {
+    "mode": "byte-for-byte",
+    "reserialized": false,
+    "redacted": false,
+    "path_substitution": false,
+    "verified_by": "tools/experiment/tests/test_parser_raw_outputs.py checks every declared size and SHA-256 before parsing; the GC report/audit hashes are additionally attested by gc-capture-attestation.json"
+  },
+  "runs": {
+    "47802709615": {
+      "repository": "bigtomcat6/ferun",
+      "workflow": "experiment",
+      "event": "push",
+      "head_branch": "feat/v0.1-experiment-harness",
+      "head_sha": "6a82b9298c079d2f400e991ba8ee7ad8cf66909f",
+      "run_attempt": 1,
+      "run_conclusion": "failure",
+      "created_at": "2026-12-07T10:41:54Z",
+      "runner": {
+        "labels": [
+          "macos-26-intel"
+        ],
+        "image": "macos-26",
+        "image_version": "20260824.0517.1",
+        "image_os": "macos26",
+        "os": "macOS",
+        "product_version": "26.6.1",
+        "build_version": "25G76",
+        "machine": "x86_64",
+        "runner_arch": "X64"
+      },
+      "product": {
+        "ferun_a_commit": "29935c11a77a5a111d9dd3f76de9b5da5cfc4005",
+        "ferun_b_commit": "443b096321bed829cc35182630e7a1f8f115ca71"
+      },
+      "jobs": {
+        "ci-ferun": {
+          "name": "scenario-one-preflight-ci-ferun",
+          "id": 146573809862,
+          "conclusion": "success",
+          "runner_name": "GitHub Actions 1000007874",
+          "artifact_name": "scenario-one-preflight-ci-ferun-47802709615-1",
+          "artifact_id": 16050409759
+        },
+        "on-ferun": {
+          "name": "scenario-one-preflight-on-ferun",
+          "id": 146573809825,
+          "conclusion": "failure",
+          "runner_name": "GitHub Actions 1000007870",
+          "artifact_name": "scenario-one-preflight-on-ferun-47802709615-1",
+          "artifact_id": 16052630620
+        }
+      },
+      "cells": {
+        "ci-ferun": {
+          "status": "passed",
+          "exit_code": 0,
+          "mode": "ci"
+        },
+        "on-ferun": {
+          "status": "failed",
+          "exit_code": 1,
+          "mode": "on",
+          "failure_reason": "preflight hosted fixtures changed the measured APFS by -64 KiB after final df; fixtures must stay outside the measured volume"
+        }
+      }
+    },
+    "47521739409": {
+      "repository": "bigtomcat6/ferun",
+      "workflow": "experiment",
+      "event": "push",
+      "head_branch": "feat/v0.1-experiment-harness",
+      "head_sha": "785b1f4f9c425cec76c804c18eb9469880da0585",
+      "run_attempt": 1,
+      "run_conclusion": "failure",
+      "created_at": "2026-12-05T12:50:01Z",
+      "runner": {
+        "labels": [
+          "macos-26-intel"
+        ],
+        "image": "macos-26",
+        "image_version": "20260824.0517.1",
+        "image_os": "macos26",
+        "os": "macOS",
+        "product_version": "26.6.1",
+        "build_version": "25G76",
+        "machine": "x86_64",
+        "runner_arch": "X64"
+      },
+      "product": {
+        "ferun_a_commit": "344f9a757963cc8a68df8ee63b8fc87e31711500",
+        "ferun_b_commit": null
+      },
+      "jobs": {
+        "ferun-members": {
+          "name": "scenario-one-ferun-members",
+          "id": 145679401089,
+          "conclusion": "failure",
+          "runner_name": "GitHub Actions 1000006700",
+          "artifact_name": "scenario-one-ferun-members-47521739409-1",
+          "artifact_id": 15933504728
+        }
+      },
+      "fixture": {
+        "status": "failed",
+        "report_reason": "hosted_seed_env fixture failed (exit 101); benchmark evidence retained",
+        "test_result": "failed 0 1 false 4",
+        "expected_ignored_cases": 4,
+        "observed_tests": 3
+      }
+    },
+    "47535285611": {
+      "repository": "bigtomcat6/ferun",
+      "workflow": "experiment",
+      "event": "push",
+      "head_branch": "feat/v0.1-experiment-harness",
+      "head_sha": "1445387c8f0721e83f5b44816380bac15bfb1530",
+      "run_attempt": 1,
+      "run_conclusion": "success",
+      "created_at": "2026-12-05T15:16:57Z",
+      "runner": {
+        "labels": [
+          "macos-26-intel"
+        ],
+        "image": "macos-26",
+        "image_version": "20260824.0517.1",
+        "image_os": "macos26",
+        "os": "macOS",
+        "product_version": "26.6.1",
+        "build_version": "25G76",
+        "machine": "x86_64",
+        "runner_arch": "X64"
+      },
+      "product": {
+        "ferun_a_commit": "bc5661cb78bf3e205aca38387e3b1a23bc4892af",
+        "ferun_b_commit": null
+      },
+      "jobs": {
+        "ferun-members": {
+          "name": "scenario-one-ferun-members",
+          "id": 145721221069,
+          "conclusion": "success",
+          "runner_name": "GitHub Actions 1000006785",
+          "artifact_name": "scenario-one-ferun-members-47535285611-1",
+          "artifact_id": 15939363626
+        }
+      },
+      "fixture": {
+        "status": "passed",
+        "report_reason": null,
+        "test_result": "ok 4 0 true 4",
+        "expected_ignored_cases": 4,
+        "observed_tests": 4
+      }
+    }
+  },
+  "gaps": [
+    {
+      "parser": "experiment.ferun_cli report validation / experiment.audit.validate_audit for du and dedupe",
+      "missing_sample": "The hosted artifact set contains raw gc stdout and one raw gc evict-incremental audit row, but no raw du report and no dedupe --apply report/audit pair with a dedupe-clone row. Those paths remain covered by synthetic unit tests only.",
+      "why_not_fabricated": "A hand-written du or dedupe report/audit would not be an actual product output and could hide schema or field drift.",
+      "obtainable_run_data": {
+        "commands": [
+          "ferun du --json --config <disposable-config> <absolute tagged target>",
+          "ferun dedupe --json --config <disposable-config> --apply --audit <existing secure audit parent/file> <absolute tagged target>"
+        ],
+        "capture": "Save the exact stdout bytes and, for dedupe, the exact audit JSONL bytes. Do not parse and re-emit either file.",
+        "required_environment": "Disposable tagged Cargo target with duplicate files; macOS 26.6.1 / image macos-26 20260824.0517.1 or a Linux image; Ferun version/binary SHA-256 recorded.",
+        "minimum_provenance": "Run/job id, exact command line, Ferun binary SHA-256, OS and image version, stdout/audit size and SHA-256."
+      }
+    },
+    {
+      "parser": "experiment.seed_cases._parse_cargo_stream followed by _parse_test_output",
+      "missing_sample": "No artifact contains the combined stream produced by run_seed_cases: cargo test --message-format=json compiler/build-script/build-finished JSON lines followed by the non-JSON test harness result. The hosted artifacts provide a raw cargo build JSON stream (cargo_build_cold/warm) and separate raw cargo test harness stdout (cargo_test_seed_env_failed/passed), which the tests use without joining or rewriting them.",
+      "why_not_fabricated": "Concatenating the two hosted files would invent a stream that no run produced; the production split at build-finished would not be exercised by the real bytes.",
+      "obtainable_run_data": {
+        "command": "run_seed_cases(<candidate>, work_root=<fresh directory>) while preserving the oracle's cargo test --lib --message-format=json -- --nocapture stdout",
+        "capture": "Copy <work_root>/<case>/logs/{source,checked,baseline}.jsonl and matching .stderr files byte-for-byte, plus seed-cases.json and the seed stdout/stderr. Do not filter the post-build-finished test harness text.",
+        "required_environment": "A disposable real Cargo fixture root; no Ferun --apply, install, maintain, or launchctl operation is required for the parser sample.",
+        "minimum_provenance": "Run/job id, candidate argv, Cargo version/toolchain, OS and image version, and each log's size and SHA-256."
+      }
+    },
+    {
+      "parser": "experiment.seed_cases._donor_artifacts / _seed_evidence",
+      "missing_sample": "These are filesystem oracles, not serialized-output parsers: their evidence depends on live donor/destination file identities, sizes, SHA-256 values, links, and target-tree state. No hosted artifact retains those target bytes or inode identities.",
+      "why_not_fabricated": "Synthesizing identities or a fake target tree would not prove the production checks that operate on real filesystem objects.",
+      "obtainable_run_data": {
+        "command": "run_seed_cases(<candidate>, work_root=<fresh directory>) on a disposable real Cargo fixture with a safe seed candidate and a naive-copy negative candidate",
+        "capture": "Archive the complete seed-cases.json, per-case source/checked/baseline JSONL and stderr, seed stdout/stderr, and a structural manifest of the disposable donor/destination targets with dev/ino/size/mtime/SHA-256.",
+        "required_environment": "Disposable isolated fixture root with real Git worktrees and stock Cargo; no user project.",
+        "minimum_provenance": "Run/job id, candidate argv and binary SHA-256, Cargo/Git versions, OS and image version."
+      }
+    }
+  ],
+  "samples": {
+    "ferun_gc_report": {
+      "file": "ferun-gc-modern-report.json",
+      "bytes": 5593,
+      "sha256": "405aab07efa56ab4ceb389a82ec025ddc1d130889ba6c132146b665442dc6731",
+      "run": "47802709615",
+      "job": "ci-ferun",
+      "source_path": "ci-ferun/report/preflight-negative-control/fixture-gc-modern-report.json",
+      "kind": "ferun stdout (gc --json --apply)",
+      "command": "ferun gc <absolute workspace/target> --worktree <absolute workspace> --cargo <absolute stock cargo> --apply --audit <outside-target audit file> --json",
+      "capture": "The fixture-only wrapper tee copied the real product stdout bytes; the scenario script did not parse or reserialize this report. The product key order (starting with schema) distinguishes it from the scenario's sorted gc-N.stdout.json copy.",
+      "product_exit_code": 0,
+      "raw_markers": [
+        "\"schema\": \"ferun.report/v1\"",
+        "\"status\": \"applied\"",
+        "/Users/runner/work/_temp/scenario-one/ferun/preflight-fixture/apfs/ferun-hosted-gc-modern-TX9VVL"
+      ],
+      "source_attestation": {
+        "file": "gc-capture-attestation.json",
+        "field": "report_sha256",
+        "value": "405aab07efa56ab4ceb389a82ec025ddc1d130889ba6c132146b665442dc6731"
+      }
+    },
+    "ferun_gc_audit": {
+      "file": "ferun-gc-modern-audit.jsonl",
+      "bytes": 3164,
+      "sha256": "aa30f7dc604d0fa6e7df7a8f823fa76447703960574f8c82d48e93b8a52899f0",
+      "run": "47802709615",
+      "job": "ci-ferun",
+      "source_path": "ci-ferun/report/preflight-negative-control/replay/original-audit.jsonl",
+      "kind": "ferun audit JSONL",
+      "command": "The same ferun gc --apply invocation that produced ferun_gc_report; this is the invocation's audit file.",
+      "capture": "The hosted immediate-control replay preserved the exact audit file bytes under replay/original-audit.jsonl; no rows were added, sorted, formatted, or redacted.",
+      "raw_markers": [
+        "\"schema\":\"ferun.audit/v1\"",
+        "\"action\":\"evict-incremental\"",
+        "/Users/runner/work/_temp/scenario-one/ferun/preflight-fixture/apfs/ferun-hosted-gc-modern-TX9VVL"
+      ],
+      "source_attestation": {
+        "file": "gc-capture-attestation.json",
+        "field": "audit_sha256",
+        "value": "aa30f7dc604d0fa6e7df7a8f823fa76447703960574f8c82d48e93b8a52899f0"
+      }
+    },
+    "gc_capture_attestation": {
+      "file": "gc-capture-attestation.json",
+      "bytes": 2495,
+      "sha256": "ec4dc7b1bd46655330d41b8eb34663c262bd20b1b367496c5d68746083c90366",
+      "run": "47802709615",
+      "job": "ci-ferun",
+      "source_path": "ci-ferun/report/preflight-negative-control/fixture-gc-modern-fixture.json",
+      "kind": "hosted fixture capture attestation",
+      "command": "Harness record for the kept hosted_gc_modern fixture, independent of the product invocation.",
+      "capture": "Written by the scenario run after reading the real report and audit files; records their byte sizes, inode identities, SHA-256 values, and the narrow stdout tee seam.",
+      "raw_markers": [
+        "\"report_is_ferun_gc_apply\": true",
+        "\"valid\": true",
+        "\"report_capture_seam\": \"narrow fixture-only wrapper execs the same digest-verified Ferun binary and tees its exact stdout; no product report is fabricated\""
+      ]
+    },
+    "cargo_build_cold": {
+      "file": "cargo-build-cold.jsonl",
+      "bytes": 3862,
+      "sha256": "61638d790a0f49c382140c09356a37c4439dde641f109fb8edc0e3cefdbf094d",
+      "run": "47802709615",
+      "job": "ci-ferun",
+      "source_path": "ci-ferun/raw/logs/build-0.jsonl",
+      "kind": "cargo JSON message stream (cold worktree)",
+      "command": "cargo build -p leptos --locked --message-format=json -v",
+      "capture": "The scenario script redirected Cargo stdout directly to this JSONL file; the parser input is the unchanged stream.",
+      "raw_markers": [
+        "\"reason\":\"compiler-artifact\"",
+        "\"reason\":\"build-script-executed\"",
+        "\"reason\":\"build-finished\",\"success\":true",
+        "/Users/runner/work/_temp/scenario-one/ferun/apfs/leptos/wt-0"
+      ]
+    },
+    "cargo_build_warm": {
+      "file": "cargo-build-warm.jsonl",
+      "bytes": 3861,
+      "sha256": "1b6c2b58bfcaaf40c6fd66c6d035bb054c1c3586261e217cf7ea7cb6636f6c20",
+      "run": "47802709615",
+      "job": "ci-ferun",
+      "source_path": "ci-ferun/raw/logs/build-1.jsonl",
+      "kind": "cargo JSON message stream (seeded/warm worktree)",
+      "command": "cargo build -p leptos --locked --message-format=json -v",
+      "capture": "The scenario script redirected Cargo stdout directly to this JSONL file after the seed transition; the stream still carries the actual fresh boolean values.",
+      "raw_markers": [
+        "\"reason\":\"compiler-artifact\"",
+        "\"fresh\":true",
+        "\"reason\":\"build-finished\",\"success\":true",
+        "/Users/runner/work/_temp/scenario-one/ferun/apfs/leptos/wt-1"
+      ]
+    },
+    "cargo_test_seed_env_failed": {
+      "file": "cargo-test-seed-env-failed.log",
+      "bytes": 478,
+      "sha256": "a3e4c6d910e4a95905d4fe8212d5e251f1a1176fe5a092e4c03ad903448f83a7",
+      "run": "47521739409",
+      "job": "ferun-members",
+      "source_path": "report/fixture/stdout.log",
+      "kind": "cargo test harness stdout (actual failed hosted seed fixture)",
+      "command": "cargo test --locked --features hosted-trial --test hosted_seed_env -- --ignored --nocapture",
+      "capture": "The scenario script redirected the cargo test stdout directly to report/fixture/stdout.log; no failure line was removed or normalized.",
+      "raw_markers": [
+        "test member_seed_preserves_ordinary_option_env_and_cargo_recompiles_on_value_change ... FAILED",
+        "test result: FAILED. 2 passed; 1 failed; 0 ignored"
+      ]
+    },
+    "cargo_test_seed_env_passed": {
+      "file": "cargo-test-seed-env-passed.log",
+      "bytes": 462,
+      "sha256": "8230b47b3e857cf4aed1709d8041f1a81c886215437735182498e627225249ac",
+      "run": "47535285611",
+      "job": "ferun-members",
+      "source_path": "report/fixture/stdout.log",
+      "kind": "cargo test harness stdout (actual passing hosted seed fixture)",
+      "command": "cargo test --locked --test hosted_seed_env -- --ignored --nocapture",
+      "capture": "The scenario script redirected the cargo test stdout directly to report/fixture/stdout.log; no pass line was synthesized.",
+      "raw_markers": [
+        "running 4 tests",
+        "test result: ok. 4 passed; 0 failed; 0 ignored"
+      ]
+    },
+    "scenario_cell_failed": {
+      "file": "scenario-cell-failed.json",
+      "bytes": 187,
+      "sha256": "878b8e1ef5b53d3458a5967f527e61c5d42ea18169c5b66c147b7ef6ce3e1b26",
+      "run": "47802709615",
+      "job": "on-ferun",
+      "source_path": "on-ferun/report/cell.json",
+      "kind": "scenario cell outcome",
+      "command": "For a scenario cell, the run-level Ferun CLI/Git/Cargo commands above; this file is the cell summary, not a product parser input.",
+      "capture": "Written by the scenario script from the actual exit status. The failure is the measured-APFS fixture check quoted in provenance.runs.47802709615.cells.on-ferun.failure_reason; the GC report/audit parser inputs in this directory come from the passing ci-ferun cell of the same run.",
+      "raw_markers": [
+        "\"status\": \"failed\"",
+        "\"exit_code\": 1",
+        "\"mode\": \"on\""
+      ]
+    }
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "arm": "ferun",
+  "duration_seconds": 76,
+  "exit_code": 1,
+  "mode": "on",
+  "phase": "preflight",
+  "schema": "ferun.scenario-one.cell/v1",
+  "status": "failed",
+  "worktrees": 2
+}
