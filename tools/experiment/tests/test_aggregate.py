@@ -883,25 +883,7 @@ class WorkflowSafetyTests(unittest.TestCase):
         self.assertNotIn("pull_request_target", self.code)
         self.assertNotIn("secrets.", self.code)
         self.assertNotIn("self-hosted", self.code.lower())
-        # Temporary reviewed activation: exactly one push trigger, and only on
-        # the exact public PR5 branch.  The controller removes it later.
-        push_blocks = re.findall(
-            r"(?m)^  push:\n((?:    [^\n]*\n)+)", self.code
-        )
-        self.assertEqual(len(push_blocks), 1, push_blocks)
-        for block in push_blocks:
-            self.assertIn(
-                "# TEMPORARY: exact public PR5 branch-only activation for scenario-one.",
-                self.text,
-            )
-            branches = [
-                line.strip()[2:].strip()
-                for line in block.splitlines()
-                if line.strip().startswith("- ")
-            ]
-            self.assertEqual(
-                branches, ["feat/v0.1-experiment-harness"], block
-            )
+        self.assertNotRegex(self.code, r"(?m)^  push:")
         self.assertIn("permissions:\n  contents: read", self.code)
         self.assertIn("pull_request:", self.code)
 
