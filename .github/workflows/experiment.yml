@@ -119,15 +119,18 @@ env:
   PYTHONHASHSEED: "0"
   CARGO_TERM_COLOR: never
   NO_COLOR: "1"
-  # Reviewed public PR4 B head: 8af2cb6 centralizes hosted fixture environments
-  # and guards maintenance, retaining 443b096's Rust 1.100.1 loose-object frame
-  # matcher, e8a936c's stable opt-in seed-space measurement, 0cadd30's seed
-  # metadata platforms, and the Windows-only lock installed-hook regression.
-  # Supersedes 443b096321bed829cc35182630e7a1f8f115ca71 and the earlier
+  # Reviewed public PR4 Draft #4 B head: 3fda1e7 merges origin/main over
+  # c1e9913's genuine hosted parser output samples; the exact product tree
+  # retains 8af2cb6's centralized fixture environments and maintenance guard,
+  # 443b096's Rust 1.100.1 loose-object frame matcher, e8a936c's stable opt-in
+  # seed-space measurement, 0cadd30's seed metadata platforms, and the
+  # Windows-only lock installed-hook regression.
+  # Supersedes 8af2cb696e3e374abc1c4af1fefab6daa2d460d7, the
+  # 443b096321bed829cc35182630e7a1f8f115ca71 pin, and the earlier
   # 0cadd30d48de5a97a4fd545587fb235002a6b807 pin; the older
   # 469fcc0ae59427d4ac36605ff9e4e81d8fed9656 pin remains in the focused
   # launchd diagnostic route.
-  SCENARIO_B_COMMIT_PIN: "8af2cb696e3e374abc1c4af1fefab6daa2d460d7"
+  SCENARIO_B_COMMIT_PIN: "3fda1e79a10653c85f6ae60bb09dabd545c2cb95"
 
 jobs:
   gate:
