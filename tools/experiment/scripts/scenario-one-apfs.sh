@@ -14249,6 +14249,26 @@ def main():
                     "breakpoint_line": unit["line"],
                 }
 
+        compile_failed = [
+            unit for unit in result["units"]
+            if unit.get("compile", {}).get("status") != "compiled"
+        ]
+        if compile_failed:
+            result["status"] = "compile_failed"
+            result["reason"] = (
+                "one or more selected C caller probes did not compile; donor "
+                "removal and phase 2 are skipped because an incomplete probe "
+                "result is not valid provenance output"
+            )
+            result["donor_removal"] = {
+                "attempted": False,
+                "reason": (
+                    "skipped because a selected C caller probe did not compile"
+                ),
+            }
+            finish_result(ctx, result)
+            return 7
+
         phase1_tool_failure = any(
             (unit.get("phase1", {}).get(key) or {}).get("status") == "tool_failure"
             for unit in result["units"]

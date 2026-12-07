@@ -218,6 +218,47 @@ class RecipientProvenanceOutcomeTests(unittest.TestCase):
             self.assertEqual(payload["status"], "not_run")
             self.assertIn("required", payload["reason"])
 
+    def test_compile_failure_skips_donor_removal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx = _fixture(root)
+            donor = root / "wt-0"
+            donor.mkdir()
+            out = root / "provenance.json"
+            prov = root / "provenance"
+            argv = [
+                "provenance",
+                "ferun-members",
+                ctx["wt1"],
+                str(donor),
+                str(root / "git"),
+                "/bin/false",
+                str(prov),
+                str(out),
+                ctx["build_json"],
+                ctx["build_jsonl"],
+                ctx["package_index"],
+                "/bin/true",
+                "/bin/true",
+                str(root / "mount"),
+                str(root),
+                "123",
+                "7f4",
+                "on",
+            ]
+            original = sys.argv
+            try:
+                sys.argv = argv
+                rc = self.provenance.main()
+            finally:
+                sys.argv = original
+            self.assertEqual(rc, 7)
+            payload = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(payload["status"], "compile_failed")
+            self.assertFalse(payload["donor_removal"]["attempted"])
+            self.assertTrue(donor.is_dir())
+            self.assertIn("phase 2 are skipped", payload["reason"])
+
     def test_genuine_ran_and_exited_no_hit_is_complete_output(self):
         parsed = self.provenance.parse_lldb(
             "Process 1 launched: '/tmp/probe' (x86_64)\n"
