@@ -276,8 +276,8 @@ LOG""")
             self.assertTrue(result["source_markers_present"])
             self.assertTrue(result["source_render_completed"])
             self.assertTrue(result["source_empty_render"])
-            self.assertFalse(result["no_source"])
-            self.assertTrue(result["source_available"])
+            self.assertTrue(result["no_source"])
+            self.assertFalse(result["source_available"])
             self.assertFalse(result["source_rendered"])
 
     def test_stop_with_missing_source_markers_is_incomplete(self):

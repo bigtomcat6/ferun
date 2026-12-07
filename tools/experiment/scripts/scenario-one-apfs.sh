@@ -13807,7 +13807,7 @@ def run_lldb(ctx, unit, exe, source, line, expected_line_text, tag):
     if stopped:
         actual_stop_line = parsed.get("displayed_line")
         actual_stop_path = parsed.get("displayed_path")
-        no_source = not source_render_completed
+        no_source = not bool(parsed.get("source_rendered"))
     else:
         actual_stop_line = None
         actual_stop_path = None
@@ -13836,7 +13836,7 @@ def run_lldb(ctx, unit, exe, source, line, expected_line_text, tag):
                 and not bool(parsed.get("source_rendered"))
             ),
             "source_available": (
-                source_render_completed if stopped else None
+                bool(parsed.get("source_rendered")) if stopped else None
             ),
             "frame_info_present": frame_info_present,
             "no_source": no_source,
