@@ -30,8 +30,8 @@ run_test --lib cargo_scope::tests::parses_actual_hosted_cargo_metadata_sample
 run_test --lib install::hook_runner::tests::df_parser_accepts_actual_hosted_macos_output
 run_test --lib install::hook_runner::tests::git_rev_parse_path_parser_accepts_actual_git_output
 run_test --lib install::scheduler::systemd_user::tests::show_parser_accepts_actual_hosted_ubuntu_output
-# UnitPath static coverage waits for a genuine hosted sample; the live probe in
-# the scheduler tests is not a checked-in fixture regression.
+run_test --lib install::scheduler::systemd_user::tests::show_parser_accepts_actual_hosted_ubuntu_basic_target_output
+run_test --lib install::scheduler::systemd_user::tests::unit_path_parser_accepts_actual_hosted_ubuntu_output
 run_test --lib seed::entry::tests::metadata_document_parser_accepts_actual_hosted_metadata
 run_test --lib seed::member_trial::tests::cargo_metadata_parser_accepts_actual_hosted_metadata
 run_test --lib seed::member_trial::tests::pinned_cargo_validator_accepts_actual_hosted_cargo_version

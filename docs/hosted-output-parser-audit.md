@@ -13,8 +13,8 @@ parsing it, except where the exit status is itself the sole signal:
 | --- | --- | --- | --- |
 | `src/install/hook_runner.rs` `df_reading` | `/bin/df -kP` | rejects spawn failure and nonzero status before parsing | captured macOS APFS output; live Linux hosted probe |
 | `src/install/hook_runner.rs` `resolve_git_path` | `git rev-parse` | rejects nonzero status and empty output | live real `git rev-parse` test |
-| `src/install/scheduler/systemd_user.rs` `show` | `systemctl --user show` | rejects nonzero before parsing | captured Ubuntu output; live hosted full-property probe |
-| `src/install/scheduler/systemd_user.rs` `manager_unit_paths` | `systemctl --user show -p UnitPath --value` | rejects nonzero before parsing | live hosted `UnitPath` probe |
+| `src/install/scheduler/systemd_user.rs` `show` | `systemctl --user show` | rejects nonzero before parsing | captured Ubuntu timer/service and full-property `basic.target` output; live hosted full-property probe |
+| `src/install/scheduler/systemd_user.rs` `manager_unit_paths` | `systemctl --user show -p UnitPath --value` | rejects nonzero before parsing | captured Ubuntu `UnitPath` output; live hosted `UnitPath` probe |
 | `src/install/scheduler/launchd.rs` | `launchctl print` | uses numeric status only; stdout is never identity evidence | existing numeric-only tests |
 | `src/install/mod.rs` `scoped_hooks_path` / `global_hooks_path` | `git config --get` | treats exit 1 as absent and every other nonzero as an error | install regressions with real Git config |
 | `src/cargo_scope.rs` `run_metadata_checked` | `cargo --version`, `cargo metadata` | rejects nonzero before parsing | captured Cargo 1.100.1 version and metadata; real scope tests |

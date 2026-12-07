@@ -111,6 +111,42 @@
       "blake3": "1138f2376cff6ac2ed36f8349072003f513de2cc4f9609a00dabef503645bf37",
       "branch": "feat/v0.1-compression-parity",
       "source_commit": "05770f0db6efdd73ffb2e5948a77f62f405176e7"
+    },
+    {
+      "id": "ubuntu-systemctl-user-show-basic-target",
+      "path": "ubuntu-26.04/systemctl-user-show-basic-target.txt",
+      "platform": "Linux",
+      "runner": "ubuntu-latest",
+      "runner_image": "ubuntu-26.04 (Ubuntu 26.04.1 LTS), ImageVersion 20261129.15.1, kernel 7.0.0-1020-azure, x86_64",
+      "run_id": 47847264476,
+      "job": "capture-linux-systemd",
+      "artifact": "ferun-hosted-output-capture-47847264476-1",
+      "artifact_path": "systemctl-user-show-basic-target.stdout",
+      "command": "systemctl --user show basic.target --all --no-pager -p LoadState -p UnitFileState -p FragmentPath -p DropInPaths -p NeedDaemonReload -p ActiveState -p SubState -p Job",
+      "capture": "github-actions-artifact",
+      "exact": true,
+      "notes": "The artifact stdout is copied byte-for-byte. The capture recorded status 0 with empty stderr on systemd 259 (259.9-0ubuntu0.1).",
+      "blake3": "5b6137288548d5e30d7805f66886bfdbff0050ec5e2c4aae3030dfa7ddab1732",
+      "branch": "feat/v0.1-compression-parity",
+      "source_commit": "84cbff6865499aa0157c4394a1c2c4919a84f663"
+    },
+    {
+      "id": "ubuntu-systemctl-user-unit-path",
+      "path": "ubuntu-26.04/systemctl-user-unit-path.txt",
+      "platform": "Linux",
+      "runner": "ubuntu-latest",
+      "runner_image": "ubuntu-26.04 (Ubuntu 26.04.1 LTS), ImageVersion 20261129.15.1, kernel 7.0.0-1020-azure, x86_64",
+      "run_id": 47847264476,
+      "job": "capture-linux-systemd",
+      "artifact": "ferun-hosted-output-capture-47847264476-1",
+      "artifact_path": "systemctl-user-unit-path.stdout",
+      "command": "systemctl --user show --no-pager -p UnitPath --value",
+      "capture": "github-actions-artifact",
+      "exact": true,
+      "notes": "The artifact stdout is copied byte-for-byte. The capture recorded status 0 with empty stderr on systemd 259 (259.9-0ubuntu0.1).",
+      "blake3": "8840740ecd40a9ebe1c8410ffcdf6b55595458daa5f4f322ab298892f9ea9453",
+      "branch": "feat/v0.1-compression-parity",
+      "source_commit": "84cbff6865499aa0157c4394a1c2c4919a84f663"
     }
   ]
 }

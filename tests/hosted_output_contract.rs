@@ -205,6 +205,14 @@ fn hosted_output_samples_are_unedited_genuine_captures_and_are_referenced() {
             "src/install/scheduler/systemd_user.rs",
             "ubuntu-26.04/systemctl-user-show.txt",
         ),
+        (
+            "src/install/scheduler/systemd_user.rs",
+            "ubuntu-26.04/systemctl-user-show-basic-target.txt",
+        ),
+        (
+            "src/install/scheduler/systemd_user.rs",
+            "ubuntu-26.04/systemctl-user-unit-path.txt",
+        ),
         ("src/cargo_scope.rs", "macos-26.6.1/cargo-metadata.json"),
         ("src/cargo_scope.rs", "macos-26.6.1/cargo-version.txt"),
         ("src/cargo_scope.rs", "macos-26.6.1/rustc-vV.txt"),

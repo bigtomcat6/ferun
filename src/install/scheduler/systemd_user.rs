@@ -933,6 +933,14 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/hosted-output/ubuntu-26.04/systemctl-user-show.txt"
     ));
+    const HOSTED_SHOW_BASIC_TARGET: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/hosted-output/ubuntu-26.04/systemctl-user-show-basic-target.txt"
+    ));
+    const HOSTED_UNIT_PATH: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/hosted-output/ubuntu-26.04/systemctl-user-unit-path.txt"
+    ));
 
     /// Select the exact bytes between one captured command header and the next
     /// blank line. The fixture stays byte-for-byte as captured; only the
@@ -1050,6 +1058,69 @@ mod tests {
         let error = parse_show(service.as_bytes()).expect_err("missing SubState must be refused");
         assert!(error.contains("missing property SubState"), "{error}");
         assert!(error.contains("observed"), "{error}");
+    }
+
+    #[test]
+    fn show_parser_accepts_actual_hosted_ubuntu_basic_target_output() {
+        let section = HOSTED_SHOW_BASIC_TARGET;
+        let state = parse_show(section.as_bytes()).unwrap_or_else(|error| {
+            panic!(
+                "actual hosted systemctl show output failed to parse: {error}\nobserved output:\n{section}"
+            )
+        });
+        assert_eq!(state.load_state, "loaded", "observed output:\n{section}");
+        assert_eq!(
+            state.unit_file_state, "static",
+            "observed output:\n{section}"
+        );
+        assert_eq!(
+            state.fragment_path.as_deref(),
+            Some(Path::new("/usr/lib/systemd/user/basic.target")),
+            "observed output:\n{section}"
+        );
+        assert!(
+            state.drop_in_paths.is_empty(),
+            "observed output:\n{section}"
+        );
+        assert_eq!(
+            state.need_daemon_reload,
+            Some(false),
+            "observed output:\n{section}"
+        );
+        assert_eq!(state.active_state, "active", "observed output:\n{section}");
+        assert_eq!(state.sub_state, "active", "observed output:\n{section}");
+        assert_eq!(state.job, Some(0), "observed output:\n{section}");
+    }
+
+    #[test]
+    fn unit_path_parser_accepts_actual_hosted_ubuntu_output() {
+        let section = HOSTED_UNIT_PATH;
+        let paths = parse_unit_paths(section.as_bytes()).unwrap_or_else(|error| {
+            panic!(
+                "actual hosted systemctl UnitPath output failed to parse: {error}\nobserved output:\n{section}"
+            )
+        });
+        let expected: Vec<PathBuf> = [
+            "/home/runner/.config/systemd/user.control",
+            "/run/user/1001/systemd/user.control",
+            "/run/user/1001/systemd/transient",
+            "/run/user/1001/systemd/generator.early",
+            "/home/runner/.config/systemd/user",
+            "/etc/systemd/user",
+            "/run/user/1001/systemd/user",
+            "/run/systemd/user",
+            "/run/user/1001/systemd/generator",
+            "/home/runner/.local/share/systemd/user",
+            "/usr/local/share/systemd/user",
+            "/usr/share/systemd/user",
+            "/usr/local/lib/systemd/user",
+            "/usr/lib/systemd/user",
+            "/run/user/1001/systemd/generator.late",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        assert_eq!(paths, expected, "observed output:\n{section}");
     }
 
     #[cfg(target_os = "linux")]
