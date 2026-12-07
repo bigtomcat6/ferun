@@ -608,10 +608,13 @@ class ScenarioEmbeddedParserReplayTests(HostedReplayBase):
             self.assertEqual(rc, 0)
             self.assertEqual(payload["status"], "not_applicable")
 
+            # Every early ``not_run`` provenance exit is fail-closed: missing
+            # tools, worktree, or records are incomplete evidence, so the
+            # helper exits 7 instead of reporting a clean zero.
             rc, payload = invoke(
                 "ferun-members", *common, "", "", "/", "/", "0", "commit", "on"
             )
-            self.assertEqual(rc, 0)
+            self.assertEqual(rc, 7)
             self.assertEqual(payload["status"], "not_run")
             self.assertIn("dwarfdump", payload["reason"])
 
@@ -619,7 +622,7 @@ class ScenarioEmbeddedParserReplayTests(HostedReplayBase):
                 "ferun-members", *common, "/bin/true", "/bin/true",
                 "/", "/", "0", "commit", "on",
             )
-            self.assertEqual(rc, 0)
+            self.assertEqual(rc, 7)
             self.assertEqual(payload["status"], "not_run")
             self.assertIn("build record", payload["reason"])
 
@@ -631,7 +634,7 @@ class ScenarioEmbeddedParserReplayTests(HostedReplayBase):
                 str(root / "package-index-1.json"),
                 "/bin/true", "/bin/true", "/", "/", "0", "commit", "on",
             )
-            self.assertEqual(rc, 0)
+            self.assertEqual(rc, 7)
             self.assertEqual(payload["status"], "not_run")
             self.assertIn("recipient worktree is absent", payload["reason"])
 
