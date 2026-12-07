@@ -5137,8 +5137,8 @@ def volume_authority(args, device, mount_fd, saved):
             if not isinstance(report, dict) or report.get("MountPoint") != path:
                 raise ValueError(
                     f"no exact diskutil mount identity for {path}: "
-                    f"observed {json.dumps(observed, sort_keys=True)} "
-                    f"raw {json.dumps(report_raw, sort_keys=True)}"
+                    f"observed {json.dumps(observed, sort_keys=True, default=repr)} "
+                    f"raw {json.dumps(report_raw, sort_keys=True, default=repr)}"
                 )
             node = f'/dev/{report.get("DeviceIdentifier")}'
             if not DISK.fullmatch(node) or report.get("DeviceNode") != node:
@@ -5148,12 +5148,15 @@ def volume_authority(args, device, mount_fd, saved):
                     f"observed DeviceIdentifier={report.get('DeviceIdentifier')!r} "
                     f"DeviceNode={report.get('DeviceNode')!r}"
                 )
+            # macOS 26 omits FileSystemPersonality from `diskutil info
+            # -plist`; FilesystemType is the authoritative APFS key. Missing,
+            # differently-cased, or otherwise wrong values fail closed.
             filesystem_type = report.get("FilesystemType")
             if filesystem_type != "apfs":
                 raise ValueError(
                     f"not an APFS volume: {path}; "
                     f"FilesystemType={filesystem_type!r}; "
-                    f"observed {json.dumps(observed, sort_keys=True)}"
+                    f"observed {json.dumps(observed, sort_keys=True, default=repr)}"
                 )
             device_info = os.stat(node, follow_symlinks=False)
             volume_dev = saved["dev"] if path == args.mount else os.stat(path).st_dev
