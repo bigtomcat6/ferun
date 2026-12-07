@@ -10807,6 +10807,7 @@ run_hosted_gc_loose_fixture() {
   local FIXTURE_GC_LOOSE_DELETED_TOTAL="0"
   local FIXTURE_GC_LOOSE_AUDIT_ROWS_TOTAL="0"
   local FIXTURE_GC_LOOSE_POSITIVE_EVIDENCE="false"
+  local FIXTURE_GC_LOOSE_EXACT_CASE_OK="false"
   local FIXTURE_GC_LOOSE_TEST_PATH="$A_SRC/tests/${HOSTED_GC_LOOSE_TEST}.rs"
   if [ ! -f "$FIXTURE_GC_LOOSE_TEST_PATH" ]; then
     FIXTURE_GC_LOOSE_REASON="tests/${HOSTED_GC_LOOSE_TEST}.rs is absent from the checked-out B commit $(git -C "$A_SRC" rev-parse HEAD 2>/dev/null || true); hosted regression not run"
@@ -13435,18 +13436,24 @@ def inspect_cu(ctx, unit, dump_text, dump_path, dump_rc, phase):
     # Multiple CGUs of the same crate are expected and acceptable; distinct
     # crate roots are not (that would mix donor/recipient source in one unit).
     same_root = len(roots) == 1
+    dwarfdump_exit_zero = type(dump_rc) is int and dump_rc == 0
     belongs = bool(
         candidates
         and crate_root
         and root_ok(crate_root)
         and same_root
         and "rustc" in (producer or "").lower()
+        and dwarfdump_exit_zero
     )
     payload = {
         "phase": phase,
         "dwarfdump": ctx.get("dwarfdump_path"),
         "dump_path": dump_path,
         "dump_rc": dump_rc,
+        "dwarfdump_exit_zero": dwarfdump_exit_zero,
+        "dwarfdump_status": (
+            "ok" if dwarfdump_exit_zero else "dwarfdump_failed"
+        ),
         "parse_ok": bool(candidates),
         "cu_count_in_dump": len(cus),
         "matching_cu_dies": len(candidates),
@@ -13492,7 +13499,8 @@ def inspect_cu(ctx, unit, dump_text, dump_path, dump_rc, phase):
         payload["assertion_error"] = (
             f"no coherent rustc CU crate root for {crate!r} in the selected "
             f"actual rlib; matches={len(candidates)}, roots={roots!r}, "
-            f"comp_dirs={comp_dirs!r}"
+            f"comp_dirs={comp_dirs!r}, dwarfdump_rc={dump_rc!r}, "
+            f"dwarfdump_exit_zero={dwarfdump_exit_zero!r}"
         )
     return payload
 
@@ -13514,6 +13522,7 @@ def run_dwarfdump(ctx, unit, exe, phase):
     if os.path.isfile(dsym):
         candidates.append(dsym)
     attempts = []
+    failed_raw = []
     for candidate in candidates:
         if not os.path.exists(candidate):
             attempts.append({"path": candidate, "exists": False})
@@ -13530,7 +13539,8 @@ def run_dwarfdump(ctx, unit, exe, phase):
             attempts.append({"path": candidate, "error": str(err)})
             continue
         text = (proc.stdout or "") + "\n" + (proc.stderr or "")
-        if "Compile Unit:" in text:
+        has_cu = "Compile Unit:" in text
+        if has_cu:
             with open(log_path, "w", encoding="utf-8") as log:
                 log.write(text)
             payload = inspect_cu(ctx, unit, text, log_path, proc.returncode, phase)
@@ -13539,15 +13549,25 @@ def run_dwarfdump(ctx, unit, exe, phase):
             ]
             return payload
         attempts.append(
-            {"path": candidate, "rc": proc.returncode, "has_cu": "Compile Unit:" in text}
+            {"path": candidate, "rc": proc.returncode, "has_cu": has_cu}
         )
+        if text.strip():
+            failed_raw.append({
+                "path": candidate,
+                "rc": proc.returncode,
+                "text_tail": text[-20000:],
+            })
     with open(log_path, "w", encoding="utf-8") as log:
-        log.write(json.dumps({"attempts": attempts}, indent=2) + "\n")
+        log.write(json.dumps({
+            "attempts": attempts,
+            "failed_raw": failed_raw,
+        }, indent=2) + "\n")
     return {
         "phase": phase,
         "status": "cu_missing",
         "reason": "dwarfdump produced no identifiable Compile Unit",
         "attempts": attempts,
+        "failed_raw": failed_raw,
         "dump_path": log_path,
         "belongs_to_selected_actual_json_unit": False,
     }
@@ -13625,20 +13645,35 @@ def parse_lldb(text, expected_line_text):
         visible.find("PROVENANCE_SOURCE_END", source_begin + 1)
         if source_begin != -1 else -1
     )
+    source_markers_present = bool(
+        source_begin != -1 and source_end != -1 and source_end > source_begin
+    )
     source_excerpt = (
         visible[source_begin + len("PROVENANCE_SOURCE_BEGIN"):source_end]
-        .strip("\n") if source_begin != -1 and source_end != -1 else ""
+        .strip("\n") if source_markers_present else ""
     )
     err_begin = visible.find("PROVENANCE_SOURCE_ERR_BEGIN")
     err_end = (
         visible.find("PROVENANCE_SOURCE_ERR_END", err_begin + 1)
         if err_begin != -1 else -1
     )
+    source_error_markers_present = bool(
+        err_begin != -1 and err_end != -1 and err_end > err_begin
+    )
     source_render_error = (
         visible[err_begin + len("PROVENANCE_SOURCE_ERR_BEGIN"):err_end]
-        .strip("\n") if err_begin != -1 and err_end != -1 else ""
+        .strip("\n") if source_error_markers_present else ""
     )
     source_rendered = bool(source_excerpt.strip())
+    source_render_completed = bool(
+        source_markers_present and source_error_markers_present
+    )
+    source_empty_render = bool(
+        stopped and source_render_completed and not source_rendered
+    )
+    frame_info_present = bool(
+        re.search(r"^\s*frame #\d+:", visible, re.MULTILINE)
+    )
 
     launch_failed = bool(re.search(
         r"(process launch failed|failed to launch|unable to launch|"
@@ -13669,9 +13704,14 @@ def parse_lldb(text, expected_line_text):
         "displayed_path": displayed_path,
         "displayed_line": displayed_line,
         "displayed_path_marker": marker is not None,
+        "source_markers_present": source_markers_present,
+        "source_error_markers_present": source_error_markers_present,
+        "source_render_completed": source_render_completed,
         "source_rendered": source_rendered,
+        "source_empty_render": source_empty_render,
         "source_excerpt": source_excerpt[:4000],
         "source_render_error": source_render_error[:2000],
+        "frame_info_present": frame_info_present,
         "launch_failed": launch_failed,
         "crashed": crashed,
         "exited_zero": exited_zero,
@@ -13680,7 +13720,7 @@ def parse_lldb(text, expected_line_text):
         "caller_completed": caller_completed,
         "program_marker": caller.group(0).strip() if caller else None,
         "program_ran": caller_completed,
-        "no_source": bool(stopped and not source_rendered),
+        "no_source": bool(stopped and not source_render_completed),
         "lldb_error": bool(re.search(r"^\s*error:", visible, re.MULTILINE)),
     }
 
@@ -13738,10 +13778,12 @@ def run_lldb(ctx, unit, exe, source, line, expected_line_text, tag):
         and not parsed.get("launch_failed")
     )
     caller_completed = bool(parsed.get("caller_completed"))
+    source_render_completed = bool(parsed.get("source_render_completed"))
+    frame_info_present = bool(parsed.get("frame_info_present"))
     no_hit = bool(
         ran_and_exited
         and not stopped
-        and (caller_completed or parsed.get("exited_zero"))
+        and caller_completed
     )
     tool_failure = bool(
         timed_out
@@ -13751,7 +13793,10 @@ def run_lldb(ctx, unit, exe, source, line, expected_line_text, tag):
         or (parsed.get("crashed") and not stopped)
         or (parsed.get("exited_nonzero") and not stopped)
         or (not stopped and not ran_and_exited)
+        or (ran_and_exited and not stopped and not caller_completed)
         or (stopped and not marker_present)
+        or (stopped and not frame_info_present)
+        or (stopped and not source_render_completed)
     )
     if stopped and not tool_failure:
         status = "stopped"
@@ -13762,7 +13807,7 @@ def run_lldb(ctx, unit, exe, source, line, expected_line_text, tag):
     if stopped:
         actual_stop_line = parsed.get("displayed_line")
         actual_stop_path = parsed.get("displayed_path")
-        no_source = not bool(parsed.get("source_rendered"))
+        no_source = not source_render_completed
     else:
         actual_stop_line = None
         actual_stop_path = None
@@ -13778,9 +13823,22 @@ def run_lldb(ctx, unit, exe, source, line, expected_line_text, tag):
             "caller_completed": caller_completed,
             "no_hit": no_hit,
             "resolved_only": bool(resolved and not stopped and no_hit),
-            "source_available": (
-                bool(parsed.get("source_rendered")) if stopped else None
+            "source_markers_present": bool(
+                parsed.get("source_markers_present")
             ),
+            "source_error_markers_present": bool(
+                parsed.get("source_error_markers_present")
+            ),
+            "source_render_completed": source_render_completed,
+            "source_empty_render": bool(
+                stopped
+                and source_render_completed
+                and not bool(parsed.get("source_rendered"))
+            ),
+            "source_available": (
+                source_render_completed if stopped else None
+            ),
+            "frame_info_present": frame_info_present,
             "no_source": no_source,
             "actual_stop_line": actual_stop_line,
             "actual_stop_path": actual_stop_path,
@@ -14489,6 +14547,8 @@ def breakpoint_cell(probe):
         return "skipped"
     if probe.get("status") == "not_run":
         return "not-run"
+    if probe.get("status") == "tool_failure" or probe.get("tool_failure"):
+        return "tool-failure"
     if probe.get("stopped"):
         return "stopped"
     if probe.get("resolved_only"):
@@ -14596,6 +14656,10 @@ def write_summary(ctx, result):
                 f"no-hit `{r1.get('no_hit')}` actual stop `{r1.get('actual_stop_path')}:{r1.get('actual_stop_line')}` "
                 f"requested `{r1.get('requested_file')}:{r1.get('requested_line')}` "
                 f"bp moved `{r1.get('bp_moved')}` exact requested line `{r1.get('stopped_at_requested_line')}` "
+                f"frame info `{r1.get('frame_info_present')}` "
+                f"source markers `{r1.get('source_markers_present')}` "
+                f"render completed `{r1.get('source_render_completed')}` "
+                f"source empty `{r1.get('source_empty_render')}` "
                 f"source rendered `{r1.get('source_available')}` "
                 f"expected line in excerpt `{r1.get('expected_line_in_rendered_excerpt')}` "
                 f"no-source `{r1.get('no_source')}`",
@@ -14604,6 +14668,10 @@ def write_summary(ctx, result):
                 f"no-hit `{r2.get('no_hit')}` actual stop `{r2.get('actual_stop_path')}:{r2.get('actual_stop_line')}` "
                 f"requested `{r2.get('requested_file')}:{r2.get('requested_line')}` "
                 f"bp moved `{r2.get('bp_moved')}` exact requested line `{r2.get('stopped_at_requested_line')}` "
+                f"frame info `{r2.get('frame_info_present')}` "
+                f"source markers `{r2.get('source_markers_present')}` "
+                f"render completed `{r2.get('source_render_completed')}` "
+                f"source empty `{r2.get('source_empty_render')}` "
                 f"source rendered `{r2.get('source_available')}` "
                 f"expected line in excerpt `{r2.get('expected_line_in_rendered_excerpt')}` "
                 f"no-source `{r2.get('no_source')}`",
@@ -14612,6 +14680,10 @@ def write_summary(ctx, result):
                 f"stopped `{c1.get('stopped')}` displayed `{c1.get('displayed_path')}:{c1.get('displayed_line')}` "
                 f"actual stop `{c1.get('actual_stop_path')}:{c1.get('actual_stop_line')}` "
                 f"bp moved `{c1.get('bp_moved')}` exact requested line `{c1.get('stopped_at_requested_line')}` "
+                f"frame info `{c1.get('frame_info_present')}` "
+                f"source markers `{c1.get('source_markers_present')}` "
+                f"render completed `{c1.get('source_render_completed')}` "
+                f"source empty `{c1.get('source_empty_render')}` "
                 f"source rendered `{c1.get('source_available')}` "
                 f"expected line in excerpt `{c1.get('expected_line_in_rendered_excerpt')}` "
                 f"no-source `{c1.get('no_source')}`",
@@ -14620,6 +14692,10 @@ def write_summary(ctx, result):
                 f"stopped `{c2.get('stopped')}` displayed `{c2.get('displayed_path')}:{c2.get('displayed_line')}` "
                 f"actual stop `{c2.get('actual_stop_path')}:{c2.get('actual_stop_line')}` "
                 f"bp moved `{c2.get('bp_moved')}` exact requested line `{c2.get('stopped_at_requested_line')}` "
+                f"frame info `{c2.get('frame_info_present')}` "
+                f"source markers `{c2.get('source_markers_present')}` "
+                f"render completed `{c2.get('source_render_completed')}` "
+                f"source empty `{c2.get('source_empty_render')}` "
                 f"source rendered `{c2.get('source_available')}` "
                 f"expected line in excerpt `{c2.get('expected_line_in_rendered_excerpt')}` "
                 f"no-source `{c2.get('no_source')}`",

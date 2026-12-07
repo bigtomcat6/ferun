@@ -177,6 +177,224 @@ class LooseObjectRegressionWiringTests(unittest.TestCase):
         self.assertIn("call-stack", body)
 
 
+def _fake_tool(path: Path, body: str) -> str:
+    path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+def _lldb_ctx(root: Path, fake_lldb: str) -> dict:
+    prov = root / "prov"
+    (prov / "unit-fresh-hydration_context").mkdir(parents=True, exist_ok=True)
+    (root / "wt-1").mkdir(exist_ok=True)
+    return {
+        "prov_dir": str(prov),
+        "wt1": str(root / "wt-1"),
+        "donor": str(root / "wt-0"),
+        "lldb_path": fake_lldb,
+    }
+
+
+def _lldb_unit(root: Path) -> dict:
+    return {
+        "label": "fresh-hydration_context",
+        "line": 50,
+        "source_abs_recipient": str(root / "source.rs"),
+        "expected_line_text": "SerializedDataId(id)",
+    }
+
+
+class LldbCompletionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.provenance = _provenance_namespace()
+
+    def test_clean_exit_without_selected_caller_marker_is_not_a_no_hit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake = _fake_tool(root / "lldb", """cat <<'LOG'
+Process 123 launched: '/tmp/probe' (arm64)
+Process 123 exited with status = 0 (0x00000000)
+LOG""")
+            result = self.provenance.run_lldb(
+                _lldb_ctx(root, fake), _lldb_unit(root), "/tmp/probe",
+                str(root / "source.rs"), 50, "SerializedDataId(id)", "test",
+            )
+            self.assertFalse(result["no_hit"])
+            self.assertTrue(result["tool_failure"])
+            self.assertEqual(result["status"], "tool_failure")
+
+    def test_clean_exit_with_caller_marker_is_a_valid_no_hit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake = _fake_tool(root / "lldb", """cat <<'LOG'
+Process 123 launched: '/tmp/probe' (arm64)
+PROVENANCE_CALLED unit=fresh-hydration_context value=7
+Process 123 exited with status = 0 (0x00000000)
+LOG""")
+            result = self.provenance.run_lldb(
+                _lldb_ctx(root, fake), _lldb_unit(root), "/tmp/probe",
+                str(root / "source.rs"), 50, "SerializedDataId(id)", "test",
+            )
+            self.assertTrue(result["no_hit"])
+            self.assertFalse(result["tool_failure"])
+            self.assertEqual(result["status"], "ran_no_hit")
+
+    def _stopped_output(self, *, frame: bool = True, source: bool = True,
+                        source_err: bool = True) -> str:
+        lines = [
+            "Process 123 launched: '/tmp/probe' (arm64)",
+            "stop reason = breakpoint 1.1",
+        ]
+        if frame:
+            lines.append("frame #0: 0x0000000100003f50 diagnostic`hydration_context::SerializedDataId::new")
+        lines.append("PROVENANCE_DISPLAYED=/tmp/source.rs:50")
+        if source:
+            lines.extend(["PROVENANCE_SOURCE_BEGIN", "PROVENANCE_SOURCE_END"])
+        if source_err:
+            lines.extend([
+                "PROVENANCE_SOURCE_ERR_BEGIN",
+                "PROVENANCE_SOURCE_ERR_END",
+            ])
+        lines.append("Process 123 exited with status = 0 (0x00000000)")
+        return "\n".join(lines)
+
+    def _run_stopped(self, root: Path, text: str) -> dict:
+        fake = _fake_tool(root / "lldb", "cat <<'LOG'\n" + text + "\nLOG")
+        return self.provenance.run_lldb(
+            _lldb_ctx(root, fake), _lldb_unit(root), "/tmp/probe",
+            str(root / "source.rs"), 50, "SerializedDataId(id)", "test",
+        )
+
+    def test_successful_stop_requires_complete_empty_render_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = self._run_stopped(root, self._stopped_output())
+            self.assertEqual(result["status"], "stopped")
+            self.assertFalse(result["tool_failure"])
+            self.assertTrue(result["frame_info_present"])
+            self.assertTrue(result["source_markers_present"])
+            self.assertTrue(result["source_render_completed"])
+            self.assertTrue(result["source_empty_render"])
+            self.assertFalse(result["no_source"])
+            self.assertTrue(result["source_available"])
+            self.assertFalse(result["source_rendered"])
+
+    def test_stop_with_missing_source_markers_is_incomplete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = self._run_stopped(
+                root, self._stopped_output(source=False)
+            )
+            self.assertTrue(result["tool_failure"])
+            self.assertEqual(result["status"], "tool_failure")
+            self.assertFalse(result["source_render_completed"])
+
+    def test_stop_with_missing_frame_info_is_incomplete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = self._run_stopped(
+                root, self._stopped_output(frame=False)
+            )
+            self.assertTrue(result["tool_failure"])
+            self.assertEqual(result["status"], "tool_failure")
+            self.assertFalse(result["frame_info_present"])
+
+    def test_tool_failure_is_not_displayed_as_a_stop(self):
+        self.assertEqual(
+            self.provenance.breakpoint_cell(
+                {"status": "tool_failure", "stopped": True}
+            ),
+            "tool-failure",
+        )
+
+
+class DwarfdumpExitTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.provenance = _provenance_namespace()
+
+    def _ctx(self, root: Path, dwarfdump: str) -> dict:
+        prov = root / "prov"
+        (prov / "unit-fresh-hydration_context").mkdir(parents=True, exist_ok=True)
+        return {
+            "wt1": str(root / "wt-1"),
+            "donor": str(root / "wt-0"),
+            "dwarfdump_path": dwarfdump,
+            "prov_dir": str(prov),
+        }
+
+    def _unit(self, root: Path) -> dict:
+        return {
+            "label": "fresh-hydration_context",
+            "crate": "hydration_context",
+            "source_rel": "hydration_context/src/lib.rs",
+            "rlib": str(root / "libhydration_context.rlib"),
+            "line": 50,
+        }
+
+    def _cu_text(self, root: Path) -> str:
+        return (
+            "Compile Unit: DW_TAG_compile_unit\n"
+            f'    DW_AT_name ("{root}/wt-1/hydration_context/src/lib.rs/@/abc-cgu.0")\n'
+            f'    DW_AT_comp_dir ("{root}/wt-1/hydration_context")\n'
+            '    DW_AT_producer ("clang LLVM (rustc version 1.100.1)")\n'
+        )
+
+    def test_nonzero_dwarfdump_exit_rejects_comp_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "wt-1").mkdir()
+            text = self._cu_text(root)
+            accepted = self.provenance.inspect_cu(
+                self._ctx(root, "/usr/bin/dwarfdump"), self._unit(root),
+                text, str(root / "dump.log"), 0, "phase1",
+            )
+            rejected = self.provenance.inspect_cu(
+                self._ctx(root, "/usr/bin/dwarfdump"), self._unit(root),
+                text, str(root / "dump.log"), 1, "phase1",
+            )
+            self.assertTrue(accepted["belongs_to_selected_actual_json_unit"])
+            self.assertTrue(accepted["dwarfdump_exit_zero"])
+            self.assertFalse(rejected["belongs_to_selected_actual_json_unit"])
+            self.assertFalse(rejected["dwarfdump_exit_zero"])
+            self.assertIn("dwarfdump_rc=1", rejected["assertion_error"])
+
+    def test_failed_dwarfdump_raw_text_is_retained(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "wt-1").mkdir()
+            text = self._cu_text(root)
+            fake = _fake_tool(
+                root / "dwarfdump",
+                "cat <<'LOG'\n" + text + "LOG\nexit 1",
+            )
+            unit = self._unit(root)
+            Path(unit["rlib"]).write_bytes(b"rlib")
+            Path(str(root / "probe")).write_bytes(b"probe")
+            payload = self.provenance.run_dwarfdump(
+                self._ctx(root, fake), unit, str(root / "probe"), "phase1"
+            )
+            self.assertEqual(payload["dump_rc"], 1)
+            self.assertFalse(payload["dwarfdump_exit_zero"])
+            self.assertFalse(payload["belongs_to_selected_actual_json_unit"])
+            logged = Path(payload["dump_path"]).read_text(encoding="utf-8")
+            self.assertIn("DW_AT_comp_dir", logged)
+
+
+class GcLooseInitializationTests(unittest.TestCase):
+    def test_exact_case_flag_is_initialized_before_the_test_branch(self):
+        text = SCRIPT.read_text(encoding="utf-8")
+        start = text.index("run_hosted_gc_loose_fixture() {")
+        end = text.index("\nrun_hosted_maintenance_fixture() {", start)
+        body = text[start:end]
+        init = body.index('local FIXTURE_GC_LOOSE_EXACT_CASE_OK="false"')
+        branch = body.index('if [ ! -f "$FIXTURE_GC_LOOSE_TEST_PATH" ]; then')
+        self.assertLess(init, branch)
+        self.assertIn('"$FIXTURE_GC_LOOSE_EXACT_CASE_OK"', body)
+        self.assertIn('"$A_SRC"', body)
+
+
 class BoundedFseventsWiringTests(unittest.TestCase):
     def test_fsevents_observation_is_bounded_and_never_global(self):
         text = SCRIPT.read_text(encoding="utf-8")
