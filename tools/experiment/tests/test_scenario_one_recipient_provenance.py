@@ -177,6 +177,16 @@ class LooseObjectRegressionWiringTests(unittest.TestCase):
         self.assertIn("call-stack", body)
 
 
+class BoundedFseventsWiringTests(unittest.TestCase):
+    def test_fsevents_observation_is_bounded_and_never_global(self):
+        text = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn('"scope": "bounded-1s-observation-only"', text)
+        self.assertIn('"proven_globally": False', text)
+        self.assertIn('"source_journal_conclusion": "inconclusive"', text)
+        self.assertIn("time.sleep(1.0)", text)
+        self.assertIn('"source_journal_unchanged"', text)
+
+
 class RecipientProvenanceOutcomeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
