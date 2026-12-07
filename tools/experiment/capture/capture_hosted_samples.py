@@ -1288,6 +1288,55 @@ def capture_rust_and_macho(
     if executable is None:
         collector.add_limitation("Cargo JSON did not name an executable; using the expected path")
 
+    caller_source = base / "caller.rs"
+    caller_source_text = (
+        "fn main() {\n"
+        "    let value = dep::marker(\"capture\");\n"
+        "    println!(\"{value}\");\n"
+        "}\n"
+    )
+    write_text(caller_source, caller_source_text)
+    write_text(collector.fixtures / "rust" / "caller.rs", caller_source_text)
+    caller_exe = base / "diagnostic-caller"
+    caller_argv = [
+        rustc,
+        "--edition",
+        "2021",
+        "-C",
+        "debuginfo=0",
+        "-C",
+        "metadata=ferun-capture-caller",
+        "-C",
+        "strip=none",
+        "-o",
+        str(caller_exe),
+        str(caller_source),
+        "--extern",
+        f"dep={dep_rlib_path}",
+        "-L",
+        f"dependency={target / 'debug'}",
+    ]
+    if dep_object:
+        caller_argv.extend(
+            [
+                "-L",
+                f"dependency={dep_object.parent}",
+                "-L",
+                f"native={dep_object.parent}",
+            ]
+        )
+    cap(
+        "cargo.rustc_compile_extern",
+        "cargo",
+        caller_argv,
+        required=True,
+        notes=(
+            "scenario compile_unit shape: stock rustc, debuginfo=0, exact "
+            "rlib via --extern, dependency/native search dirs"
+        ),
+        timeout=300,
+    )
+
     c_base = work / "c"
     c_source = c_base / "capture.c"
     c_source_text = (

@@ -142,6 +142,9 @@ A tiny two-crate workspace (`dep`, `capture-app`) with
 * `cargo.build_json_fresh` — second build JSONL with `fresh: true`.
 * `cargo.build_verbose_fresh` — `-v` Fresh lines.
 * `cargo.tree`.
+* `cargo.rustc_compile_extern` — the scenario `compile_unit` shape: stock
+  `rustc`, `-C debuginfo=0`, exact `.rlib` via `--extern`, and
+  dependency/native search directories.
 
 ### macho
 
