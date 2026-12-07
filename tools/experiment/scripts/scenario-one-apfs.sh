@@ -97,9 +97,10 @@
 # compile job builds the exact PR4 Ferun binary and hosted regression test
 # executables once with a host-scoped fetch; preflight (2 worktrees, tracked
 # fixture) gates the formal A matrix (5 worktrees, pinned Leptos).  The
-# controller pins the public B maintain commit at launch.  The temporary exact-
-# branch push trigger (feat/v0.1-experiment-harness) is active for the reviewed
-# PR5 deployment; explicit dispatch remains available.
+# controller pins the public B maintain commit at launch.  The committed
+# workflow has no push trigger; the reviewed PR5 hosted deployment activates
+# the exact feat/v0.1-experiment-harness push trigger in a separate, locally
+# revertable activation commit, while explicit dispatch remains available.
 #
 # Usage: scenario-one-apfs.sh <stock|fork|ferun|ferun-members>
 #        scenario-one-apfs.sh --gc-evidence [--out FILE]
@@ -4096,7 +4097,7 @@ if [ "$WORKSPACE_SOURCE" = "fixture" ]; then
   note "preflight source is the tracked fixture $FIXTURE_WORKSPACE_DIR at $LEPTOS_COMMIT; formal source remains pinned Leptos."
 fi
 
-note "scenario-one runs through manual dispatch plus the temporary reviewed branch-only push trigger; Ferun arms build the single public B commit $FERUN_B_COMMIT (descends A $FERUN_A_COMMIT) for seed, maintain, and hosted tests."
+note "scenario-one runs through manual dispatch, plus the separate temporary exact-branch activation commit when deployed; Ferun arms build the single public B commit $FERUN_B_COMMIT (descends A $FERUN_A_COMMIT) for seed, maintain, and hosted tests."
 
 cat > "$MANIFEST_HELPER" <<'PY'
 #!/usr/bin/env python3
@@ -8372,7 +8373,8 @@ if provenance and provenance.get("status") != "not_applicable":
     provenance_status = provenance.get("status")
     reasons = []
     for unit in provenance.get("units") or []:
-        cu = unit.get("dwarfdump_phase1") or {}
+        cu1 = unit.get("dwarfdump_phase1") or {}
+        cu2 = unit.get("dwarfdump_phase2") or {}
         p1 = unit.get("phase1") or {}
         p2 = unit.get("phase2") or {}
         rb1 = p1.get("recipient_breakpoint") or {}
@@ -8380,9 +8382,14 @@ if provenance and provenance.get("status") != "not_applicable":
         rc1 = p1.get("recorded_path_breakpoint") or {}
         rc2 = p2.get("recorded_path_breakpoint") or {}
         reasons.append(
-            f"- `{unit.get('label')}` ({unit.get('kind')}): "
-            f"CU comp_dir `{cu.get('comp_dir')}` scope `{cu.get('comp_dir_scope')}`; "
-            f"requested absolute recipient probe `{unit.get('source_rel')}:{unit.get('line')}`: "
+            f"- `{unit.get('label')}` ({unit.get('kind')}; expected fresh "
+            f"`{unit.get('expect_fresh')}`, matches "
+            f"`{unit.get('kind_matches_expected')}`): "
+            f"CU comp_dir phase1 `{cu1.get('comp_dir')}` "
+            f"scope `{cu1.get('comp_dir_scope')}`, phase2 "
+            f"`{cu2.get('comp_dir')}` scope `{cu2.get('comp_dir_scope')}`; "
+            f"requested absolute recipient probe "
+            f"`{unit.get('source_abs_recipient')}:{unit.get('line')}`: "
             f"phase1 resolved `{rb1.get('resolved')}` "
             f"actual stop `{rb1.get('actual_stop_path') or 'none'}:{rb1.get('actual_stop_line') or '?'}` "
             f"bp moved `{rb1.get('bp_moved')}` source rendered `{rb1.get('source_available')}` "
@@ -8404,7 +8411,9 @@ if provenance and provenance.get("status") != "not_applicable":
         "## Recipient debug provenance (ferun-members, after final df)",
         f"- Status: **{provenance_status}**",
         f"- Donor removed after final df: `{(provenance.get('donor_removal') or {}).get('removed')}` "
-        f"(donor gone `{(provenance.get('donor_removal') or {}).get('donor_gone')}`); "
+        f"(donor gone `{(provenance.get('donor_removal') or {}).get('donor_gone')}`, "
+        f"still registered "
+        f"`{(provenance.get('donor_removal') or {}).get('still_registered_in_git_worktrees')}`); "
         f"selected recipient artifacts unchanged: "
         f"`{(provenance.get('recipient_measurement') or {}).get('selected_rlib_hashes_unchanged')}`",
         "Every unit below is selected from the actual wt-1 `builds/build-1.json`, "
@@ -13085,9 +13094,15 @@ def select_units(ctx):
             isinstance(fresh, bool),
             f"{crate}: build JSON compiler-artifact fresh field is not boolean",
         )
+        expected_fresh = spec.get("expect_fresh")
         require(
-            isinstance(fresh, bool),
-            f"{crate}: compiler-artifact fresh flag is not boolean",
+            isinstance(expected_fresh, bool),
+            f"{crate}: SPECS entry has no boolean expect_fresh requirement",
+        )
+        require(
+            fresh == expected_fresh,
+            f"{crate}: actual wt-1 compiler-artifact fresh={fresh!r} but the "
+            f"required C case is {spec['label']} fresh={expected_fresh!r}",
         )
         require(
             os.path.isabs(rlib) and under(rlib, wt1),
@@ -13123,10 +13138,12 @@ def select_units(ctx):
             {
                 "label": spec["label"],
                 "kind": "fresh" if fresh else "rebuilt",
+                "expect_fresh": expected_fresh,
+                "kind_matches_expected": fresh == expected_fresh,
                 "crate": crate,
                 "function": spec["function"],
                 "call_expression": spec["call_expression"],
-                        "expected_line_text": spec["line_text"],
+                "expected_line_text": spec["line_text"],
                 "main_rs": spec["main_rs"],
                 "source_rel": spec["rel"],
                 "source_abs_recipient": source,
@@ -13151,6 +13168,13 @@ def select_units(ctx):
             f"and one local recompiled callable; observed kinds={kinds!r}",
             kinds,
         )
+    by_label = {unit["label"]: unit for unit in units}
+    require(
+        by_label["fresh-hydration_context"]["json_fresh"] is True
+        and by_label["rebuilt-reactive_stores"]["json_fresh"] is False,
+        "the exact C split is not hydration_context=reuse/Fresh and "
+        "reactive_stores=recompiled",
+    )
 
     debug_root = os.path.join(wt1, "target", "debug")
     if os.path.isdir(debug_root):
@@ -13182,7 +13206,8 @@ def select_units(ctx):
         "selected_units": units,
         "search_dir_count": len(search_dirs),
         "selection_rule": (
-            "exact locked package id + exact compiler-artifact fresh flag + "
+            "exact locked package id + exact compiler-artifact fresh flag "
+            "(hydration_context Fresh/reuse, reactive_stores recompiled) + "
             "exact .rlib filename from the actual wt-1 JSON; never path-prefix "
             "guessing"
         ),
@@ -13878,6 +13903,9 @@ def remove_donor(ctx):
             after.stderr[-2000:] if after else after_err
         )
         info["after_registered"] = donor_registered(after, donor)
+        info["still_registered_in_git_worktrees"] = bool(
+            info["after_registered"]
+        )
         info["method"] = "already-absent-registered"
         info["donor_exists_after"] = os.path.lexists(donor)
         info["donor_gone"] = bool(
@@ -13921,6 +13949,9 @@ def remove_donor(ctx):
         after.stderr[-2000:] if after else after_err
     )
     info["after_registered"] = donor_registered(after, donor)
+    info["still_registered_in_git_worktrees"] = bool(
+        info["after_registered"]
+    )
     after_ok = bool(
         after is not None
         and after.returncode == 0
@@ -14037,6 +14068,9 @@ def main():
             "A stop without displayable source is recorded as no_source; a "
             "breakpoint that does not resolve or does not stop is recorded as "
             "no_hit. Neither is turned into a pass.",
+            "A genuine no-hit (the probe ran and exited without stopping) is "
+            "valid output; an incomplete or missing probe result is not and "
+            "fails the diagnostic.",
             "An lldb/dwarfdump launch, crash, timeout or missing-metadata "
             "failure is recorded as tool_failure and is never silently "
             "counted as a breakpoint miss.",
@@ -14063,13 +14097,13 @@ def main():
                 "provenance diagnostic; one or both are unavailable on this runner"
             )
             finish_result(ctx, result)
-            return 0
+            return 7
 
         if not os.path.isdir(wt1):
             result["status"] = "not_run"
             result["reason"] = f"recipient worktree is absent: {wt1}"
             finish_result(ctx, result)
-            return 0
+            return 7
 
         for label, path in (
             ("build record", build_json),
@@ -14080,7 +14114,7 @@ def main():
                 result["status"] = "not_run"
                 result["reason"] = f"{label} is absent: {path}"
                 finish_result(ctx, result)
-                return 0
+                return 7
 
         try:
             selection = select_units(ctx)
@@ -14089,7 +14123,7 @@ def main():
             result["reason"] = str(err)
             result["observed_unit_kinds"] = err.kinds
             finish_result(ctx, result)
-            return 0
+            return 7
         except SelectionError as err:
             result["status"] = "selection_failed"
             result["reason"] = str(err)
@@ -14114,6 +14148,10 @@ def main():
         ]
         result["case_tracking"] = {
             "expected": ["fresh", "rebuilt"],
+            "expected_labels": {
+                "fresh": "fresh-hydration_context",
+                "rebuilt": "rebuilt-reactive_stores",
+            },
             "observed": observed_kinds,
             "both_cases_present": (
                 "fresh" in observed_kinds and "rebuilt" in observed_kinds
@@ -14145,6 +14183,11 @@ def main():
                 result["integrity_errors"].append(
                     f"{unit['label']}: linked CU does not belong to the selected "
                     f"actual JSON unit: {cu.get('assertion_error') or cu.get('reason')}"
+                )
+            if not cu.get("comp_dir"):
+                result["integrity_errors"].append(
+                    f"{unit['label']}: phase-1 CU has no DW_AT_comp_dir; the "
+                    "required before-donor-removal comp_dir evidence is missing"
                 )
             selected_source = unit["source_abs_recipient"]
             unit["phase1"] = {
@@ -14269,6 +14312,23 @@ def main():
                     "breakpoint_line": unit["line"],
                 }
 
+        phase2_cu_errors = []
+        for unit in result["units"]:
+            if unit.get("compile", {}).get("status") != "compiled":
+                continue
+            cu2 = unit.get("dwarfdump_phase2") or {}
+            if not cu2.get("belongs_to_selected_actual_json_unit"):
+                phase2_cu_errors.append(
+                    f"{unit['label']}: phase-2 linked CU does not belong to the "
+                    f"selected actual JSON unit: "
+                    f"{cu2.get('assertion_error') or cu2.get('reason')}"
+                )
+            if not cu2.get("comp_dir"):
+                phase2_cu_errors.append(
+                    f"{unit['label']}: phase-2 CU has no DW_AT_comp_dir; the "
+                    "required after-donor-removal comp_dir evidence is missing"
+                )
+
         # 4) Prove the selected recipient artifacts were not mutated.
         unchanged = True
         for unit in result["units"]:
@@ -14314,7 +14374,13 @@ def main():
             if unit.get("compile", {}).get("status") == "compiled"
             for key in ("recipient_breakpoint", "recorded_path_breakpoint")
         )
-        if result["integrity_errors"]:
+        if phase2_cu_errors:
+            result["integrity_errors"].extend(phase2_cu_errors)
+            result["status"] = "cu_assertion_failed"
+            result["reason"] = phase2_cu_errors[0]
+            finish_result(ctx, result)
+            return 3
+        if not unchanged:
             result["status"] = "failed"
             result["reason"] = result["integrity_errors"][0]
             finish_result(ctx, result)
@@ -14327,10 +14393,17 @@ def main():
             )
             finish_result(ctx, result)
             return 6
-        result["status"] = (
-            "ok" if len(compiled) == len(result["units"])
-            else ("partial" if compiled else "compile_failed")
-        )
+        if len(compiled) != len(result["units"]):
+            result["status"] = (
+                "partial" if compiled else "compile_failed"
+            )
+            result["reason"] = (
+                "one or more selected C caller probes did not compile; an "
+                "incomplete or missing probe result is not valid provenance output"
+            )
+            finish_result(ctx, result)
+            return 7
+        result["status"] = "ok"
         finish_result(ctx, result)
         return 0
     except Exception:
@@ -14406,26 +14479,30 @@ def write_summary(ctx, result):
     ]
     if units:
         lines.extend([
-            "| unit | kind | function | file:line (recipient) | rlib | CU comp_dir | "
-            "comp_dir scope | phase | recipient bp | recorded-path bp | "
-            "recipient stop | recorded stop | no source |",
+            "| unit | kind | function | absolute recipient file:line | rlib | "
+            "phase | CU comp_dir | comp_dir scope | recipient bp | "
+            "recorded-path bp | recipient stop | recorded stop | no source |",
             "|---|---|---|---|---|---|---|---|---|---|---|---|---:|",
         ])
         for unit in units:
-            cu = unit.get("dwarfdump_phase1") or {}
-            for phase, data in (("phase1 (donor present)", unit.get("phase1") or {}),
-                                ("phase2 (donor removed)", unit.get("phase2") or {})):
+            for phase_key, phase_label in (
+                ("phase1", "phase1 (donor present)"),
+                ("phase2", "phase2 (donor removed)"),
+            ):
+                data = unit.get(phase_key) or {}
                 if not data:
                     continue
+                cu = unit.get(f"dwarfdump_{phase_key}") or {}
                 rb = data.get("recipient_breakpoint") or {}
                 rec = data.get("recorded_path_breakpoint") or {}
                 lines.append(
                     f"| {unit.get('label')} | {unit.get('kind')} | "
                     f"`{unit.get('function')}` | "
-                    f"`{unit.get('source_rel')}:{unit.get('line')}` | "
+                    f"`{unit.get('source_abs_recipient')}:{unit.get('line')}` | "
                     f"`{os.path.basename(unit.get('rlib') or '')}` | "
+                    f"{phase_label} | "
                     f"`{cu.get('comp_dir')}` | {cu.get('comp_dir_scope')} | "
-                    f"{phase} | {breakpoint_cell(rb)} | {breakpoint_cell(rec)} | "
+                    f"{breakpoint_cell(rb)} | {breakpoint_cell(rec)} | "
                     f"recipient: `{rb.get('displayed_path') or 'none'}:{rb.get('displayed_line') or '?'}` "
                     f"bp_moved={rb.get('bp_moved')} | "
                     f"recorded: `{rec.get('displayed_path') or 'none'}:{rec.get('displayed_line') or '?'}` "
@@ -14434,7 +14511,8 @@ def write_summary(ctx, result):
                 )
         lines.append("")
         for unit in units:
-            cu = unit.get("dwarfdump_phase1") or {}
+            cu1 = unit.get("dwarfdump_phase1") or {}
+            cu2 = unit.get("dwarfdump_phase2") or {}
             p1 = unit.get("phase1") or {}
             p2 = unit.get("phase2") or {}
             r1 = p1.get("recipient_breakpoint") or {}
@@ -14443,19 +14521,31 @@ def write_summary(ctx, result):
             c2 = p2.get("recorded_path_breakpoint") or {}
             lines.extend([
                 f"### {unit.get('label')} ({unit.get('kind')})",
-                f"- Actual JSON fresh `{unit.get('json_fresh')}`; exact rlib "
+                f"- Actual JSON fresh `{unit.get('json_fresh')}` (expected "
+                f"`{unit.get('expect_fresh')}`, matches "
+                f"`{unit.get('kind_matches_expected')}`); exact rlib "
                 f"`{unit.get('rlib')}` sha256 `{unit.get('rlib_sha256_at_selection')}`; "
                 f"unchanged after donor removal `{unit.get('rlib_unchanged')}`",
-                f"- Selected `{unit.get('function')}` at "
-                f"`{unit.get('source_rel')}:{unit.get('line')}` "
+                f"- Absolute recipient file:line "
+                f"`{unit.get('source_abs_recipient')}:{unit.get('line')}`; "
+                f"selected `{unit.get('function')}` "
                 f"(`{unit.get('expected_line_text')}`)",
-                f"- dwarfdump CU `{cu.get('cu_name')}`; comp_dir `{cu.get('comp_dir')}` "
-                f"(scope `{cu.get('comp_dir_scope')}`); producer `{cu.get('producer')}`; "
-                f"CU matches `{cu.get('matching_cu_dies')}`; belongs to selected actual "
-                f"JSON unit `{cu.get('belongs_to_selected_actual_json_unit')}`",
-                f"- Recorded source for the selected file "
-                f"`{cu.get('recorded_source_for_selected_file')}` "
-                f"(exists `{cu.get('recorded_source_exists')}`)",
+                f"- dwarfdump CU phase1 (donor present) `{cu1.get('cu_name')}`; "
+                f"comp_dir `{cu1.get('comp_dir')}` "
+                f"(scope `{cu1.get('comp_dir_scope')}`); producer "
+                f"`{cu1.get('producer')}`; CU matches `{cu1.get('matching_cu_dies')}`; "
+                f"belongs to selected actual JSON unit "
+                f"`{cu1.get('belongs_to_selected_actual_json_unit')}`",
+                f"- dwarfdump CU phase2 (donor removed) `{cu2.get('cu_name')}`; "
+                f"comp_dir `{cu2.get('comp_dir')}` "
+                f"(scope `{cu2.get('comp_dir_scope')}`); producer "
+                f"`{cu2.get('producer')}`; CU matches `{cu2.get('matching_cu_dies')}`; "
+                f"belongs to selected actual JSON unit "
+                f"`{cu2.get('belongs_to_selected_actual_json_unit')}`",
+                f"- Recorded source phase1 `{cu1.get('recorded_source_for_selected_file')}` "
+                f"(exists `{cu1.get('recorded_source_exists')}`); phase2 "
+                f"`{cu2.get('recorded_source_for_selected_file')}` "
+                f"(exists `{cu2.get('recorded_source_exists')}`)",
                 f"- Recipient absolute breakpoint phase1: resolved `{r1.get('resolved')}` "
                 f"stopped `{r1.get('stopped')}` resolve-only `{r1.get('resolved_only')}` "
                 f"no-hit `{r1.get('no_hit')}` actual stop `{r1.get('actual_stop_path')}:{r1.get('actual_stop_line')}` "
@@ -14525,14 +14615,15 @@ PY
   if [ "$provenance_status" = "donor_removal_failed" ]; then
     note "recipient debug provenance: the exact registered disposable wt-0 was not verifiably removed by git worktree remove with clean before/after lists; no fallback deletion/prune is used (status=donor_removal_failed)."
   fi
-  # A CU/selection assertion failure is diagnostic evidence, not a reason to
-  # rewrite the already-recorded benchmark outcome; report it explicitly.  A
-  # tool failure (launch/crash/timeout/missing LLDB metadata) or a selected-
-  # artifact mutation is a real harness failure and must not be hidden.
+  # The benchmark measurement itself is already recorded.  A genuine no-hit is
+  # valid C output, but a CU/selection assertion failure, a tool failure, a
+  # selected-artifact mutation, or an incomplete/missing probe result means the
+  # required provenance evidence was not produced; fail the cell explicitly
+  # without rewriting the measurement.
   case "$rc" in
     0) ;;
     3)
-      note "recipient debug provenance recorded an explicit CU/selection assertion failure (status=$provenance_status); benchmark measurement is unchanged and no provenance proof is claimed."
+      fail_arm "recipient debug provenance recorded an explicit CU/selection assertion failure (status=$provenance_status); benchmark measurement is unchanged and no provenance proof is claimed"
       ;;
     4)
       fail_arm "recipient debug provenance found selected rlib mutation (exit $rc); evidence retained under $prov_dir"
@@ -14542,6 +14633,9 @@ PY
       ;;
     6)
       fail_arm "recipient debug provenance hit a tool failure (launch/crash/timeout/git failure or missing LLDB metadata) (exit $rc, status=$provenance_status); evidence retained under $prov_dir"
+      ;;
+    7)
+      fail_arm "recipient debug provenance produced an incomplete or missing probe result (exit $rc, status=$provenance_status); genuine no-hit is valid but absent/incomplete evidence is not; retained under $prov_dir"
       ;;
     *)
       fail_arm "recipient debug provenance exited $rc unexpectedly (status=$provenance_status); evidence retained under $prov_dir"
