@@ -199,7 +199,7 @@ fn walk(
 }
 
 fn check_dir(path: &Path, meta: &fs::Metadata, uid: u32) -> Result<bool, InputsError> {
-    let sticky = meta.uid() == 0 && meta.mode() & libc::S_ISVTX as u32 != 0;
+    let sticky = meta.uid() == 0 && u64::from(meta.mode()) & u64::from(libc::S_ISVTX) != 0;
     if !meta.is_dir()
         || (meta.uid() != uid && meta.uid() != 0)
         || (meta.mode() & 0o022 != 0 && !sticky)

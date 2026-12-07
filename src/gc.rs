@@ -4126,16 +4126,16 @@ fn apply_plan(
                     let boundary = || {
                         revalidate_mutation_boundary(item, planned_evidence, scope, locks, config)
                     };
-                    quarantine_delete(
-                        &item.profile,
-                        &item.report.path,
+                    quarantine_delete(QuarantineDeleteRequest {
+                        profile: &item.profile,
+                        path: &item.report.path,
                         proof,
-                        dest,
-                        item.action,
-                        &config.excludes,
-                        &mut created_bases,
-                        Some(&boundary),
-                    )
+                        destination: dest,
+                        action: item.action,
+                        excludes: &config.excludes,
+                        created: &mut created_bases,
+                        guard: Some(&boundary),
+                    })
                 }
                 None => Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -5184,18 +5184,29 @@ unsafe fn errno_location() -> *mut libc::c_int {
     unsafe { libc::__error() }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[allow(clippy::too_many_arguments)]
-fn quarantine_delete(
-    profile: &Path,
-    path: &Path,
-    proof: &CandidateProof,
-    destination: &QuarantineDestination,
+struct QuarantineDeleteRequest<'a> {
+    profile: &'a Path,
+    path: &'a Path,
+    proof: &'a CandidateProof,
+    destination: &'a QuarantineDestination,
     action: ActionKind,
-    excludes: &[PathBuf],
-    created: &mut CreatedBases,
-    guard: Option<&dyn Fn() -> Result<(), String>>,
-) -> io::Result<()> {
+    excludes: &'a [PathBuf],
+    created: &'a mut CreatedBases,
+    guard: Option<&'a dyn Fn() -> Result<(), String>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn quarantine_delete(request: QuarantineDeleteRequest<'_>) -> io::Result<()> {
+    let QuarantineDeleteRequest {
+        profile,
+        path,
+        proof,
+        destination,
+        action,
+        excludes,
+        created,
+        guard,
+    } = request;
     let moved = create_quarantine_entry(
         profile,
         path,
@@ -5245,16 +5256,17 @@ fn finish_quarantine(
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn quarantine_delete(
-    _profile: &Path,
-    _path: &Path,
-    _proof: &CandidateProof,
-    _destination: &QuarantineDestination,
-    _action: ActionKind,
-    _excludes: &[PathBuf],
-    _created: &mut CreatedBases,
-    _guard: Option<&dyn Fn() -> Result<(), String>>,
-) -> io::Result<()> {
+fn quarantine_delete(request: QuarantineDeleteRequest<'_>) -> io::Result<()> {
+    let QuarantineDeleteRequest {
+        profile: _profile,
+        path: _path,
+        proof: _proof,
+        destination: _destination,
+        action: _action,
+        excludes: _excludes,
+        created: _created,
+        guard: _guard,
+    } = request;
     Err(quarantine_refusal(
         "handle-bound quarantine mutation is unavailable on this platform",
     ))
@@ -5879,6 +5891,7 @@ mod tests {
         super::run(resolved, config, &GcOptions { apply, audit })
     }
 
+    #[cfg(unix)]
     fn scoped_preconditions() -> ScopedGcPreconditions {
         ScopedGcPreconditions {
             protected_paths_and_acl: true,
@@ -5940,6 +5953,39 @@ mod tests {
         environment
     }
 
+    /// Disposable Cargo producer for the scoped tests. Build overrides are
+    /// scrubbed first, then incremental is re-asserted explicitly: Cargo's
+    /// `src/workspace/profiles.rs` `is_ci` defaults incremental off when `CI`
+    /// is present, while an explicit environment value overrides that default.
+    #[cfg(unix)]
+    fn scoped_fixture_cargo_command(cargo: &Path) -> std::process::Command {
+        let mut command = std::process::Command::new(cargo);
+        for key in SCOPE_BUILD_ENV {
+            command.env_remove(key);
+        }
+        command.env("CARGO_INCREMENTAL", "1");
+        command
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_fixture_cargo_command_forces_incremental_after_scrub() {
+        use std::ffi::OsStr;
+
+        let command = scoped_fixture_cargo_command(Path::new("/bin/true"));
+        let environment = command.get_envs().collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            environment.get(OsStr::new("CARGO_INCREMENTAL")),
+            Some(&Some(OsStr::new("1"))),
+            "the fixture producer must explicitly override Cargo's CI incremental default"
+        );
+        assert_eq!(
+            environment.get(OsStr::new("CARGO_TARGET_DIR")),
+            Some(&None),
+            "the fixture producer must still scrub inherited Cargo build overrides"
+        );
+    }
+
     /// A real disposable workspace built by Cargo 1.100.1, plus its positive
     /// observed default scope proof. Returns `Ok(None)` when no such Cargo is
     /// installed so callers skip instead of passing vacuously.
@@ -5970,10 +6016,7 @@ mod tests {
             "pub fn add(a: u32, b: u32) -> u32 { a + b }\n",
         )
         .map_err(|error| format!("write source: {error}"))?;
-        let mut command = std::process::Command::new(&cargo);
-        for key in SCOPE_BUILD_ENV {
-            command.env_remove(key);
-        }
+        let mut command = scoped_fixture_cargo_command(&cargo);
         let output = command
             .current_dir(&workspace)
             .args(["build", "--offline"])
@@ -6132,6 +6175,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn evict_incremental_planned(report: &CommandReport) -> bool {
         report.items.iter().any(|item| {
             item.action == "evict-incremental"
@@ -7740,16 +7784,16 @@ mod tests {
         let dest = QuarantineDestination::plan(&profile, &candidate, &proof.tree, 46, &[]).unwrap();
         let mut created = CreatedBases::new();
         let guard = || Err("forced final boundary failure".to_owned());
-        let error = quarantine_delete(
-            &profile,
-            &candidate,
-            &proof,
-            &dest,
-            ActionKind::Incremental,
-            &[],
-            &mut created,
-            Some(&guard),
-        )
+        let error = quarantine_delete(QuarantineDeleteRequest {
+            profile: &profile,
+            path: &candidate,
+            proof: &proof,
+            destination: &dest,
+            action: ActionKind::Incremental,
+            excludes: &[],
+            created: &mut created,
+            guard: Some(&guard),
+        })
         .expect_err("the final boundary guard must refuse the rename");
 
         assert!(
@@ -8752,6 +8796,17 @@ mod tests {
         output
     }
 
+    /// Fixture-only environment for the hosted lock-first producers. Cargo's
+    /// `src/workspace/profiles.rs` `is_ci` defaults incremental off when the
+    /// hosted `CI` variable is present, but these disposable producers need a
+    /// real complete incremental cache; an explicit environment value
+    /// overrides that CI default. The product's trusted invocation is observed
+    /// separately by `run_trusted`, so the scope proof remains the default.
+    #[cfg(unix)]
+    fn hosted_fixture_cargo_environment() -> crate::cargo_scope::EnvironmentSnapshot {
+        scope_invocation_environment().with("CARGO_INCREMENTAL", "1")
+    }
+
     #[cfg(unix)]
     fn trusted_workspace(dir: &Path) -> PathBuf {
         let workspace = dir.join("workspace");
@@ -8792,7 +8847,7 @@ mod tests {
             panic!("hosted lock-first regression requires a real Cargo 1.100.x binary");
         };
         assert_modern_cargo(&cargo);
-        let environment = scope_invocation_environment();
+        let environment = hosted_fixture_cargo_environment();
         let dir = TempDir::new().unwrap();
         let workspace = trusted_workspace(dir.path());
         run_cargo_exact(&cargo, &workspace, &["build", "--offline"], &environment);
@@ -8900,7 +8955,7 @@ mod tests {
             panic!("hosted lock-first regression requires a real Cargo 1.100.x binary");
         };
         assert_modern_cargo(&cargo);
-        let environment = scope_invocation_environment();
+        let environment = hosted_fixture_cargo_environment();
         let dir = TempDir::new().unwrap();
         let workspace = trusted_workspace(dir.path());
         run_cargo_exact(&cargo, &workspace, &["build", "--offline"], &environment);

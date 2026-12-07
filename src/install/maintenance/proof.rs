@@ -60,10 +60,12 @@ pub struct Snapshot {
 struct Entry {
     relative: PathBuf,
     version: Identity,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     content: Content,
     dir_entries: Vec<Vec<u8>>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     File,
@@ -72,6 +74,7 @@ enum Kind {
     Other,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Content {
     None,
@@ -509,6 +512,7 @@ pub(super) struct Identity {
     mtime_ns: i128,
     ctime_ns: i128,
     size: u64,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     kind: Kind,
 }
 
@@ -573,10 +577,10 @@ pub(super) fn audit_version(path: &Path) -> std::io::Result<Option<Identity>> {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Kind {
     fn from_mode(mode: libc::mode_t) -> Self {
-        match mode as u32 & libc::S_IFMT as u32 {
-            value if value == libc::S_IFREG as u32 => Self::File,
-            value if value == libc::S_IFDIR as u32 => Self::Directory,
-            value if value == libc::S_IFLNK as u32 => Self::Symlink,
+        match u64::from(mode) & u64::from(libc::S_IFMT) {
+            value if value == u64::from(libc::S_IFREG) => Self::File,
+            value if value == u64::from(libc::S_IFDIR) => Self::Directory,
+            value if value == u64::from(libc::S_IFLNK) => Self::Symlink,
             _ => Self::Other,
         }
     }
@@ -839,6 +843,7 @@ fn capture_impl(_roots: &[PathBuf]) -> Result<Snapshot, String> {
     )
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn kind_byte(kind: Kind) -> u8 {
     match kind {
         Kind::File => 1,
@@ -848,6 +853,7 @@ fn kind_byte(kind: Kind) -> u8 {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn is_lock_name(name: &str) -> bool {
     matches!(
         name,
@@ -855,34 +861,34 @@ fn is_lock_name(name: &str) -> bool {
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn path_bytes(path: &Path) -> &[u8] {
     use std::os::unix::ffi::OsStrExt;
     path.as_os_str().as_bytes()
 }
 
-#[cfg(not(unix))]
-fn path_bytes(path: &Path) -> &[u8] {
-    path.to_str().unwrap_or_default().as_bytes()
-}
-
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn feed_str(hasher: &mut blake3::Hasher, value: &str) {
     feed_bytes(hasher, value.as_bytes());
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn feed_bytes(hasher: &mut blake3::Hasher, value: &[u8]) {
     feed_u64(hasher, value.len() as u64);
     hasher.update(value);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn feed_u8(hasher: &mut blake3::Hasher, value: u8) {
     hasher.update(&[value]);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn feed_u64(hasher: &mut blake3::Hasher, value: u64) {
     hasher.update(&value.to_le_bytes());
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn feed_i128(hasher: &mut blake3::Hasher, value: i128) {
     hasher.update(&value.to_le_bytes());
 }

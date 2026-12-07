@@ -109,7 +109,7 @@ pub fn main_entry() -> ExitCode {
             println!("ferun {}", crate::version());
             ExitCode::SUCCESS
         }
-        Ok(ParseOutcome::Run(args)) => run(args),
+        Ok(ParseOutcome::Run(args)) => run(*args),
         Err(message) => {
             eprintln!("ferun: {message}\n\n{USAGE}");
             ExitCode::from(2)
@@ -121,7 +121,7 @@ pub fn main_entry() -> ExitCode {
 enum ParseOutcome {
     Help,
     Version,
-    Run(Args),
+    Run(Box<Args>),
 }
 
 fn parse(mut args: impl Iterator<Item = OsString>) -> Result<ParseOutcome, String> {
@@ -450,7 +450,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<ParseOutcome, Strin
         return Err("--audit requires --apply".to_owned());
     }
 
-    Ok(ParseOutcome::Run(Args {
+    Ok(ParseOutcome::Run(Box::new(Args {
         command,
         paths,
         json,
@@ -464,7 +464,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<ParseOutcome, Strin
         inputs,
         hook_root,
         no_slim_debuginfo,
-    }))
+    })))
 }
 
 fn option_path_value(

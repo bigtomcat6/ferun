@@ -29,7 +29,9 @@ use serde::Serialize;
 use serde_json::Value;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io;
+#[cfg(unix)]
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitStatus, Stdio};
 
@@ -894,8 +896,10 @@ mod tests {
 
     struct Fixture {
         _dir: tempfile::TempDir,
+        #[cfg(unix)]
         root: PathBuf,
         repo: PathBuf,
+        #[cfg(unix)]
         target: PathBuf,
         cargo: PathBuf,
         audit: PathBuf,
@@ -924,8 +928,10 @@ mod tests {
         fs::write(&inputs_path, document).unwrap();
         Fixture {
             _dir: dir,
+            #[cfg(unix)]
             root,
             repo,
+            #[cfg(unix)]
             target,
             cargo,
             audit,
@@ -941,6 +947,7 @@ mod tests {
         fs::set_permissions(path, permissions).unwrap();
     }
 
+    #[cfg(unix)]
     fn success_report(command: &str, fixture: &Fixture) -> String {
         serde_json::json!({
             "schema": REPORT_SCHEMA, "command": command, "mode": "apply", "status": "applied",
