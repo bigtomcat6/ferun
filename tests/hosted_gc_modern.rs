@@ -46,6 +46,8 @@
 
 #![cfg(target_os = "macos")]
 
+mod common;
+
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, OsStr, OsString};
@@ -85,30 +87,11 @@ const FORBIDDEN_MOUNTS: &[&str] = &[
     "/System/Volumes/Hardware",
 ];
 
-/// Inherited Cargo/toolchain state that could redirect the fixture build or
-/// make the observed default invocation non-default. `CARGO_INCREMENTAL` is
-/// stripped here so the fixture environment can re-assert it explicitly; CI
-/// hosts inherit `CI=1` which makes Cargo 1.100.1 suppress `-C incremental`,
-/// so the disposable producer must opt back in to guarantee a real complete
-/// session directory.
-const UNTRUSTED_CARGO_ENV: &[&str] = &[
-    "CARGO_TARGET_DIR",
-    "CARGO_BUILD_BUILD_DIR",
-    "CARGO_BUILD_TARGET_DIR",
-    "CARGO_BUILD_TARGET",
-    "CARGO_BUILD_RUSTC_WRAPPER",
-    "RUSTC_WRAPPER",
-    "RUSTC_WORKSPACE_WRAPPER",
-    "RUSTFLAGS",
-    "CARGO_ENCODED_RUSTFLAGS",
-    "CARGO_INCREMENTAL",
-    "CARGO_HOME",
-    "RUSTC",
-    "RUSTDOC",
-    "RUSTUP_TOOLCHAIN",
-    "RUSTUP_HOME",
-];
-
+// All fixture commands use `common::command`, which strips inherited target,
+// build, wrapper, flag, and compiler overrides before this fixture re-asserts
+// `CARGO_INCREMENTAL=1`. CI hosts inherit `CI=1`, which makes Cargo 1.100.1
+// suppress `-C incremental`; the disposable producer must opt back in to
+// guarantee a real complete session directory.
 #[test]
 #[ignore = "explicit GitHub-hosted regression; requires GITHUB_ACTIONS=true, a dedicated APFS \
             fixture volume, and a real Cargo 1.100.1"]
@@ -437,16 +420,13 @@ struct FixtureEnvironment<'a> {
 
 impl FixtureEnvironment<'_> {
     fn command(&self, program: &Path) -> Command {
-        let mut command = Command::new(program);
-        for key in UNTRUSTED_CARGO_ENV {
-            command.env_remove(key);
-        }
+        let mut command = common::command(program);
         command
             .env("CARGO_HOME", self.cargo_home)
-            // CARGO_INCREMENTAL is cleared then re-forced to "1" for this
-            // disposable fixture producer and its normal GC proof/postbuild,
-            // overriding any inherited CI=1 that would otherwise suppress
-            // Cargo's incremental session creation.
+            // CARGO_INCREMENTAL is re-forced to "1" for this disposable
+            // fixture producer and its normal GC proof/postbuild, overriding
+            // any inherited CI=1 that would otherwise suppress Cargo's
+            // incremental session creation.
             .env("CARGO_INCREMENTAL", "1")
             // Cargo metadata must not rewrite target state outside the
             // observed build; the proof is read-only on the target.
@@ -570,7 +550,7 @@ fn expected_fixture_stdout() -> String {
 }
 
 fn assert_cargo_version(cargo: &Path) {
-    let output = Command::new(cargo)
+    let output = common::command(cargo)
         .arg("--version")
         .output()
         .unwrap_or_else(|error| panic!("run {} --version: {error}", cargo.display()));

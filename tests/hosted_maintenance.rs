@@ -19,12 +19,26 @@
 //!
 //! A separate target points its audit at a directory, so the real GC audit
 //! failure must remain non-zero and must not be reported as `refused-no-change`.
+//!
+//! A second ignored case spawns the exact test executable as a guarded worker
+//! with dirty `CARGO_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`, and
+//! `__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT` values in the worker's real
+//! process environment. The fixture build and maintained target must stay at
+//! the local modern `target` with Cargo's complete three-lock protocol while
+//! both parent directories remain byte-for-byte untouched. The outer test
+//! verifies the worker exit and local evidence and prints
+//! `FERUN_HOSTED_MAINTENANCE_ENV_EVIDENCE ...` only after every assertion.
 
 #![cfg(target_os = "macos")]
 
+mod common;
+
 use serde_json::Value;
+use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
@@ -32,7 +46,19 @@ use std::time::{Duration, SystemTime};
 const CARGO_ENV: &str = "FERUN_TEST_CARGO";
 const BINARY_ENV: &str = "FERUN_HOSTED_BINARY";
 const SOURCE_ROOT_ENV: &str = "FERUN_HOSTED_SOURCE_ROOT";
+const WORKER_ENV: &str = "FERUN_HOSTED_MAINTENANCE_ENV_WORKER";
+const WORKER_ROOT_ENV: &str = "FERUN_HOSTED_MAINTENANCE_ENV_WORKER_ROOT";
+const WORKER_VALUE: &str = "1";
+const PARENT_ENV_PREFIX: &str = "ferun-maintenance-env-";
+const WORKER_DIR: &str = "worker";
+const PARENT_ENV_TEST: &str = "hosted_maintenance_ignores_parent_cargo_target_and_build_dirs";
 const CARGO_VERSION: &str = "1.100.1";
+const PARENT_ENV_MARKER: &str = concat!(
+    "FERUN_HOSTED_MAINTENANCE_ENV_EVIDENCE status=passed ",
+    "test=hosted_maintenance_ignores_parent_cargo_target_and_build_dirs ",
+    "local_target=target locks=3 parent_target_untouched=true ",
+    "parent_build_untouched=true ferun_exit=0 test_exit=0"
+);
 
 #[test]
 #[ignore = "explicit GitHub-hosted regression; requires GITHUB_ACTIONS=true and a real Cargo 1.100.1"]
@@ -113,7 +139,7 @@ fn maintain_reports_positive_gc_and_proved_dedupe_refusal() {
     )
     .unwrap();
 
-    let output = run_maintain(&ferun, &cargo_home, &inputs);
+    let output = run_maintain(&ferun, &cargo, &cargo_home, &inputs);
     assert_success(&output, "ferun maintain modern+legacy");
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["schema"], "ferun.maintenance/v1");
@@ -222,7 +248,7 @@ fn maintain_reports_positive_gc_and_proved_dedupe_refusal() {
         ),
     )
     .unwrap();
-    let output = run_maintain(&ferun, &cargo_home, &bad_inputs);
+    let output = run_maintain(&ferun, &cargo, &cargo_home, &bad_inputs);
     assert!(
         !output.status.success(),
         "an unwritable real audit destination must stay non-zero: {output:#?}"
@@ -234,16 +260,441 @@ fn maintain_reports_positive_gc_and_proved_dedupe_refusal() {
     );
 }
 
-fn run_maintain(ferun: &Path, cargo_home: &Path, inputs: &Path) -> Output {
-    Command::new(ferun)
+/// A parent harness can export dirty Cargo directory overrides. This test
+/// spawns the exact test executable as a guarded worker with those values in
+/// the worker's real process environment, so the fixture Cargo and Ferun
+/// commands must strip inherited state rather than merely overriding a
+/// `Command`'s environment. The worker builds and maintains the local modern
+/// target; the outer test independently checks the worker exit, proof marker,
+/// three local locks, and untouched sentinel directories.
+#[test]
+#[ignore = "explicit GitHub-hosted regression; requires GITHUB_ACTIONS=true and a real Cargo 1.100.1"]
+fn hosted_maintenance_ignores_parent_cargo_target_and_build_dirs() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        eprintln!("skipping: set GITHUB_ACTIONS=true to run the hosted maintenance regression");
+        return;
+    }
+    if std::env::var_os(WORKER_ENV).is_some() {
+        run_parent_env_worker();
+    } else {
+        run_parent_env_outer();
+    }
+}
+
+fn run_parent_env_outer() {
+    let _cargo = required_cargo();
+    let _ferun = hosted_binary();
+    let source_root = hosted_source_root();
+    let temp_root = parent_env_temp_root();
+    assert!(
+        !temp_root.starts_with(&source_root),
+        "temporary root is inside the source root"
+    );
+    let root_dir = tempfile::Builder::new()
+        .prefix(PARENT_ENV_PREFIX)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(&temp_root)
+        .expect("create parent-environment fixture");
+    let root = root_dir.path();
+    assert_private_dir(root);
+    assert_disjoint_source(root, &source_root);
+    let parent_target = root.join("parent-target");
+    let parent_build = root.join("parent-build");
+    write_dirty_directory(&parent_target, b"parent-target-sentinel\n");
+    write_dirty_directory(&parent_build, b"parent-build-sentinel\n");
+    let target_before = tree_entries(&parent_target);
+    let build_before = tree_entries(&parent_build);
+
+    // The only test executable used is the resolved absolute current one. The
+    // worker gets the poison in its actual environment, plus a recursion guard
+    // and the outer-owned fixture root.
+    let executable = fs::canonicalize(std::env::current_exe().expect("current test executable"))
+        .expect("canonicalize current test executable");
+    assert!(
+        executable.is_absolute() && executable.is_file(),
+        "current test executable must be absolute and real, got {}",
+        executable.display()
+    );
+    let mut command = common::command(&executable);
+    command
+        .args(["--ignored", "--exact", PARENT_ENV_TEST, "--nocapture"])
+        .env(WORKER_ENV, WORKER_VALUE)
+        .env(WORKER_ROOT_ENV, root)
+        .env("CARGO_TARGET_DIR", &parent_target)
+        .env("CARGO_BUILD_BUILD_DIR", &parent_build)
+        .env("__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT", "1");
+    let output = command.output().unwrap_or_else(|error| {
+        panic!(
+            "spawn guarded maintenance worker {}: {error}",
+            executable.display()
+        )
+    });
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "guarded maintenance worker failed with {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    assert!(
+        !stdout.contains("skipping:"),
+        "opted-in worker must not take an environment-skip path:\n{stdout}"
+    );
+    let marker_count = stdout
+        .lines()
+        .filter(|line| *line == PARENT_ENV_MARKER)
+        .count();
+    assert_eq!(
+        marker_count, 1,
+        "worker must emit exactly one exact parent-environment marker:\n{stdout}"
+    );
+    let exact_test_line = format!("test {PARENT_ENV_TEST} ... ok");
+    assert!(
+        stdout.lines().any(|line| line == exact_test_line.as_str()),
+        "worker did not report the exact test as ok:\n{stdout}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed;")),
+        "worker did not report exactly one passing test:\n{stdout}"
+    );
+
+    let modern_profile = local_modern_profile(&root.join(WORKER_DIR).join("modern"));
+    assert_modern_locks(&modern_profile);
+    assert_parent_dirs_untouched(&parent_target, &parent_build, &target_before, &build_before);
+    println!("{PARENT_ENV_MARKER}");
+}
+
+fn run_parent_env_worker() {
+    assert_eq!(
+        std::env::var(WORKER_ENV).as_deref(),
+        Ok(WORKER_VALUE),
+        "worker guard is malformed"
+    );
+    assert_eq!(
+        std::env::var("GITHUB_ACTIONS").as_deref(),
+        Ok("true"),
+        "opted-in worker must inherit GITHUB_ACTIONS=true"
+    );
+    let outer_root = required_worker_root();
+    let parent_target = outer_root.join("parent-target");
+    let parent_build = outer_root.join("parent-build");
+    for (key, expected) in [
+        ("CARGO_TARGET_DIR", parent_target.as_path()),
+        ("CARGO_BUILD_BUILD_DIR", parent_build.as_path()),
+        (
+            "__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT",
+            Path::new("1"),
+        ),
+    ] {
+        let value = std::env::var_os(key).unwrap_or_else(|| {
+            panic!("worker must genuinely inherit {key}; command-only overrides are not proof")
+        });
+        assert_eq!(
+            Path::new(&value),
+            expected,
+            "worker inherited an unexpected {key} value"
+        );
+    }
+    let target_before = tree_entries(&parent_target);
+    let build_before = tree_entries(&parent_build);
+    let cargo = required_cargo();
+    let ferun = hosted_binary();
+
+    // No write uses an existing worker directory or workspace.
+    let root = outer_root.join(WORKER_DIR);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .expect("exclusively create private maintenance worker fixture");
+    assert_private_dir(&root);
+    assert_cargo_version(&cargo);
+    let cargo_home = root.join("cargo-home");
+    fs::create_dir(&cargo_home).unwrap();
+    let modern = root.join("modern");
+    write_workspace(&modern);
+
+    build(&cargo, &cargo_home, &modern);
+    let modern_profile = local_modern_profile(&modern);
+    assert!(
+        modern_profile.join("incremental").is_dir(),
+        "local modern target must contain Cargo's incremental directory"
+    );
+    let session = incremental_session(&modern_profile);
+    age_incremental(&modern_profile);
+
+    let modern_target = modern.join("target");
+    let inputs = root.join("inputs.json");
+    let audit = root.join("parent-env-audit.jsonl");
+    let mut file = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&inputs)
+        .expect("exclusively create worker inputs.json");
+    write!(
+        file,
+        r#"{{"schema":"ferun.maintenance.inputs/v1","targets":[
+{{"worktree":"{}","target":"{}","cargo":"{}","audit":"{}"}}]}}"#,
+        modern.display(),
+        modern_target.display(),
+        cargo.display(),
+        audit.display()
+    )
+    .unwrap();
+    drop(file);
+    let output = run_maintain(&ferun, &cargo, &cargo_home, &inputs);
+    assert_success(
+        &output,
+        "ferun maintain with genuinely inherited Cargo overrides",
+    );
+    assert_eq!(output.status.code(), Some(0), "maintenance must exit zero");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["schema"], "ferun.maintenance/v1");
+    let targets = report["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 1, "{report:#?}");
+    assert_eq!(
+        targets[0]["worktree"],
+        modern.to_string_lossy().as_ref(),
+        "{report:#?}"
+    );
+    assert_eq!(targets[0]["gc"]["status"], "applied", "{report:#?}");
+    assert!(
+        !session.exists(),
+        "the local modern GC must remove the aged complete session {}",
+        session.display()
+    );
+    assert_modern_locks(&modern_profile);
+    assert_parent_dirs_untouched(&parent_target, &parent_build, &target_before, &build_before);
+    println!("{PARENT_ENV_MARKER}");
+}
+
+fn required_worker_root() -> PathBuf {
+    let raw = std::env::var_os(WORKER_ROOT_ENV).unwrap_or_else(|| {
+        panic!("{WORKER_ROOT_ENV} is required by the guarded maintenance worker")
+    });
+    let path = PathBuf::from(raw);
+    let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
+    assert!(
+        path.parent() == Some(parent_env_temp_root().as_path())
+            && name.starts_with(PARENT_ENV_PREFIX),
+        "{WORKER_ROOT_ENV} must be a direct child fixture of the macOS user temporary directory"
+    );
+    assert_private_dir(&path);
+    assert_disjoint_source(&path, &hosted_source_root());
+    // In particular, do not let an inherited parent supply Cargo config.
+    assert!(
+        fs::read_dir(&path).unwrap().all(|entry| matches!(
+            entry.unwrap().file_name().to_str(),
+            Some("parent-target" | "parent-build")
+        )),
+        "unexpected entry in parent-environment fixture"
+    );
+    path
+}
+
+fn parent_env_temp_root() -> PathBuf {
+    // Ask macOS rather than trusting an inherited TMPDIR.
+    let mut raw = [0u8; libc::PATH_MAX as usize];
+    let len = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            raw.as_mut_ptr().cast(),
+            raw.len(),
+        )
+    };
+    assert!(
+        (2..=raw.len()).contains(&len),
+        "resolve macOS user temporary directory"
+    );
+    let path = Path::new(OsStr::from_bytes(&raw[..len - 1]));
+    assert!(
+        path.is_absolute(),
+        "macOS user temporary directory must be absolute"
+    );
+    let root = fs::canonicalize(path).expect("canonicalize macOS user temporary directory");
+    assert_private_dir(&root);
+    root
+}
+
+fn assert_private_dir(path: &Path) {
+    let dir = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .expect("open maintenance fixture directory without following symlinks");
+    let meta = dir.metadata().unwrap();
+    assert!(
+        meta.uid() == unsafe { libc::geteuid() }
+            && meta.mode() & 0o7777 == 0o700
+            && fs::canonicalize(path).unwrap().as_os_str() == path.as_os_str(),
+        "maintenance fixture must be canonical, owner-controlled, and private: {}",
+        path.display()
+    );
+}
+
+fn assert_disjoint_source(fixture: &Path, source: &Path) {
+    assert!(
+        !fixture.starts_with(source) && !source.starts_with(fixture),
+        "hosted maintenance fixture {} must be disjoint from the Ferun source root {}",
+        fixture.display(),
+        source.display()
+    );
+}
+
+fn local_modern_profile(modern: &Path) -> PathBuf {
+    let modern_target = modern.join("target");
+    let modern_profile = modern_target.join("debug");
+    let canonical_workspace = fs::canonicalize(modern).unwrap();
+    let canonical_target = fs::canonicalize(&modern_target).unwrap_or_else(|error| {
+        panic!(
+            "fixture Cargo did not create the local modern target {}: {error}",
+            modern_target.display()
+        )
+    });
+    assert!(
+        canonical_target.starts_with(&canonical_workspace),
+        "fixture target {} escaped the disposable workspace {}",
+        canonical_target.display(),
+        canonical_workspace.display()
+    );
+    assert!(
+        canonical_target.join("CACHEDIR.TAG").is_file(),
+        "fixture target {} is not a real Cargo target",
+        canonical_target.display()
+    );
+    assert!(
+        modern_profile.join("maintenance-probe").is_file(),
+        "local modern target must contain the fixture executable in {}",
+        modern_profile.display()
+    );
+    assert_modern_locks(&modern_profile);
+    modern_profile
+}
+
+fn assert_modern_locks(profile: &Path) {
+    for lock in MODERN_LOCKS {
+        let path = profile.join(lock);
+        assert!(
+            path.is_file(),
+            "local modern profile must retain Cargo's complete three-lock protocol missing {}",
+            path.display()
+        );
+    }
+}
+
+fn assert_parent_dirs_untouched(
+    parent_target: &Path,
+    parent_build: &Path,
+    target_before: &[TreeEntry],
+    build_before: &[TreeEntry],
+) {
+    assert_eq!(
+        tree_entries(parent_target),
+        target_before,
+        "the dirty parent CARGO_TARGET_DIR was created or modified: {}",
+        parent_target.display()
+    );
+    assert_eq!(
+        tree_entries(parent_build),
+        build_before,
+        "the dirty parent CARGO_BUILD_BUILD_DIR was created or modified: {}",
+        parent_build.display()
+    );
+    assert_eq!(
+        fs::read(parent_target.join("nested/keep.txt")).unwrap(),
+        b"parent-target-sentinel\n"
+    );
+    assert_eq!(
+        fs::read(parent_build.join("nested/keep.txt")).unwrap(),
+        b"parent-build-sentinel\n"
+    );
+}
+
+const MODERN_LOCKS: [&str; 3] = [".cargo-build-lock", ".cargo-lock", ".cargo-artifact-lock"];
+
+fn write_dirty_directory(path: &Path, sentinel: &[u8]) {
+    fs::create_dir_all(path.join("nested")).unwrap();
+    fs::write(path.join("nested/keep.txt"), sentinel).unwrap();
+    fs::write(path.join("top.txt"), b"parent-top-sentinel\n").unwrap();
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct TreeEntry {
+    relative: PathBuf,
+    is_dir: bool,
+    len: u64,
+    digest: Option<[u8; 32]>,
+}
+
+fn tree_entries(root: &Path) -> Vec<TreeEntry> {
+    fn walk(root: &Path, path: &Path, entries: &mut Vec<TreeEntry>) {
+        for entry in fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            let child = entry.path();
+            let meta = fs::symlink_metadata(&child).unwrap();
+            let is_dir = meta.is_dir();
+            assert!(
+                is_dir || (meta.is_file() && meta.nlink() == 1),
+                "unsafe sentinel entry"
+            );
+            let len = meta.len();
+            let digest = if is_dir {
+                None
+            } else {
+                Some(*blake3::hash(&fs::read(&child).unwrap()).as_bytes())
+            };
+            entries.push(TreeEntry {
+                relative: child.strip_prefix(root).unwrap().to_path_buf(),
+                is_dir,
+                len,
+                digest,
+            });
+            if is_dir {
+                walk(root, &child, entries);
+            }
+        }
+    }
+    assert!(
+        fs::symlink_metadata(root).unwrap().is_dir(),
+        "sentinel root must be a real directory"
+    );
+    let mut entries = Vec::new();
+    walk(root, root, &mut entries);
+    entries.sort_by(|left, right| left.relative.cmp(&right.relative));
+    entries
+}
+
+fn run_maintain(ferun: &Path, cargo: &Path, cargo_home: &Path, inputs: &Path) -> Output {
+    let mut command = common::command(ferun);
+    command
+        .env_remove(WORKER_ENV)
+        .env_remove(WORKER_ROOT_ENV)
         .arg("maintain")
         .arg("--inputs")
         .arg(inputs)
         .env("CARGO_HOME", cargo_home)
         .env("CARGO_INCREMENTAL", "1")
-        .env("CARGO_CACHE_RUSTC_INFO", "0")
+        .env("CARGO_CACHE_RUSTC_INFO", "0");
+    apply_trusted_toolchain(&mut command, cargo);
+    command
         .output()
         .unwrap_or_else(|error| panic!("run {} maintain: {error}", ferun.display()))
+}
+
+fn apply_trusted_toolchain(command: &mut Command, cargo: &Path) {
+    if let Some(rustc) = sibling_tool(cargo, "rustc") {
+        command.env("RUSTC", rustc);
+    }
+    if let Some(rustdoc) = sibling_tool(cargo, "rustdoc") {
+        command.env("RUSTDOC", rustdoc);
+    }
+}
+
+fn sibling_tool(cargo: &Path, name: &str) -> Option<PathBuf> {
+    let sibling = cargo.parent()?.join(name);
+    sibling.is_file().then_some(sibling)
 }
 
 fn write_workspace(worktree: &Path) {
@@ -261,12 +712,17 @@ fn write_workspace(worktree: &Path) {
 }
 
 fn build(cargo: &Path, cargo_home: &Path, worktree: &Path) {
-    let output = Command::new(cargo)
+    let mut command = common::command(cargo);
+    command
+        .env_remove(WORKER_ENV)
+        .env_remove(WORKER_ROOT_ENV)
         .current_dir(worktree)
         .args(["build", "--offline"])
         .env("CARGO_HOME", cargo_home)
         .env("CARGO_INCREMENTAL", "1")
-        .env("CARGO_CACHE_RUSTC_INFO", "0")
+        .env("CARGO_CACHE_RUSTC_INFO", "0");
+    apply_trusted_toolchain(&mut command, cargo);
+    let output = command
         .output()
         .unwrap_or_else(|error| panic!("build {}: {error}", worktree.display()));
     assert_success(&output, "fixture Cargo build");
@@ -400,7 +856,7 @@ fn required_cargo() -> PathBuf {
 }
 
 fn assert_cargo_version(cargo: &Path) {
-    let output = Command::new(cargo).arg("--version").output().unwrap();
+    let output = common::command(cargo).arg("--version").output().unwrap();
     assert_success(&output, "cargo --version");
     let text = String::from_utf8_lossy(&output.stdout);
     assert_eq!(

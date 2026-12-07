@@ -65,6 +65,8 @@
 
 #![cfg(target_os = "macos")]
 
+mod common;
+
 use serde_json::Value;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs;
@@ -112,47 +114,6 @@ const FORBIDDEN_MOUNTS: &[&str] = &[
     "/System/Volumes/xarts",
     "/System/Volumes/iSCPreboot",
     "/System/Volumes/Hardware",
-];
-
-/// Inherited variables that can redirect or alter Cargo's build state. The
-/// fixture owns every target directory and always clears these before spawning
-/// Cargo or Ferun.
-const UNTRUSTED_CARGO_ENV: &[&str] = &[
-    "CARGO_TARGET_DIR",
-    "CARGO_BUILD_BUILD_DIR",
-    "CARGO_BUILD_TARGET_DIR",
-    "CARGO_BUILD_TARGET",
-    "CARGO_BUILD_RUSTC_WRAPPER",
-    "RUSTC_WRAPPER",
-    "RUSTC_WORKSPACE_WRAPPER",
-    "RUSTFLAGS",
-    "CARGO_ENCODED_RUSTFLAGS",
-    "CARGO_INCREMENTAL",
-    "CARGO_NET_OFFLINE",
-    "CARGO_HOME",
-    "RUSTC",
-    "RUSTDOC",
-    "RUSTUP_TOOLCHAIN",
-    "RUSTUP_HOME",
-];
-
-/// Caller Git routing/config/hook state must not choose a repository for the
-/// fixture. This mirrors the disposable seed oracle's scrubbing.
-const GIT_ROUTING_ENV: &[&str] = &[
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_COMMON_DIR",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_NAMESPACE",
-    "GIT_CONFIG",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_SYSTEM",
-    "GIT_TEMPLATE_DIR",
-    "GIT_CEILING_DIRECTORIES",
-    "GIT_PREFIX",
 ];
 
 const ROOT_MANIFEST: &str = r#"[package]
@@ -563,13 +524,7 @@ impl HostedFixture {
     }
 
     fn command(&self, program: &Path) -> Command {
-        let mut command = Command::new(program);
-        for key in UNTRUSTED_CARGO_ENV {
-            command.env_remove(key);
-        }
-        for key in GIT_ROUTING_ENV {
-            command.env_remove(key);
-        }
+        let mut command = common::command(program);
         command
             .env("CARGO_HOME", &self.cargo_home)
             .env("CARGO_INCREMENTAL", "0")

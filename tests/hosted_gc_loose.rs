@@ -37,6 +37,8 @@
 
 #![cfg(target_os = "macos")]
 
+mod common;
+
 use serde_json::Value;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs;
@@ -65,26 +67,6 @@ const FORBIDDEN_MOUNTS: &[&str] = &[
     "/System/Volumes/xarts",
     "/System/Volumes/iSCPreboot",
     "/System/Volumes/Hardware",
-];
-
-const UNTRUSTED_CARGO_ENV: &[&str] = &[
-    "CARGO_TARGET_DIR",
-    "CARGO_BUILD_BUILD_DIR",
-    "CARGO_BUILD_TARGET_DIR",
-    "CARGO_BUILD_TARGET",
-    "CARGO_BUILD_RUSTC_WRAPPER",
-    "RUSTC_WRAPPER",
-    "RUSTC_WORKSPACE_WRAPPER",
-    "RUSTFLAGS",
-    "CARGO_ENCODED_RUSTFLAGS",
-    "CARGO_HOME",
-    "CARGO_INCREMENTAL",
-    "CI",
-    "RUSTC",
-    "RUSTDOC",
-    "RUSTC_BOOTSTRAP",
-    "RUSTUP_TOOLCHAIN",
-    "RUSTUP_HOME",
 ];
 
 #[test]
@@ -450,10 +432,9 @@ struct FixtureEnvironment<'a> {
 
 impl FixtureEnvironment<'_> {
     fn command(&self, program: &Path) -> Command {
-        let mut command = Command::new(program);
-        for key in UNTRUSTED_CARGO_ENV {
-            command.env_remove(key);
-        }
+        let mut command = common::command(program);
+        // This fixture needs Cargo's ordinary non-CI incremental setting.
+        command.env_remove("CI");
         command
             .env("CARGO_HOME", self.cargo_home)
             .env("CARGO_INCREMENTAL", "0")
@@ -1041,7 +1022,7 @@ fn run_lldb(lldb: &str, binary: &Path, script: &str) -> Output {
 }
 
 fn assert_cargo_version(cargo: &Path) {
-    let output = Command::new(cargo)
+    let output = common::command(cargo)
         .arg("--version")
         .output()
         .unwrap_or_else(|error| panic!("run {} --version: {error}", cargo.display()));
