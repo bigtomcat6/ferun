@@ -69,7 +69,11 @@ impl Scheduler for FakeScheduler {
         Ok(())
     }
 
-    fn reload(&mut self, platform: Platform) -> Result<(), ferun::install::SchedulerError> {
+    fn reload(
+        &mut self,
+        platform: Platform,
+        _files: &[ferun::install::SchedulerFile],
+    ) -> Result<(), ferun::install::SchedulerError> {
         self.events
             .borrow_mut()
             .push(format!("reload:{platform:?}"));

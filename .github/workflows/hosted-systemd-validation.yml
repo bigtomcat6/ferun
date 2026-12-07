@@ -1,12 +1,9 @@
-# Guarded hosted validation of the real Linux user systemd backend.
+# Guarded hosted validation of the default Linux user systemd backend.
 #
-# Dispatch requires a typed confirmation. A temporary push trigger is scoped to
-# exactly `feat/v0.1-compression-parity` so the explicitly approved hosted
-# acceptance run can start before the file exists on the default branch. There
-# is no pull-request trigger, and no other branch can start this job.
-# The compile-time backend is enabled only here, never by the default feature
-# set or a runtime switch. Ordinary builds continue to report the typed
-# `unvalidated_native_scheduler` result.
+# Dispatch requires a typed confirmation. There is no push or pull-request
+# trigger, so only an explicitly approved manual run starts this job. On Linux
+# the validated backend is part of the ordinary default build; ordinary builds
+# on other hosts are unaffected.
 #
 # The run uses no secrets, repository variables, self-hosted runners, or
 # privileged system manager. The only elevated calls are the expressly
@@ -16,9 +13,6 @@
 name: hosted-systemd-validation
 
 on:
-  push:
-    branches:
-      - feat/v0.1-compression-parity
   workflow_dispatch:
     inputs:
       confirm:
@@ -45,12 +39,8 @@ jobs:
     name: hosted-systemd-validation
     if: >-
       github.repository == 'bigtomcat6/ferun' &&
-      (
-        (github.event_name == 'workflow_dispatch' &&
-         github.event.inputs.confirm == 'yes') ||
-        (github.event_name == 'push' &&
-         github.ref == 'refs/heads/feat/v0.1-compression-parity')
-      )
+      github.event_name == 'workflow_dispatch' &&
+      github.event.inputs.confirm == 'yes'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -78,9 +68,9 @@ jobs:
           esac
           printf 'FERUN_HOSTED_LEGACY_CARGO=%s\n' "$legacy_cargo" >>"$GITHUB_ENV"
           printf 'FERUN_HOSTED_LEGACY_RUSTC=%s\n' "$legacy_rustc" >>"$GITHUB_ENV"
-      - name: Build ferun with the validation-only feature
+      - name: Build ferun with the default backend
         shell: bash
-        run: cargo build --locked --bin ferun --features hosted-systemd-validation
+        run: cargo build --locked --bin ferun
       - name: Prepare artifact directory
         shell: bash
         run: mkdir -p hosted-artifacts/systemd

@@ -22,17 +22,14 @@
 # script never invokes `ferun maintain`, `ferun gc`, or `ferun dedupe` directly:
 # the only trigger is the native systemd user manager.
 #
-# Current product behavior on Linux is a typed `unvalidated_native_scheduler`
-# non-registration: install succeeds for the hook/profile, no timer is
-# registered, and this harness records an explicit `non-pass` after uninstall
-# restores the pre-install state exactly. If a future partial scheduler
-# implementation installs the hook/profile but cannot register the timer, the
-# script asserts those partial artifacts, then requires `ferun uninstall` to
-# restore the pre-install bytes exactly, and still records `non-pass`. A full
-# lifecycle is reported as `pass` only after the native timer is observed loaded
-# and hourly, one native start produced a successful invocation, uninstall
-# removed the timer and owned files, and the pre-install state was restored
-# byte-for-byte.
+# Current product behavior on Linux installs the validated user systemd timer by
+# default: install succeeds only when the timer is registered, and this harness
+# then triggers it and verifies a real maintenance invocation. A full lifecycle
+# is reported as `pass` only after the native timer is observed loaded and
+# hourly, one native start produced a successful invocation, uninstall removed
+# the timer and owned files, and the pre-install state was restored
+# byte-for-byte. If install succeeds without a loaded hourly timer, the harness
+# fails closed rather than converting the missing registration into a pass.
 #
 # The user manager is the real GitHub-hosted runner account, not a private
 # manager. This script may invoke the explicitly authorized non-interactive
@@ -776,35 +773,19 @@ PHASE='query'
 scheduler_query
 if [[ "$USER_MANAGER_READY" != true ]]; then
   log "diagnostic: $USER_MANAGER_REASON"
-  if [[ "$REPORT_NON_REGISTRATION" != unvalidated_native_scheduler ]]; then
-    run_uninstall
-    if [[ "$UNINSTALL_EXIT" -ne 0 ]]; then
-      fail "cannot verify registration because the hosted user manager is unavailable, and uninstall failed: $(tr '\n' ' ' <"$ARTIFACT_DIR/uninstall.stderr")"
-    fi
-    require_uninstall_removed 'unavailable user manager'
-    verify_restoration
-    nonpass "install succeeded but the hosted user manager is unavailable ($USER_MANAGER_REASON); the timer could not be listed or verified, and uninstall restored the pre-install state (task absence: $TASK_ABSENT)"
+  run_uninstall
+  if [[ "$UNINSTALL_EXIT" -ne 0 ]]; then
+    fail "cannot verify registration because the hosted user manager is unavailable, and uninstall failed: $(tr '\n' ' ' <"$ARTIFACT_DIR/uninstall.stderr")"
   fi
+  require_uninstall_removed 'unavailable user manager'
+  verify_restoration
+  nonpass "install succeeded but the hosted user manager is unavailable ($USER_MANAGER_REASON); the timer could not be listed or verified, and uninstall restored the pre-install state (task absence: $TASK_ABSENT)"
 fi
 if timer_is_registered_and_hourly "$TIMER_PATH" "$SERVICE_PATH"; then
   SCHEDULER_REGISTERED='true'
 else
   SCHEDULER_REGISTERED='false'
-  if [[ "$REPORT_NON_REGISTRATION" != unvalidated_native_scheduler ]]; then
-    fail "install succeeded without a loaded user/hourly timer but did not report the typed unvalidated_native_scheduler reason (got '$REPORT_NON_REGISTRATION')"
-  fi
-  log "install completed hook/profile changes but no loaded hourly user timer was observed ($REPORT_NON_REGISTRATION)"
-  run_uninstall
-  if [[ "$UNINSTALL_EXIT" -ne 0 ]]; then
-    fail "partial install could not be uninstalled: $(tr '\n' ' ' <"$ARTIFACT_DIR/uninstall.stderr")"
-  fi
-  require_uninstall_removed 'typed partial install'
-  verify_restoration
-  PARTIAL_REASON="install succeeded for hook/profile but intentionally did not register the user/hourly timer ($REPORT_NON_REGISTRATION); partial artifacts were asserted and uninstall restored the pre-install state exactly"
-  if [[ "$TASK_ABSENT" == unavailable ]]; then
-    PARTIAL_REASON="$PARTIAL_REASON; timer absence is unverified: $TASK_ABSENT_REASON"
-  fi
-  nonpass "$PARTIAL_REASON"
+  fail "install succeeded without a loaded user/hourly timer; the default Linux backend must register the timer, and no typed non-registration was reported (got '$REPORT_NON_REGISTRATION')"
 fi
 
 PHASE='trigger'

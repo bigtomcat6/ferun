@@ -12,12 +12,14 @@
 # result.json and logs with `if: always()` so a non-pass or failure is as
 # visible as a pass.
 #
-# The scripts are expected to report `non-pass` (exit 3) when the current
-# product intentionally leaves the native scheduler unregistered after the
-# typed `unvalidated_native_scheduler` refusal, or fail closed. They do not
-# convert a refusal into a pass. A real hosted attempt is a separate verification
-# action; adding this file alone does not run it until a pull request or manual
-# dispatch reaches the workflow.
+# On Linux the validated user systemd timer is registered by the default build,
+# so the Linux script proves the full lifecycle. On Windows the current product
+# intentionally leaves the native Task Scheduler entry unregistered after the
+# typed `unvalidated_native_scheduler` refusal. Neither script converts a
+# refusal or a missing registration into a pass; unexpected behavior fails
+# closed. A real hosted attempt is a separate verification action; adding this
+# file alone does not run it until a pull request or manual dispatch reaches the
+# workflow.
 #
 # The Linux and Windows jobs are intentionally separate so a platform-specific
 # product implementation can land in separate scheduler files later without

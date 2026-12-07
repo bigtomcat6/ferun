@@ -110,57 +110,44 @@ fn assert_uses_are_sha_pinned(text: &str) {
 }
 
 #[test]
-fn backend_feature_is_non_default_and_only_the_prepared_job_uses_it() {
+fn validated_linux_backend_is_default_and_no_workflow_enables_a_retired_feature() {
     let cargo = read("Cargo.toml");
     assert!(
-        cargo.contains("hosted-systemd-validation = []"),
-        "the compile-time feature must exist"
+        !cargo.contains("hosted-systemd-validation"),
+        "the retired validation feature must be removed from Cargo.toml"
     );
     assert!(
-        !cargo
+        cargo
             .lines()
             .find(|line| line.trim_start().starts_with("default ="))
             .unwrap_or_default()
-            .contains("hosted-systemd-validation"),
-        "the validation feature must not be in the default feature set"
-    );
-    let prepared = workflow();
-    assert!(prepared.contains("--features hosted-systemd-validation"));
-    let existing = read(".github/workflows/hosted-install.yml");
-    assert!(
-        !existing.contains("--features hosted-systemd-validation"),
-        "the ordinary hosted install workflow must not enable the guarded backend"
+            .contains("platform-backend"),
+        "the ordinary default feature set must remain unchanged"
     );
     for entry in fs::read_dir(repo_root().join(".github/workflows")).unwrap() {
         let path = entry.unwrap().path();
-        if path.file_name().and_then(|name| name.to_str()) == Some("hosted-systemd-validation.yml")
-        {
-            continue;
-        }
         let text = fs::read_to_string(&path).unwrap_or_default();
         assert!(
+            !text.contains("hosted-systemd-validation = []"),
+            "{} must not declare the retired feature",
+            path.display()
+        );
+        assert!(
             !text.contains("--features hosted-systemd-validation"),
-            "{} must not enable the guarded feature",
+            "{} must not enable the retired feature",
             path.display()
         );
     }
 }
 
 #[test]
-fn workflow_pushes_only_the_exact_feature_branch_and_never_pull_requests() {
+fn workflow_is_manual_only_and_compiles_the_default_backend() {
     let text = workflow();
+    assert!(!text.contains("\n  push:"));
     assert!(!text.contains("\n  pull_request:"));
-    let push = text
-        .split("  push:\n")
-        .nth(1)
-        .and_then(|rest| rest.split("\n  workflow_dispatch:").next())
-        .expect("the temporary push trigger must exist");
-    assert_eq!(
-        push, "    branches:\n      - feat/v0.1-compression-parity",
-        "push must be scoped to exactly the acceptance branch"
-    );
-    assert!(text.contains("github.event_name == 'push'"));
-    assert!(text.contains("github.ref == 'refs/heads/feat/v0.1-compression-parity'"));
+    assert!(!text.contains("github.event_name == 'push'"));
+    assert!(!text.contains("refs/heads/feat/v0.1-compression-parity"));
+    assert!(!text.contains("github.ref =="));
     assert!(!text.contains("workflow_run"));
     assert!(!text.contains("pull_request_target"));
     assert!(!text.contains("secrets."));
@@ -173,7 +160,11 @@ fn workflow_pushes_only_the_exact_feature_branch_and_never_pull_requests() {
     assert!(text.contains("contents: read"));
     assert!(text.contains("if: always()"));
     assert!(text.contains("path: hosted-artifacts/systemd"));
-    assert!(text.contains("--locked --bin ferun --features hosted-systemd-validation"));
+    assert!(text.contains("cargo build --locked --bin ferun"));
+    assert!(
+        !text.contains("--features"),
+        "future validation must compile the ordinary default backend"
+    );
     assert_uses_are_sha_pinned(&text);
 }
 

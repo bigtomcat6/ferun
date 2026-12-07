@@ -4,12 +4,11 @@
 # This script is prepared for an explicitly approved hosted Ubuntu run. It is
 # not a developer-workstation tool and never runs on a non-hosted or elevated
 # account. The separate workflow uses `workflow_dispatch` with a typed
-# confirmation plus a temporary push trigger for exactly the acceptance branch,
-# so adding these files does not activate a hosted run on any other ref.
+# confirmation and has no push or pull-request trigger, so adding these files
+# does not activate a hosted run on any other ref.
 #
-# The backend is enabled only by the non-default compile-time feature
-# `hosted-systemd-validation`; ordinary builds still return the typed
-# `unvalidated_native_scheduler` result. This script never invokes
+# On Linux the validated backend is part of the ordinary default build; this
+# script never needs a special compile-time feature. It never invokes
 # `ferun maintain`, `ferun gc`, or `ferun dedupe` directly and never fabricates
 # an audit record. It builds a real legacy Cargo target with the pinned Cargo
 # 1.91.1, ages only that real incremental cache through normal filesystem

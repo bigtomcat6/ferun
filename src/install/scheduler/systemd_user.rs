@@ -1,7 +1,7 @@
-//! Compile-time-gated real Linux user systemd backend.
+//! Default Linux user systemd backend.
 //!
-//! This module is built only with the non-default
-//! `hosted-systemd-validation` feature on Linux. It never guesses a unit path:
+//! This module is compiled on Linux (and on macOS only for its unit tests). It
+//! never guesses a unit path:
 //! the exact definition directory must appear in the live manager's `UnitPath`.
 //! Service, timer, and the `timers.target.wants` enable link are
 //! unique to the receipt nonce and only the exact owned identities are ever

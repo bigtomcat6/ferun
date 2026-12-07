@@ -399,7 +399,11 @@ pub trait Scheduler {
     }
 
     /// Reload native definitions after files were removed.
-    fn reload(&mut self, _platform: Platform) -> Result<(), SchedulerError> {
+    fn reload(
+        &mut self,
+        _platform: Platform,
+        _files: &[SchedulerFile],
+    ) -> Result<(), SchedulerError> {
         Ok(())
     }
 }
@@ -607,11 +611,11 @@ fn valid_nonce(nonce: &str) -> bool {
 
 pub(super) fn new_nonce(platform: Platform) -> Result<String, SchedulerError> {
     if platform == Platform::SystemdUser {
-        #[cfg(all(feature = "hosted-systemd-validation", target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         {
             return random_nonce();
         }
-        #[cfg(not(all(feature = "hosted-systemd-validation", target_os = "linux")))]
+        #[cfg(not(target_os = "linux"))]
         {
             return Ok(String::new());
         }
@@ -968,16 +972,13 @@ fn quote_windows_argument(value: &str) -> String {
 pub struct SystemScheduler {
     #[cfg(target_os = "macos")]
     launchd_diagnostics: Option<launchd::Diagnostics>,
-    #[cfg(all(target_os = "linux", feature = "hosted-systemd-validation"))]
+    #[cfg(target_os = "linux")]
     systemd_registration: RegistrationState,
 }
 
 #[cfg(target_os = "macos")]
 mod launchd;
-#[cfg(all(
-    feature = "hosted-systemd-validation",
-    any(target_os = "linux", all(test, target_os = "macos"))
-))]
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod systemd_user;
 
@@ -998,6 +999,15 @@ impl SystemScheduler {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn systemd_backend_files(files: &[SchedulerFile]) -> bool {
+    let [service, timer] = files else {
+        return false;
+    };
+    let nonce = service.launchd_nonce();
+    valid_nonce(nonce) && timer.launchd_nonce() == nonce
+}
+
 impl Scheduler for SystemScheduler {
     fn preflight(&mut self, platform: Platform) -> Result<(), SchedulerError> {
         Self::check_platform(platform)?;
@@ -1005,7 +1015,7 @@ impl Scheduler for SystemScheduler {
         if platform == Platform::Launchd {
             launchd::user_domain()?;
         }
-        #[cfg(all(target_os = "linux", feature = "hosted-systemd-validation"))]
+        #[cfg(target_os = "linux")]
         if platform == Platform::SystemdUser {
             systemd_user::preflight_environment()?;
         }
@@ -1030,7 +1040,7 @@ impl Scheduler for SystemScheduler {
         files: &[SchedulerFile],
     ) -> Result<(), SchedulerError> {
         let _ = platform;
-        #[cfg(all(target_os = "linux", feature = "hosted-systemd-validation"))]
+        #[cfg(target_os = "linux")]
         if platform == Platform::SystemdUser {
             return systemd_user::preflight_files(files);
         }
@@ -1041,18 +1051,6 @@ impl Scheduler for SystemScheduler {
     fn non_registration(&self, platform: Platform) -> Option<SchedulerRefusal> {
         match platform {
             Platform::Launchd => None,
-            Platform::SystemdUser
-                if cfg!(target_os = "linux")
-                    && !cfg!(all(
-                        target_os = "linux",
-                        feature = "hosted-systemd-validation"
-                    )) =>
-            {
-                Some(SchedulerRefusal {
-                    platform,
-                    reason: NonRegistration::UnvalidatedNativeScheduler,
-                })
-            }
             Platform::WindowsTaskScheduler if cfg!(windows) => Some(SchedulerRefusal {
                 platform,
                 reason: NonRegistration::UnvalidatedNativeScheduler,
@@ -1074,7 +1072,7 @@ impl Scheduler for SystemScheduler {
         platform: Platform,
         files: &[SchedulerFile],
     ) -> Result<Vec<SchedulerLink>, SchedulerError> {
-        #[cfg(all(target_os = "linux", feature = "hosted-systemd-validation"))]
+        #[cfg(target_os = "linux")]
         if platform == Platform::SystemdUser {
             self.systemd_registration = RegistrationState::NotOwned;
         }
@@ -1084,7 +1082,7 @@ impl Scheduler for SystemScheduler {
             launchd::register(files, self.launchd_diagnostics.take().as_ref())?;
             return Ok(Vec::new());
         }
-        #[cfg(all(target_os = "linux", feature = "hosted-systemd-validation"))]
+        #[cfg(target_os = "linux")]
         if platform == Platform::SystemdUser {
             let (result, state) = systemd_user::register(files);
             self.systemd_registration = state;
@@ -1115,9 +1113,16 @@ impl Scheduler for SystemScheduler {
         if platform == Platform::Launchd {
             return launchd::unregister(files);
         }
-        #[cfg(all(target_os = "linux", feature = "hosted-systemd-validation"))]
+        #[cfg(target_os = "linux")]
         if platform == Platform::SystemdUser {
-            return systemd_user::unregister(files, links);
+            if systemd_backend_files(files) {
+                return systemd_user::unregister(files, links);
+            }
+            // A typed non-registration or pre-validation partial receipt never
+            // had a validated native entry; removing its exact files below is
+            // its whole cleanup, so do not require a live manager.
+            let _ = links;
+            return Ok(());
         }
         // No non-macOS native entry was ever registered by the supported
         // transaction. A receipt that still claims registration must fail
@@ -1147,7 +1152,7 @@ impl Scheduler for SystemScheduler {
         if platform == Platform::Launchd {
             return launchd::verify_live(files);
         }
-        #[cfg(all(target_os = "linux", feature = "hosted-systemd-validation"))]
+        #[cfg(target_os = "linux")]
         if platform == Platform::SystemdUser {
             return systemd_user::verify_live(files, links);
         }
@@ -1164,20 +1169,24 @@ impl Scheduler for SystemScheduler {
         links: &[SchedulerLink],
     ) -> Result<(), SchedulerError> {
         let _ = platform;
-        #[cfg(all(target_os = "linux", feature = "hosted-systemd-validation"))]
+        #[cfg(target_os = "linux")]
         if platform == Platform::SystemdUser {
-            return systemd_user::verify_absent(files, links);
+            if systemd_backend_files(files) {
+                return systemd_user::verify_absent(files, links);
+            }
+            let _ = links;
+            return Ok(());
         }
         let _ = (files, links);
         Ok(())
     }
 
     fn registration_state(&self) -> RegistrationState {
-        #[cfg(all(target_os = "linux", feature = "hosted-systemd-validation"))]
+        #[cfg(target_os = "linux")]
         {
             self.systemd_registration
         }
-        #[cfg(not(all(target_os = "linux", feature = "hosted-systemd-validation")))]
+        #[cfg(not(target_os = "linux"))]
         {
             RegistrationState::Attempted
         }
@@ -1188,12 +1197,16 @@ impl Scheduler for SystemScheduler {
         launchd::verify_absent(files)
     }
 
-    fn reload(&mut self, platform: Platform) -> Result<(), SchedulerError> {
-        #[cfg(all(target_os = "linux", feature = "hosted-systemd-validation"))]
-        if platform == Platform::SystemdUser {
+    fn reload(
+        &mut self,
+        platform: Platform,
+        files: &[SchedulerFile],
+    ) -> Result<(), SchedulerError> {
+        #[cfg(target_os = "linux")]
+        if platform == Platform::SystemdUser && systemd_backend_files(files) {
             return systemd_user::reload();
         }
-        let _ = platform;
+        let _ = (platform, files);
         Ok(())
     }
 }
@@ -1358,10 +1371,7 @@ mod tests {
         assert!(text.contains("&amp;"));
     }
 
-    #[cfg(all(
-        not(target_os = "macos"),
-        not(all(target_os = "linux", feature = "hosted-systemd-validation"))
-    ))]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
     #[test]
     fn unvalidated_native_unregister_refuses_instead_of_discarding_the_receipt() {
         let platform = Platform::host();
@@ -1413,10 +1423,14 @@ mod tests {
         assert!(files.iter().all(SchedulerFile::verify));
     }
 
-    #[cfg(all(target_os = "linux", feature = "hosted-systemd-validation"))]
+    #[cfg(target_os = "linux")]
     #[test]
-    fn hosted_feature_removes_the_typed_linux_non_registration() {
+    fn validated_linux_backend_is_the_default_and_removes_the_typed_refusal() {
         let scheduler = SystemScheduler::default();
         assert!(scheduler.non_registration(Platform::SystemdUser).is_none());
+        assert!(
+            !new_nonce(Platform::SystemdUser).unwrap().is_empty(),
+            "the default Linux backend must bind a fresh receipt identity"
+        );
     }
 }

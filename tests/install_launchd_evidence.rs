@@ -82,7 +82,11 @@ impl Scheduler for FakeScheduler {
         Ok(())
     }
 
-    fn reload(&mut self, platform: Platform) -> Result<(), SchedulerError> {
+    fn reload(
+        &mut self,
+        platform: Platform,
+        _files: &[SchedulerFile],
+    ) -> Result<(), SchedulerError> {
         self.events
             .borrow_mut()
             .push(format!("reload:{platform:?}"));
@@ -504,7 +508,7 @@ fn a_symlinked_log_is_drift_and_uninstall_touches_nothing() {
     assert!(error.to_string().contains("launchd log"), "{error}");
     assert_eq!(fs::read(&foreign).unwrap(), b"foreign\n");
     assert_eq!(fs::read(fixture.plist_path()).unwrap(), plans);
-    assert_eq!(fs::read(fixture.receipt_path()).unwrap().len() > 0, true);
+    assert!(!fs::read(fixture.receipt_path()).unwrap().is_empty());
 }
 
 #[test]

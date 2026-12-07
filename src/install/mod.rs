@@ -683,7 +683,7 @@ pub fn uninstall_with(
     for file in &remove_scheduler {
         remove_verified_scheduler_file(file)?;
     }
-    scheduler.reload(receipt.platform)?;
+    scheduler.reload(receipt.platform, &receipt.scheduler.files)?;
     scheduler.verify_absent(
         receipt.platform,
         &receipt.scheduler.files,
@@ -1529,7 +1529,9 @@ fn rollback(
         }
     }
     if scheduler_clean && applied.registration_attempted {
-        let reload_failed = scheduler.reload(options.platform).is_err();
+        let reload_failed = scheduler
+            .reload(options.platform, &pending.scheduler.files)
+            .is_err();
         let absent_failed = !reload_failed
             && registration_state == RegistrationState::Attempted
             && scheduler
