@@ -20,6 +20,11 @@ default = ["platform-backend"]
 # verified by their owners. The feature still lets an embedder build a
 # read-only core without any platform backend.
 platform-backend = []
+# Compile-time-only trial of the real Linux user systemd backend. This is not
+# a runtime switch and is never enabled by a release/default build: the guarded
+# hosted Ubuntu validation job builds with it, while ordinary builds continue
+# to report `unvalidated_native_scheduler`.
+hosted-systemd-validation = []
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

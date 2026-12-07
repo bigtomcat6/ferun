@@ -5,7 +5,9 @@
 //! bytes and verifies ownership before undoing any pending changes.
 
 use super::git_hook::ChainedHook;
-use super::scheduler::{NonRegistration, Platform, SchedulerFile};
+use super::scheduler::{
+    NonRegistration, Platform, SYSTEMD_WANTS_DIR, SchedulerFile, SchedulerLink,
+};
 use super::sha256;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -92,6 +94,10 @@ pub struct SchedulerReceipt {
     pub platform: Platform,
     pub definition_dir: PathBuf,
     pub files: Vec<SchedulerFile>,
+    /// Exact owned enable symlinks. Empty for launchd and for the typed
+    /// non-registration partial receipt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<SchedulerLink>,
     pub registered: bool,
     /// Deliberate typed non-registration. Present only when no native entry was
     /// ever created or claimed.
@@ -176,6 +182,49 @@ impl InstallReceipt {
             return Err(ReceiptError::Invalid(
                 "scheduler digest mismatch".to_owned(),
             ));
+        }
+        if self.scheduler.links.is_empty() {
+            if self.scheduler.registered && self.platform == Platform::SystemdUser {
+                return Err(ReceiptError::Invalid(
+                    "a registered systemd scheduler must carry its exact enable link".to_owned(),
+                ));
+            }
+        } else {
+            if !self.scheduler.registered || self.platform != Platform::SystemdUser {
+                return Err(ReceiptError::Invalid(
+                    "only a registered systemd scheduler may carry enable links".to_owned(),
+                ));
+            }
+            let timer = self
+                .scheduler
+                .files
+                .iter()
+                .find(|file| {
+                    file.path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with(".timer"))
+                })
+                .ok_or_else(|| {
+                    ReceiptError::Invalid(
+                        "a systemd enable link requires a receipt-owned timer".to_owned(),
+                    )
+                })?;
+            let timer_name = timer.path.file_name().expect("timer path has a file name");
+            let expected_path = self
+                .scheduler
+                .definition_dir
+                .join(SYSTEMD_WANTS_DIR)
+                .join(timer_name);
+            let expected_target = Path::new("..").join(timer_name);
+            if self.scheduler.links.len() != 1
+                || self.scheduler.links[0].path != expected_path
+                || self.scheduler.links[0].target != expected_target
+            {
+                return Err(ReceiptError::Invalid(
+                    "systemd enable link does not match the receipt-owned timer".to_owned(),
+                ));
+            }
         }
         let launchd = self
             .scheduler

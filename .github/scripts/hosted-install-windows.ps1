@@ -19,16 +19,13 @@
 # script never invokes `ferun maintain`, `ferun gc`, or `ferun dedupe` directly;
 # the only trigger is `schtasks.exe /Run` for the registered task.
 #
-# Current product behavior is fail-closed on Windows: `SystemScheduler` refuses
-# live Windows registration before the installer mutates disk, and non-Unix
-# input trust is unsupported as well. The exact install refusal is recorded as
-# `non-pass` with no partial hook/profile claim. If a future partial scheduler
-# implementation installs the hook/profile but cannot register the task, the
-# script asserts those partial artifacts, requires `ferun uninstall` to restore
-# the pre-install bytes exactly, and still records `non-pass`. A full lifecycle
-# is `pass` only after a loaded hourly current-user task is observed, exactly
-# one Task Scheduler run reports success, uninstall removes the task and owned
-# files, and the pre-install state is restored byte-for-byte.
+# Current product behavior is an explicit deferred-v0.1 refusal before any
+# install input is loaded or any owned file/directory is written. This script
+# requires that exact reason, re-queries task absence, rejects any file or
+# directory change, and records the outcome as `non-pass`. It never converts
+# the refusal into a scheduler pass and never runs a partial-install guess. A
+# future scheduler implementation is a new validation contract, not an inferred
+# pass from this script.
 #
 # Task Scheduler is per-user but its task database is machine-local. This script
 # therefore uses only the current interactive user, never SYSTEM, never
@@ -188,17 +185,36 @@ function Get-FileSha([string]$Path) {
   return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
-function Get-TreeManifest([string]$RootPath) {
-  if (-not (Test-Path -LiteralPath $RootPath)) {
-    return ''
-  }
-  $rows = Get-ChildItem -LiteralPath $RootPath -Recurse -File -Force -ErrorAction SilentlyContinue |
-    Sort-Object FullName |
-    ForEach-Object {
-      $relative = $_.FullName.Substring($RootPath.Length).TrimStart('\')
-      "$relative`t$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())"
+function Get-TreeRows([string]$RootPath, [string]$Directory) {
+  # Walk one level at a time so empty directories are explicit and reparse
+  # points are recorded without walking into their targets.
+  foreach ($entry in (Get-ChildItem -LiteralPath $Directory -Force -ErrorAction Stop |
+    Sort-Object FullName)) {
+    $relative = $entry.FullName.Substring($RootPath.Length).TrimStart('\')
+    if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+      "link`t$relative`t$($entry.Target)"
+    } elseif ($entry.PSIsContainer) {
+      "dir`t$relative"
+      Get-TreeRows $RootPath $entry.FullName
+    } else {
+      "file`t$relative`t$(Get-FileSha $entry.FullName)"
     }
-  return ($rows -join "`n")
+  }
+}
+
+function Get-TreeManifest([string]$RootPath) {
+  try {
+    $item = Get-Item -LiteralPath $RootPath -Force -ErrorAction Stop
+  } catch [System.Management.Automation.ItemNotFoundException] {
+    return 'absent'
+  }
+  if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+    return "link`t.`t$($item.Target)"
+  }
+  if (-not $item.PSIsContainer) {
+    return "file`t.`t$(Get-FileSha $RootPath)"
+  }
+  return ((@("dir`t.") + @(Get-TreeRows $RootPath $RootPath)) -join "`n")
 }
 
 function Get-HooksPath {
@@ -478,6 +494,7 @@ try {
   $script:PreSchedTree = Get-TreeManifest $schedulerDir
   $script:PreGitconfigHash = Get-FileSha $gitconfig
   $script:PreHooksPath = Get-HooksPath
+  $preFixtureTree = Get-TreeManifest $script:Root
   ManifestNow | Set-Content -LiteralPath (Join-Path $script:ArtifactDir 'pre-install.manifest') -Encoding ascii
 
   $script:Phase = 'install'
@@ -489,27 +506,24 @@ try {
 
   if ($script:InstallExit -ne 0) {
     $script:InstallReason = ((Get-Content -Raw -LiteralPath $installStderr) -replace '\s+', ' ').Trim()
-    $touched = -not (StateMatchesPre)
-    if ($touched) {
-      $script:HookInstalled = ((Get-TreeManifest $hookRoot) -ne $script:PreHookTree)
-      $script:ProfileInstalled = ((Get-FileSha $cargoConfig) -ne $script:PreCargoHash)
-      if (-not $script:HookInstalled) {
-        Fail 'install changed owned state but did not leave the asserted hook partial install'
-      }
-      Run-Uninstall
-      if ($script:UninstallExit -ne 0) {
-        Fail "partial install was refused but uninstall failed: $((Get-Content -Raw -LiteralPath (Join-Path $script:ArtifactDir 'uninstall.stderr')).Trim())"
-      }
-      Require-UninstallRemoved 'refused partial install'
-      Verify-Restoration
-      NonPass "install refused after a partial install; hook/profile were asserted and uninstall restored the pre-install state exactly: $($script:InstallReason)"
+    $deferredReason = 'native Task Scheduler ownership and ancestor trust are deferred to a later version'
+    if (-not $script:InstallReason.Contains($deferredReason)) {
+      Fail "install refused without the required deferred-v0.1 Windows reason: $($script:InstallReason)"
+    }
+    if ((Get-TreeManifest $script:Root) -cne $preFixtureTree -or
+      (Get-HooksPath) -cne $script:PreHooksPath) {
+      Fail "install refused but changed owned files or directories: $($script:InstallReason)"
+    }
+    $presenceAfterRefusal = Get-TaskPresence
+    if ($presenceAfterRefusal -ne 'absent') {
+      Fail "install refused but task presence changed from absent to $presenceAfterRefusal"
     }
     $script:HookInstalled = $false
     $script:ProfileInstalled = $false
     $script:SchedulerRegistered = $false
-    $script:TaskAbsent = 'not-applicable'
+    $script:TaskAbsent = 'true'
     $script:Restoration = 'exact'
-    NonPass "install refused fail-closed and changed no owned artifact: $($script:InstallReason)"
+    NonPass "install refused with the required deferred-v0.1 reason, changed no owned file or directory, and left the task absent: $($script:InstallReason)"
   }
 
   $script:InstallSucceeded = $true

@@ -27,7 +27,8 @@ pub use maintenance::{
 };
 pub use receipt::ReceiptError;
 pub use scheduler::{
-    NonRegistration, Platform, Scheduler, SchedulerError, SchedulerFile, SchedulerRefusal,
+    NonRegistration, Platform, RegistrationState, Scheduler, SchedulerError, SchedulerFile,
+    SchedulerLink, SchedulerRefusal,
 };
 
 use git_hook::{ChainedHook, HookSpec};
@@ -264,6 +265,16 @@ pub fn install_with_environment(
     scheduler: &mut dyn Scheduler,
     environment: &InstallEnvironment,
 ) -> Result<InstallReport, InstallError> {
+    if options.platform == Platform::WindowsTaskScheduler {
+        // Refuse before path validation, inputs loading, directory creation, or
+        // any other potentially failing input. No trust stub is involved.
+        return Err(InstallError::Invalid(
+            "ferun install is not available on Windows in this release: native Task Scheduler \
+             ownership and ancestor trust are deferred to a later version. No files or scheduler \
+             entries were created; use a supported host for a real install."
+                .to_owned(),
+        ));
+    }
     validate_install_options(options)?;
     if options.platform == Platform::Launchd {
         validate_launchd_directory(&options.state_dir, true)?;
@@ -312,7 +323,11 @@ pub fn install_with_environment(
         }
         verify_installed_drift(&existing, options)?;
         if existing.scheduler.registered {
-            scheduler.verify_live(existing.platform, &existing.scheduler.files)?;
+            scheduler.verify_live_bound(
+                existing.platform,
+                &existing.scheduler.files,
+                &existing.scheduler.links,
+            )?;
         }
         return Ok(report_from_receipt(&existing, receipt_path, false));
     }
@@ -332,6 +347,7 @@ pub fn install_with_environment(
     } else {
         preflight_scheduler(options, &argv, environment)?
     };
+    scheduler.preflight_files(options.platform, &scheduler_files)?;
     if options.platform == Platform::Launchd {
         validate_launchd_directory(&hooks.hooks_dir, true)?;
         if profile.is_some() {
@@ -364,6 +380,7 @@ pub fn install_with_environment(
             platform: options.platform,
             definition_dir: scheduler::definition_dir(options.platform, &options.home),
             files: scheduler_files.clone(),
+            links: Vec::new(),
             registered: false,
             non_registration: non_registration.as_ref().map(|refusal| refusal.reason),
         },
@@ -433,8 +450,10 @@ pub fn install_with_environment(
             complete.scheduler.registered = false;
         } else {
             applied.registration_attempted = true;
-            scheduler.register(options.platform, &scheduler_files)?;
+            let links = scheduler.register_bound(options.platform, &scheduler_files)?;
+            applied.scheduler_links = links.clone();
             complete.scheduler.registered = true;
+            complete.scheduler.links = links;
         }
         write_json_replace(&receipt_path, &complete)?;
         Ok(complete)
@@ -594,7 +613,7 @@ pub fn uninstall_with(
     for file in &receipt.scheduler.files {
         match read_regular(&file.path)? {
             None => {}
-            Some(bytes) if bytes == file.contents => remove_scheduler.push(file.path.clone()),
+            Some(bytes) if bytes == file.contents => remove_scheduler.push(file.clone()),
             Some(_) => {
                 return Err(InstallError::Drift(format!(
                     "owned scheduler definition {} changed after install",
@@ -636,7 +655,11 @@ pub fn uninstall_with(
     {
         // A crash may have occurred during registration. For launchd logs,
         // require exact absence even if the definition has since disappeared.
-        scheduler.unregister(receipt.platform, &receipt.scheduler.files)?;
+        scheduler.unregister_bound(
+            receipt.platform,
+            &receipt.scheduler.files,
+            &receipt.scheduler.links,
+        )?;
     }
     if !log_presence.is_empty() && !receipt.launchd_cleanup_started {
         for log in launchd_logs(&receipt.scheduler.files) {
@@ -657,10 +680,15 @@ pub fn uninstall_with(
             )));
         }
     }
-    for path in &remove_scheduler {
-        remove_file(path)?;
+    for file in &remove_scheduler {
+        remove_verified_scheduler_file(file)?;
     }
     scheduler.reload(receipt.platform)?;
+    scheduler.verify_absent(
+        receipt.platform,
+        &receipt.scheduler.files,
+        &receipt.scheduler.links,
+    )?;
 
     for path in &remove_forwarders {
         remove_file(path)?;
@@ -1430,6 +1458,7 @@ struct Applied {
     git: bool,
     profile: bool,
     scheduler_files: Vec<PathBuf>,
+    scheduler_links: Vec<SchedulerLink>,
     registration_attempted: bool,
 }
 
@@ -1440,10 +1469,31 @@ fn rollback(
     scheduler: &mut dyn Scheduler,
 ) -> bool {
     let mut clean = true;
-    let scheduler_clean = !applied.registration_attempted
-        || scheduler
-            .unregister(options.platform, &pending.scheduler.files)
-            .is_ok();
+    let registration_state = scheduler.registration_state();
+    if applied.registration_attempted && registration_state == RegistrationState::Ambiguous {
+        // The scheduler cannot prove whether it owns live state. Keep the
+        // pending receipt and every artifact rather than guessing.
+        return false;
+    }
+    let scheduler_clean = if !applied.registration_attempted {
+        true
+    } else if matches!(
+        registration_state,
+        RegistrationState::NotOwned | RegistrationState::Cleaned
+    ) {
+        // A pre-existing same-target link was never adopted, or the scheduler
+        // already verified cleanup of its own partial state.
+        true
+    } else {
+        let links = if applied.scheduler_links.is_empty() {
+            &pending.scheduler.links
+        } else {
+            &applied.scheduler_links
+        };
+        scheduler
+            .unregister_bound(options.platform, &pending.scheduler.files, links)
+            .is_ok()
+    };
     if !scheduler_clean {
         clean = false;
     }
@@ -1458,18 +1508,39 @@ fn rollback(
             .files
             .iter()
             .find(|file| &file.path == path)
-            .is_some_and(|file| {
-                read_regular(path)
-                    .is_ok_and(|current| current.as_deref() == Some(file.contents.as_slice()))
-            });
+            .is_some();
         if fs::symlink_metadata(path).is_ok() {
             if owned {
-                if fs::remove_file(path).is_err() {
+                if remove_verified_scheduler_file(
+                    pending
+                        .scheduler
+                        .files
+                        .iter()
+                        .find(|file| &file.path == path)
+                        .expect("owned scheduler file exists"),
+                )
+                .is_err()
+                {
                     clean = false;
                 }
             } else {
                 clean = false;
             }
+        }
+    }
+    if scheduler_clean && applied.registration_attempted {
+        let reload_failed = scheduler.reload(options.platform).is_err();
+        let absent_failed = !reload_failed
+            && registration_state == RegistrationState::Attempted
+            && scheduler
+                .verify_absent(
+                    options.platform,
+                    &pending.scheduler.files,
+                    &pending.scheduler.links,
+                )
+                .is_err();
+        if reload_failed || absent_failed {
+            clean = false;
         }
     }
     if applied.profile
@@ -2023,6 +2094,202 @@ fn remove_file(path: &Path) -> Result<(), InstallError> {
     })
 }
 
+/// Re-attest one scheduler definition through a trusted no-follow parent
+/// descriptor immediately before unlinking it.
+///
+/// System manager calls happen before this helper, so the earlier
+/// classification is only a locator. The leaf is reopened with `O_NOFOLLOW`
+/// through the held parent, its bytes and version are compared to the receipt,
+/// and `fstatat(..., AT_SYMLINK_NOFOLLOW)` must still name that inode. A
+/// substituted file is never deleted.
+///
+/// Residual gap: a same-UID process can still rename or replace the name
+/// between the final `fstatat` and `unlinkat`. POSIX has no atomic
+/// "verify-this-inode-then-unlink-this-name" primitive; this code does not
+/// claim to defend against that same-UID syscall race.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn remove_verified_scheduler_file(file: &SchedulerFile) -> Result<(), InstallError> {
+    use std::ffi::CString;
+    use std::io::Read as _;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let path = &file.path;
+    let parent = path.parent().expect("scheduler file has a parent");
+    let name = path
+        .file_name()
+        .ok_or_else(|| InstallError::Invalid(format!("{} has no file name", path.display())))?;
+    let resolved = inputs::trusted_directory(parent).map_err(|error| {
+        InstallError::Drift(format!(
+            "owned scheduler parent {} is no longer trusted: {error}",
+            parent.display()
+        ))
+    })?;
+    if resolved != parent {
+        return Err(InstallError::Drift(format!(
+            "owned scheduler parent {} is aliased; refusing to unlink",
+            parent.display()
+        )));
+    }
+    let parent_c = CString::new(parent.as_os_str().as_bytes()).map_err(|_| {
+        InstallError::Invalid(format!(
+            "scheduler parent {} contains NUL",
+            parent.display()
+        ))
+    })?;
+    let name_c = CString::new(name.as_bytes()).map_err(|_| {
+        InstallError::Invalid(format!(
+            "scheduler file name {} contains NUL",
+            name.to_string_lossy()
+        ))
+    })?;
+    let directory = {
+        let raw = unsafe {
+            libc::open(
+                parent_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            return Err(InstallError::Io {
+                path: parent.to_path_buf(),
+                source: io::Error::last_os_error(),
+            });
+        }
+        unsafe { fs::File::from_raw_fd(raw) }
+    };
+    let named_parent = fs::symlink_metadata(parent).map_err(|source| InstallError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    let opened_parent = directory.metadata().map_err(|source| InstallError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    if !opened_parent.is_dir()
+        || opened_parent.uid() != unsafe { libc::geteuid() }
+        || opened_parent.dev() != named_parent.dev()
+        || opened_parent.ino() != named_parent.ino()
+    {
+        return Err(InstallError::Drift(format!(
+            "owned scheduler parent {} changed before unlink",
+            parent.display()
+        )));
+    }
+    let mut opened = {
+        let raw = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                name_c.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            return Err(InstallError::Io {
+                path: path.to_path_buf(),
+                source: io::Error::last_os_error(),
+            });
+        }
+        unsafe { fs::File::from_raw_fd(raw) }
+    };
+    let before = opened.metadata().map_err(|source| InstallError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !before.is_file()
+        || before.nlink() != 1
+        || before.mode() & 0o022 != 0
+        || before.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(InstallError::Drift(format!(
+            "owned scheduler definition {} is no longer a private singly-linked file",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    opened
+        .read_to_end(&mut bytes)
+        .map_err(|source| InstallError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let after = opened.metadata().map_err(|source| InstallError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if bytes != file.contents
+        || bytes.len() as u64 != before.len()
+        || before.len() != after.len()
+        || before.dev() != after.dev()
+        || before.ino() != after.ino()
+        || before.mode() != after.mode()
+        || before.nlink() != after.nlink()
+        || before.mtime() != after.mtime()
+        || before.mtime_nsec() != after.mtime_nsec()
+        || before.ctime() != after.ctime()
+        || before.ctime_nsec() != after.ctime_nsec()
+    {
+        return Err(InstallError::Drift(format!(
+            "owned scheduler definition {} changed before unlink",
+            path.display()
+        )));
+    }
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    if unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            name_c.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(InstallError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::last_os_error(),
+        });
+    }
+    let stat = unsafe { stat.assume_init() };
+    // Residual same-UID syscall gap documented above: the final name check and
+    // unlinkat are necessarily separate syscalls.
+    if stat.st_dev as u64 != before.dev() || stat.st_ino as u64 != before.ino() {
+        return Err(InstallError::Drift(format!(
+            "owned scheduler definition {} was substituted before unlink",
+            path.display()
+        )));
+    }
+    let current_parent = fs::symlink_metadata(parent).map_err(|source| InstallError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    if current_parent.dev() != opened_parent.dev() || current_parent.ino() != opened_parent.ino() {
+        return Err(InstallError::Drift(format!(
+            "owned scheduler parent {} was substituted before unlink",
+            parent.display()
+        )));
+    }
+    if unsafe { libc::unlinkat(directory.as_raw_fd(), name_c.as_ptr(), 0) } != 0 {
+        return Err(InstallError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::last_os_error(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn remove_verified_scheduler_file(file: &SchedulerFile) -> Result<(), InstallError> {
+    match read_regular(&file.path)? {
+        Some(bytes) if bytes == file.contents => remove_file(&file.path),
+        _ => Err(InstallError::Drift(format!(
+            "owned scheduler definition {} changed before unlink",
+            file.path.display()
+        ))),
+    }
+}
+
 fn effective_hooks_path(
     git: &Path,
     home: &Path,
@@ -2178,6 +2445,56 @@ fn git_config(
 
 /// Re-export the hidden hook runner used by the generated wrapper.
 pub use hook_runner::{HookSeedReport, run_hook_seed};
+
+#[cfg(all(test, unix))]
+mod scheduler_file_removal_tests {
+    use super::*;
+
+    fn definition() -> (tempfile::TempDir, SchedulerFile) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let directory = root.join("units");
+        fs::create_dir_all(&directory).unwrap();
+        let files = scheduler::render_definitions(
+            Platform::SystemdUser,
+            &[
+                root.join("ferun").to_string_lossy().into_owned(),
+                "maintain".to_owned(),
+                "--inputs".to_owned(),
+                root.join("inputs.json").to_string_lossy().into_owned(),
+            ],
+            &directory,
+            "",
+            None,
+        )
+        .unwrap();
+        let file = files.into_iter().next().unwrap();
+        fs::write(&file.path, &file.contents).unwrap();
+        (temp, file)
+    }
+
+    #[test]
+    fn exact_bytes_are_reverified_and_removed_through_the_parent_descriptor() {
+        let (_temp, file) = definition();
+        remove_verified_scheduler_file(&file).unwrap();
+        assert!(!file.path.exists());
+    }
+
+    #[test]
+    fn a_substituted_definition_is_never_unlinked() {
+        let (_temp, file) = definition();
+        fs::write(&file.path, b"substituted scheduler definition\n").unwrap();
+        let error = remove_verified_scheduler_file(&file).unwrap_err();
+        assert!(
+            error.to_string().contains("changed before unlink"),
+            "{error}"
+        );
+        assert!(
+            file.path.exists(),
+            "substituted bytes must remain untouched"
+        );
+    }
+}
 
 #[cfg(test)]
 mod windows_path_tests {

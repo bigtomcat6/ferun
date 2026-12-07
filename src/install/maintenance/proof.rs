@@ -514,15 +514,25 @@ pub(super) struct Identity {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Identity {
+    // libc field widths differ across Unix targets; `From` is identity on the
+    // wider ones and a widening conversion on the narrower ones.
+    #[allow(clippy::useless_conversion)]
     fn from_stat(stat: &libc::stat) -> Self {
         Self {
-            dev: stat.st_dev as u64,
-            ino: stat.st_ino as u64,
-            nlink: stat.st_nlink as u64,
-            mtime_ns: i128::from(stat.st_mtime as i64) * 1_000_000_000
-                + i128::from(stat.st_mtime_nsec as i64),
-            ctime_ns: i128::from(stat.st_ctime as i64) * 1_000_000_000
-                + i128::from(stat.st_ctime_nsec as i64),
+            dev: {
+                #[cfg(target_os = "macos")]
+                {
+                    stat.st_dev as u64
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    stat.st_dev
+                }
+            },
+            ino: u64::from(stat.st_ino),
+            nlink: u64::from(stat.st_nlink),
+            mtime_ns: i128::from(stat.st_mtime) * 1_000_000_000 + i128::from(stat.st_mtime_nsec),
+            ctime_ns: i128::from(stat.st_ctime) * 1_000_000_000 + i128::from(stat.st_ctime_nsec),
             size: if stat.st_size < 0 {
                 0
             } else {

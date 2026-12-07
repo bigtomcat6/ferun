@@ -235,6 +235,11 @@ fn scripts_use_native_triggers_and_record_non_pass_honestly() {
     assert!(windows.contains("schtasks.exe /Run"));
     assert!(linux.contains("unvalidated_native_scheduler"));
     assert!(windows.contains("unvalidated_native_scheduler"));
+    assert!(windows.contains(
+        "native Task Scheduler ownership and ancestor trust are deferred to a later version"
+    ));
+    assert!(windows.contains("presenceAfterRefusal"));
+    assert!(windows.contains("PSIsContainer") && windows.contains("-Recurse -Force"));
     assert!(windows.contains("<LogonType>InteractiveToken</LogonType>"));
     assert!(windows.contains("<RunLevel>LeastPrivilege</RunLevel>"));
 

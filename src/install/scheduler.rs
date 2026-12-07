@@ -14,10 +14,18 @@ use std::path::{Path, PathBuf};
 pub const LAUNCHD_LABEL: &str = "io.github.ferun.maintenance";
 /// Fixed launchd definition file name.
 pub const LAUNCHD_FILE_NAME: &str = "io.github.ferun.maintenance.plist";
-/// Fixed systemd service unit file name.
+/// Fixed systemd service unit file name for a pre-validation partial receipt.
 pub const SYSTEMD_SERVICE_FILE_NAME: &str = "ferun-maintenance.service";
-/// Fixed systemd timer unit file name.
+/// Fixed systemd timer unit file name for a pre-validation partial receipt.
 pub const SYSTEMD_TIMER_FILE_NAME: &str = "ferun-maintenance.timer";
+/// Prefix of the receipt-specific systemd unit names used by the validated
+/// backend. The nonce makes the service, timer, and wants link exclusively
+/// owned instead of adopting a fixed user name.
+pub const SYSTEMD_UNIT_PREFIX: &str = "ferun-maintenance";
+/// Directory below the manager-verified unit path that owns the enable link.
+pub const SYSTEMD_WANTS_DIR: &str = "timers.target.wants";
+/// Explicit service start timeout rendered into the validated systemd service.
+pub const SYSTEMD_START_TIMEOUT: &str = "10min";
 /// Fixed Windows task definition file name.
 pub const WINDOWS_TASK_FILE_NAME: &str = "FerunMaintenance.xml";
 /// Fixed hourly launchd interval.
@@ -119,6 +127,41 @@ pub(crate) const LAUNCHD_ENV_ALLOWLIST: &[&str] = &[
     "RUSTDOC",
 ];
 
+/// One receipt-bound native scheduler symlink.
+///
+/// The validated systemd backend owns the exact enable link
+/// `<unit-path>/timers.target.wants/<timer> -> ../<timer>`. Recording the
+/// link's own filesystem identity means cleanup can distinguish the bytes we
+/// created from a replacement that merely points at the same unit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchedulerLink {
+    pub path: PathBuf,
+    pub target: PathBuf,
+    pub device: u64,
+    pub inode: u64,
+}
+
+/// What the last registration call actually owns.
+///
+/// The installer must never infer progress from `registration_attempted`.
+/// A pre-existing same-target link, a partial registration already cleaned up,
+/// and an ambiguous partial registration are deliberately distinct so rollback
+/// cannot stop an unverified unit or remove a link it did not create.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RegistrationState {
+    /// The call may have left a live registration; the installer must verify
+    /// and unregister the exact receipt-bound identity.
+    #[default]
+    Attempted,
+    /// The call failed before creating any owned registration or link.
+    NotOwned,
+    /// The call failed after creating owned state and exactly cleaned it up.
+    Cleaned,
+    /// The call failed and exact cleanup could not be verified. Keep the
+    /// pending receipt and touch nothing further.
+    Ambiguous,
+}
+
 /// One rendered definition file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchedulerFile {
@@ -126,6 +169,7 @@ pub struct SchedulerFile {
     pub sha256: String,
     /// Exact bytes. Small enough to keep in the receipt for exact undo.
     pub contents: Vec<u8>,
+    /// launchd label nonce, or the receipt-specific systemd unit nonce.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     launchd_nonce: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -158,6 +202,12 @@ impl SchedulerFile {
         file.launchd_nonce = nonce.to_owned();
         file.launchd_argv = argv.to_vec();
         file.launchd_evidence = Some(evidence);
+        file
+    }
+
+    fn new_systemd(path: PathBuf, contents: Vec<u8>, nonce: &str) -> Self {
+        let mut file = Self::new(path, contents);
+        file.launchd_nonce = nonce.to_owned();
         file
     }
 
@@ -256,6 +306,16 @@ pub trait Scheduler {
         Ok(())
     }
 
+    /// Verify rendered files against the live manager before any artifact is
+    /// written or activation is attempted.
+    fn preflight_files(
+        &mut self,
+        _platform: Platform,
+        _files: &[SchedulerFile],
+    ) -> Result<(), SchedulerError> {
+        Ok(())
+    }
+
     /// Check that the receipt still describes a live registration.
     fn verify_live(
         &mut self,
@@ -279,12 +339,59 @@ pub trait Scheduler {
         files: &[SchedulerFile],
     ) -> Result<(), SchedulerError>;
 
+    /// Register and return the exact symlink identities bound into the receipt.
+    fn register_bound(
+        &mut self,
+        platform: Platform,
+        files: &[SchedulerFile],
+    ) -> Result<Vec<SchedulerLink>, SchedulerError> {
+        self.register(platform, files)?;
+        Ok(Vec::new())
+    }
+
     /// Remove only the owned entry. Missing entries are not an error.
     fn unregister(
         &mut self,
         platform: Platform,
         files: &[SchedulerFile],
     ) -> Result<(), SchedulerError>;
+
+    /// Remove only the owned entry and its receipt-bound symlinks.
+    fn unregister_bound(
+        &mut self,
+        platform: Platform,
+        files: &[SchedulerFile],
+        _links: &[SchedulerLink],
+    ) -> Result<(), SchedulerError> {
+        self.unregister(platform, files)
+    }
+
+    /// Verify the live registration, including receipt-bound symlinks.
+    fn verify_live_bound(
+        &mut self,
+        platform: Platform,
+        files: &[SchedulerFile],
+        _links: &[SchedulerLink],
+    ) -> Result<(), SchedulerError> {
+        self.verify_live(platform, files)
+    }
+
+    /// Reconfirm exact absence after owned definition files were removed.
+    fn verify_absent(
+        &mut self,
+        _platform: Platform,
+        _files: &[SchedulerFile],
+        _links: &[SchedulerLink],
+    ) -> Result<(), SchedulerError> {
+        Ok(())
+    }
+
+    /// Ownership recorded by the most recent register call. The default keeps
+    /// existing launchd/fake rollback behavior; the validated systemd backend
+    /// distinguishes pre-existing conflicts from owned state.
+    fn registration_state(&self) -> RegistrationState {
+        RegistrationState::Attempted
+    }
 
     /// Reconfirm exact absence when retrying launchd cleanup, without bootout.
     fn verify_launchd_absent(&mut self, _files: &[SchedulerFile]) -> Result<(), SchedulerError> {
@@ -335,16 +442,39 @@ pub fn render_definitions(
                 Ok(vec![file])
             }
         }
-        Platform::SystemdUser if nonce.is_empty() && launchd.is_none() => Ok(vec![
-            SchedulerFile::new(
-                join_posix(definition_dir, SYSTEMD_SERVICE_FILE_NAME),
-                render_systemd_service(argv),
-            ),
-            SchedulerFile::new(
-                join_posix(definition_dir, SYSTEMD_TIMER_FILE_NAME),
-                render_systemd_timer(),
-            ),
-        ]),
+        Platform::SystemdUser if launchd.is_none() => {
+            if nonce.is_empty() {
+                // Exact bytes for a pre-validation partial receipt. Ordinary
+                // releases still use this branch only to inspect such a
+                // receipt; they do not register it.
+                Ok(vec![
+                    SchedulerFile::new(
+                        join_posix(definition_dir, SYSTEMD_SERVICE_FILE_NAME),
+                        render_systemd_service(argv),
+                    ),
+                    SchedulerFile::new(
+                        join_posix(definition_dir, SYSTEMD_TIMER_FILE_NAME),
+                        render_systemd_timer(),
+                    ),
+                ])
+            } else if valid_nonce(nonce) {
+                let (service, timer, _) = systemd_unit_names(nonce);
+                Ok(vec![
+                    SchedulerFile::new_systemd(
+                        join_posix(definition_dir, &service),
+                        render_systemd_service_unique(argv, nonce),
+                        nonce,
+                    ),
+                    SchedulerFile::new_systemd(
+                        join_posix(definition_dir, &timer),
+                        render_systemd_timer_unique(nonce),
+                        nonce,
+                    ),
+                ])
+            } else {
+                Err(SchedulerError("invalid systemd unit identity".to_owned()))
+            }
+        }
         Platform::WindowsTaskScheduler if nonce.is_empty() && launchd.is_none() => {
             Ok(vec![SchedulerFile::new(
                 join_windows(definition_dir, WINDOWS_TASK_FILE_NAME),
@@ -476,9 +606,23 @@ fn valid_nonce(nonce: &str) -> bool {
 }
 
 pub(super) fn new_nonce(platform: Platform) -> Result<String, SchedulerError> {
+    if platform == Platform::SystemdUser {
+        #[cfg(all(feature = "hosted-systemd-validation", target_os = "linux"))]
+        {
+            return random_nonce();
+        }
+        #[cfg(not(all(feature = "hosted-systemd-validation", target_os = "linux")))]
+        {
+            return Ok(String::new());
+        }
+    }
     if platform != Platform::Launchd {
         return Ok(String::new());
     }
+    random_nonce()
+}
+
+fn random_nonce() -> Result<String, SchedulerError> {
     #[cfg(unix)]
     {
         use std::io::Read as _;
@@ -649,6 +793,50 @@ fn render_systemd_timer() -> Vec<u8> {
     .into_bytes()
 }
 
+/// Exact unique unit names derived from the receipt nonce.
+///
+/// The third value is the filename of the owned `timers.target.wants` link.
+pub(super) fn systemd_unit_names(nonce: &str) -> (String, String, String) {
+    let service = format!("{SYSTEMD_UNIT_PREFIX}.{nonce}.service");
+    let timer = format!("{SYSTEMD_UNIT_PREFIX}.{nonce}.timer");
+    (service.clone(), timer.clone(), timer)
+}
+
+fn render_systemd_service_unique(argv: &[String], nonce: &str) -> Vec<u8> {
+    let command = argv
+        .iter()
+        .map(|value| quote_systemd(value))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "# Generated by ferun for receipt unit {nonce}.\n\
+         [Unit]\n\
+         Description={MAINTENANCE_DESCRIPTION}\n\
+         \n\
+         [Service]\n\
+         Type=oneshot\n\
+         ExecStart=:{command}\n\
+         TimeoutStartSec={SYSTEMD_START_TIMEOUT}\n"
+    )
+    .into_bytes()
+}
+
+fn render_systemd_timer_unique(nonce: &str) -> Vec<u8> {
+    format!(
+        "# Generated by ferun for receipt unit {nonce}.\n\
+         [Unit]\n\
+         Description={MAINTENANCE_DESCRIPTION} timer\n\
+         \n\
+         [Timer]\n\
+         OnCalendar=hourly\n\
+         Persistent=false\n\
+         \n\
+         [Install]\n\
+         WantedBy=timers.target\n"
+    )
+    .into_bytes()
+}
+
 fn render_windows_task(argv: &[String]) -> Vec<u8> {
     use std::fmt::Write as _;
     let command = argv.first().expect("validate_argv rejected an empty argv");
@@ -780,10 +968,18 @@ fn quote_windows_argument(value: &str) -> String {
 pub struct SystemScheduler {
     #[cfg(target_os = "macos")]
     launchd_diagnostics: Option<launchd::Diagnostics>,
+    #[cfg(all(target_os = "linux", feature = "hosted-systemd-validation"))]
+    systemd_registration: RegistrationState,
 }
 
 #[cfg(target_os = "macos")]
 mod launchd;
+#[cfg(all(
+    feature = "hosted-systemd-validation",
+    any(target_os = "linux", all(test, target_os = "macos"))
+))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod systemd_user;
 
 impl SystemScheduler {
     fn check_platform(platform: Platform) -> Result<(), SchedulerError> {
@@ -809,6 +1005,10 @@ impl Scheduler for SystemScheduler {
         if platform == Platform::Launchd {
             launchd::user_domain()?;
         }
+        #[cfg(all(target_os = "linux", feature = "hosted-systemd-validation"))]
+        if platform == Platform::SystemdUser {
+            systemd_user::preflight_environment()?;
+        }
         Ok(())
     }
 
@@ -824,13 +1024,35 @@ impl Scheduler for SystemScheduler {
         Ok(())
     }
 
+    fn preflight_files(
+        &mut self,
+        platform: Platform,
+        files: &[SchedulerFile],
+    ) -> Result<(), SchedulerError> {
+        let _ = platform;
+        #[cfg(all(target_os = "linux", feature = "hosted-systemd-validation"))]
+        if platform == Platform::SystemdUser {
+            return systemd_user::preflight_files(files);
+        }
+        let _ = files;
+        Ok(())
+    }
+
     fn non_registration(&self, platform: Platform) -> Option<SchedulerRefusal> {
         match platform {
             Platform::Launchd => None,
-            Platform::SystemdUser if cfg!(target_os = "linux") => Some(SchedulerRefusal {
-                platform,
-                reason: NonRegistration::UnvalidatedNativeScheduler,
-            }),
+            Platform::SystemdUser
+                if cfg!(target_os = "linux")
+                    && !cfg!(all(
+                        target_os = "linux",
+                        feature = "hosted-systemd-validation"
+                    )) =>
+            {
+                Some(SchedulerRefusal {
+                    platform,
+                    reason: NonRegistration::UnvalidatedNativeScheduler,
+                })
+            }
             Platform::WindowsTaskScheduler if cfg!(windows) => Some(SchedulerRefusal {
                 platform,
                 reason: NonRegistration::UnvalidatedNativeScheduler,
@@ -844,10 +1066,29 @@ impl Scheduler for SystemScheduler {
         platform: Platform,
         files: &[SchedulerFile],
     ) -> Result<(), SchedulerError> {
+        self.register_bound(platform, files).map(|_| ())
+    }
+
+    fn register_bound(
+        &mut self,
+        platform: Platform,
+        files: &[SchedulerFile],
+    ) -> Result<Vec<SchedulerLink>, SchedulerError> {
+        #[cfg(all(target_os = "linux", feature = "hosted-systemd-validation"))]
+        if platform == Platform::SystemdUser {
+            self.systemd_registration = RegistrationState::NotOwned;
+        }
         self.preflight(platform)?;
         #[cfg(target_os = "macos")]
         if platform == Platform::Launchd {
-            return launchd::register(files, self.launchd_diagnostics.take().as_ref());
+            launchd::register(files, self.launchd_diagnostics.take().as_ref())?;
+            return Ok(Vec::new());
+        }
+        #[cfg(all(target_os = "linux", feature = "hosted-systemd-validation"))]
+        if platform == Platform::SystemdUser {
+            let (result, state) = systemd_user::register(files);
+            self.systemd_registration = state;
+            return result;
         }
         let _ = files;
         Err(SchedulerError(format!(
@@ -860,15 +1101,28 @@ impl Scheduler for SystemScheduler {
         platform: Platform,
         files: &[SchedulerFile],
     ) -> Result<(), SchedulerError> {
+        self.unregister_bound(platform, files, &[])
+    }
+
+    fn unregister_bound(
+        &mut self,
+        platform: Platform,
+        files: &[SchedulerFile],
+        links: &[SchedulerLink],
+    ) -> Result<(), SchedulerError> {
         self.preflight(platform)?;
         #[cfg(target_os = "macos")]
         if platform == Platform::Launchd {
             return launchd::unregister(files);
         }
+        #[cfg(all(target_os = "linux", feature = "hosted-systemd-validation"))]
+        if platform == Platform::SystemdUser {
+            return systemd_user::unregister(files, links);
+        }
         // No non-macOS native entry was ever registered by the supported
         // transaction. A receipt that still claims registration must fail
         // closed instead of being discarded while the entry could remain live.
-        let _ = files;
+        let _ = (files, links);
         Err(SchedulerError(format!(
             "{platform:?} has no validated native scheduler that can be safely unregistered; refusing to remove the install receipt while a registration may remain"
         )))
@@ -879,20 +1133,68 @@ impl Scheduler for SystemScheduler {
         platform: Platform,
         files: &[SchedulerFile],
     ) -> Result<(), SchedulerError> {
+        self.verify_live_bound(platform, files, &[])
+    }
+
+    fn verify_live_bound(
+        &mut self,
+        platform: Platform,
+        files: &[SchedulerFile],
+        links: &[SchedulerLink],
+    ) -> Result<(), SchedulerError> {
         self.preflight(platform)?;
         #[cfg(target_os = "macos")]
         if platform == Platform::Launchd {
             return launchd::verify_live(files);
         }
-        let _ = files;
+        #[cfg(all(target_os = "linux", feature = "hosted-systemd-validation"))]
+        if platform == Platform::SystemdUser {
+            return systemd_user::verify_live(files, links);
+        }
+        let _ = (files, links);
         Err(SchedulerError(format!(
             "{platform:?} has no validated live native registration to verify"
         )))
     }
 
+    fn verify_absent(
+        &mut self,
+        platform: Platform,
+        files: &[SchedulerFile],
+        links: &[SchedulerLink],
+    ) -> Result<(), SchedulerError> {
+        let _ = platform;
+        #[cfg(all(target_os = "linux", feature = "hosted-systemd-validation"))]
+        if platform == Platform::SystemdUser {
+            return systemd_user::verify_absent(files, links);
+        }
+        let _ = (files, links);
+        Ok(())
+    }
+
+    fn registration_state(&self) -> RegistrationState {
+        #[cfg(all(target_os = "linux", feature = "hosted-systemd-validation"))]
+        {
+            self.systemd_registration
+        }
+        #[cfg(not(all(target_os = "linux", feature = "hosted-systemd-validation")))]
+        {
+            RegistrationState::Attempted
+        }
+    }
+
     #[cfg(target_os = "macos")]
     fn verify_launchd_absent(&mut self, files: &[SchedulerFile]) -> Result<(), SchedulerError> {
         launchd::verify_absent(files)
+    }
+
+    fn reload(&mut self, platform: Platform) -> Result<(), SchedulerError> {
+        #[cfg(all(target_os = "linux", feature = "hosted-systemd-validation"))]
+        if platform == Platform::SystemdUser {
+            return systemd_user::reload();
+        }
+        let _ = platform;
+        Ok(())
     }
 }
 
@@ -1056,7 +1358,10 @@ mod tests {
         assert!(text.contains("&amp;"));
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(
+        not(target_os = "macos"),
+        not(all(target_os = "linux", feature = "hosted-systemd-validation"))
+    ))]
     #[test]
     fn unvalidated_native_unregister_refuses_instead_of_discarding_the_receipt() {
         let platform = Platform::host();
@@ -1071,5 +1376,47 @@ mod tests {
             scheduler.unregister(platform, &[]).is_err(),
             "a receipt claiming registration must fail closed on unvalidated platforms"
         );
+    }
+
+    #[test]
+    fn systemd_nonce_renders_unique_owned_units_and_wants_name() {
+        let nonce = "12345678123456781234567812345678";
+        let files = render_definitions(
+            Platform::SystemdUser,
+            &argv(),
+            Path::new("/home/me/.config/systemd/user"),
+            nonce,
+            None,
+        )
+        .unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(
+            files[0].path,
+            Path::new("/home/me/.config/systemd/user")
+                .join(format!("ferun-maintenance.{nonce}.service"))
+        );
+        assert_eq!(
+            files[1].path,
+            Path::new("/home/me/.config/systemd/user")
+                .join(format!("ferun-maintenance.{nonce}.timer"))
+        );
+        assert!(
+            String::from_utf8(files[0].contents.clone())
+                .unwrap()
+                .contains(&format!("receipt unit {nonce}"))
+        );
+        assert!(
+            String::from_utf8(files[1].contents.clone())
+                .unwrap()
+                .contains(&format!("receipt unit {nonce}"))
+        );
+        assert!(files.iter().all(SchedulerFile::verify));
+    }
+
+    #[cfg(all(target_os = "linux", feature = "hosted-systemd-validation"))]
+    #[test]
+    fn hosted_feature_removes_the_typed_linux_non_registration() {
+        let scheduler = SystemScheduler::default();
+        assert!(scheduler.non_registration(Platform::SystemdUser).is_none());
     }
 }

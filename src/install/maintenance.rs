@@ -408,39 +408,40 @@ fn run_operation(
 
     let refusal = typed_refusal(command, target, root, &attempt)?;
     require_unchanged_audit(command, target, audit_before)?;
-    if command == "gc" && refusal.reason == RefusalReason::LegacyLayout {
-        if let Some(fallback) = legacy_fallback {
-            // The lock-first attempt refused before planning. Prove that before
-            // handing the same tree to the target-only ordinary surface.
-            let after = capture_proof(command, target, root)?;
-            proof::Snapshot::prove_equal("gc", root, &before, &after).map_err(|message| {
-                MaintenanceError::Proof {
-                    command,
-                    worktree: target.worktree.clone(),
-                    message,
-                }
-            })?;
-            before = after;
-            attempt = run_child(executable, command, fallback, &target.worktree)?;
-            if attempt.success {
-                validate_success(command, &attempt.value, root, target)?;
-                let after = capture_proof(command, target, root)?;
-                return Ok(OperationResult {
-                    value: attempt.value,
-                    outcome: OperationOutcome {
-                        operation: command,
-                        outcome: OperationStatus::Executed,
-                        refusal: None,
-                        zero_change: None,
-                        evidence_path: None,
-                    },
-                    after,
-                });
+    if command == "gc"
+        && refusal.reason == RefusalReason::LegacyLayout
+        && let Some(fallback) = legacy_fallback
+    {
+        // The lock-first attempt refused before planning. Prove that before
+        // handing the same tree to the target-only ordinary surface.
+        let after = capture_proof(command, target, root)?;
+        proof::Snapshot::prove_equal("gc", root, &before, &after).map_err(|message| {
+            MaintenanceError::Proof {
+                command,
+                worktree: target.worktree.clone(),
+                message,
             }
-            let refusal = typed_refusal(command, target, root, &attempt)?;
-            require_unchanged_audit(command, target, audit_before)?;
-            return finish_refusal(command, target, root, attempt, before, refusal, protected);
+        })?;
+        before = after;
+        attempt = run_child(executable, command, fallback, &target.worktree)?;
+        if attempt.success {
+            validate_success(command, &attempt.value, root, target)?;
+            let after = capture_proof(command, target, root)?;
+            return Ok(OperationResult {
+                value: attempt.value,
+                outcome: OperationOutcome {
+                    operation: command,
+                    outcome: OperationStatus::Executed,
+                    refusal: None,
+                    zero_change: None,
+                    evidence_path: None,
+                },
+                after,
+            });
         }
+        let refusal = typed_refusal(command, target, root, &attempt)?;
+        require_unchanged_audit(command, target, audit_before)?;
+        return finish_refusal(command, target, root, attempt, before, refusal, protected);
     }
 
     finish_refusal(command, target, root, attempt, before, refusal, protected)

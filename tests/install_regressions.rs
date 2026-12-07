@@ -7,8 +7,8 @@
 #![cfg(unix)]
 
 use ferun::install::{
-    InstallError, InstallOptions, NonRegistration, Platform, Scheduler, SchedulerFile,
-    SchedulerRefusal, UninstallOptions, install_with, uninstall_with,
+    InstallError, InstallOptions, NonRegistration, Platform, RegistrationState, Scheduler,
+    SchedulerFile, SchedulerRefusal, UninstallOptions, install_with, uninstall_with,
 };
 use std::cell::RefCell;
 use std::fs;
@@ -23,9 +23,14 @@ struct FakeScheduler {
     fail_register: bool,
     fail_unregister: bool,
     non_registration: Option<SchedulerRefusal>,
+    registration_state: RegistrationState,
 }
 
 impl Scheduler for FakeScheduler {
+    fn registration_state(&self) -> RegistrationState {
+        self.registration_state
+    }
+
     fn non_registration(&self, platform: Platform) -> Option<SchedulerRefusal> {
         self.non_registration
             .clone()
@@ -286,6 +291,43 @@ fn sweep(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
 }
 
 #[test]
+fn windows_install_refuses_before_inputs_or_writes_and_leaves_state_untouched() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let before = sweep(&root);
+    let options = InstallOptions {
+        ferun_executable: root.join("missing-ferun"),
+        inputs: root.join("missing-inputs.json"),
+        hook_root: root.join("missing-hooks"),
+        cargo: root.join("missing-cargo"),
+        no_local_reuse: true,
+        no_slim_debuginfo: true,
+        home: root.join("missing-home"),
+        cargo_home: root.join("missing-cargo-home"),
+        state_dir: root.join("missing-state/ferun"),
+        git_executable: root.join("missing-git"),
+        platform: Platform::WindowsTaskScheduler,
+        git_config_global: Some(root.join("missing-gitconfig")),
+        git_config_no_system: true,
+    };
+    let mut scheduler = FakeScheduler::default();
+    let error = install_with(&options, &mut scheduler).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("native Task Scheduler ownership")
+            && error.to_string().contains("deferred to a later version"),
+        "{error}"
+    );
+    assert_eq!(
+        sweep(&root),
+        before,
+        "Windows install refusal must not load inputs or write any owned artifact"
+    );
+    assert!(scheduler.events.borrow().is_empty());
+}
+
+#[test]
 fn install_is_real_idempotent_and_exactly_undoable() {
     let fixture = Fixture::new("fresh", false, false);
     let mut scheduler = FakeScheduler::default();
@@ -403,7 +445,7 @@ fn install_is_real_idempotent_and_exactly_undoable() {
 
 #[test]
 fn explicit_unvalidated_native_scheduler_installs_only_hook_profile_and_receipt() {
-    for platform in [Platform::SystemdUser, Platform::WindowsTaskScheduler] {
+    for platform in [Platform::SystemdUser] {
         let fixture = Fixture::new("partial-native", false, false);
         let mut options = fixture.options();
         options.platform = platform;
@@ -647,6 +689,62 @@ fn ambiguous_scheduler_rollback_keeps_pending_receipt_and_definitions() {
             .recovered_pending
     );
     assert!(!fixture.receipt_path().exists());
+}
+
+#[test]
+fn registration_not_owned_never_calls_unregister_and_removes_owned_files() {
+    let fixture = Fixture::new("not-owned-registration", false, false);
+    let mut scheduler = FakeScheduler {
+        fail_register: true,
+        registration_state: RegistrationState::NotOwned,
+        ..FakeScheduler::default()
+    };
+    let error = install_with(&fixture.options(), &mut scheduler).unwrap_err();
+    assert!(matches!(error, InstallError::Scheduler(_)), "{error}");
+    assert!(
+        scheduler
+            .events
+            .borrow()
+            .iter()
+            .all(|event| !event.starts_with("unregister:")),
+        "an unowned registration must never be stopped or removed: {:?}",
+        scheduler.events.borrow()
+    );
+    assert!(!fixture.receipt_path().exists());
+    assert!(fixture.scheduler_files().iter().all(|path| !path.exists()));
+    assert!(!fixture.hook_path().exists());
+    assert!(!fixture.cargo_config().exists());
+    assert_eq!(fixture.global_hooks_path(), None);
+}
+
+#[test]
+fn ambiguous_registration_retains_pending_receipt_and_all_artifacts() {
+    let fixture = Fixture::new("ambiguous-registration", false, false);
+    let mut scheduler = FakeScheduler {
+        fail_register: true,
+        registration_state: RegistrationState::Ambiguous,
+        ..FakeScheduler::default()
+    };
+    let error = install_with(&fixture.options(), &mut scheduler).unwrap_err();
+    assert!(error.to_string().contains("rollback incomplete"), "{error}");
+    assert!(
+        scheduler
+            .events
+            .borrow()
+            .iter()
+            .all(|event| !event.starts_with("unregister:")),
+        "ambiguous ownership must not stop or remove unverified scheduler state: {:?}",
+        scheduler.events.borrow()
+    );
+    assert!(fixture.receipt_path().is_file());
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.receipt_path()).unwrap()).unwrap();
+    assert_eq!(receipt["pending"], true);
+    assert!(fixture.scheduler_files().iter().all(|path| path.is_file()));
+    assert!(
+        fixture.hook_path().is_file() && fixture.cargo_config().is_file(),
+        "ambiguous rollback must retain the whole pending transaction"
+    );
 }
 
 #[test]
