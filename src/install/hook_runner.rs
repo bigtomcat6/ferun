@@ -8,16 +8,19 @@
 //! stays cold; any seed failure is reported on stderr and never fails checkout.
 //!
 //! A caller may explicitly opt in to seed-space evidence by setting
-//! `FERUN_HOOK_SEED_EVIDENCE` to a non-empty value. In that mode the helper
-//! reads `/bin/df -kP` used KiB for the canonical recipient immediately before
-//! and after the real scoped seed, then emits one stderr marker with the actual
-//! seed JSON. Interactive hooks are unchanged when the opt-in is absent.
+//! `FERUN_HOOK_SEED_EVIDENCE` to a non-empty value. In that mode each
+//! measurement first runs checked `/bin/sync`, then accepts only a bounded run
+//! of identical `/bin/df -kP` used KiB readings from the expected mounted
+//! device immediately before and after the real scoped seed, then emits one
+//! stderr marker with the actual seed JSON. Interactive hooks are unchanged
+//! when the opt-in is absent.
 
 use super::inputs::{MaintenanceInputs, MaintenanceTarget, trusted_directory, trusted_path};
 use serde::Serialize;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// Opt-in environment variable for the seed-space evidence marker.
 pub const HOOK_SEED_EVIDENCE_ENV: &str = "FERUN_HOOK_SEED_EVIDENCE";
@@ -25,6 +28,13 @@ const HOOK_SEED_EVIDENCE_MARKER: &str = "FERUN_HOOK_SEED_EVIDENCE";
 const HOOK_SEED_EVIDENCE_SCHEMA: &str = "ferun.hook.seed-evidence/v1";
 const HOOK_SEED_EVIDENCE_DIAGNOSTIC_MARKER: &str = "FERUN_HOOK_SEED_EVIDENCE_DIAGNOSTIC";
 const HOOK_SEED_EVIDENCE_DIAGNOSTIC_SCHEMA: &str = "ferun.hook.seed-evidence-diagnostic/v1";
+/// Consecutive identical `/bin/df -kP` used KiB readings required to accept a
+/// measurement burst.
+const DF_STABLE_READS: usize = 3;
+/// Maximum readings in one burst before the measurement is reported unstable.
+const DF_MAX_READS: usize = 6;
+/// Delay between consecutive readings in one burst.
+const DF_SAMPLE_INTERVAL: Duration = Duration::from_millis(50);
 
 #[cfg(target_os = "macos")]
 const SEED_REPORT_SCHEMA: &str = crate::seed::entry::SEED_REPORT_SCHEMA;
@@ -45,7 +55,73 @@ pub struct HookSeedReport {
     pub seed_exit: Option<i32>,
 }
 
+/// One `/bin/df -kP` reading for the expected mounted device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DfReading {
+    device: String,
+    used_kib: u64,
+}
+
+/// One accepted bounded burst of `/bin/df -kP` readings.
+///
+/// `device` is the mounted device named by the first reading and required for
+/// every later reading; it is intentionally not part of the evidence schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct DfSamples {
+    #[serde(skip)]
+    device: String,
+    samples_used_kib: Vec<u64>,
+    used_kib: u64,
+    read_count: usize,
+    drift_kib: u64,
+}
+
+impl DfSamples {
+    fn from_readings(readings: &[DfReading]) -> Result<Self, String> {
+        let first = readings
+            .first()
+            .ok_or_else(|| "/bin/df -kP produced no readings".to_owned())?;
+        if readings
+            .iter()
+            .any(|reading| reading.device != first.device)
+        {
+            return Err("df readings name more than one mounted device".into());
+        }
+        if readings.len() < DF_STABLE_READS
+            || !readings[readings.len() - DF_STABLE_READS..]
+                .windows(2)
+                .all(|pair| pair[0].used_kib == pair[1].used_kib)
+        {
+            return Err(format!(
+                "df used KiB did not stay identical for {DF_STABLE_READS} consecutive reads"
+            ));
+        }
+        let samples_used_kib: Vec<u64> = readings.iter().map(|reading| reading.used_kib).collect();
+        let used_kib = readings.last().expect("readings are non-empty").used_kib;
+        let max_used_kib = samples_used_kib
+            .iter()
+            .max()
+            .expect("readings are non-empty");
+        let min_used_kib = samples_used_kib
+            .iter()
+            .min()
+            .expect("readings are non-empty");
+        let drift_kib = max_used_kib - min_used_kib;
+        Ok(Self {
+            device: first.device.clone(),
+            samples_used_kib,
+            used_kib,
+            read_count: readings.len(),
+            drift_kib,
+        })
+    }
+}
+
 /// Exact stderr marker payload for one successful measured seed.
+///
+/// `before_df` and `after_df` each serialize exactly as
+/// `{"samples_used_kib":[u64],"used_kib":u64,"read_count":usize,"drift_kib":u64}`;
+/// `used_before_kib` and `used_after_kib` equal the matching `used_kib`.
 #[derive(Debug, Serialize)]
 struct HookSeedEvidence<'a> {
     schema: &'static str,
@@ -53,6 +129,8 @@ struct HookSeedEvidence<'a> {
     donor: &'a str,
     used_before_kib: u64,
     used_after_kib: u64,
+    before_df: DfSamples,
+    after_df: DfSamples,
     seed_exit_code: i32,
     /// Exact Cargo home the seed child metadata environment resolves.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -172,14 +250,15 @@ fn run_hook_seed_with(
         .then(|| seed_child_effective_cargo_home(&command))
         .flatten();
     let effective_cargo_home_text = effective_cargo_home.as_deref().and_then(Path::to_str);
-    // The recipient is already checked out. Measure the mount containing it
-    // immediately before and after the real scoped seed so the host can
-    // subtract only seed work, never the worktree checkout itself.
-    let used_before = evidence.then(|| df_used_kib(&worktree));
+    // The recipient is already checked out. Before each burst, flush writes and
+    // accept only a bounded run of identical df readings from the expected
+    // mounted device, so the host can subtract only seed work, never the
+    // worktree commit itself or an unstable reading.
+    let before_df = evidence.then(|| measured_df_samples(&worktree));
     let output = command
         .output()
         .map_err(|error| format!("cannot run ferun seed: {error}"))?;
-    let used_after = evidence.then(|| df_used_kib(&worktree));
+    let after_df = evidence.then(|| measured_df_samples(&worktree));
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         eprintln!(
@@ -209,8 +288,8 @@ fn run_hook_seed_with(
         emit_measured_evidence(
             &worktree,
             &donor.worktree,
-            used_before,
-            used_after,
+            before_df,
+            after_df,
             output.status.code().unwrap_or(0),
             effective_cargo_home_text,
             &output.stdout,
@@ -291,8 +370,87 @@ fn evidence_requested() -> bool {
     std::env::var_os(HOOK_SEED_EVIDENCE_ENV).is_some_and(|value| !value.is_empty())
 }
 
-/// Exact `/bin/df -kP` used KiB for the filesystem containing `path`.
-fn df_used_kib(path: &Path) -> Result<u64, String> {
+/// Run `/bin/sync` and reject any failure before a measurement burst.
+fn checked_sync() -> Result<(), String> {
+    let output = Command::new("/bin/sync")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| format!("cannot run /bin/sync: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "/bin/sync failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Checked sync followed by one bounded stable `/bin/df -kP` burst.
+fn measured_df_samples(path: &Path) -> Result<DfSamples, String> {
+    measured_df_samples_with(path, checked_sync, df_reading)
+}
+
+fn measured_df_samples_with(
+    path: &Path,
+    sync: impl FnOnce() -> Result<(), String>,
+    read: impl FnMut(&Path) -> Result<DfReading, String>,
+) -> Result<DfSamples, String> {
+    sync()?;
+    sample_stable_df(path, read)
+}
+
+/// Sample at a short interval until a bounded run of identical used KiB values
+/// is observed on the expected mounted device. Differences are never averaged,
+/// minimized, or tolerated: no stable run within the bound is an error.
+fn sample_stable_df(
+    path: &Path,
+    mut read: impl FnMut(&Path) -> Result<DfReading, String>,
+) -> Result<DfSamples, String> {
+    let mut readings: Vec<DfReading> = Vec::with_capacity(DF_MAX_READS);
+    let mut expected_device: Option<String> = None;
+    for attempt in 0..DF_MAX_READS {
+        if attempt > 0 {
+            std::thread::sleep(DF_SAMPLE_INTERVAL);
+        }
+        let reading = read(path)?;
+        match &expected_device {
+            Some(device) if reading.device != *device => {
+                return Err(format!(
+                    "df reported mounted device {} instead of expected mounted device {} for {}",
+                    reading.device,
+                    device,
+                    path.display()
+                ));
+            }
+            Some(_) => {}
+            None => expected_device = Some(reading.device.clone()),
+        }
+        readings.push(reading);
+        if readings.len() >= DF_STABLE_READS
+            && readings[readings.len() - DF_STABLE_READS..]
+                .windows(2)
+                .all(|pair| pair[0].used_kib == pair[1].used_kib)
+        {
+            return DfSamples::from_readings(&readings);
+        }
+    }
+    Err(format!(
+        "df used KiB did not stay identical for {DF_STABLE_READS} consecutive reads on {} within {DF_MAX_READS} reads: {:?}",
+        path.display(),
+        readings
+            .iter()
+            .map(|reading| reading.used_kib)
+            .collect::<Vec<_>>()
+    ))
+}
+
+/// Exact `/bin/df -kP` used KiB and mounted device for `path`.
+fn df_reading(path: &Path) -> Result<DfReading, String> {
     let output = Command::new("/bin/df")
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -312,11 +470,11 @@ fn df_used_kib(path: &Path) -> Result<u64, String> {
     }
     let stdout = std::str::from_utf8(&output.stdout)
         .map_err(|error| format!("/bin/df -kP output is not UTF-8: {error}"))?;
-    parse_df_used_kib(stdout)
+    parse_df_reading(stdout)
 }
 
-/// Parse the `Used` column (third field) of the last `/bin/df -kP` line.
-fn parse_df_used_kib(stdout: &str) -> Result<u64, String> {
+/// Parse the `Filesystem` and `Used` columns of the last `/bin/df -kP` line.
+fn parse_df_reading(stdout: &str) -> Result<DfReading, String> {
     let line = stdout
         .lines()
         .rev()
@@ -332,21 +490,36 @@ fn parse_df_used_kib(stdout: &str) -> Result<u64, String> {
             line.trim()
         ));
     }
-    fields[2]
+    let used_kib = fields[2]
         .parse::<u64>()
-        .map_err(|_| format!("/bin/df -kP used column is not an integer: {}", fields[2]))
+        .map_err(|_| format!("/bin/df -kP used column is not an integer: {}", fields[2]))?;
+    Ok(DfReading {
+        device: fields[0].to_owned(),
+        used_kib,
+    })
+}
+
+/// Both measurement bursts must describe the same expected mounted device.
+fn same_measured_device(before: &DfSamples, after: &DfSamples) -> Result<(), String> {
+    if before.device == after.device {
+        return Ok(());
+    }
+    Err(format!(
+        "df mounted device changed between before and after: {} vs {}",
+        before.device, after.device
+    ))
 }
 
 fn emit_measured_evidence(
     worktree: &Path,
     donor: &Path,
-    used_before: Option<Result<u64, String>>,
-    used_after: Option<Result<u64, String>>,
+    before_df: Option<Result<DfSamples, String>>,
+    after_df: Option<Result<DfSamples, String>>,
     seed_exit_code: i32,
     effective_cargo_home: Option<&str>,
     seed_stdout: &[u8],
 ) {
-    let (used_before, used_after) = match (used_before, used_after) {
+    let (before_df, after_df) = match (before_df, after_df) {
         (Some(Ok(before)), Some(Ok(after))) => (before, after),
         (Some(Err(error)), _) | (_, Some(Err(error))) => {
             emit_evidence_diagnostic(
@@ -371,6 +544,17 @@ fn emit_measured_evidence(
             return;
         }
     };
+    if let Err(error) = same_measured_device(&before_df, &after_df) {
+        emit_evidence_diagnostic(
+            "df-unavailable",
+            worktree,
+            Some(donor),
+            Some(0),
+            effective_cargo_home,
+            &error,
+        );
+        return;
+    }
     let seed = match validate_seed_report(seed_stdout, worktree, donor) {
         Ok(seed) => seed,
         Err(error) => {
@@ -388,8 +572,8 @@ fn emit_measured_evidence(
     match seed_evidence_line(
         worktree,
         donor,
-        used_before,
-        used_after,
+        before_df,
+        after_df,
         seed_exit_code,
         effective_cargo_home,
         seed,
@@ -446,12 +630,14 @@ fn validate_seed_report(
 fn seed_evidence_line(
     worktree: &Path,
     donor: &Path,
-    used_before_kib: u64,
-    used_after_kib: u64,
+    before_df: DfSamples,
+    after_df: DfSamples,
     seed_exit_code: i32,
     effective_cargo_home: Option<&str>,
     seed: serde_json::Value,
 ) -> Result<String, String> {
+    let used_before_kib = before_df.used_kib;
+    let used_after_kib = after_df.used_kib;
     let evidence = HookSeedEvidence {
         schema: HOOK_SEED_EVIDENCE_SCHEMA,
         worktree: worktree
@@ -462,6 +648,8 @@ fn seed_evidence_line(
             .ok_or_else(|| "donor path is not UTF-8".to_owned())?,
         used_before_kib,
         used_after_kib,
+        before_df,
+        after_df,
         seed_exit_code,
         effective_cargo_home,
         seed,
@@ -765,56 +953,56 @@ mod tests {
     }
 
     #[test]
-    fn df_parser_uses_the_third_column_of_the_last_filesystem_line() {
+    fn df_parser_uses_the_third_column_and_device_of_the_last_filesystem_line() {
         let stdout = "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
                       /dev/disk3s1s1 970000000 100000000 870000000 11% /\n";
-        assert_eq!(parse_df_used_kib(stdout).unwrap(), 100_000_000);
+        let reading = parse_df_reading(stdout).unwrap();
+        assert_eq!(reading.device, "/dev/disk3s1s1");
+        assert_eq!(reading.used_kib, 100_000_000);
 
         // A trailing blank line is not a filesystem line.
-        assert_eq!(
-            parse_df_used_kib(&format!("{stdout}\n")).unwrap(),
-            100_000_000
-        );
+        assert_eq!(parse_df_reading(&format!("{stdout}\n")).unwrap(), reading);
 
         // The mount path may contain spaces; the fixed left columns still win.
-        assert_eq!(
-            parse_df_used_kib(
-                "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
-                 /dev/disk9 8 7 1 88% /Volumes/Recipient Space\n"
-            )
-            .unwrap(),
-            7
-        );
+        let reading = parse_df_reading(
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                 /dev/disk9 8 7 1 88% /Volumes/Recipient Space\n",
+        )
+        .unwrap();
+        assert_eq!(reading.device, "/dev/disk9");
+        assert_eq!(reading.used_kib, 7);
     }
 
     #[test]
     fn df_parser_handles_boundary_values_and_rejects_short_or_non_numeric_lines() {
         assert_eq!(
-            parse_df_used_kib(
+            parse_df_reading(
                 "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
                  /dev/disk1 0 0 0 100% /r\n"
             )
-            .unwrap(),
+            .unwrap()
+            .used_kib,
             0
         );
         assert_eq!(
-            parse_df_used_kib(
+            parse_df_reading(
                 "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
                  /dev/disk1 18446744073709551615 18446744073709551615 0 100% /r\n"
             )
-            .unwrap(),
+            .unwrap()
+            .used_kib,
             u64::MAX
         );
         assert!(
-            parse_df_used_kib("Filesystem 1024-blocks Used Available Capacity Mounted on\n")
+            parse_df_reading("Filesystem 1024-blocks Used Available Capacity Mounted on\n")
                 .is_err()
         );
         assert!(
-            parse_df_used_kib("/dev/disk1 1 2 3 4%\n").is_err(),
+            parse_df_reading("/dev/disk1 1 2 3 4%\n").is_err(),
             "a line with no mount column is not a POSIX -P record"
         );
         assert!(
-            parse_df_used_kib("/dev/disk1 1 not-a-number 3 4% /r\n").is_err(),
+            parse_df_reading("/dev/disk1 1 not-a-number 3 4% /r\n").is_err(),
             "the used column must be an integer"
         );
     }
@@ -878,8 +1066,19 @@ mod tests {
         assert_eq!(SEED_REPORT_SCHEMA, crate::seed::entry::SEED_REPORT_SCHEMA);
     }
 
+    fn samples(device: &str, values: &[u64]) -> DfSamples {
+        let readings: Vec<DfReading> = values
+            .iter()
+            .map(|used_kib| DfReading {
+                device: device.to_owned(),
+                used_kib: *used_kib,
+            })
+            .collect();
+        DfSamples::from_readings(&readings).unwrap()
+    }
+
     #[test]
-    fn evidence_line_is_one_marker_with_boundary_numbers_and_actual_seed_json() {
+    fn evidence_line_matches_scalars_to_exact_before_and_after_df_objects() {
         let seed = serde_json::json!({
             "schema": SEED_REPORT_SCHEMA,
             "complete": true,
@@ -889,8 +1088,8 @@ mod tests {
         let line = seed_evidence_line(
             Path::new("/recipient"),
             Path::new("/donor"),
-            0,
-            u64::MAX,
+            samples("/dev/disk9", &[0, 0, 0]),
+            samples("/dev/disk9", &[u64::MAX, u64::MAX, u64::MAX]),
             0,
             Some("/exact/cargo-home"),
             seed,
@@ -906,12 +1105,181 @@ mod tests {
         assert_eq!(value["schema"], "ferun.hook.seed-evidence/v1");
         assert_eq!(value["worktree"], "/recipient");
         assert_eq!(value["donor"], "/donor");
+        assert_eq!(value["used_before_kib"], value["before_df"]["used_kib"]);
+        assert_eq!(value["used_after_kib"], value["after_df"]["used_kib"]);
         assert_eq!(value["used_before_kib"].as_u64(), Some(0));
         assert_eq!(value["used_after_kib"].as_u64(), Some(u64::MAX));
+        assert_eq!(
+            value["before_df"],
+            serde_json::json!({
+                "samples_used_kib": [0, 0, 0],
+                "used_kib": 0,
+                "read_count": 3,
+                "drift_kib": 0,
+            })
+        );
+        assert_eq!(
+            value["after_df"],
+            serde_json::json!({
+                "samples_used_kib": [u64::MAX, u64::MAX, u64::MAX],
+                "used_kib": u64::MAX,
+                "read_count": 3,
+                "drift_kib": 0,
+            })
+        );
         assert_eq!(value["seed_exit_code"].as_i64(), Some(0));
         assert_eq!(value["effective_cargo_home"], "/exact/cargo-home");
         assert_eq!(value["seed"]["schema"], SEED_REPORT_SCHEMA);
         assert_eq!(value["seed"]["destination_worktree"], "/recipient");
+    }
+
+    #[test]
+    fn stable_sampling_accepts_only_a_bounded_identical_run_on_one_device() {
+        use std::cell::Cell;
+        let readings = [
+            DfReading {
+                device: "/dev/disk9".into(),
+                used_kib: 100,
+            },
+            DfReading {
+                device: "/dev/disk9".into(),
+                used_kib: 101,
+            },
+            DfReading {
+                device: "/dev/disk9".into(),
+                used_kib: 101,
+            },
+            DfReading {
+                device: "/dev/disk9".into(),
+                used_kib: 101,
+            },
+        ];
+        let reads = Cell::new(0);
+        let samples = sample_stable_df(Path::new("/recipient"), |_| {
+            reads.set(reads.get() + 1);
+            Ok(readings[reads.get() - 1].clone())
+        })
+        .unwrap();
+        assert_eq!(reads.get(), 4);
+        assert_eq!(samples.device, "/dev/disk9");
+        assert_eq!(samples.samples_used_kib, [100, 101, 101, 101]);
+        assert_eq!(samples.used_kib, 101);
+        assert_eq!(samples.read_count, 4);
+        assert_eq!(samples.drift_kib, 1);
+    }
+
+    #[test]
+    fn stable_sampling_rejects_a_bounded_unstable_burst_without_min_or_average() {
+        use std::cell::Cell;
+        let values = [100, 101, 100, 101, 100, 101];
+        let reads = Cell::new(0);
+        let error = sample_stable_df(Path::new("/recipient"), |_| {
+            let used_kib = values[reads.get()];
+            reads.set(reads.get() + 1);
+            Ok(DfReading {
+                device: "/dev/disk9".into(),
+                used_kib,
+            })
+        })
+        .unwrap_err();
+        assert_eq!(reads.get(), DF_MAX_READS);
+        assert!(error.contains("did not stay identical"));
+        assert!(error.contains("within 6 reads"));
+    }
+
+    #[test]
+    fn stable_sampling_rejects_a_changed_mounted_device() {
+        use std::cell::Cell;
+        let readings = [
+            DfReading {
+                device: "/dev/disk9".into(),
+                used_kib: 100,
+            },
+            DfReading {
+                device: "/dev/disk10".into(),
+                used_kib: 100,
+            },
+        ];
+        let reads = Cell::new(0);
+        let error = sample_stable_df(Path::new("/recipient"), |_| {
+            reads.set(reads.get() + 1);
+            Ok(readings[reads.get() - 1].clone())
+        })
+        .unwrap_err();
+        assert_eq!(reads.get(), 2);
+        assert!(error.contains("expected mounted device /dev/disk9"));
+    }
+
+    #[test]
+    fn before_and_after_measurements_require_the_same_mounted_device() {
+        let before = samples("/dev/disk9", &[1, 1, 1]);
+        assert!(same_measured_device(&before, &samples("/dev/disk9", &[9, 9, 9])).is_ok());
+        let error = same_measured_device(&before, &samples("/dev/disk10", &[1, 1, 1])).unwrap_err();
+        assert!(error.contains("/dev/disk9"));
+        assert!(error.contains("/dev/disk10"));
+    }
+
+    #[test]
+    fn checked_sync_runs_before_the_first_read_and_reports_its_failure() {
+        use std::cell::Cell;
+        // Fake sync: unit tests must never execute a real /bin/sync.
+        let synced = Cell::new(false);
+        let read = Cell::new(false);
+        let error = measured_df_samples_with(
+            Path::new("/recipient"),
+            || {
+                synced.set(true);
+                Err("checked sync failed".to_owned())
+            },
+            |_| {
+                read.set(true);
+                Ok(DfReading {
+                    device: "/dev/disk9".into(),
+                    used_kib: 1,
+                })
+            },
+        )
+        .unwrap_err();
+        assert!(synced.get());
+        assert!(!read.get());
+        assert_eq!(error, "checked sync failed");
+    }
+
+    #[test]
+    fn read_failure_produces_no_measurement_value() {
+        let error = measured_df_samples_with(
+            Path::new("/recipient"),
+            || Ok(()),
+            |_| Err("df read failed".to_owned()),
+        )
+        .unwrap_err();
+        assert_eq!(error, "df read failed");
+    }
+
+    #[test]
+    fn checked_sync_precedes_every_stable_measurement_burst() {
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::new());
+        let values = [7, 7, 7];
+        let samples = measured_df_samples_with(
+            Path::new("/recipient"),
+            || {
+                events.borrow_mut().push("sync");
+                Ok(())
+            },
+            |_| {
+                events.borrow_mut().push("read");
+                let used_kib = values[events.borrow().len() - 2];
+                Ok(DfReading {
+                    device: "/dev/disk9".into(),
+                    used_kib,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(*events.borrow(), ["sync", "read", "read", "read"]);
+        assert_eq!(samples.used_kib, 7);
+        assert_eq!(samples.read_count, 3);
     }
 }
 
