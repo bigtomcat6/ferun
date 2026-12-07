@@ -10133,7 +10133,7 @@ run_maintenance() {
   local before_size after_size before_runs after_runs before_pid after_pid
   if [ "$PREFLIGHT" = "1" ]; then
     budget="$PREFLIGHT_BUDGET_SECONDS"
-    [ "$budget" -gt 0 ] || block "preflight requires a positive whole-job budget"
+    [ "$budget" -gt 0 ] || block "preflight requires a positive whole-job budget: budget=${budget:-unset} PREFLIGHT_BUDGET_SECONDS=${PREFLIGHT_BUDGET_SECONDS:-unset}"
   fi
   [ ! -e "$audit" ] && [ ! -L "$audit" ] && [ ! -e "$sidecar" ] && [ ! -L "$sidecar" ] ||
     block "maintenance audit or proof sidecar already exists: audit=$audit sidecar=$sidecar"
