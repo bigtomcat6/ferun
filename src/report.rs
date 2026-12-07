@@ -173,6 +173,32 @@ pub struct UnresolvedReport {
     pub bytes: Option<u64>,
 }
 
+/// One observed loose `.rcgu.o` decision from GC planning.
+///
+/// This is evidence only, never mutation permission: only a positive `planned`
+/// or `evicted` status accompanied by the existing operation plan/audit means
+/// Ferun changed anything. `path` is lexical and target-relative as scanned;
+/// `dev`, `ino`, and `nlink` are emitted only when that exact identity had
+/// already been observed by a selection gate. Missing identity is explicit via
+/// an `unresolved` status, not a fabricated default. Numeric fields are JSON
+/// integers so Rust, Python, and JavaScript decoders see the same integral
+/// value rather than a formatted float.
+#[derive(Debug, Clone, Serialize)]
+pub struct LooseObjectDecision {
+    pub target_root: PathBuf,
+    pub path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dev: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ino: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nlink: Option<u64>,
+    pub layout: String,
+    pub status: String,
+    pub reason_code: String,
+    pub reason: String,
+}
+
 /// Duplicate-content counters, deliberately separate from storage totals.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RecoverableReport {
@@ -295,6 +321,12 @@ pub struct CommandReport {
     pub files: Vec<FileReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<ItemReport>,
+    /// Additive GC-only evidence for every loose `.rcgu.o` object the existing
+    /// legacy/modern selection scans observed. It never changes plans, totals,
+    /// audit records, or deletion authority. Maintenance embeds this same GC
+    /// JSON value unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loose_object_decisions: Vec<LooseObjectDecision>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -336,6 +368,7 @@ impl CommandReport {
             recoverable: None,
             files: Vec::new(),
             items: Vec::new(),
+            loose_object_decisions: Vec::new(),
             errors: Vec::new(),
             audit_path: None,
             refusal: None,

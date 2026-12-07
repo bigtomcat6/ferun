@@ -74,8 +74,8 @@ use crate::lock::{
 use crate::loose_archiver::parse_archive;
 use crate::loose_macho::{self, MachoKind, OsoForm};
 use crate::report::{
-    Command, CommandReport, ConfigSummary, ItemReport, LayoutReport, Mode, ReclaimBasis,
-    RefusalReason, RunStatus, UnitReport, UnresolvedReport,
+    Command, CommandReport, ConfigSummary, ItemReport, LayoutReport, LooseObjectDecision, Mode,
+    ReclaimBasis, RefusalReason, RunStatus, UnitReport, UnresolvedReport,
 };
 use crate::roots::{FilesystemSafety, ResolvedRoots, filesystem_safety};
 use crate::util::{is_volatile_path, layout_name, older_than_days, system_time_to_unix_ms};
@@ -1891,6 +1891,10 @@ struct PlanItem {
     profile: PathBuf,
     snapshot: Option<(CandidateProof, QuarantineDestination)>,
     loose: Option<LooseSnapshot>,
+    /// Index and selection reason code for a modern loose object that planning
+    /// selected for mutation. Report-only and rejected decisions are never
+    /// linked because apply cannot change them.
+    loose_decision: Option<(usize, &'static str)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1992,6 +1996,7 @@ fn plan_item(
         profile: profile.to_path_buf(),
         snapshot,
         loose,
+        loose_decision: None,
     });
 }
 
@@ -2585,6 +2590,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_loose_objects(
     plan: &mut Vec<PlanItem>,
     report: &mut CommandReport,
@@ -2608,13 +2614,50 @@ fn plan_loose_objects(
         if !name.ends_with(".rcgu.o") {
             continue;
         }
-        let Some(shape) = loose_object_shape(&entry.path) else {
-            continue;
+        let shape = match classify_loose_object(&entry.path) {
+            Ok(shape) => shape,
+            Err(rejection) => {
+                record_loose_decision(
+                    report,
+                    target,
+                    entry,
+                    "legacy",
+                    rejection.status,
+                    rejection.code,
+                    rejection.reason,
+                    rejection.stamp,
+                );
+                continue;
+            }
         };
         let Some(anchor) = entry.modified.or_else(|| dir_mtime(profile.path.as_path())) else {
+            record_loose_decision(
+                report,
+                target,
+                entry,
+                "legacy",
+                "unresolved",
+                "modification-time-unavailable",
+                "legacy loose-object age could not be observed; no selection was made".to_owned(),
+                Some(shape.stamp),
+            );
             continue;
         };
         if !older_than_days(now, anchor, config.idle_days) {
+            record_loose_decision(
+                report,
+                target,
+                entry,
+                "legacy",
+                "report-only",
+                "idle-age-not-reached",
+                format!(
+                    "newest observed legacy loose-object modification is not older than {}d; \
+                     retained",
+                    config.idle_days
+                ),
+                Some(shape.stamp),
+            );
             continue;
         }
         let unit = UnitRef {
@@ -2643,6 +2686,20 @@ fn plan_loose_objects(
                     .unwrap_or_default()
             )
         };
+        record_loose_decision(
+            report,
+            target,
+            entry,
+            "legacy",
+            "report-only",
+            if stale {
+                "stale-report-only"
+            } else {
+                "legacy-report-only"
+            },
+            reason.clone(),
+            Some(shape.stamp),
+        );
         plan_item(
             plan,
             report,
@@ -2666,43 +2723,221 @@ struct LooseShape {
     crate_name: String,
     hash: String,
     sibling: PathBuf,
+    stamp: FileStamp,
+}
+
+/// The first legacy/modern selection gate that stopped a loose object.
+struct LooseRejection {
+    /// `report-only` for a positive retention gate, `unresolved` when the
+    /// existing gate could not observe complete evidence.
+    status: &'static str,
+    code: &'static str,
+    reason: String,
+    /// Present only when the gate had already observed the exact object stamp.
+    stamp: Option<FileStamp>,
+}
+
+impl LooseRejection {
+    fn retained(
+        code: &'static str,
+        reason: impl Into<String>,
+        stamp: Option<FileStamp>,
+    ) -> Box<Self> {
+        Box::new(Self {
+            status: "report-only",
+            code,
+            reason: reason.into(),
+            stamp,
+        })
+    }
+
+    fn unresolved(code: &'static str, reason: impl Into<String>) -> Box<Self> {
+        Box::new(Self {
+            status: "unresolved",
+            code,
+            reason: reason.into(),
+            stamp: None,
+        })
+    }
+}
+
+/// Record one loose-object decision without reading the file again.
+#[allow(clippy::too_many_arguments)]
+fn record_loose_decision(
+    report: &mut CommandReport,
+    target: &Target,
+    entry: &Entry,
+    layout: &str,
+    status: &str,
+    reason_code: &str,
+    reason: String,
+    stamp: Option<FileStamp>,
+) -> usize {
+    let (dev, ino, nlink) = stamp.map_or((None, None, None), |stamp| {
+        (
+            Some(stamp.key.volume),
+            u64::try_from(stamp.key.file_id).ok(),
+            Some(stamp.hard_links),
+        )
+    });
+    // Recompute the lexical target-relative spelling from the absolute scan
+    // path. Existing synthetic tests populate `relative_path` from a profile,
+    // while real discovery populates it from the target; the rooted path is the
+    // stable contract for both and never follows a link or touches the disk.
+    let relative = entry
+        .path
+        .strip_prefix(&target.root)
+        .unwrap_or(&entry.relative_path);
+    let index = report.loose_object_decisions.len();
+    report.loose_object_decisions.push(LooseObjectDecision {
+        target_root: target.root.clone(),
+        path: relative.to_path_buf(),
+        dev,
+        ino,
+        nlink,
+        layout: layout.to_owned(),
+        status: status.to_owned(),
+        reason_code: reason_code.to_owned(),
+        reason,
+    });
+    index
 }
 
 fn loose_object_shape(path: &Path) -> Option<LooseShape> {
-    let name = path.file_name()?.to_str()?;
+    classify_loose_object(path).ok()
+}
+
+/// Classify one loose object using exactly the reads the legacy shape gate
+/// already performed. Rejections become report evidence; they never become
+/// deletion authority.
+fn classify_loose_object(path: &Path) -> Result<LooseShape, Box<LooseRejection>> {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Err(LooseRejection::retained(
+            "unrecognized-object-name",
+            "loose object filename is not valid UTF-8",
+            None,
+        ));
+    };
     if !name.ends_with(".rcgu.o") {
-        return None;
+        return Err(LooseRejection::retained(
+            "not-rcgu-object",
+            format!("{name} does not carry the .rcgu.o suffix"),
+            None,
+        ));
     }
-    let (base, rest) = name.split_once('.')?;
+    let Some((base, rest)) = name.split_once('.') else {
+        return Err(LooseRejection::retained(
+            "unrecognized-object-name",
+            format!("{name} has no codegen-unit separator"),
+            None,
+        ));
+    };
     if !rest.contains("-cgu.") || !rest.ends_with(".rcgu.o") {
-        return None;
+        return Err(LooseRejection::retained(
+            "unrecognized-object-name",
+            format!("{name} does not match the Cargo loose-object name"),
+            None,
+        ));
     }
-    let (crate_name, hash) = base.rsplit_once('-')?;
+    let Some((crate_name, hash)) = base.rsplit_once('-') else {
+        return Err(LooseRejection::retained(
+            "unrecognized-object-name",
+            format!("{name} has no crate-name/unit-hash separator"),
+            None,
+        ));
+    };
     if crate_name.is_empty()
         || !crate_name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
     {
-        return None;
+        return Err(LooseRejection::retained(
+            "invalid-crate-name",
+            format!("{name} carries an invalid crate name"),
+            None,
+        ));
     }
     if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
+        return Err(LooseRejection::retained(
+            "invalid-unit-hash",
+            format!("{name} carries a non-16-hex unit hash"),
+            None,
+        ));
     }
-    let sibling = path.parent()?.join(format!("lib{crate_name}-{hash}.rlib"));
-    let meta = fs::symlink_metadata(&sibling).ok()?;
+    let Some(parent) = path.parent() else {
+        return Err(LooseRejection::retained(
+            "unrecognized-object-name",
+            format!("{name} has no parent directory"),
+            None,
+        ));
+    };
+    let sibling = parent.join(format!("lib{crate_name}-{hash}.rlib"));
+    let meta = match fs::symlink_metadata(&sibling) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(LooseRejection::retained(
+                "sibling-rlib-missing",
+                format!("no exact sibling rlib {} was observed", sibling.display()),
+                None,
+            ));
+        }
+        Err(error) => {
+            return Err(LooseRejection::unresolved(
+                "sibling-rlib-unreadable",
+                format!("cannot inspect sibling rlib {}: {error}", sibling.display()),
+            ));
+        }
+    };
     if !meta.is_file() || meta.file_type().is_symlink() {
-        return None;
+        return Err(LooseRejection::retained(
+            "sibling-rlib-not-regular",
+            format!(
+                "sibling {} is not a regular non-symlink rlib",
+                sibling.display()
+            ),
+            None,
+        ));
     }
-    let stamp = crate::hash::stamp(path).ok()?;
-    if !stamp.regular() || stamp.hard_links != 1 {
-        return None;
+    let stamp = match crate::hash::stamp(path) {
+        Ok(stamp) => stamp,
+        Err(error) => {
+            return Err(LooseRejection::unresolved(
+                "object-identity-unavailable",
+                format!(
+                    "cannot observe loose-object identity {}: {error}",
+                    path.display()
+                ),
+            ));
+        }
+    };
+    if !stamp.regular() {
+        return Err(LooseRejection::retained(
+            "object-not-regular",
+            format!(
+                "loose object {} is not a regular non-symlink file",
+                path.display()
+            ),
+            Some(stamp),
+        ));
+    }
+    if stamp.hard_links != 1 {
+        return Err(LooseRejection::retained(
+            "nlink-greater-than-one",
+            format!(
+                "loose object {} has {} hard links; an nlink>1 shape cannot prove exclusive use",
+                path.display(),
+                stamp.hard_links
+            ),
+            Some(stamp),
+        ));
     }
     // Deliberately local-fixture evidence only. The macOS gate and the exact
     // sibling/nlink shape are the entire safety argument.
-    Some(LooseShape {
+    Ok(LooseShape {
         crate_name: crate_name.to_owned(),
         hash: hash.to_owned(),
         sibling,
+        stamp,
     })
 }
 
@@ -2748,6 +2983,23 @@ fn plan_modern_loose_objects(
         return;
     }
     if let Err(reason) = check_modern_loose_excludes(config) {
+        for entries in by_unit.values() {
+            for &entry in entries {
+                record_loose_decision(
+                    report,
+                    target,
+                    entry,
+                    "modern",
+                    "unresolved",
+                    "excluded-evidence",
+                    format!(
+                        "loose object was not evaluated because configured exclusions can hide \
+                         required unit or loadable evidence: {reason}"
+                    ),
+                    None,
+                );
+            }
+        }
         report.unresolved.push(UnresolvedReport {
             path: profile.path.clone(),
             reason,
@@ -2758,6 +3010,23 @@ fn plan_modern_loose_objects(
     let loadables = match managed_loadables(&profile.path) {
         Ok(loadables) => loadables,
         Err(reason) => {
+            for entries in by_unit.values() {
+                for &entry in entries {
+                    record_loose_decision(
+                        report,
+                        target,
+                        entry,
+                        "modern",
+                        "unresolved",
+                        "loadable-inventory-incomplete",
+                        format!(
+                            "loose object was not evaluated because managed loadable inventory or \
+                             resolution is incomplete: {reason}"
+                        ),
+                        None,
+                    );
+                }
+            }
             report.unresolved.push(UnresolvedReport {
                 path: profile.path.clone(),
                 reason: format!(
@@ -2770,11 +3039,43 @@ fn plan_modern_loose_objects(
         }
     };
 
-    for (unit_dir, entries) in by_unit {
-        let unit = match inspect_modern_lib_unit(&unit_dir) {
-            Ok(Some(unit)) => unit,
-            Ok(None) => continue,
+    let units: Vec<(PathBuf, Vec<&Entry>)> = by_unit.into_iter().collect();
+    for (unit_index, (unit_dir, entries)) in units.iter().enumerate() {
+        let unit = match inspect_modern_lib_unit_outcome(unit_dir) {
+            Ok(ModernUnitOutcome::Admitted(unit)) => unit,
+            Ok(ModernUnitOutcome::Rejected { code, reason }) => {
+                for &entry in entries {
+                    record_loose_decision(
+                        report,
+                        target,
+                        entry,
+                        "modern",
+                        "report-only",
+                        code,
+                        reason.clone(),
+                        None,
+                    );
+                }
+                continue;
+            }
             Err(reason) => {
+                for (_, remaining) in units.iter().skip(unit_index) {
+                    for &entry in remaining {
+                        record_loose_decision(
+                            report,
+                            target,
+                            entry,
+                            "modern",
+                            "unresolved",
+                            "unit-inventory-incomplete",
+                            format!(
+                                "loose object was not evaluated because full unit safety \
+                                 inventory could not be completed: {reason}"
+                            ),
+                            None,
+                        );
+                    }
+                }
                 report.unresolved.push(UnresolvedReport {
                     path: profile.path.clone(),
                     reason: format!(
@@ -2786,18 +3087,72 @@ fn plan_modern_loose_objects(
                 return;
             }
         };
-        for entry in entries {
-            let Some(shape) = loose_object_shape(&entry.path) else {
-                continue;
+        for &entry in entries {
+            let shape = match classify_loose_object(&entry.path) {
+                Ok(shape) => shape,
+                Err(rejection) => {
+                    record_loose_decision(
+                        report,
+                        target,
+                        entry,
+                        "modern",
+                        rejection.status,
+                        rejection.code,
+                        rejection.reason,
+                        rejection.stamp,
+                    );
+                    continue;
+                }
             };
             if shape.hash != unit.hash || shape.crate_name != unit.crate_name {
+                record_loose_decision(
+                    report,
+                    target,
+                    entry,
+                    "modern",
+                    "report-only",
+                    "out-of-scope-unit",
+                    format!(
+                        "loose object shape {} does not belong to the admitted lib unit {}",
+                        entry.path.file_name().unwrap_or_default().to_string_lossy(),
+                        unit_dir.display()
+                    ),
+                    Some(shape.stamp),
+                );
                 continue;
             }
             if shape.sibling != unit.rlib {
+                record_loose_decision(
+                    report,
+                    target,
+                    entry,
+                    "modern",
+                    "report-only",
+                    "no-exact-sibling-rlib",
+                    format!(
+                        "the admitted lib unit owns {}, not the loose object sibling {}",
+                        unit.rlib.display(),
+                        shape.sibling.display()
+                    ),
+                    Some(shape.stamp),
+                );
                 continue;
             }
-            let Some(proof) = prove_modern_loose(entry, &shape, &unit, &loadables) else {
-                continue;
+            let proof = match prove_modern_loose(entry, &shape, &unit, &loadables) {
+                Ok(proof) => proof,
+                Err(rejection) => {
+                    record_loose_decision(
+                        report,
+                        target,
+                        entry,
+                        "modern",
+                        rejection.status,
+                        rejection.code,
+                        rejection.reason,
+                        rejection.stamp.or(Some(shape.stamp)),
+                    );
+                    continue;
+                }
             };
             let unit_ref = UnitRef {
                 stable_id: format!(
@@ -2831,6 +3186,21 @@ fn plan_modern_loose_objects(
                     entry.path.file_name().unwrap_or_default().to_string_lossy()
                 )
             };
+            let status = if stale { "report-only" } else { "planned" };
+            let decision = record_loose_decision(
+                report,
+                target,
+                entry,
+                "modern",
+                status,
+                if stale {
+                    "stale-report-only"
+                } else {
+                    "modern-lib-identical-member"
+                },
+                reason.clone(),
+                Some(proof.stamp),
+            );
             plan_item(
                 plan,
                 report,
@@ -2845,8 +3215,13 @@ fn plan_modern_loose_objects(
                 Some(target.root.clone()),
                 None,
                 Some(proof),
-                if stale { "report-only" } else { "planned" },
+                status,
             );
+            if status == "planned"
+                && let Some(item) = plan.last_mut()
+            {
+                item.loose_decision = Some((decision, "modern-lib-identical-member"));
+            }
         }
     }
 }
@@ -2933,29 +3308,72 @@ fn read_regular_dir(dir: &Path) -> Result<Vec<(std::ffi::OsString, PathBuf)>, St
     Ok(children)
 }
 
+enum ModernUnitOutcome {
+    Admitted(ModernLibUnit),
+    Rejected { code: &'static str, reason: String },
+}
+
 /// Inspect one modern unit directory and return it only when it is an
 /// exclusive plain library unit.
 ///
 /// The exclusion gate must succeed before reading the real unit: a partial
 /// inventory could hide a mixed dylib, a second rlib, or another fingerprint class.
 fn inspect_modern_lib_unit(unit_dir: &Path) -> Result<Option<ModernLibUnit>, String> {
+    Ok(match inspect_modern_lib_unit_outcome(unit_dir)? {
+        ModernUnitOutcome::Admitted(unit) => Some(unit),
+        ModernUnitOutcome::Rejected { .. } => None,
+    })
+}
+
+/// Inspect one modern unit with the same reads as before, but return the first
+/// gate that keeps every loose object in that unit out of mutation scope.
+fn inspect_modern_lib_unit_outcome(unit_dir: &Path) -> Result<ModernUnitOutcome, String> {
+    let rejected =
+        |code: &'static str, reason: String| Ok(ModernUnitOutcome::Rejected { code, reason });
     let Some(file_name) = unit_dir.file_name().and_then(|name| name.to_str()) else {
-        return Ok(None);
+        return rejected(
+            "out-of-scope-unit",
+            "modern unit directory name is not valid UTF-8".to_owned(),
+        );
     };
     if file_name.len() != 16 || !file_name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Ok(None);
+        return rejected(
+            "out-of-scope-unit",
+            format!(
+                "modern unit directory {} does not carry a 16-hex unit hash",
+                unit_dir.display()
+            ),
+        );
     }
     let Some(package_name) = unit_dir.parent().and_then(Path::file_name) else {
-        return Ok(None);
+        return rejected(
+            "out-of-scope-unit",
+            format!(
+                "modern unit {} has no package directory",
+                unit_dir.display()
+            ),
+        );
     };
     let Some(package) = package_name.to_str() else {
-        return Ok(None);
+        return rejected(
+            "out-of-scope-unit",
+            "modern unit package name is not valid UTF-8".to_owned(),
+        );
     };
     let Some(build) = unit_dir.parent().and_then(Path::parent) else {
-        return Ok(None);
+        return rejected(
+            "out-of-scope-unit",
+            format!("modern unit {} has no build directory", unit_dir.display()),
+        );
     };
     if build.file_name() != Some(OsStr::new("build")) {
-        return Ok(None);
+        return rejected(
+            "out-of-scope-unit",
+            format!(
+                "modern unit {} is not below a co-located build directory",
+                unit_dir.display()
+            ),
+        );
     }
     let hash = file_name.to_owned();
     let package = package.to_owned();
@@ -2977,11 +3395,26 @@ fn inspect_modern_lib_unit(unit_dir: &Path) -> Result<Option<ModernLibUnit>, Str
         classes.push(name.to_owned());
     }
     if classes.len() != 1 {
-        return Ok(None);
+        return rejected(
+            "out-of-scope-unit",
+            format!(
+                "modern unit {} carries {} fingerprint classes; exactly one lib class is required",
+                unit_dir.display(),
+                classes.len()
+            ),
+        );
     }
     let expected_class = format!("lib-{expected_crate}");
     if classes[0] != expected_class {
-        return Ok(None);
+        return rejected(
+            "out-of-scope-unit",
+            format!(
+                "modern unit {} is class {}, not the exclusive lib class {}",
+                unit_dir.display(),
+                classes[0],
+                expected_class
+            ),
+        );
     }
 
     // Full unit scan: nothing under this unit may be a loadable, a dylib,
@@ -2995,7 +3428,13 @@ fn inspect_modern_lib_unit(unit_dir: &Path) -> Result<Option<ModernLibUnit>, Str
             .components()
             .any(|component| component.as_os_str().to_string_lossy().ends_with(".dSYM"))
         {
-            return Ok(None);
+            return rejected(
+                "out-of-scope-unit",
+                format!(
+                    "modern unit {} contains a debug-map bundle",
+                    unit_dir.display()
+                ),
+            );
         }
         if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
             if name.ends_with(".rlib") {
@@ -3007,11 +3446,27 @@ fn inspect_modern_lib_unit(unit_dir: &Path) -> Result<Option<ModernLibUnit>, Str
                 || name.ends_with(".dll")
                 || name.ends_with(".exe")
             {
-                return Ok(None);
+                return rejected(
+                    "out-of-scope-unit",
+                    format!(
+                        "modern unit {} owns out-of-scope artifact {}",
+                        unit_dir.display(),
+                        path.display()
+                    ),
+                );
             }
         }
         match loose_macho::probe_macho(&path) {
-            Ok(Some(MachoKind::Loadable)) => return Ok(None),
+            Ok(Some(MachoKind::Loadable)) => {
+                return rejected(
+                    "out-of-scope-unit",
+                    format!(
+                        "modern unit {} contains managed loadable {}",
+                        unit_dir.display(),
+                        path.display()
+                    ),
+                );
+            }
             Ok(_) => {}
             Err(error) => {
                 return Err(format!(
@@ -3022,9 +3477,17 @@ fn inspect_modern_lib_unit(unit_dir: &Path) -> Result<Option<ModernLibUnit>, Str
         }
     }
     if rlibs.len() != 1 || rlibs[0] != expected_rlib {
-        return Ok(None);
+        return rejected(
+            "no-exact-rlib",
+            format!(
+                "modern unit {} owns {} rlibs; exactly one {} is required",
+                unit_dir.display(),
+                rlibs.len(),
+                expected_rlib.display()
+            ),
+        );
     }
-    Ok(Some(ModernLibUnit {
+    Ok(ModernUnitOutcome::Admitted(ModernLibUnit {
         package,
         crate_name: expected_crate,
         hash,
@@ -3037,47 +3500,182 @@ fn prove_modern_loose(
     shape: &LooseShape,
     unit: &ModernLibUnit,
     loadables: &[LoadableEvidence],
-) -> Option<LooseSnapshot> {
-    let stamp = crate::hash::stamp(&entry.path).ok()?;
-    if !stamp.regular() || stamp.hard_links != 1 {
-        return None;
+) -> Result<LooseSnapshot, Box<LooseRejection>> {
+    let stamp = crate::hash::stamp(&entry.path).map_err(|error| {
+        LooseRejection::unresolved(
+            "object-identity-unavailable",
+            format!(
+                "cannot observe modern loose-object identity {}: {error}",
+                entry.path.display()
+            ),
+        )
+    })?;
+    if !stamp.regular() {
+        return Err(LooseRejection::retained(
+            "object-not-regular",
+            format!(
+                "modern loose object {} is not a regular non-symlink file",
+                entry.path.display()
+            ),
+            Some(stamp),
+        ));
+    }
+    if stamp.hard_links != 1 {
+        return Err(LooseRejection::retained(
+            "nlink-greater-than-one",
+            format!(
+                "modern loose object {} has {} hard links; an nlink>1 shape cannot prove \
+                 exclusive use",
+                entry.path.display(),
+                stamp.hard_links
+            ),
+            Some(stamp),
+        ));
     }
     let path_bytes = entry.path.as_os_str().as_encoded_bytes().to_vec();
-    let canonical = fs::canonicalize(&entry.path).ok()?;
+    let canonical = fs::canonicalize(&entry.path).map_err(|error| {
+        LooseRejection::unresolved(
+            "object-path-identity-unavailable",
+            format!(
+                "cannot canonicalize modern loose object {}: {error}",
+                entry.path.display()
+            ),
+        )
+    })?;
     let canonical_bytes = canonical.as_os_str().as_encoded_bytes().to_vec();
     for loadable in loadables {
         for oso in &loadable.osos {
             if oso_references_path(oso, &path_bytes, &canonical_bytes, &canonical) {
-                return None;
+                return Err(LooseRejection::retained(
+                    "loadable-references-object",
+                    format!(
+                        "managed loadable {} directly references loose object {}",
+                        loadable.path.display(),
+                        entry.path.display()
+                    ),
+                    Some(stamp),
+                ));
             }
         }
     }
 
-    let archive_bytes = fs::read(&unit.rlib).ok()?;
-    let archive_stamp = crate::hash::stamp(&unit.rlib).ok()?;
+    let archive_bytes = fs::read(&unit.rlib).map_err(|error| {
+        LooseRejection::unresolved(
+            "archive-unreadable",
+            format!(
+                "cannot read loose-object rlib {}: {error}",
+                unit.rlib.display()
+            ),
+        )
+    })?;
+    let archive_stamp = crate::hash::stamp(&unit.rlib).map_err(|error| {
+        LooseRejection::unresolved(
+            "archive-identity-unavailable",
+            format!(
+                "cannot observe loose-object rlib identity {}: {error}",
+                unit.rlib.display()
+            ),
+        )
+    })?;
     if !archive_stamp.regular() {
-        return None;
+        return Err(LooseRejection::retained(
+            "archive-not-regular",
+            format!(
+                "loose-object rlib {} is not a regular non-symlink file",
+                unit.rlib.display()
+            ),
+            Some(stamp),
+        ));
     }
-    let members = parse_archive(&archive_bytes).ok()?;
-    let file_name = entry.path.file_name()?.as_encoded_bytes();
+    let members = parse_archive(&archive_bytes).map_err(|error| {
+        LooseRejection::retained(
+            "archive-invalid",
+            format!(
+                "loose-object rlib {} is not a complete archive: {error}",
+                unit.rlib.display()
+            ),
+            Some(stamp),
+        )
+    })?;
+    let Some(file_name) = entry.path.file_name().map(|name| name.as_encoded_bytes()) else {
+        return Err(LooseRejection::retained(
+            "unrecognized-object-name",
+            format!(
+                "modern loose object {} has no filename",
+                entry.path.display()
+            ),
+            Some(stamp),
+        ));
+    };
     let mut matches: Vec<_> = members
         .iter()
         .filter(|member| member.basename() == file_name)
         .collect();
     if matches.len() != 1 {
-        return None;
+        return Err(LooseRejection::retained(
+            "archive-member-not-unique",
+            format!(
+                "loose-object rlib {} embeds {} members named {}; exactly one is required",
+                unit.rlib.display(),
+                matches.len(),
+                entry.path.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            Some(stamp),
+        ));
     }
-    let member = matches.pop()?;
-    let member_bytes = archive_bytes.get(
-        member.payload_offset as usize..(member.payload_offset + member.payload_len) as usize,
-    )?;
-    let object_bytes = fs::read(&entry.path).ok()?;
+    let member = matches.pop().expect("one archive member");
+    let Some(member_bytes) = archive_bytes
+        .get(member.payload_offset as usize..(member.payload_offset + member.payload_len) as usize)
+    else {
+        return Err(LooseRejection::retained(
+            "archive-member-range-invalid",
+            format!(
+                "archive member {} range is outside loose-object rlib {}",
+                entry.path.file_name().unwrap_or_default().to_string_lossy(),
+                unit.rlib.display()
+            ),
+            Some(stamp),
+        ));
+    };
+    let object_bytes = fs::read(&entry.path).map_err(|error| {
+        LooseRejection::unresolved(
+            "object-unreadable",
+            format!(
+                "cannot read modern loose object {}: {error}",
+                entry.path.display()
+            ),
+        )
+    })?;
     if member_bytes != object_bytes.as_slice() {
-        return None;
+        return Err(LooseRejection::retained(
+            "archive-member-bytes-mismatch",
+            format!(
+                "archive member {} in {} does not match the loose object bytes",
+                entry.path.file_name().unwrap_or_default().to_string_lossy(),
+                unit.rlib.display()
+            ),
+            Some(stamp),
+        ));
     }
-    let object = loose_macho::parse_macho(&object_bytes).ok()?;
+    let object = loose_macho::parse_macho(&object_bytes).map_err(|error| {
+        LooseRejection::retained(
+            "object-not-macho",
+            format!(
+                "modern loose object {} is not a complete Mach-O object: {error}",
+                entry.path.display()
+            ),
+            Some(stamp),
+        )
+    })?;
     if object.kind != MachoKind::Object || !object.apple64 {
-        return None;
+        return Err(LooseRejection::retained(
+            "object-unsupported",
+            format!(
+                "modern loose object {} is not a supported 64-bit Apple Mach-O object",
+                entry.path.display()
+            ),
+            Some(stamp),
+        ));
     }
 
     // Bound the proof to the exact loadables observed now. The full list is
@@ -3086,12 +3684,22 @@ fn prove_modern_loose(
         .iter()
         .map(|loadable| (loadable.path.clone(), loadable.stamp.key))
         .collect();
-    Some(LooseSnapshot {
+    let Some(unit_dir) = unit.rlib.parent().and_then(Path::parent) else {
+        return Err(LooseRejection::retained(
+            "no-exact-rlib",
+            format!(
+                "loose-object rlib {} is not directly inside a unit out/ directory",
+                unit.rlib.display()
+            ),
+            Some(stamp),
+        ));
+    };
+    Ok(LooseSnapshot {
         path: entry.path.clone(),
         stamp,
         sibling: shape.sibling.clone(),
         archive: Some(ArchiveProof {
-            unit_dir: unit.rlib.parent()?.parent()?.to_path_buf(),
+            unit_dir: unit_dir.to_path_buf(),
             archive: unit.rlib.clone(),
             archive_stamp: archive_stamp.key,
             member: file_name.to_vec(),
@@ -4049,15 +4657,7 @@ fn apply_plan(
     let mut audit = match audit_result {
         Ok(audit) => audit,
         Err(error) => {
-            let detail = error.to_string();
-            report.refuse(
-                Command::Gc,
-                report.roots.first().cloned().unwrap_or_default(),
-                RefusalReason::AuditUnavailable,
-                detail.clone(),
-            );
-            report.errors.push(detail);
-            mark_planned_skipped(report, &mut plan, "audit log could not be opened");
+            refuse_audit_preflight(report, &mut plan, error.to_string());
             return Ok(report.clone());
         }
     };
@@ -4190,6 +4790,73 @@ fn sync_plan_statuses(report: &mut CommandReport, plan: &[PlanItem]) {
         } else {
             report.items.push(item.report.clone());
         }
+        sync_loose_decision(report, item);
+    }
+}
+
+/// A preflight audit failure happens before the item-revalidation loop. Mark
+/// planned items skipped exactly as before, then label their loose decisions
+/// with the actual audit refusal cause instead of the generic revalidation
+/// label that would imply per-item evidence was checked. This helper changes
+/// report evidence only; it does not touch plans, totals, or audit files.
+fn refuse_audit_preflight(report: &mut CommandReport, plan: &mut [PlanItem], detail: String) {
+    report.refuse(
+        Command::Gc,
+        report.roots.first().cloned().unwrap_or_default(),
+        RefusalReason::AuditUnavailable,
+        detail.clone(),
+    );
+    report.errors.push(detail.clone());
+    mark_planned_skipped(report, plan, "audit log could not be opened");
+    for item in plan.iter() {
+        let Some((index, _selection_code)) = item.loose_decision else {
+            continue;
+        };
+        let Some(decision) = report.loose_object_decisions.get_mut(index) else {
+            continue;
+        };
+        decision.reason_code = "audit-unavailable".to_owned();
+        decision.reason = detail.clone();
+    }
+}
+
+/// Carry the actual apply outcome into the additive loose-object evidence. The
+/// selection gate's reason code is retained for successful removals; a
+/// skipped/failed write replaces it with the actual refusal cause. This helper
+/// never touches plans, totals, or audit records.
+fn sync_loose_decision(report: &mut CommandReport, item: &PlanItem) {
+    let Some((index, selection_code)) = item.loose_decision else {
+        return;
+    };
+    let Some(decision) = report.loose_object_decisions.get_mut(index) else {
+        return;
+    };
+    decision.status = item.report.status.clone();
+    match item.report.status.as_str() {
+        "evicted" => {
+            decision.reason_code = selection_code.to_owned();
+            if let Some(reason) = &item.report.reason {
+                decision.reason = reason.clone();
+            }
+        }
+        "skipped" => {
+            decision.reason_code = "mutation-revalidation-refused".to_owned();
+            decision.reason = item
+                .report
+                .reason
+                .clone()
+                .unwrap_or_else(|| "mutation was skipped before the unlink".to_owned());
+        }
+        "failed" => {
+            decision.reason_code = "mutation-failed".to_owned();
+            decision.reason = item
+                .report
+                .error
+                .clone()
+                .or_else(|| item.report.reason.clone())
+                .unwrap_or_else(|| "loose-object unlink failed".to_owned());
+        }
+        _ => {}
     }
 }
 
@@ -6612,11 +7279,178 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn legacy_loose_decisions_record_first_gate_exact_identity_and_json_contract() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (dir, target, config) = legacy_fixture(0);
+        let deps = target.join("debug/deps");
+        let rlib = deps.join("libdepmod-567ecfcaf17da3c9.rlib");
+        fs::write(&rlib, b"rlib").unwrap();
+        let object = deps.join("depmod-567ecfcaf17da3c9.depmod.3193fdc7c1acf0e9-cgu.0.rcgu.o");
+        fs::write(&object, b"object").unwrap();
+        let resolved = ResolvedRoots {
+            targets: vec![target.clone()],
+            unresolved: Vec::new(),
+        };
+        let report = run_with_audit(&resolved, &config, false, None).unwrap();
+        let decision = report
+            .loose_object_decisions
+            .iter()
+            .find(|decision| {
+                decision.path == Path::new("debug/deps").join(object.file_name().unwrap())
+            })
+            .expect("legacy loose decision should be reported");
+        assert_eq!(decision.target_root, target);
+        assert_eq!(decision.layout, "legacy");
+        assert_eq!(decision.status, "report-only");
+        assert_eq!(decision.reason_code, "legacy-report-only");
+        let meta = fs::symlink_metadata(&object).unwrap();
+        assert_eq!(decision.dev, Some(meta.dev()));
+        assert_eq!(decision.ino, Some(meta.ino()));
+        assert_eq!(decision.nlink, Some(1));
+        assert!(decision.reason.contains("not proof"), "{decision:#?}");
+
+        // The additive field is nested unchanged by the maintenance report
+        // shape, and every observed identity stays an integral JSON number.
+        let value = serde_json::to_value(&report).unwrap();
+        let nested = serde_json::json!({
+            "schema": "ferun.maintenance/v1",
+            "targets": [{ "gc": value }],
+        });
+        assert_eq!(
+            nested["targets"][0]["gc"]["loose_object_decisions"][0]["dev"].as_u64(),
+            Some(meta.dev())
+        );
+        assert_eq!(
+            nested["targets"][0]["gc"]["loose_object_decisions"][0]["ino"].as_u64(),
+            Some(meta.ino())
+        );
+
+        // A missing exact sibling is a positive retained gate and has no
+        // observed identity to report.
+        let missing = deps.join("other-0123456789abcdef.other.3193fdc7c1acf0e9-cgu.0.rcgu.o");
+        fs::write(&missing, b"missing-sibling").unwrap();
+        let report = run_with_audit(&resolved, &config, false, None).unwrap();
+        let missing_decision = report
+            .loose_object_decisions
+            .iter()
+            .find(|decision| {
+                decision.path == Path::new("debug/deps").join(missing.file_name().unwrap())
+            })
+            .expect("missing sibling decision should be reported");
+        assert_eq!(missing_decision.status, "report-only");
+        assert_eq!(missing_decision.reason_code, "sibling-rlib-missing");
+        assert!(
+            missing_decision.dev.is_none()
+                && missing_decision.ino.is_none()
+                && missing_decision.nlink.is_none()
+        );
+
+        // A hard-linked object reaches the nlink>1 gate and carries the exact
+        // observed link count rather than a fabricated success.
+        let linked = deps.join("depmod-567ecfcaf17da3c9.depmod.3193fdc7c1acf0e9-cgu.1.rcgu.o");
+        fs::hard_link(&object, &linked).unwrap();
+        let report = run_with_audit(&resolved, &config, false, None).unwrap();
+        let linked_decision = report
+            .loose_object_decisions
+            .iter()
+            .find(|decision| {
+                decision.path == Path::new("debug/deps").join(linked.file_name().unwrap())
+            })
+            .expect("hard-linked loose decision should be reported");
+        assert_eq!(linked_decision.status, "report-only");
+        assert_eq!(linked_decision.reason_code, "nlink-greater-than-one");
+        let linked_meta = fs::symlink_metadata(&linked).unwrap();
+        assert_eq!(linked_decision.dev, Some(linked_meta.dev()));
+        assert_eq!(linked_decision.ino, Some(linked_meta.ino()));
+        assert_eq!(linked_decision.nlink, Some(2));
+        assert!(
+            report
+                .items
+                .iter()
+                .all(|item| item.action != "remove-loose-object"),
+            "a hard-linked object must never reach the plan"
+        );
+        drop(dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn modern_loose_decisions_surface_out_of_scope_units_and_retained_candidates() {
+        // A bin unit is already scanned but out of scope; its loose object is
+        // evidence only and never becomes a plan item.
+        let fixture = modern_loose_fixture();
+        fs::remove_file(fixture.unit.join("fingerprint/lib-sample")).unwrap();
+        fs::write(
+            fixture.unit.join("fingerprint/bin-sample"),
+            b"0123456789abcdef",
+        )
+        .unwrap();
+        let (plan, report) = plan_loose(&fixture, 0);
+        assert!(plan.is_empty(), "bin unit object must not be planned");
+        let decision = report
+            .loose_object_decisions
+            .iter()
+            .find(|decision| {
+                decision.path
+                    == Path::new("debug/build/sample/0123456789abcdef/out")
+                        .join(fixture.object.file_name().unwrap())
+            })
+            .unwrap_or_else(|| {
+                panic!("out-of-scope unit decision should be reported: {report:#?}")
+            });
+        assert_eq!(decision.target_root, fixture.target);
+        assert_eq!(decision.layout, "modern");
+        assert_eq!(decision.status, "report-only");
+        assert_eq!(decision.reason_code, "out-of-scope-unit");
+        assert!(decision.dev.is_none() && decision.ino.is_none() && decision.nlink.is_none());
+
+        // A duplicate archive member is rejected by the existing proof and the
+        // decision names that first refusal, with the stamp already observed.
+        let fixture = modern_loose_fixture();
+        let object_name = fixture.object.file_name().unwrap().to_str().unwrap();
+        fs::write(
+            &fixture.rlib,
+            synthetic_archive(&[(object_name, b"not-the-object"), (object_name, b"also-not")]),
+        )
+        .unwrap();
+        let (plan, report) = plan_loose(&fixture, 0);
+        assert!(
+            plan.is_empty(),
+            "duplicate archive member must not be planned"
+        );
+        let decision = report
+            .loose_object_decisions
+            .iter()
+            .find(|decision| decision.reason_code == "archive-member-not-unique")
+            .expect("archive-member rejection should be reported");
+        assert_eq!(decision.status, "report-only");
+        assert_eq!(decision.nlink, Some(1));
+        assert!(decision.dev.is_some() && decision.ino.is_some());
+
+        // Removing the unit's only rlib is observed by the existing unit gate
+        // before any per-object proof runs. The decision names that first
+        // refusal instead of silently skipping the object.
+        let fixture = modern_loose_fixture();
+        fs::remove_file(&fixture.rlib).unwrap();
+        let (plan, report) = plan_loose(&fixture, 0);
+        assert!(plan.is_empty(), "missing unit rlib must not be planned");
+        let decision = report
+            .loose_object_decisions
+            .iter()
+            .find(|decision| decision.reason_code == "no-exact-rlib")
+            .expect("missing unit rlib rejection should be reported");
+        assert_eq!(decision.status, "report-only");
+        assert!(decision.dev.is_none() && decision.ino.is_none() && decision.nlink.is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn modern_loose_object_is_planned_only_with_exact_lib_archive_evidence() {
         let fixture = modern_loose_fixture();
         // A fresh default-config apply is admitted: only the byte-proven
         // duplicate gate remains, not the seven-day idle age.
-        let (plan, report) = plan_loose(&fixture, 7);
+        let (mut plan, mut report) = plan_loose(&fixture, 7);
         assert!(report.unresolved.is_empty(), "{report:#?}");
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].report.action, "remove-loose-object");
@@ -6627,7 +7461,67 @@ mod tests {
             plan[0].report.reclaimable_bytes,
             fs::metadata(&fixture.object).unwrap().len()
         );
+        assert_eq!(
+            report.loose_object_decisions[0].reason_code,
+            "modern-lib-identical-member"
+        );
+        assert_eq!(report.loose_object_decisions[0].status, "planned");
         revalidate_item(&plan[0], &Config::default()).unwrap();
+
+        // Apply outcome sync is evidence-only. It must not turn a planned
+        // decision into a success claim when the write was skipped, and a real
+        // unlink is reflected as evicted.
+        plan[0].report.status = "skipped".to_owned();
+        plan[0].report.reason = Some("lock evidence changed".to_owned());
+        sync_plan_statuses(&mut report, &plan);
+        assert_eq!(report.loose_object_decisions[0].status, "skipped");
+        assert_eq!(
+            report.loose_object_decisions[0].reason_code,
+            "mutation-revalidation-refused"
+        );
+        assert_eq!(
+            report.loose_object_decisions[0].reason,
+            "lock evidence changed"
+        );
+        plan[0].report.status = "evicted".to_owned();
+        plan[0].report.reason = Some("selection evidence".to_owned());
+        sync_plan_statuses(&mut report, &plan);
+        assert_eq!(report.loose_object_decisions[0].status, "evicted");
+        assert_eq!(
+            report.loose_object_decisions[0].reason_code,
+            "modern-lib-identical-member"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn audit_preflight_failure_labels_loose_decisions_with_actual_audit_reason() {
+        let fixture = modern_loose_fixture();
+        let (mut plan, mut report) = plan_loose(&fixture, 0);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(report.loose_object_decisions[0].status, "planned");
+
+        let detail = "cannot open audit fixture as a file: permission denied".to_owned();
+        refuse_audit_preflight(&mut report, &mut plan, detail.clone());
+
+        assert_eq!(
+            report.refusal.as_ref().map(|refusal| refusal.reason),
+            Some(RefusalReason::AuditUnavailable)
+        );
+        assert_eq!(plan[0].report.status, "skipped");
+        assert_eq!(
+            plan[0].report.reason.as_deref(),
+            Some("audit log could not be opened")
+        );
+        assert_eq!(report.totals.skipped.items, 1);
+        assert_eq!(report.totals.evicted.items, 0);
+        assert_eq!(report.totals.failed.items, 0);
+        assert_eq!(report.loose_object_decisions[0].status, "skipped");
+        assert_eq!(
+            report.loose_object_decisions[0].reason_code,
+            "audit-unavailable"
+        );
+        assert_eq!(report.loose_object_decisions[0].reason, detail);
     }
 
     #[cfg(target_os = "macos")]
@@ -6709,6 +7603,12 @@ mod tests {
             let reason = &report.unresolved[0].reason;
             assert!(reason.contains("configured exclusions"), "{reason}");
             assert!(!reason.contains("sentinel"), "{reason}");
+            assert!(
+                report.loose_object_decisions.iter().any(|decision| {
+                    decision.status == "unresolved" && decision.reason_code == "excluded-evidence"
+                }),
+                "{report:#?}"
+            );
 
             let config = Config {
                 excludes,
@@ -6739,6 +7639,16 @@ mod tests {
         assert_eq!(report.unresolved.len(), 1, "{report:#?}");
         assert!(
             report.unresolved[0].reason.contains("safety inventory"),
+            "{report:#?}"
+        );
+        assert!(
+            report.loose_object_decisions.iter().any(|decision| {
+                decision.status == "unresolved"
+                    && matches!(
+                        decision.reason_code.as_str(),
+                        "unit-inventory-incomplete" | "loadable-inventory-incomplete"
+                    )
+            }),
             "{report:#?}"
         );
     }
