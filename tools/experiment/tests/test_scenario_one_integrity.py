@@ -249,8 +249,23 @@ class VolumeVerificationRefusalTests(unittest.TestCase):
                     if (case == "no-system" and path == system) or (case == "no-data" and path == data):
                         return SimpleNamespace(returncode=1, stderr=b"no such volume")
                     node, _ = paths[path]
-                    stdout = plistlib.dumps({"MountPoint": path, "DeviceIdentifier": node,
-                                            "DeviceNode": f"/dev/{node}", "FileSystemPersonality": "APFS"})
+                    # macOS 26 plist shape: FileSystemPersonality is absent;
+                    # FilesystemType is the authoritative APFS key.
+                    report = {
+                        "MountPoint": path,
+                        "DeviceIdentifier": node,
+                        "DeviceNode": f"/dev/{node}",
+                        "FilesystemType": "apfs",
+                        "FilesystemName": "APFS",
+                        "FilesystemUserVisibleName": "APFS",
+                    }
+                    if case == "missing-filesystem-type":
+                        report.pop("FilesystemType")
+                    elif case == "wrong-filesystem-type":
+                        report["FilesystemType"] = "hfs"
+                    elif case == "wrong-case-filesystem-type":
+                        report["FilesystemType"] = "APFS"
+                    stdout = plistlib.dumps(report)
                 elif argv == ["/usr/bin/mdutil", "-s", str(point)]:
                     if case == "swap-after-status":
                         point.rename(root / "old")
@@ -311,11 +326,31 @@ class VolumeVerificationRefusalTests(unittest.TestCase):
                 self.assertIsNone(report["mdutil_off"])
                 if case not in ("swap-after-status", "swap-after-off"):
                     self.assertTrue(report["aborted_before_mutation"])
+                error = " ".join(report["errors"])
+                if case == "missing-filesystem-type":
+                    self.assertIn("not an APFS volume", error)
+                    self.assertIn('"FilesystemType": null', error)
+                elif case == "wrong-filesystem-type":
+                    self.assertIn("not an APFS volume", error)
+                    self.assertIn('"FilesystemType": "hfs"', error)
+                elif case == "wrong-case-filesystem-type":
+                    self.assertIn("not an APFS volume", error)
+                    self.assertIn('"FilesystemType": "APFS"', error)
+                elif case == "wrong-device":
+                    self.assertIn("/dev/disk19s1", error)
+                    self.assertIn("/dev/disk8s1", error)
+                elif case == "wrong-path":
+                    self.assertIn(str(outside), error)
+                elif case == "replaced-backing":
+                    self.assertIn("saved backing image identity changed", error)
+                    self.assertIn("expected_image_id=", error)
+                    self.assertIn("actual_image_id=", error)
 
     def test_live_authority_matches_attach_and_saved_nofollow_mount_before_mutating(self):
         for case in ("success", "wrong-image", "wrong-device", "wrong-path", "mount-link",
                      "no-system", "no-data", "unsafe-acl", "replaced-backing", "swap-after-status",
-                     "swap-after-off", "detach-wrong-image"):
+                     "swap-after-off", "detach-wrong-image", "missing-filesystem-type",
+                     "wrong-filesystem-type", "wrong-case-filesystem-type"):
             with self.subTest(case=case):
                 self._exercise_authority(case)
 

@@ -4746,6 +4746,23 @@ NOFOLLOW = os.O_NOFOLLOW
 DIRECTORY = os.O_DIRECTORY
 DISK = re.compile(r"/dev/disk[0-9]+(?:s[0-9]+)*\Z")
 HDIUTIL = "/usr/bin/hdiutil"
+DISKUTIL_EVIDENCE_FIELDS = (
+    "MountPoint",
+    "DeviceIdentifier",
+    "DeviceNode",
+    "FilesystemType",
+    "FilesystemName",
+    "FilesystemUserVisibleName",
+    "FileSystemPersonality",
+    "WholeDisk",
+    "ParentWholeDisk",
+)
+
+
+def observed_diskutil(report):
+    if not isinstance(report, dict):
+        return {"value": repr(report)}
+    return {field: report.get(field) for field in DISKUTIL_EVIDENCE_FIELDS}
 
 
 def run(argv):
@@ -4795,7 +4812,7 @@ def mount_source(mount):
     rows = [line for line in completed.stdout.splitlines()
             if " on " in line and line.split(" on ", 1)[1].rsplit(" (", 1)[0] == mount]
     if len(rows) > 1:
-        raise ValueError(f"ambiguous live mount at {mount}")
+        raise ValueError(f"ambiguous live mount at {mount}: observed {rows!r}")
     if rows:
         return rows[0].split(" on ", 1)[0], rows[0]
     return None, None
@@ -4838,12 +4855,18 @@ def open_dir_nofollow(path, *, trusted=False):
             info = os.fstat(fd)
             if trusted:
                 if info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
-                    raise ValueError(f"untrusted directory ancestry: {current!r}")
+                    raise ValueError(
+                        f"untrusted directory ancestry: {current!r}; "
+                        f"uid={info.st_uid!r} euid={os.geteuid()!r} "
+                        f"mode={info.st_mode:o}"
+                    )
                 # Darwin ACLs may grant rights despite the POSIX mode bits.
                 rows = subprocess.check_output(["/bin/ls", "-blde", current], text=True).splitlines()
                 if any(not re.fullmatch(r"\s*\d+: (?:user|group):\S+ (?:inherited )?deny [\w,]+", row)
                        for row in rows[1:]):
-                    raise ValueError(f"untrusted directory ACL: {current!r}")
+                    raise ValueError(
+                        f"untrusted directory ACL: {current!r}; observed {rows!r}"
+                    )
         return fd, identity(info)
     except BaseException:
         os.close(fd)
@@ -4864,30 +4887,47 @@ def key(info):
 
 def mounted_entity(entities, mount):
     if not isinstance(entities, list) or not all(isinstance(row, dict) for row in entities):
-        raise ValueError("missing disk-image system-entities")
+        raise ValueError(
+            f"missing disk-image system-entities: mount={mount!r} "
+            f"observed={entities!r}"
+        )
     # An APFS attach normally includes unmounted partition/container devices.
     mounted = [row for row in entities if row.get("mount-point") == mount]
     if len(mounted) != 1 or not DISK.fullmatch(str(mounted[0].get("dev-entry", ""))):
-        raise ValueError("disk image does not have exactly the requested mounted entity")
+        raise ValueError(
+            "disk image does not have exactly the requested mounted entity: "
+            f"mount={mount!r} mounted={mounted!r} "
+            f"entities={[(row.get('dev-entry'), row.get('mount-point')) for row in entities]!r}"
+        )
     return mounted[0]["dev-entry"]
 
 
 def image_rows():
     rows = plistlib.loads(subprocess.check_output([HDIUTIL, "info", "-plist"]))["images"]
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-        raise ValueError("invalid hdiutil image inventory")
+        raise ValueError(f"invalid hdiutil image inventory: observed={rows!r}")
     return rows
 
 
 def private_parent(args):
     parent = os.path.dirname(args.mount)
     if os.path.dirname(args.image) != parent or args.image != os.path.normpath(args.image):
-        raise ValueError("image and mount must share the private parent")
+        raise ValueError(
+            "image and mount must share the private parent: "
+            f"image={args.image!r} image_parent={os.path.dirname(args.image)!r} "
+            f"mount={args.mount!r} mount_parent={parent!r} "
+            f"image_canonical={args.image == os.path.normpath(args.image)!r}"
+        )
     fd, info = open_dir_nofollow(parent, trusted=True)
-    if (os.fstat(fd).st_uid != os.geteuid() or info["mode"] & 0o077
+    uid = os.fstat(fd).st_uid
+    if (uid != os.geteuid() or info["mode"] & 0o077
             or key(info) != args.parent_id):
         os.close(fd)
-        raise ValueError("private mount parent binding changed")
+        raise ValueError(
+            "private mount parent binding changed: "
+            f"expected {args.parent_id!r} actual {key(info)!r}; "
+            f"uid={uid!r} euid={os.geteuid()!r} mode={info['mode']:o}"
+        )
     return fd
 
 
@@ -4895,17 +4935,45 @@ def backing_identity(args, parent_fd):
     info = os.stat(os.path.basename(args.image), dir_fd=parent_fd, follow_symlinks=False)
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
             or info.st_mode & 0o022 or info.st_dev != os.fstat(parent_fd).st_dev):
-        raise ValueError("backing image is not a private regular file")
+        raise ValueError(
+            "backing image is not a private regular file: "
+            f"mode={info.st_mode:o} regular={stat.S_ISREG(info.st_mode)!r} "
+            f"nlink={info.st_nlink!r} uid={info.st_uid!r} euid={os.geteuid()!r} "
+            f"dev={info.st_dev!r} parent_dev={os.fstat(parent_fd).st_dev!r}"
+        )
     return key(identity(info))
 
 
 def unmounted(args, parent_fd):
     fd = os.open(os.path.basename(args.mount), os.O_RDONLY | DIRECTORY | NOFOLLOW, dir_fd=parent_fd)
     try:
-        if (key(identity(os.fstat(fd))) != args.empty_id or os.listdir(fd)
-                or mount_source(args.mount)[0] is not None
-                or any(row.get("image-path") == args.image for row in image_rows())):
-            raise ValueError("mountpoint or image is no longer the saved unattached pair")
+        actual = key(identity(os.fstat(fd)))
+        if actual != args.empty_id:
+            raise ValueError(
+                "mountpoint or image is no longer the saved unattached pair: "
+                f"expected_empty_binding={args.empty_id!r} actual_binding={actual!r}"
+            )
+        entries = os.listdir(fd)
+        if entries:
+            raise ValueError(
+                "mountpoint or image is no longer the saved unattached pair: "
+                f"expected_empty_binding={args.empty_id!r} actual_binding={actual!r} "
+                f"entries={entries!r}"
+            )
+        live_source = mount_source(args.mount)[0]
+        if live_source is not None:
+            raise ValueError(
+                "mountpoint or image is no longer the saved unattached pair: "
+                f"expected_empty_binding={args.empty_id!r} actual_binding={actual!r} "
+                f"live_mount_source={live_source!r}"
+            )
+        image_paths = [row.get("image-path") for row in image_rows()]
+        if args.image in image_paths:
+            raise ValueError(
+                "mountpoint or image is no longer the saved unattached pair: "
+                f"expected_empty_binding={args.empty_id!r} actual_binding={actual!r} "
+                f"image_inventory_paths={image_paths!r}"
+            )
     finally:
         os.close(fd)
 
@@ -4959,23 +5027,38 @@ def volume_operation(args):
         if args.action in ("create", "attach"):
             unmounted(args, parent_fd)
             if args.action == "create":
-                if lstat_at(parent_fd, os.path.basename(args.image)) is not None:
-                    raise ValueError("refusing to overwrite an existing image")
+                existing = lstat_at(parent_fd, os.path.basename(args.image))
+                if existing is not None:
+                    raise ValueError(
+                        "refusing to overwrite an existing image: "
+                        f"path={args.image!r} observed {existing!r}"
+                    )
                 subprocess.run([HDIUTIL, "create", "-quiet", "-type", "SPARSE", "-size", args.size,
                                 "-fs", "APFS", "-volname", args.volname, args.image], check=True)
                 print(backing_identity(args, parent_fd))
-            elif backing_identity(args, parent_fd) == args.image_id:
-                subprocess.run([HDIUTIL, "attach", "-plist", "-nobrowse", "-mountpoint",
-                                args.mount, args.image], check=True)
             else:
-                raise ValueError("backing image changed before attach")
+                actual_image_id = backing_identity(args, parent_fd)
+                if actual_image_id == args.image_id:
+                    subprocess.run([HDIUTIL, "attach", "-plist", "-nobrowse", "-mountpoint",
+                                    args.mount, args.image], check=True)
+                else:
+                    raise ValueError(
+                        "backing image changed before attach: "
+                        f"expected_image_id={args.image_id!r} "
+                        f"actual_image_id={actual_image_id!r}"
+                    )
             return 0
 
         device, mount_id = args.binding.split(" ")
         fd, saved = open_dir_nofollow(args.mount)
         try:
-            if not DISK.fullmatch(device) or key(saved) != mount_id:
-                raise ValueError("saved volume binding changed")
+            actual_binding = key(saved)
+            if not DISK.fullmatch(device) or actual_binding != mount_id:
+                raise ValueError(
+                    "saved volume binding changed: "
+                    f"expected_device={device!r} expected_binding={mount_id!r} "
+                    f"actual_binding={actual_binding!r}"
+                )
             if args.action == "clone-probe":
                 clone_probe(fd, lambda: volume_authority(args, device, fd, saved))
             else:
@@ -4988,8 +5071,13 @@ def volume_operation(args):
             unmounted(args, parent_fd)
             reopened = private_parent(args)
             try:
-                if backing_identity(args, reopened) != args.image_id:
-                    raise ValueError("backing image changed after detach")
+                actual_image_id = backing_identity(args, reopened)
+                if actual_image_id != args.image_id:
+                    raise ValueError(
+                        "backing image changed after detach: "
+                        f"expected_image_id={args.image_id!r} "
+                        f"actual_image_id={actual_image_id!r}"
+                    )
                 os.unlink(os.path.basename(args.image), dir_fd=reopened)
             finally:
                 os.close(reopened)
@@ -5001,54 +5089,127 @@ def volume_operation(args):
 def volume_authority(args, device, mount_fd, saved):
     parent_fd = private_parent(args)
     try:
-        if backing_identity(args, parent_fd) != args.image_id:
-            raise ValueError("saved backing image identity changed")
+        actual_image_id = backing_identity(args, parent_fd)
+        if actual_image_id != args.image_id:
+            raise ValueError(
+                "saved backing image identity changed: "
+                f"expected_image_id={args.image_id!r} "
+                f"actual_image_id={actual_image_id!r}"
+            )
         rows = image_rows()
         images = [row for row in rows if row.get("image-path") == args.image]
         claims = [row for row in rows if any(
             item.get("dev-entry") == device or item.get("mount-point") == args.mount
             for item in row.get("system-entities", []))]
-        if len(images) != 1 or claims != images or mounted_entity(
-                images[0].get("system-entities"), args.mount) != device:
-            raise ValueError("live mounted entity does not belong uniquely to the saved backing image")
-        if any(row.get("mount-point") not in (None, args.mount)
-               for row in images[0]["system-entities"]):
-            raise ValueError("private image has an unexpected additional mounted volume")
+        image_matches = len(images)
+        claim_matches = len(claims)
+        if (len(images) != 1 or claims != images or mounted_entity(
+                images[0].get("system-entities"), args.mount) != device):
+            raise ValueError(
+                "live mounted entity does not belong uniquely to the saved backing image: "
+                f"device={device!r} mount={args.mount!r} "
+                f"image_matches={image_matches} claim_matches={claim_matches} "
+                f"images={images!r} claims={claims!r}"
+            )
+        unexpected_mounts = [
+            (row.get("dev-entry"), row.get("mount-point"))
+            for row in images[0]["system-entities"]
+            if row.get("mount-point") not in (None, args.mount)
+        ]
+        if unexpected_mounts:
+            raise ValueError(
+                "private image has an unexpected additional mounted volume: "
+                f"observed {unexpected_mounts!r}"
+            )
         source, mount_line = mount_source(args.mount)
-        info, raw = diskutil(args.mount)
-        root, _ = diskutil("/")
-        data, _ = diskutil("/System/Volumes/Data")
-        checks = ((info, args.mount), (root, "/"), (data, "/System/Volumes/Data"))
+        info, info_raw = diskutil(args.mount)
+        root, root_raw = diskutil("/")
+        data, data_raw = diskutil("/System/Volumes/Data")
+        checks = (
+            (info, info_raw, args.mount),
+            (root, root_raw, "/"),
+            (data, data_raw, "/System/Volumes/Data"),
+        )
         nodes = []
         wholes = []
-        for report, path in checks:
+        for report, report_raw, path in checks:
+            observed = observed_diskutil(report)
             if not isinstance(report, dict) or report.get("MountPoint") != path:
-                raise ValueError(f"no exact diskutil mount identity for {path}")
+                raise ValueError(
+                    f"no exact diskutil mount identity for {path}: "
+                    f"observed {json.dumps(observed, sort_keys=True)} "
+                    f"raw {json.dumps(report_raw, sort_keys=True)}"
+                )
             node = f'/dev/{report.get("DeviceIdentifier")}'
             if not DISK.fullmatch(node) or report.get("DeviceNode") != node:
-                raise ValueError(f"no diskutil device identity for {path}")
-            if not str(report.get("FileSystemPersonality", "")).startswith("APFS"):
-                raise ValueError(f"not an APFS volume: {path}")
+                raise ValueError(
+                    f"no diskutil device identity for {path}: "
+                    f"expected_node={node!r} "
+                    f"observed DeviceIdentifier={report.get('DeviceIdentifier')!r} "
+                    f"DeviceNode={report.get('DeviceNode')!r}"
+                )
+            filesystem_type = report.get("FilesystemType")
+            if filesystem_type != "apfs":
+                raise ValueError(
+                    f"not an APFS volume: {path}; "
+                    f"FilesystemType={filesystem_type!r}; "
+                    f"observed {json.dumps(observed, sort_keys=True)}"
+                )
             device_info = os.stat(node, follow_symlinks=False)
             volume_dev = saved["dev"] if path == args.mount else os.stat(path).st_dev
             if not stat.S_ISBLK(device_info.st_mode) or device_info.st_rdev != volume_dev:
-                raise ValueError(f"diskutil device does not match the filesystem device for {path}")
+                raise ValueError(
+                    f"diskutil device does not match the filesystem device for {path}: "
+                    f"node={node!r} block={stat.S_ISBLK(device_info.st_mode)!r} "
+                    f"st_rdev={device_info.st_rdev!r} "
+                    f"filesystem_st_dev={volume_dev!r}"
+                )
             nodes.append((node, volume_dev))
             wholes.append(whole_disk(node))
         if (source != device or nodes[0][0] != device or len({node for node, _ in nodes}) != 3
                 or len({dev for _, dev in nodes}) != 3 or wholes[0] in wholes[1:]):
-            raise ValueError("disposable mount is not distinct from System and Data")
+            raise ValueError(
+                "disposable mount is not distinct from System and Data: "
+                f"mount_source={source!r} device={device!r} "
+                f"nodes={nodes!r} whole_disks={wholes!r}"
+            )
         # A lookup relative to the old parent FD alone misses pathname replacement.
         current, _ = open_dir_nofollow(args.mount)
         try:
-            if (backing_identity(args, parent_fd) != args.image_id
-                    or not binding_matches(mount_fd, saved) or not binding_matches(current, saved)
-                    or os.fstat(current).st_uid != os.geteuid()
-                    or not os.access(args.mount, os.W_OK)):
-                raise ValueError("mount path does not match the saved writable nofollow directory")
+            actual_image_id = backing_identity(args, parent_fd)
+            if actual_image_id != args.image_id:
+                raise ValueError(
+                    "mount path does not match the saved writable nofollow directory: "
+                    f"expected_image_id={args.image_id!r} "
+                    f"actual_image_id={actual_image_id!r}"
+                )
+            if not binding_matches(mount_fd, saved):
+                raise ValueError(
+                    "mount path does not match the saved writable nofollow directory: "
+                    f"saved_binding={key(saved)!r} mount_fd_matches=False"
+                )
+            current_info = os.fstat(current)
+            current_binding = key(identity(current_info))
+            if not binding_matches(current, saved):
+                raise ValueError(
+                    "mount path does not match the saved writable nofollow directory: "
+                    f"saved_binding={key(saved)!r} "
+                    f"actual_binding={current_binding!r}"
+                )
+            if current_info.st_uid != os.geteuid():
+                raise ValueError(
+                    "mount path does not match the saved writable nofollow directory: "
+                    f"actual_uid={current_info.st_uid!r} euid={os.geteuid()!r}"
+                )
+            if not os.access(args.mount, os.W_OK):
+                raise ValueError(
+                    "mount path does not match the saved writable nofollow directory: "
+                    f"path={args.mount!r} writable=False "
+                    f"uid={current_info.st_uid!r} euid={os.geteuid()!r}"
+                )
         finally:
             os.close(current)
-        return source, mount_line, info, raw, nodes, wholes
+        return source, mount_line, info, info_raw, nodes, wholes
     finally:
         os.close(parent_fd)
 
@@ -5063,11 +5224,18 @@ def fixture_directories(measured_dev, exclusions, requests, create=False):
                 or any(ord(char) < 32 for char in path)
                 or any(beneath(folded, denied.casefold()) or beneath(denied.casefold(), folded)
                        for denied in exclusions)):
-            raise ValueError(f"fixture write path outside its allowed scope: {path!r}")
+            raise ValueError(
+                f"fixture write path outside its allowed scope: path={path!r} "
+                f"anchor={anchor!r} exclusions={exclusions!r}"
+            )
         fd, saved = open_dir_nofollow(anchor)
         try:
             if key(saved) != expected or str(saved["dev"]) == measured_dev:
-                raise ValueError(f"fixture write anchor changed or is measured: {anchor!r}")
+                raise ValueError(
+                    f"fixture write anchor changed or is measured: anchor={anchor!r} "
+                    f"expected={expected!r} actual={key(saved)!r} "
+                    f"dev={saved['dev']!r} measured_dev={measured_dev!r}"
+                )
             for part in path[len(anchor):].strip("/").split("/") if path != anchor else ():
                 try:
                     child = os.open(part, os.O_RDONLY | DIRECTORY | NOFOLLOW, dir_fd=fd)
@@ -5082,11 +5250,18 @@ def fixture_directories(measured_dev, exclusions, requests, create=False):
                 fd = child
                 saved = identity(os.fstat(fd))
                 if str(saved["dev"]) != expected.split(":", 1)[0]:
-                    raise ValueError(f"fixture write path changed devices: {path!r}")
+                    raise ValueError(
+                        f"fixture write path changed devices: path={path!r} "
+                        f"expected_dev={expected.split(':', 1)[0]!r} "
+                        f"actual_dev={saved['dev']!r}"
+                    )
             reopened, current = open_dir_nofollow(path)
             os.close(reopened)
             if key(current) != key(saved):
-                raise ValueError(f"fixture write path changed during nofollow walk: {path!r}")
+                raise ValueError(
+                    f"fixture write path changed during nofollow walk: path={path!r} "
+                    f"expected={key(saved)!r} actual={key(current)!r}"
+                )
             return {"path": path, **current}
         finally:
             os.close(fd)
@@ -5110,7 +5285,12 @@ def create_sentinel_file(directory, name, payload):
     existing = lstat_at(directory, name)
     if existing is not None:
         if not stat.S_ISREG(existing.st_mode) or stat.S_ISLNK(existing.st_mode):
-            raise ValueError(f"sentinel is not a regular file: {name!r}")
+            raise ValueError(
+                f"sentinel is not a regular file: name={name!r} "
+                f"mode={existing.st_mode:o} "
+                f"regular={stat.S_ISREG(existing.st_mode)!r} "
+                f"symlink={stat.S_ISLNK(existing.st_mode)!r}"
+            )
         return {
             "path": name,
             "created": False,
@@ -5152,14 +5332,24 @@ def install_sentinels(mount_fd, revalidate):
         revalidate()
         os.mkdir(".fseventsd", 0o700, dir_fd=mount_fd)
     elif not stat.S_ISDIR(events_info.st_mode) or stat.S_ISLNK(events_info.st_mode):
-        raise ValueError(".fseventsd is not a real directory")
+        raise ValueError(
+            ".fseventsd is not a real directory: "
+            f"mode={events_info.st_mode:o} "
+            f"dir={stat.S_ISDIR(events_info.st_mode)!r} "
+            f"symlink={stat.S_ISLNK(events_info.st_mode)!r}"
+        )
     events_fd = os.open(
         ".fseventsd", os.O_RDONLY | DIRECTORY | NOFOLLOW, dir_fd=mount_fd
     )
     try:
         revalidate()
-        if os.fstat(events_fd).st_dev != os.fstat(mount_fd).st_dev:
-            raise ValueError(".fseventsd is on a different volume")
+        events_dev = os.fstat(events_fd).st_dev
+        mount_dev = os.fstat(mount_fd).st_dev
+        if events_dev != mount_dev:
+            raise ValueError(
+                ".fseventsd is on a different volume: "
+                f"events_dev={events_dev!r} mount_dev={mount_dev!r}"
+            )
         no_log = create_sentinel_file(
             events_fd, "no_log",
             b"ferun scenario-one disposable volume sentinel\n",
@@ -5409,8 +5599,13 @@ def main(argv):
                         time.sleep(1.0)
                         revalidate()
                         current = os.stat(".ferun-volume-probe", dir_fd=mount_fd, follow_symlinks=False)
-                        if key(identity(current)) != key(identity(os.fstat(stream.fileno()))):
-                            raise ValueError("journal probe path was replaced; refusing unlink")
+                        expected_probe = key(identity(os.fstat(stream.fileno())))
+                        actual_probe = key(identity(current))
+                        if actual_probe != expected_probe:
+                            raise ValueError(
+                                "journal probe path was replaced; refusing unlink: "
+                                f"expected={expected_probe!r} actual={actual_probe!r}"
+                            )
                         os.unlink(".ferun-volume-probe", dir_fd=mount_fd)
                     after, no_log_after = snapshot_fsevents(mount_fd)
                     probe["no_log_after"] = no_log_after
