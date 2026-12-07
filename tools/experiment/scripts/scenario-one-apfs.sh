@@ -4086,8 +4086,10 @@ if [ "$WORKSPACE_SOURCE" = "fixture" ]; then
     )"
     git --git-dir="$FIXTURE_REPO" update-ref \
       "refs/tags/scenario-one-fixture" "$FIXTURE_PREPARED_COMMIT"
-  } > "$RAW_DIR/logs/fixture-prep.log" 2>&1 ||
-    block "could not prepare the tracked scenario-one fixture Git commit"
+  } > "$RAW_DIR/logs/fixture-prep.log" 2>&1 || {
+    tail -n 60 "$RAW_DIR/logs/fixture-prep.log" >&2 || true
+    block "could not prepare the tracked scenario-one fixture Git commit; log=$RAW_DIR/logs/fixture-prep.log"
+  }
   LEPTOS_URL="fixture:scenario-one-workspace"
   LEPTOS_TAG="scenario-one-fixture"
   LEPTOS_COMMIT="$FIXTURE_PREPARED_COMMIT"
@@ -5873,11 +5875,11 @@ verify_apfs_volume() {
     --label "$label" --attach-log "$attach_log" --out "$out" "${probe_arg[@]}" \
     2> "$RAW_DIR/logs/volume-$label.log")"; then
     cat "$RAW_DIR/logs/volume-$label.log" >&2 || true
-    fail_arm "disposable APFS volume $label failed attach/device/ownership/index verification; no benchmark state was written"
+    fail_arm "disposable APFS volume $label failed attach/device/ownership/index verification; no benchmark state was written; evidence=$out log=$RAW_DIR/logs/volume-$label.log"
   fi
   printf '%s\n' "$evidence" > "$RAW_DIR/logs/volume-$label.stdout.json"
   VOLUME_BINDING="$("$PYTHON" -c 'import json,sys; doc=json.load(sys.stdin); b=doc["saved_binding"]; print(doc["source_device"], "%s:%s" % (b["dev"], b["ino"]))' <<< "$evidence")" ||
-    fail_arm "missing saved $label binding"
+    fail_arm "missing saved $label binding: evidence=$out stdout=$RAW_DIR/logs/volume-$label.stdout.json"
   ACCOUNTING_EXPECTED_DEVICE="${VOLUME_BINDING%% *}"
   ACCOUNTING_EXPECTED_ST_DEV="${VOLUME_BINDING#* }"
   ACCOUNTING_EXPECTED_ST_DEV="${ACCOUNTING_EXPECTED_ST_DEV%%:*}"
@@ -5897,7 +5899,7 @@ fixture_manifest_snapshot() {
     --root "$root" --out "$out" --label "$label" "${require_args[@]}" \
     > "$RAW_DIR/logs/fixture-manifest-$label.stdout.json" \
     2> "$RAW_DIR/logs/fixture-manifest-$label.log" ||
-    fail_arm "fixture nofollow manifest snapshot failed for $label"
+    fail_arm "fixture nofollow manifest snapshot failed for $label: out=$out log=$RAW_DIR/logs/fixture-manifest-$label.log"
 }
 
 fixture_path_identities() {
@@ -5970,10 +5972,15 @@ fixture_paths_guard_begin() {
   FIXTURE_PATH_GUARD_BEFORE="$REPORT_DIR/manifests/fixture-paths-$label-guard-before.json"
   FIXTURE_PATH_GUARD_AFTER="$REPORT_DIR/manifests/fixture-paths-$label-guard-after.json"
   FIXTURE_PATH_GUARD_RESULT="$REPORT_DIR/manifests/fixture-paths-guard-$label.json"
-  FIXTURE_PATH_GUARD_BASELINE="$(fixture_paths_snapshot --create-dirs)" ||
-    fail_arm "unsafe required write path for fixture $label; refusing fixture launch"
+  FIXTURE_PATH_GUARD_BASELINE="$(
+    fixture_paths_snapshot --create-dirs \
+      2> "$RAW_DIR/logs/fixture-paths-guard-$label.log"
+  )" || {
+    tail -n 60 "$RAW_DIR/logs/fixture-paths-guard-$label.log" >&2 || true
+    fail_arm "unsafe required write path for fixture $label; refusing fixture launch; log=$RAW_DIR/logs/fixture-paths-guard-$label.log"
+  }
   printf '%s\n' "$FIXTURE_PATH_GUARD_BASELINE" > "$FIXTURE_PATH_GUARD_BEFORE" ||
-    fail_arm "could not persist fixture $label paths"
+    fail_arm "could not persist fixture $label paths: out=$FIXTURE_PATH_GUARD_BEFORE"
   FIXTURE_PATH_GUARD_ACTIVE=1
 }
 
@@ -6000,12 +6007,12 @@ raise SystemExit(0 if before and before == after else "fixture write directory i
 
 fixture_paths_guard_end() {
   [ "${FIXTURE_PATH_GUARD_ACTIVE:-0}" = "1" ] ||
-    fail_arm "fixture path guard end called without a successful begin"
+    fail_arm "fixture path guard end called without a successful begin: FIXTURE_PATH_GUARD_ACTIVE=${FIXTURE_PATH_GUARD_ACTIVE:-unset}"
   local current
   current="$(fixture_paths_guard_check)" ||
-    fail_arm "fixture $FIXTURE_PATH_GUARD_LABEL write paths changed during execution"
+    fail_arm "fixture $FIXTURE_PATH_GUARD_LABEL write paths changed during execution: before=$FIXTURE_PATH_GUARD_BEFORE after=$FIXTURE_PATH_GUARD_AFTER"
   printf '%s\n' "$current" > "$FIXTURE_PATH_GUARD_AFTER" ||
-    fail_arm "could not persist fixture $FIXTURE_PATH_GUARD_LABEL paths"
+    fail_arm "could not persist fixture $FIXTURE_PATH_GUARD_LABEL paths: out=$FIXTURE_PATH_GUARD_AFTER"
   "$PYTHON" - "$FIXTURE_PATH_GUARD_RESULT" "$FIXTURE_PATH_GUARD_LABEL" \
     "$FIXTURE_PATH_GUARD_BEFORE" "$FIXTURE_PATH_GUARD_AFTER" <<'PY'
 import json, sys
@@ -6060,7 +6067,7 @@ fixture_integrity_begin() {
   FIXTURE_INTEGRITY_LABEL="$label"
   FIXTURE_INTEGRITY_DF_BEFORE=""
   FIXTURE_INTEGRITY_DF_AFTER=""
-  check_fixture_volume || fail_arm "fixture integrity $label has no saved fixture APFS binding"
+  check_fixture_volume || fail_arm "fixture integrity $label has no saved fixture APFS binding: binding=${FIXTURE_BINDING:-missing} fixture_st_dev=${FIXTURE_ST_DEV:-missing} measurement_st_dev=${MEASUREMENT_ST_DEV:-missing}"
   FIXTURE_INTEGRITY_PATHS=("$FIXTURE_MOUNT" "$@")
   FIXTURE_INTEGRITY_BEFORE="$REPORT_DIR/manifests/fixture-integrity-$label-before.json"
   FIXTURE_INTEGRITY_AFTER="$REPORT_DIR/manifests/fixture-integrity-$label-after.json"
@@ -6077,9 +6084,9 @@ fixture_integrity_begin() {
 
 fixture_integrity_end() {
   [ "${FIXTURE_INTEGRITY_ACTIVE:-0}" = "1" ] ||
-    fail_arm "fixture integrity end called without a successful begin"
+    fail_arm "fixture integrity end called without a successful begin: FIXTURE_INTEGRITY_ACTIVE=${FIXTURE_INTEGRITY_ACTIVE:-unset}"
   local df_after manifest_rc=0 df_ok=false manifest_ok=false
-  check_fixture_volume || fail_arm "fixture integrity $FIXTURE_INTEGRITY_LABEL lost its fixture APFS binding"
+  check_fixture_volume || fail_arm "fixture integrity $FIXTURE_INTEGRITY_LABEL lost its fixture APFS binding: binding=${FIXTURE_BINDING:-missing} fixture_st_dev=${FIXTURE_ST_DEV:-missing} measurement_st_dev=${MEASUREMENT_ST_DEV:-missing}"
   df_after="$(df_used_stable "$MOUNT" "fixture-integrity-$FIXTURE_INTEGRITY_LABEL-after" "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
   fixture_path_identities "$FIXTURE_INTEGRITY_LABEL" after "${FIXTURE_INTEGRITY_PATHS[@]}"
   fixture_manifest_snapshot "$MOUNT" "$FIXTURE_INTEGRITY_AFTER" \
@@ -6516,7 +6523,7 @@ ferun_install() {
   if [ "$rc" -ne 0 ]; then
     tail -n 120 "$install_stderr" 2>/dev/null || true
     capture_install_diagnostics "$rc"
-    block "ferun install failed (exit $rc); diagnostics preserved under $RAW_DIR/logs/install-diagnostics"
+    block "ferun install failed (exit $rc); stdout=$install_stdout stderr=$install_stderr diagnostics=$RAW_DIR/logs/install-diagnostics"
   fi
   set +e
   "$PYTHON" -c "$INSTALL_REPORT_PY" \
@@ -6550,8 +6557,11 @@ ferun_install() {
   [ "$target_uid" = "$(id -u)" ] ||
     block "installed launchd service target $INSTALL_SERVICE_TARGET is not this GUI user $(id -u)"
   /bin/launchctl print "$INSTALL_SERVICE_TARGET" \
-    > "$RAW_DIR/logs/launchd-install-print.txt" 2>&1 ||
-    block "installed launchd job is not live: $INSTALL_SERVICE_TARGET"
+    > "$RAW_DIR/logs/launchd-install-print.txt" 2>&1 || {
+    local launchctl_state
+    launchctl_state="$(tail -n 5 "$RAW_DIR/logs/launchd-install-print.txt" 2>/dev/null | tr '\n' ' ')"
+    block "installed launchd job is not live: $INSTALL_SERVICE_TARGET; launchctl print output=${launchctl_state:-empty}; log=$RAW_DIR/logs/launchd-install-print.txt"
+  }
 
   local slim_file_sha
   slim_file_sha="$(sha256_file "$MEASURED_CARGO_HOME/config.toml")"
@@ -8578,10 +8588,16 @@ trap finish EXIT
 # Host and image.
 #
 mkdir -p "$BASE" "$REPORT_DIR" "$LOGS" "$RAW_DIR/logs" "$HOST_BUILD"
-FIXTURE_RUNNER_TEMP_ID="$("$PYTHON" -c "$VOLUME_VERIFY_PY" --action directory-id --mount "$RUNNER_TEMP_REAL")" ||
-  fail_arm "could not bind host runner temp directory"
-FIXTURE_REAL_HOME_ID="$("$PYTHON" -c "$VOLUME_VERIFY_PY" --action directory-id --mount "$REAL_HOME")" ||
-  fail_arm "could not bind host HOME directory"
+FIXTURE_RUNNER_TEMP_ID="$("$PYTHON" -c "$VOLUME_VERIFY_PY" --action directory-id --mount "$RUNNER_TEMP_REAL" \
+  2> "$RAW_DIR/logs/directory-id-runner-temp.log")" || {
+  tail -n 40 "$RAW_DIR/logs/directory-id-runner-temp.log" >&2 || true
+  fail_arm "could not bind host runner temp directory: path=$RUNNER_TEMP_REAL log=$RAW_DIR/logs/directory-id-runner-temp.log"
+}
+FIXTURE_REAL_HOME_ID="$("$PYTHON" -c "$VOLUME_VERIFY_PY" --action directory-id --mount "$REAL_HOME" \
+  2> "$RAW_DIR/logs/directory-id-real-home.log")" || {
+  tail -n 40 "$RAW_DIR/logs/directory-id-real-home.log" >&2 || true
+  fail_arm "could not bind host HOME directory: path=$REAL_HOME log=$RAW_DIR/logs/directory-id-real-home.log"
+}
 
 {
   echo "arm=$ARM"
@@ -8694,12 +8710,16 @@ diskutil info "$MOUNT" > "$RAW_DIR/logs/diskutil.log" 2>&1 || true
 FILESYSTEM="$(diskutil info "$MOUNT" 2>/dev/null | awk -F: '/File System Personality/ {gsub(/^ +/, "", $2); print $2}' | head -n 1)"
 case "$FILESYSTEM" in APFS*) ;; *) block "mounted filesystem is not APFS: ${FILESYSTEM:-unknown}" ;; esac
 if "$PYTHON" -c "$VOLUME_VERIFY_PY" "${MEASUREMENT_VOLUME_ARGS[@]}" \
-  --action clone-probe --binding "$MEASUREMENT_BINDING"; then
+  --action clone-probe --binding "$MEASUREMENT_BINDING" \
+  2> "$RAW_DIR/logs/clone-probe.log"; then
   CLONE_PROBE="yes"
 else
   CLONE_PROBE="no"
 fi
-[ "$CLONE_PROBE" = "yes" ] || block "APFS clonefile probe failed"
+[ "$CLONE_PROBE" = "yes" ] || {
+  tail -n 40 "$RAW_DIR/logs/clone-probe.log" >&2 || true
+  block "APFS clonefile probe failed; log=$RAW_DIR/logs/clone-probe.log"
+}
 MOUNT_FREE_MIB="$(free_mib "$MOUNT")"
 log "mounted $MOUNT filesystem=$FILESYSTEM free=$MOUNT_FREE_MIB MiB"
 df -kP "$MOUNT" > "$REPORT_DIR/df/baseline-pre-install-fetch.txt"
@@ -8761,7 +8781,10 @@ log "installing/using real Rust $RUST_VERSION outside the measured image"
   rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
   rustup which --toolchain "$RUST_VERSION" cargo
   rustup which --toolchain "$RUST_VERSION" rustc
-} > "$RAW_DIR/logs/toolchain.log" 2>&1 || block "could not install/derive Rust $RUST_VERSION"
+} > "$RAW_DIR/logs/toolchain.log" 2>&1 || {
+  tail -n 60 "$RAW_DIR/logs/toolchain.log" >&2 || true
+  block "could not install/derive Rust $RUST_VERSION; log=$RAW_DIR/logs/toolchain.log"
+}
 STOCK_CARGO="$(rustup which --toolchain "$RUST_VERSION" cargo)"
 STOCK_RUSTC="$(rustup which --toolchain "$RUST_VERSION" rustc)"
 STOCK_RUSTDOC="$(rustup which --toolchain "$RUST_VERSION" rustdoc || true)"
@@ -8839,10 +8862,10 @@ if [ "$ARM" = "fork" ]; then
     ls -li "$REAL_CARGO_BIN" > "$RAW_DIR/logs/rustup-proxies-after.txt" 2>&1 || true
     rustup_proxy_sha_after="$(sha256_file "$REAL_CARGO_BIN/rustc" 2>/dev/null || true)"
     [ "$rustup_proxy_sha_before" = "$rustup_proxy_sha_after" ] ||
-      fork_block "installing the fork cargo damaged the hardlinked rustup rustc proxy"
+      fork_block "installing the fork cargo damaged the hardlinked rustup rustc proxy: before=$rustup_proxy_sha_before after=$rustup_proxy_sha_after"
     installed_sha="$(sha256_file "$FORK_CARGO")"
     [ "$installed_sha" = "$payload_sha" ] ||
-      fork_block "installed fork cargo payload SHA-256 mismatch"
+      fork_block "installed fork cargo payload SHA-256 mismatch: installed=$installed_sha expected=$payload_sha"
     rustc_after="$(CARGO_FORK_AUTO_UPDATE=0 "$REAL_CARGO_BIN/rustc" --version 2>&1 || true)"
     case "$rustc_after" in
       rustc\ *) ;;
@@ -8994,7 +9017,7 @@ case "$ARM" in ferun|ferun-members)
   set -e
   if [ "$b_prep_rc" -ne 0 ]; then
     tail -n 100 "$RAW_DIR/logs/ferun-build.log" || true
-    block "Ferun B checkout/ancestry check failed (exit $b_prep_rc); B must descend A $FERUN_A_COMMIT"
+    block "Ferun B checkout/ancestry check failed (exit $b_prep_rc); B must descend A $FERUN_A_COMMIT; log=$RAW_DIR/logs/ferun-build.log"
   fi
   A_HEAD="$(git -C "$A_SRC" rev-parse HEAD 2>/dev/null || true)"
   [ "$A_HEAD" = "$FERUN_B_COMMIT" ] ||
@@ -9017,7 +9040,7 @@ case "$ARM" in ferun|ferun-members)
     set -e
     if [ "$b_build_rc" -ne 0 ]; then
       tail -n 120 "$RAW_DIR/logs/ferun-build.log" || true
-      block "Ferun B build failed (exit $b_build_rc)"
+      block "Ferun B build failed (exit $b_build_rc); log=$RAW_DIR/logs/ferun-build.log"
     fi
     [ -f "$FERUN_BIN" ] && [ -x "$FERUN_BIN" ] ||
       block "Ferun B build did not produce an executable $FERUN_BIN"
@@ -9154,7 +9177,10 @@ PY
   ACTUAL_COMMIT="$(git --git-dir="$GIT_DIR" rev-parse "refs/tags/$LEPTOS_TAG^{commit}")"
   [ "$ACTUAL_COMMIT" = "$LEPTOS_COMMIT" ] ||
     fail_arm "$WORKSPACE_SOURCE source tag $LEPTOS_TAG resolved to $ACTUAL_COMMIT, expected $LEPTOS_COMMIT"
-} > "$RAW_DIR/logs/fetch.log" 2>&1 || fail_arm "could not fetch the pinned $WORKSPACE_SOURCE commit"
+} > "$RAW_DIR/logs/fetch.log" 2>&1 || {
+  tail -n 80 "$RAW_DIR/logs/fetch.log" >&2 || true
+  fail_arm "could not fetch the pinned $WORKSPACE_SOURCE commit; log=$RAW_DIR/logs/fetch.log"
+}
 
 # Add a linked worktree immediately before it is used.  A post-fetch add is
 # measured as its own signed df phase for the build-only headline; the donor
@@ -9191,9 +9217,9 @@ create_worktree() {
       worktree add --quiet --detach "$wt" "$LEPTOS_COMMIT" \
       >> "$RAW_DIR/logs/fetch.log" 2>> "$hook_stderr"; then
       cat "$hook_stderr" 2>/dev/null || true
-      fail_arm "could not add linked worktree wt-$index just-in-time"
+      fail_arm "could not add linked worktree wt-$index just-in-time: path=$wt log=$hook_stderr"
     fi
-    [ -d "$wt" ] || fail_arm "linked worktree wt-$index was not created"
+    [ -d "$wt" ] || fail_arm "linked worktree wt-$index was not created: path=$wt"
     after="$(df_used_stable "$MOUNT" "worktree-add-$index-$ARM-after" "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
     df -kP "$MOUNT" > "$REPORT_DIR/df/worktree-add-$index-after.txt"
     "$PYTHON" -c "$HOOK_EVIDENCE_PY" \
@@ -9227,9 +9253,9 @@ create_worktree() {
   fi
   if ! git_measured --git-dir="$GIT_DIR" worktree add --quiet --detach \
     "$wt" "$LEPTOS_COMMIT" >> "$RAW_DIR/logs/fetch.log" 2>&1; then
-    fail_arm "could not add linked worktree wt-$index just-in-time"
+    fail_arm "could not add linked worktree wt-$index just-in-time: path=$wt log=$RAW_DIR/logs/fetch.log"
   fi
-  [ -d "$wt" ] || fail_arm "linked worktree wt-$index was not created"
+  [ -d "$wt" ] || fail_arm "linked worktree wt-$index was not created: path=$wt"
   if [ "$measure" = "post-fetch" ]; then
     after="$(df_used_stable "$MOUNT" "worktree-add-$index-$ARM-after" "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
     WORKTREE_ADD_KIB[index]=$((after - before))
@@ -9381,7 +9407,7 @@ if ! ( cd "$GIT_ROOT/wt-0" &&
          --target "$STOCK_HOST_TRIPLE" ) \
   > "$RAW_DIR/logs/prefetch.log" 2>&1; then
   tail -n 100 "$RAW_DIR/logs/prefetch.log" || true
-  block "cargo fetch --locked --target $STOCK_HOST_TRIPLE failed in the isolated CARGO_HOME"
+  block "cargo fetch --locked --target $STOCK_HOST_TRIPLE failed in the isolated CARGO_HOME: log=$RAW_DIR/logs/prefetch.log"
 fi
 WINDOWS_ONLY_ARCHIVE="$(find "$MEASURED_CARGO_HOME/registry/cache" \
   -type f -name "$WINDOWS_ONLY_CRATE" -print -quit 2>/dev/null || true)"
@@ -9455,7 +9481,7 @@ run_metadata() {
   METADATA_DELTA_KIB=$((after - before))
   if [ "$rc" -ne 0 ]; then
     tail -n 120 "$raw_err" || true
-    block "cargo metadata --locked --offline failed in wt-$index (exit $rc); exact package/source classification is unavailable"
+    block "cargo metadata --locked --offline failed in wt-$index (exit $rc); exact package/source classification is unavailable; log=$raw_err"
   fi
   sha="$(sha256_file "$raw_out")"
   cargo_version="$(CARGO_FORK_AUTO_UPDATE=0 "$MEASURED_CARGO" --version 2>&1 || true)"
@@ -9930,7 +9956,7 @@ PY
   if [ "$validation_rc" -ne 0 ]; then
     tail -n 160 "$RAW_DIR/logs/gc-$index.log" || true
     cat "$REPORT_DIR/gc/gc-$index.json" 2>/dev/null || true
-    block "GC JSON/audit in wt-$index did not prove a clean zero plan or supported audited evictions; evidence retained"
+    block "GC JSON/audit in wt-$index did not prove a clean zero plan or supported audited evictions; validation_rc=$validation_rc evidence=$REPORT_DIR/gc/gc-$index.json log=$RAW_DIR/logs/gc-$index.log"
   fi
 }
 
@@ -10090,12 +10116,12 @@ run_maintenance() {
   local diagnostic_path="${5:-}"
   emit maintenance_contract "argv=$CONTRACT_MAINTAIN" "index=$index"
   [ "$MAINTAIN_SUPPORTED" = "1" ] ||
-    block "maintenance requested before the B maintain --inputs capability was verified; refusing a gc fallback"
+    block "maintenance requested before the B maintain --inputs capability was verified; refusing a gc fallback: MAINTAIN_SUPPORTED=${MAINTAIN_SUPPORTED:-unset}"
   [ "$INSTALL_ACTIVE" = "1" ] ||
-    block "scheduled maintenance requested before the product install was verified; no direct maintain fallback"
+    block "scheduled maintenance requested before the product install was verified; no direct maintain fallback: INSTALL_ACTIVE=${INSTALL_ACTIVE:-unset}"
   local stdout_path="$INSTALL_STDOUT_PATH" stderr_path="$INSTALL_STDERR_PATH"
   [ -n "$stdout_path" ] && [ -n "$stderr_path" ] ||
-    block "install receipt did not publish scheduler stdout_path/stderr_path; cannot verify a completed run"
+    block "install receipt did not publish scheduler stdout_path/stderr_path; cannot verify a completed run: stdout_path=${stdout_path:-missing} stderr_path=${stderr_path:-missing}"
   local gc_report="$REPORT_DIR/gc/gc-$index.stdout.json"
   local before_state="$RAW_DIR/logs/launchd-$index-before.txt"
   local after_state="$RAW_DIR/logs/launchd-$index-after.txt"
@@ -10110,7 +10136,7 @@ run_maintenance() {
     [ "$budget" -gt 0 ] || block "preflight requires a positive whole-job budget"
   fi
   [ ! -e "$audit" ] && [ ! -L "$audit" ] && [ ! -e "$sidecar" ] && [ ! -L "$sidecar" ] ||
-    block "maintenance audit or proof sidecar already exists: $audit"
+    block "maintenance audit or proof sidecar already exists: audit=$audit sidecar=$sidecar"
   # The same owner-controlled document feeds the installed hook and the
   # hourly job.  Point it at this completed tuple immediately before the run.
   write_maintenance_inputs "$worktree" "$target" "$audit"
@@ -10122,7 +10148,7 @@ run_maintenance() {
     "$RAW_DIR/logs" "$stdout_path" "$stderr_path" "$LAUNCHD_WAIT_SECONDS" \
     "$JOB_START_EPOCH" "$budget" "$PREFLIGHT_RESERVE_SECONDS" 2> "$log")"; then
     cat "$log" >&2
-    block "launchd maintenance in wt-$index did not prove a new idle zero-exit run; no direct maintain fallback"
+    block "launchd maintenance in wt-$index did not prove a new idle zero-exit run; no direct maintain fallback; service=$INSTALL_SERVICE_TARGET log=$log"
   fi
   read -r before_runs after_runs before_pid after_pid before_size after_size <<< "$observed"
   used_after="$(df_used_stable "$MOUNT" "maintenance-$index-$ARM-after" "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
@@ -10271,7 +10297,7 @@ PY
   if [ "$validation_rc" -ne 0 ]; then
     tail -n 120 "$log" 2>/dev/null || true
     cat "$REPORT_DIR/gc/gc-$index.json" 2>/dev/null || true
-    block "scheduled maintenance stdout in wt-$index did not match the shared contract; evidence retained"
+    block "scheduled maintenance stdout in wt-$index did not match the shared contract; validation_rc=$validation_rc evidence=$REPORT_DIR/maintenance-$index.json log=$log"
   fi
   record_gc_evidence "$audit" "$gc_report" "$target" "$index" "$worktree" \
     "0" "$used_before" "$used_after" "$delta" "launchd-kickstart" \
@@ -10298,16 +10324,16 @@ for ((i = 0; i < WORKTREES; i++)); do
     # missing/invalid evidence; the hook is best-effort only in Git terms, not
     # in this benchmark's proof.
     [ -f "$REPORT_DIR/seed/seed-$i.json" ] ||
-      block "wt-$i has no hook seed record; the installed hook did not prove a seed"
+      block "wt-$i has no hook seed record; the installed hook did not prove a seed: path=$REPORT_DIR/seed/seed-$i.json"
     [ -f "$REPORT_DIR/seed/hook-evidence-$i.json" ] ||
-      block "wt-$i has no hook evidence record"
+      block "wt-$i has no hook evidence record: path=$REPORT_DIR/seed/hook-evidence-$i.json"
     seed_ok="$("$PYTHON" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(str(d.get("tag_verified") is True and d.get("exit_code")==0 and d.get("source")=="git-post-checkout-hook" and not d.get("no_op_seed")).lower())' "$REPORT_DIR/seed/seed-$i.json")"
     [ "$seed_ok" = "true" ] ||
-      block "hook seed in wt-$i is not a verified non-empty whole-target clone; evidence retained"
+      block "hook seed in wt-$i is not a verified non-empty whole-target clone; seed=$REPORT_DIR/seed/seed-$i.json evidence=$REPORT_DIR/seed/hook-evidence-$i.json"
     if [ "$ARM" = "ferun-members" ]; then
       seed_admitted="$("$PYTHON" -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("admitted") or 0))' "$REPORT_DIR/seed/seed-$i.json")"
       [ "$seed_admitted" -gt 0 ] ||
-        block "ferun-members hook seed wt-$i admitted zero members; structured no-candidate is not a reuse pass"
+        block "ferun-members hook seed wt-$i admitted zero members; structured no-candidate is not a reuse pass: seed=$REPORT_DIR/seed/seed-$i.json"
     fi
     emit seed "index=$i" "destination=$WT" "donor=$GIT_ROOT/wt-0" \
       "source=git-post-checkout-hook" "worktree_delta_kib=${WORKTREE_ADD_KIB[$i]:-unset}" \
@@ -10370,7 +10396,7 @@ values.append(metadata.get("unmapped_distinct_package_ids", 0))
 print(" ".join(str(value) for value in values))
 PY
 )"; then
-    fail_arm "could not read build record wt-$i; refusing to guess source-kind counts"
+    fail_arm "could not read build record wt-$i; refusing to guess source-kind counts: path=$REPORT_DIR/builds/build-$i.json"
   fi
   log "build wt-$i rc=$build_rc elapsed=${elapsed_ms}ms used=$used_before->$used_after KiB fresh=$fresh local/registry/git/unknown=$fresh_local/$fresh_registry/$fresh_git/$fresh_unknown compiled=$compiled local/registry/git/unknown=$compiled_local/$compiled_registry/$compiled_git/$compiled_unknown artifacts=$artifacts"
   tail -n 20 "$RAW_DIR/logs/build-$i.log" || true
@@ -10383,21 +10409,21 @@ PY
     "unmapped_count=$unmapped_count"
   if [ "$build_rc" -ne 0 ]; then
     tail -n 160 "$RAW_DIR/logs/build-$i.log" || true
-    fail_arm "cargo build wt-$i failed (exit $build_rc)"
+    fail_arm "cargo build wt-$i failed (exit $build_rc); log=$RAW_DIR/logs/build-$i.log"
   fi
   if [ "$RUSTC_COMPILER_COUNT" -eq 0 ]; then
     all_fresh="$("$PYTHON" -c 'import json,sys; b=json.load(open(sys.argv[1])); print(str(b.get("compiled") == 0 and int(b.get("fresh") or 0) > 0 and int(b.get("compiler_artifacts") or 0) > 0).lower())' "$REPORT_DIR/builds/build-$i.json" 2>/dev/null || echo false)"
     [ "$all_fresh" = "true" ] ||
-      fail_arm "wt-$i emitted zero actual --crate-name compiler commands but the build JSON is not verified all-fresh (compiled/fresh/artifacts); the compiler invocation is unproven"
+      fail_arm "wt-$i emitted zero actual --crate-name compiler commands but the build JSON is not verified all-fresh (compiled/fresh/artifacts); the compiler invocation is unproven; evidence=$REPORT_DIR/builds/build-$i.json"
     note "wt-$i: no actual compiler command because the build JSON verified all-fresh (fresh=${fresh}, compiled=${compiled}); allowed only for that parsed state."
   fi
   [ "$RUSTC_UNRECOGNIZED_COUNT" -eq 0 ] ||
-    fail_arm "wt-$i emitted $RUSTC_UNRECOGNIZED_COUNT unrecognized compiler program(s) after --crate-name selection"
+    fail_arm "wt-$i emitted $RUSTC_UNRECOGNIZED_COUNT unrecognized compiler program(s) after --crate-name selection; evidence=$REPORT_DIR/builds/rustc-$i.json"
   [ "$RUSTC_PROGRAM_OK" = "true" ] 2>/dev/null ||
-    fail_arm "wt-$i selected compiler command is not the absolute stock rustc ($STOCK_RUSTC)"
+    fail_arm "wt-$i selected compiler command is not the absolute stock rustc ($STOCK_RUSTC); evidence=$REPORT_DIR/builds/rustc-$i.json"
   if [ "$INCREMENTAL_MODE" = "on" ]; then
     [ "$RUSTC_LOCAL_CLASSIFICATION_OK" = "true" ] ||
-      fail_arm "wt-$i could not classify local units from the locked offline package index; incremental scope is unproven"
+      fail_arm "wt-$i could not classify local units from the locked offline package index; incremental scope is unproven; evidence=$REPORT_DIR/builds/rustc-$i.json"
     if [ "$RUSTC_LOCAL_COUNT" -gt 0 ]; then
       # Prove the `on` input reached local rustc argv.  Partial per-unit
       # coverage is reported with its exact counts (Cargo can legitimately
@@ -10437,14 +10463,14 @@ PY
   case "$ARM" in
     stock)
       [ "$compiled_local" -gt 0 ] ||
-        fail_arm "native stock build wt-$i compiled no local artifact; independent compilation is required"
+        fail_arm "native stock build wt-$i compiled no local artifact; independent compilation is required; evidence=$REPORT_DIR/builds/build-$i.json"
       [ "$fresh" -eq 0 ] ||
         fail_arm "native stock build wt-$i observed $fresh Fresh artifacts; stock must be fully cold"
       ;;
     fork)
       if [ "$i" -eq 0 ]; then
         [ "$compiled_local" -gt 0 ] ||
-          fail_arm "fork first build wt-0 compiled no local artifact; a real build is required"
+          fail_arm "fork first build wt-0 compiled no local artifact; a real build is required; evidence=$REPORT_DIR/builds/build-0.json"
       else
         if [ "$compiled" -eq 0 ]; then
           note "fork wt-$i was all-fresh (fresh=$fresh, local=$fresh_local registry=$fresh_registry git=$fresh_git unknown=$fresh_unknown); this is legitimate only after the first compiling fork build."
@@ -10453,7 +10479,7 @@ PY
       ;;
     ferun)
       [ "$compiled_local" -gt 0 ] ||
-        fail_arm "cold ferun build wt-$i compiled no local artifact after seed; real local compilation is required"
+        fail_arm "cold ferun build wt-$i compiled no local artifact after seed; real local compilation is required; evidence=$REPORT_DIR/builds/build-$i.json"
       if [ "$i" -gt 0 ] && [ "$fresh" -gt 0 ]; then
         note "cold ferun wt-$i observed $fresh fresh artifacts (local=$fresh_local registry=$fresh_registry git=$fresh_git unknown=$fresh_unknown) alongside compiled=$compiled; recorded, not fabricated."
       fi
@@ -10461,10 +10487,10 @@ PY
     ferun-members)
       if [ "$i" -eq 0 ]; then
         [ "$compiled_local" -gt 0 ] ||
-          fail_arm "ferun-members donor build wt-0 compiled no local artifact; a real build is required"
+          fail_arm "ferun-members donor build wt-0 compiled no local artifact; a real build is required; evidence=$REPORT_DIR/builds/build-0.json"
       else
         [ "$fresh_local" -gt 0 ] ||
-          fail_arm "ferun-members seeded build wt-$i produced no local Cargo Fresh artifact; planned member admission did not manifest"
+          fail_arm "ferun-members seeded build wt-$i produced no local Cargo Fresh artifact; planned member admission did not manifest; evidence=$REPORT_DIR/builds/build-$i.json"
       fi
       ;;
   esac
@@ -10995,7 +11021,7 @@ run_hosted_maintenance_fixture() {
     ) > "$stdout" 2> "$stderr"
     rc=$?
     set -e
-    fixture_paths_guard_check >/dev/null || fail_arm "maintenance fixture write paths changed before A3"
+    fixture_paths_guard_check >/dev/null || fail_arm "maintenance fixture write paths changed before A3: before=$FIXTURE_PATH_GUARD_BEFORE after=$FIXTURE_PATH_GUARD_AFTER"
     end_ms="$(now_ms)"
     elapsed_ms=$((end_ms - start_ms))
     summary="$(run_before_preflight_reserve "$PYTHON" - "$stdout" "$stderr" "$HOSTED_MAINTENANCE_CASE" \
@@ -12098,7 +12124,7 @@ fi
 # CARGO_HOME and workspace on the separate APFS volume.
 run_hosted_seed_env_fixture() {
   [ -n "$FIXTURE_BINDING" ] || preflight_fixture_volume
-  check_fixture_volume || fail_arm "seed-env fixture volume binding did not revalidate"
+  check_fixture_volume || fail_arm "seed-env fixture volume binding did not revalidate: binding=${FIXTURE_BINDING:-missing} fixture_st_dev=${FIXTURE_ST_DEV:-missing} measurement_st_dev=${MEASUREMENT_ST_DEV:-missing}"
   FIXTURE_HOME="$FIXTURE_MOUNT/hosted-seed-env-home"
   FIXTURE_CARGO_HOME="$REAL_HOME/.cargo"
   FIXTURE_COMPILE_TARGET="${SCENARIO_FIXTURE_TARGET_DIR:-$HOST_BUILD/fixture-test-target}"
@@ -12154,7 +12180,7 @@ run_hosted_seed_env_fixture() {
         ) > "$REPORT_DIR/fixture/stdout.log" 2> "$REPORT_DIR/fixture/stderr.log"
         fixture_rc=$?
         set -e
-        fixture_paths_guard_check >/dev/null || fail_arm "seed-env fixture write paths changed during execution"
+        fixture_paths_guard_check >/dev/null || fail_arm "seed-env fixture write paths changed during execution: before=$FIXTURE_PATH_GUARD_BEFORE after=$FIXTURE_PATH_GUARD_AFTER"
         fixture_end_ms="$(now_ms)"
         fixture_elapsed_ms=$((fixture_end_ms - fixture_start_ms))
         fixture_integrity_end

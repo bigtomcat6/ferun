@@ -249,6 +249,8 @@ class VolumeVerificationRefusalTests(unittest.TestCase):
                     if (case == "no-system" and path == system) or (case == "no-data" and path == data):
                         return SimpleNamespace(returncode=1, stderr=b"no such volume")
                     node, _ = paths[path]
+                    label = ("mount" if path == str(point)
+                             else "system" if path == system else "data")
                     # macOS 26 plist shape: FileSystemPersonality is absent;
                     # FilesystemType is the authoritative APFS key.
                     report = {
@@ -259,12 +261,24 @@ class VolumeVerificationRefusalTests(unittest.TestCase):
                         "FilesystemName": "APFS",
                         "FilesystemUserVisibleName": "APFS",
                     }
-                    if case == "missing-filesystem-type":
+                    if case == "missing-filesystem-type" and label == "mount":
                         report.pop("FilesystemType")
-                    elif case == "wrong-filesystem-type":
+                    elif case == "wrong-filesystem-type" and label == "mount":
                         report["FilesystemType"] = "hfs"
-                    elif case == "wrong-case-filesystem-type":
+                    elif case == "wrong-case-filesystem-type" and label == "mount":
                         report["FilesystemType"] = "APFS"
+                    elif case == "malformed-bytes-filesystem-type" and label == "mount":
+                        report["FilesystemType"] = b"apfs"
+                    elif case == "malformed-bytes-mount-point" and label == "mount":
+                        report["MountPoint"] = path.encode()
+                    elif case == "wrong-diskutil-mount-point" and label == "mount":
+                        report["MountPoint"] = str(outside)
+                    elif case == "wrong-diskutil-device-node" and label == "mount":
+                        report["DeviceNode"] = "/dev/disk19s1"
+                    elif case == f"{label}-wrong-filesystem-type":
+                        report["FilesystemType"] = "hfs"
+                    elif case == f"{label}-missing-filesystem-type":
+                        report.pop("FilesystemType")
                     stdout = plistlib.dumps(report)
                 elif argv == ["/usr/bin/mdutil", "-s", str(point)]:
                     if case == "swap-after-status":
@@ -336,6 +350,31 @@ class VolumeVerificationRefusalTests(unittest.TestCase):
                 elif case == "wrong-case-filesystem-type":
                     self.assertIn("not an APFS volume", error)
                     self.assertIn('"FilesystemType": "APFS"', error)
+                elif case == "system-wrong-filesystem-type":
+                    self.assertIn("not an APFS volume: /", error)
+                    self.assertIn('"FilesystemType": "hfs"', error)
+                elif case == "data-wrong-filesystem-type":
+                    self.assertIn("not an APFS volume: /System/Volumes/Data", error)
+                    self.assertIn('"FilesystemType": "hfs"', error)
+                elif case == "system-missing-filesystem-type":
+                    self.assertIn("not an APFS volume: /", error)
+                    self.assertIn('"FilesystemType": null', error)
+                elif case == "data-missing-filesystem-type":
+                    self.assertIn("not an APFS volume: /System/Volumes/Data", error)
+                    self.assertIn('"FilesystemType": null', error)
+                elif case == "malformed-bytes-filesystem-type":
+                    self.assertIn("FilesystemType=b'apfs'", error)
+                    self.assertIn('"b\'apfs\'"', error)
+                elif case == "malformed-bytes-mount-point":
+                    self.assertIn(str(point), error)
+                    self.assertIn('"b\'', error)
+                elif case == "wrong-diskutil-mount-point":
+                    self.assertIn(f"no exact diskutil mount identity for {point}", error)
+                    self.assertIn(str(outside), error)
+                elif case == "wrong-diskutil-device-node":
+                    self.assertIn(f"no diskutil device identity for {point}", error)
+                    self.assertIn("expected_node='/dev/disk8s1'", error)
+                    self.assertIn("DeviceNode='/dev/disk19s1'", error)
                 elif case == "wrong-device":
                     self.assertIn("/dev/disk19s1", error)
                     self.assertIn("/dev/disk8s1", error)
@@ -350,7 +389,11 @@ class VolumeVerificationRefusalTests(unittest.TestCase):
         for case in ("success", "wrong-image", "wrong-device", "wrong-path", "mount-link",
                      "no-system", "no-data", "unsafe-acl", "replaced-backing", "swap-after-status",
                      "swap-after-off", "detach-wrong-image", "missing-filesystem-type",
-                     "wrong-filesystem-type", "wrong-case-filesystem-type"):
+                     "wrong-filesystem-type", "wrong-case-filesystem-type",
+                     "system-wrong-filesystem-type", "data-wrong-filesystem-type",
+                     "system-missing-filesystem-type", "data-missing-filesystem-type",
+                     "malformed-bytes-filesystem-type", "malformed-bytes-mount-point",
+                     "wrong-diskutil-mount-point", "wrong-diskutil-device-node"):
             with self.subTest(case=case):
                 self._exercise_authority(case)
 
