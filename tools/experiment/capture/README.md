@@ -26,6 +26,18 @@ trigger is the authoritative path for Draft #5. The job only runs when
   argv, cwd, allowlisted environment overrides, expectations, hashes, macOS
   build, runner image, and GitHub run identity. The manifest does not dump the
   ambient environment or a secret.
+* `launchctl print` of a GUI job can inherit host/GUI environment. Raw
+  present/running/completed output is published only after a fixture-only
+  verifier proves the target, plist path, program, fixed arguments, GUI domain,
+  and environment-key allowlist, with no `inherited environment` section.
+  Otherwise the raw files are withheld from the artifact and the manifest
+  records booleans/key names only (never values) plus a limitation. Failed
+  verification content is never printed.
+* The capture script requires `GITHUB_ACTIONS=true` and an absolute
+  `RUNNER_TEMP`. It allocates its own fresh `ferun-capture-work-*` directory
+  there and removes only that directory; `--out` must also be under
+  `RUNNER_TEMP`. There is no `--work`/`--keep-work` option that can adopt or
+  recursively remove an existing directory.
 
 ## Artifact layout
 
@@ -35,8 +47,8 @@ artifact/
   catalog.json                   # machine-readable sample catalog (id/argv/group)
   commands/                      # LLDB command files used by the samples
   fixtures/                      # tiny Rust and C source fixtures
-  raw/<sample-id>.stdout         # exact bytes, never modified
-  raw/<sample-id>.stderr         # exact bytes, never modified
+  raw/<sample-id>.stdout         # exact bytes, never modified (published only)
+  raw/<sample-id>.stderr         # exact bytes, never modified (published only)
   raw/<sample-id>.status         # decimal exit status plus one newline
 ```
 
@@ -45,6 +57,11 @@ A timeout is status `124`; an exec/spawn failure is status `127`; both are
 explicit in `manifest.json` (`timed_out`, `spawn_error`). The manifest's
 `expected` field is `zero`, `nonzero`, or `any`, and `required` identifies the
 samples whose absence or mismatch makes the capture incomplete.
+
+Each manifest sample also has `published`. If `published` is `false`, there is
+no `raw/<id>.*` file; the record keeps the byte count/hash, the verifier's
+boolean/key-name-only `publish_verification`, and `withheld_reason`. The
+top-level `summary` has `withheld` and `withheld_ids`.
 
 ## Sample catalog
 
@@ -108,9 +125,15 @@ two-second `/bin/sleep` program. No product job, receipt, or plist is touched.
 * `launchctl.print_present_idle` — registered, never exited.
 * `launchctl.kickstart`, `launchctl.print_running`.
 * `launchctl.print_completed` — `state = not running`, one run, exit zero.
-* `launchctl.print_disabled_domain` — `print-disabled` inventory.
 * `launchctl.bootout`, `launchctl.print_absent_after_bootout`,
   `launchctl.print_absent_system` — absent shapes in both domains.
+
+`print_present_idle`, `print_running`, and `print_completed` are captured with
+the fixture-only publish policy above. On a hosted GUI domain the actual
+`launchctl print` often contains an `inherited environment` section; those raw
+bytes are deliberately withheld and only the field/key-name allowlist result is
+published. The missing-target shapes contain no job environment and remain
+published. There is no host-wide `print-disabled` sample in this capture.
 
 ### git
 
@@ -127,14 +150,21 @@ read or written.
 * `git.config_hooks_absent`, `git.config_hooks_set`,
   `git.config_hooks_present`, `git.config_hooks_unset`,
   `git.config_hooks_absent_after_unset` — the exact unset exit shape.
-* `git.rev_parse_unknown`, `git.config_missing` — nonzero lookup shapes.
+* `git.rev_parse_zero_oid` — a 40-zero object name resolves successfully; the
+  all-zero pin placeholder must be rejected by the caller's explicit validator.
+* `git.rev_parse_missing_ref`, `git.config_missing` — nonzero lookup shapes.
 * `git.worktree_remove`, `git.worktree_list_after_remove`.
 
 ### cargo
 
 A tiny two-crate workspace (`dep`, `capture-app`) with
 `debug = 2`, `incremental = false`, `CARGO_INCREMENTAL=0`, and an isolated
-`CARGO_HOME`/target directory.
+`CARGO_HOME`/target directory. The workflow provisions the exact Rust 1.100.1
+toolchain with runner `rustup` and exports `CAPTURE_CARGO`/`CAPTURE_RUSTC`; the
+script resolves those first, then falls back to PATH and
+`rustup which --toolchain 1.100.1`. The sequential build probes have bounded
+timeouts and dependent Rust/DWARF/LLDB probes are skipped if the clean or fresh
+Cargo build fails.
 
 * `cargo.version_verbose`, `rustc.version_verbose`.
 * `cargo.metadata_no_deps`, `cargo.metadata_full`.
@@ -144,7 +174,9 @@ A tiny two-crate workspace (`dep`, `capture-app`) with
 * `cargo.tree`.
 * `cargo.rustc_compile_extern` — the scenario `compile_unit` shape: stock
   `rustc`, `-C debuginfo=0`, exact `.rlib` via `--extern`, and
-  dependency/native search directories.
+  dependency/native search directories. The caller source is an external
+  `rustc` consumer (not the Cargo app) and prints `PROVENANCE_CALLED` at
+  runtime.
 
 ### macho
 
@@ -193,9 +225,14 @@ parser's `crate_root_of()` expects. The C object's CU has the direct
 
 Tiny Rust and C fixtures. Command files are copied into `artifact/commands/`.
 
+The Rust LLDB probes run the **external `rustc` caller** from
+`cargo.rustc_compile_extern`, not the unrelated Cargo application. The caller
+prints `PROVENANCE_CALLED` after the stopped dependency frame continues.
+
 * `lldb.rust_scenario` — the scenario's `lldb_command_file` shape:
   breakpoint by absolute file:line, `run`, `frame info`,
-  `PROVENANCE_DISPLAYED`, `source list` markers, `continue`.
+  `PROVENANCE_DISPLAYED`, `source list` markers, `continue` (which emits
+  `PROVENANCE_CALLED`).
 * `lldb.rust_stack` — debug/function/file/stack:
   `frame info`, `frame variable`, `image lookup -v -a $pc`, `bt`.
 * `lldb.rust_symbol_lookup` — `image lookup -n dep::marker`.
@@ -205,7 +242,10 @@ Tiny Rust and C fixtures. Command files are copied into `artifact/commands/`.
 ## Consuming a sample from replay tests
 
 1. Read `manifest.json`; select the sample by `id`.
-2. Read `raw/<id>.stdout`, `raw/<id>.stderr`, and `raw/<id>.status` exactly.
+2. Require `published: true` before reading `raw/<id>.stdout`,
+   `raw/<id>.stderr`, and `raw/<id>.status` exactly. A withheld sample has no
+   raw file; use its `withheld_reason`/`publish_verification` only for test
+   selection, never as a source of host values.
 3. Use the manifest `argv`, `cwd`, `env_overrides`, and `notes` to bind the
    sample to the parser seam under test.
 4. Treat dynamic values (device names, UUIDs, pids, run ids, absolute temporary

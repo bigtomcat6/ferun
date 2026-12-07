@@ -16,9 +16,19 @@ Raw stdout, stderr, and exit status are stored byte-for-byte.  A separate
 image, macOS build, GitHub run identity, hashes, and per-sample expectations.
 No ambient environment dump and no secret is recorded.
 
+``launchctl print`` raw output is published only after a fixture-only verifier
+proves the target, plist, program, fixed arguments, GUI domain, and environment
+allowlist, with no inherited environment.  Otherwise the raw files stay in the
+private work tree and the manifest records only booleans, field/key names, and
+a limitation; failed verification content is never printed.
+
+The tool requires ``GITHUB_ACTIONS=true`` and an absolute ``RUNNER_TEMP``.  It
+allocates its own fresh private work directory under ``RUNNER_TEMP`` and
+removes only that directory; ``--out`` must also be under ``RUNNER_TEMP``.
+
 Usage:
-    capture_hosted_samples.py --out ARTIFACT_DIR [--work WORK_DIR]
-                              [--groups GROUPS] [--keep-work]
+    GITHUB_ACTIONS=true RUNNER_TEMP=/path capture_hosted_samples.py \
+        --out ARTIFACT_DIR [--groups GROUPS]
 
 Groups: meta, disk, volume, launchctl, git, cargo, macho, dwarfdump, lldb.
 """
@@ -35,6 +45,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 import uuid
@@ -145,6 +156,218 @@ class SampleSpec:
     env: dict[str, str] = field(default_factory=dict)
     stdin: bytes | None = None
     timeout_seconds: int = DEFAULT_TIMEOUT
+    publish_policy: str = "always"
+    publish_context: dict[str, str] = field(default_factory=dict)
+
+
+LAUNCHCTL_ENV_KEYS = frozenset({"OSLogRateLimit", "XPC_SERVICE_NAME"})
+LAUNCHCTL_DEFAULT_KEYS = frozenset({"PATH"})
+LAUNCHCTL_DEFAULT_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+LAUNCHCTL_COALITION_KEYS = frozenset({"ID", "type", "state", "active count", "name"})
+LAUNCHCTL_PLAIN_FIELDS = tuple(
+    re.compile(pattern)
+    for pattern in (
+        r"active count = [0-9]+",
+        r"state = .+",
+        r"asid = [0-9]+",
+        r"minimum runtime = [0-9]+",
+        r"exit timeout = [0-9]+",
+        r"runs = [0-9]+",
+        r"pid = [0-9]+",
+        r"last exit code = .+",
+        r"immediate reason = .+",
+        r"forks = [0-9]+",
+        r"execs = [0-9]+",
+        r"initialized = [0-9]+",
+        r"trampolined = [0-9]+",
+        r"started suspended = [0-9]+",
+        r"proxy started suspended = [0-9]+",
+        r"checked allocations = .+",
+        r"checked allocations reason = .+",
+        r"checked allocations flags = .+",
+        r"spawn type = .+",
+        r"jetsam priority = .+",
+        r"jetsam memory limit \(active\) = .+",
+        r"jetsam memory limit \(inactive\) = .+",
+        r"jetsamproperties category = .+",
+        r"jetsam thread limit = .+",
+        r"cpumon = .+",
+        r"properties = .+",
+    )
+)
+
+
+def _withheld_launchctl(
+    result: dict, reason: str, field_name: str | None = None
+) -> dict:
+    result["safe"] = False
+    result["reason"] = reason
+    if field_name:
+        result["unexpected_field_names"].append(field_name)
+    return result
+
+
+def verify_launchctl_fixture(
+    stdout: bytes,
+    stderr: bytes,
+    *,
+    target: str,
+    label: str,
+    plist: str,
+) -> dict:
+    """Verify a launchctl print is a fixture-only job before publishing bytes.
+
+    The verifier deliberately never returns or logs a value.  It only reports
+    booleans and field/key names, so a failed verification can be recorded in
+    the manifest without copying inherited host environment into the artifact.
+    """
+
+    result = {
+        "safe": False,
+        "reason": "",
+        "stderr_empty": not stderr,
+        "has_inherited_environment": False,
+        "inherited_environment_key_names": [],
+        "environment_key_names": [],
+        "default_environment_key_names": [],
+        "unexpected_field_names": [],
+        "fixture_identity_match": False,
+    }
+    if stderr:
+        return _withheld_launchctl(result, "stderr is not empty")
+    try:
+        text = stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return _withheld_launchctl(result, "stdout is not valid UTF-8")
+    lines = text.splitlines()
+    if len(lines) < 2 or lines[0] != f"{target} = {{" or lines[-1] != "}":
+        return _withheld_launchctl(result, "target header or footer mismatch")
+    section: str | None = None
+    saw_path = False
+    saw_program = False
+    arguments: list[str] = []
+    for line in lines[1:-1]:
+        if not line.strip():
+            continue
+        if line.startswith("\t\t"):
+            if section is None:
+                return _withheld_launchctl(result, "indented content outside a section")
+            content = line.strip()
+            if section == "inherited":
+                key, separator, _ = content.partition(" => ")
+                result["inherited_environment_key_names"].append(
+                    key if separator else "<malformed>"
+                )
+                continue
+            if section == "environment":
+                key, separator, _ = content.partition(" => ")
+                if not separator or key not in LAUNCHCTL_ENV_KEYS:
+                    return _withheld_launchctl(
+                        result,
+                        "environment key outside fixture allowlist",
+                        key if separator else "<malformed>",
+                    )
+                result["environment_key_names"].append(key)
+                continue
+            if section == "default":
+                key, separator, value = content.partition(" => ")
+                if (
+                    not separator
+                    or key not in LAUNCHCTL_DEFAULT_KEYS
+                    or value != LAUNCHCTL_DEFAULT_PATH
+                ):
+                    return _withheld_launchctl(
+                        result,
+                        "default environment is not the fixed fixture PATH",
+                        key if separator else "<malformed>",
+                    )
+                result["default_environment_key_names"].append(key)
+                continue
+            if section == "arguments":
+                if content not in ("/bin/sleep", "2"):
+                    return _withheld_launchctl(
+                        result, "arguments are not the fixed fixture program"
+                    )
+                arguments.append(content)
+                continue
+            if section in ("resource coalition", "jetsam coalition"):
+                key, separator, value = content.partition(" = ")
+                if not separator or key not in LAUNCHCTL_COALITION_KEYS:
+                    return _withheld_launchctl(
+                        result,
+                        "coalition field outside fixture allowlist",
+                        key if separator else "<malformed>",
+                    )
+                if key == "name" and value != label:
+                    return _withheld_launchctl(
+                        result, "coalition name is not the fixture label"
+                    )
+                continue
+            return _withheld_launchctl(result, "unknown indented section")
+        if not line.startswith("\t"):
+            return _withheld_launchctl(result, "non-indented content")
+        field = line.strip()
+        if field == "}":
+            if section == "inherited":
+                return _withheld_launchctl(
+                    result, "inherited environment section is present"
+                )
+            section = None
+            continue
+        if section is not None:
+            return _withheld_launchctl(result, "unterminated section")
+        if field == "inherited environment = {":
+            section = "inherited"
+            result["has_inherited_environment"] = True
+            continue
+        if field == "environment = {":
+            section = "environment"
+            continue
+        if field == "default environment = {":
+            section = "default"
+            continue
+        if field == "arguments = {":
+            section = "arguments"
+            continue
+        if field == "resource coalition = {":
+            section = "resource coalition"
+            continue
+        if field == "jetsam coalition = {":
+            section = "jetsam coalition"
+            continue
+        if field.startswith("path = "):
+            if field != f"path = {plist}":
+                return _withheld_launchctl(result, "path is not the fixture plist")
+            saw_path = True
+            continue
+        if field.startswith("program = "):
+            if field != "program = /bin/sleep":
+                return _withheld_launchctl(result, "program is not the fixture program")
+            saw_program = True
+            continue
+        if field.startswith("type = "):
+            if field != "type = LaunchAgent":
+                return _withheld_launchctl(result, "type is not LaunchAgent")
+            continue
+        if field.startswith("domain = "):
+            if not re.fullmatch(r"domain = gui/[0-9]+ \[[0-9]+\]", field):
+                return _withheld_launchctl(result, "domain is not the fixture GUI domain")
+            continue
+        if not any(pattern.fullmatch(field) for pattern in LAUNCHCTL_PLAIN_FIELDS):
+            name = field.split(" = ", 1)[0] if " = " in field else "<unrecognized-line>"
+            return _withheld_launchctl(
+                result, "top-level field outside fixture allowlist", name
+            )
+    if section is not None:
+        return _withheld_launchctl(result, "unterminated section")
+    if result["has_inherited_environment"]:
+        return _withheld_launchctl(result, "inherited environment section is present")
+    if not saw_path or not saw_program or sorted(arguments) != ["/bin/sleep", "2"]:
+        return _withheld_launchctl(result, "fixture identity fields did not match")
+    result["fixture_identity_match"] = True
+    result["safe"] = True
+    result["reason"] = "fixture-only"
+    return result
 
 
 class Collector:
@@ -154,7 +377,15 @@ class Collector:
         self.raw = out / "raw"
         self.commands = out / "commands"
         self.fixtures = out / "fixtures"
-        for directory in (self.out, self.raw, self.commands, self.fixtures, self.work):
+        self.staging = work / "staging"
+        for directory in (
+            self.out,
+            self.raw,
+            self.commands,
+            self.fixtures,
+            self.work,
+            self.staging,
+        ):
             directory.mkdir(parents=True, exist_ok=True)
         self.started_at = utc_now()
         self.records: list[dict] = []
@@ -165,19 +396,29 @@ class Collector:
 
     def _make_base_env(self) -> dict[str, str]:
         home = str(Path.home())
-        path = os.pathsep.join(
-            [
-                str(Path(home) / ".cargo" / "bin"),
-                "/opt/homebrew/bin",
-                "/usr/local/bin",
-                "/usr/bin",
-                "/bin",
-                "/usr/sbin",
-                "/sbin",
-            ]
-        )
+        parent_path = os.environ.get("PATH", "")
+        # GitHub's macOS images install rustup through Homebrew and add its
+        # bin directory to ~/.bashrc.  Actions runs a non-interactive
+        # `bash --noprofile --norc`, so that directory is not guaranteed to be
+        # in PATH.  Preserve the parent PATH and add the known Homebrew and
+        # cargo shim locations explicitly.
+        tool_paths = [
+            str(Path(home) / ".cargo" / "bin"),
+            "/opt/homebrew/opt/rustup/bin",
+            "/usr/local/opt/rustup/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ]
+        path_parts: list[str] = []
+        for part in [*parent_path.split(os.pathsep), *tool_paths]:
+            if part and part not in path_parts:
+                path_parts.append(part)
         env = {
-            "PATH": path,
+            "PATH": os.pathsep.join(path_parts),
             "HOME": home,
             "TMPDIR": str(self.work / "tmp"),
             "LANG": "C",
@@ -192,9 +433,10 @@ class Collector:
             "SSH_ASKPASS": "/usr/bin/false",
             "GIT_CONFIG_NOSYSTEM": "1",
         }
-        rustup_home = os.environ.get("RUSTUP_HOME")
-        if rustup_home:
-            env["RUSTUP_HOME"] = rustup_home
+        for key in ("CARGO_HOME", "RUSTUP_HOME"):
+            value = os.environ.get(key)
+            if value:
+                env[key] = value
         (self.work / "tmp").mkdir(parents=True, exist_ok=True)
         return env
 
@@ -210,6 +452,36 @@ class Collector:
 
     def add_limitation(self, text: str) -> None:
         self.limitations.append(text)
+
+    def resolve_tool(self, name: str) -> str | None:
+        """Resolve an exact tool path, preferring the workflow-pinned export."""
+
+        explicit = os.environ.get(f"CAPTURE_{name.upper()}")
+        if explicit:
+            candidate = Path(explicit)
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        found = shutil.which(name, path=self.base_env["PATH"])
+        if found:
+            return found
+        rustup = shutil.which("rustup", path=self.base_env["PATH"])
+        if rustup:
+            try:
+                completed = subprocess.run(
+                    [rustup, "which", "--toolchain", "1.100.1", name],
+                    env=self.base_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return None
+            value = completed.stdout.strip()
+            if completed.returncode == 0 and value and Path(value).is_file():
+                return value
+        return None
 
     def capture(self, spec: SampleSpec) -> dict:
         if spec.id in self.ids:
@@ -255,12 +527,12 @@ class Collector:
             status = 127
         duration_ms = int((time.monotonic() - started) * 1000)
 
-        stdout_path = self.raw / f"{spec.id}.stdout"
-        stderr_path = self.raw / f"{spec.id}.stderr"
-        status_path = self.raw / f"{spec.id}.status"
-        stdout_path.write_bytes(stdout)
-        stderr_path.write_bytes(stderr)
-        status_path.write_text(f"{status}\n", encoding="ascii")
+        staging_stdout = self.staging / f"{spec.id}.stdout"
+        staging_stderr = self.staging / f"{spec.id}.stderr"
+        staging_status = self.staging / f"{spec.id}.status"
+        staging_stdout.write_bytes(stdout)
+        staging_stderr.write_bytes(stderr)
+        staging_status.write_text(f"{status}\n", encoding="ascii")
 
         if spec.expected == "zero":
             expectation_met = status == 0 and not timed_out and spawn_error is None
@@ -268,6 +540,37 @@ class Collector:
             expectation_met = status != 0 and not timed_out and spawn_error is None
         else:
             expectation_met = not timed_out and spawn_error is None
+
+        published = True
+        publish_verification: dict | None = None
+        withheld_reason: str | None = None
+        if spec.publish_policy == "launchctl_fixture_only":
+            publish_verification = verify_launchctl_fixture(
+                stdout, stderr, **spec.publish_context
+            )
+            published = bool(publish_verification["safe"])
+            if not published:
+                withheld_reason = str(publish_verification["reason"])
+                self.add_limitation(
+                    f"{spec.id} raw output withheld: {withheld_reason}; "
+                    "has_inherited_environment="
+                    f"{publish_verification['has_inherited_environment']}; "
+                    "inherited_environment_key_names="
+                    f"{publish_verification['inherited_environment_key_names']}; "
+                    "environment_key_names="
+                    f"{publish_verification['environment_key_names']}; "
+                    "default_environment_key_names="
+                    f"{publish_verification['default_environment_key_names']}"
+                )
+        elif spec.publish_policy != "always":
+            raise ValueError(f"unknown publish policy: {spec.publish_policy}")
+
+        if published:
+            (self.raw / f"{spec.id}.stdout").write_bytes(stdout)
+            (self.raw / f"{spec.id}.stderr").write_bytes(stderr)
+            (self.raw / f"{spec.id}.status").write_text(
+                f"{status}\n", encoding="ascii"
+            )
 
         record = {
             "id": spec.id,
@@ -285,23 +588,32 @@ class Collector:
             "spawn_error": spawn_error,
             "duration_ms": duration_ms,
             "expectation_met": expectation_met,
+            "published": published,
+            "publish_policy": spec.publish_policy,
             "stdout": {
-                "path": f"raw/{spec.id}.stdout",
                 "bytes": len(stdout),
                 "sha256": sha256_bytes(stdout),
             },
             "stderr": {
-                "path": f"raw/{spec.id}.stderr",
                 "bytes": len(stderr),
                 "sha256": sha256_bytes(stderr),
             },
-            "status_path": f"raw/{spec.id}.status",
+            "status_path": None,
             "captured_at": utc_now(),
         }
+        if published:
+            record["stdout"]["path"] = f"raw/{spec.id}.stdout"
+            record["stderr"]["path"] = f"raw/{spec.id}.stderr"
+            record["status_path"] = f"raw/{spec.id}.status"
+        else:
+            record["withheld_reason"] = withheld_reason
+        if publish_verification is not None:
+            record["publish_verification"] = publish_verification
         self.records.append(record)
         print(
             f"[{spec.group}] {spec.id}: status={status} "
-            f"stdout={len(stdout)} stderr={len(stderr)} met={expectation_met}",
+            f"stdout={len(stdout)} stderr={len(stderr)} "
+            f"met={expectation_met} published={published}",
             flush=True,
         )
         return record
@@ -335,6 +647,10 @@ class Collector:
             "spawn_errors": sum(
                 1 for record in self.records if record["spawn_error"] is not None
             ),
+            "withheld": sum(1 for record in self.records if not record["published"]),
+            "withheld_ids": [
+                record["id"] for record in self.records if not record["published"]
+            ],
             "by_group": by_group,
         }
 
@@ -406,10 +722,16 @@ class Collector:
             "groups": [group for group in GROUP_ORDER if group in summary["by_group"]],
             "samples": catalog_samples,
         }
+        if not ok:
+            status = "partial"
+        elif summary["withheld"]:
+            status = "complete-with-withheld"
+        else:
+            status = "complete"
         manifest = {
             "schema": SCHEMA,
             "catalog_version": CATALOG_VERSION,
-            "status": "complete" if ok else "partial",
+            "status": status,
             "ok": ok,
             "started_at": self.started_at,
             "generated_at": utc_now(),
@@ -477,16 +799,21 @@ def capture_meta(collector: Collector) -> None:
     cap("meta.xcrun_find_dwarfdump", ("/usr/bin/xcrun", "--find", "dwarfdump"))
     cap("meta.dwarfdump_version", ("/usr/bin/xcrun", "dwarfdump", "--version"))
     cap("meta.clang_version", ("/usr/bin/clang", "--version"))
-    cargo = shutil.which("cargo", path=collector.base_env["PATH"])
-    rustc = shutil.which("rustc", path=collector.base_env["PATH"])
+    cargo = collector.resolve_tool("cargo")
+    rustc = collector.resolve_tool("rustc")
     if cargo:
-        cap("meta.cargo_version_verbose", (cargo, "--version", "--verbose"), required=True)
+        cap(
+            "meta.cargo_version_verbose",
+            (cargo, "--version", "--verbose"),
+            required=True,
+            timeout=60,
+        )
     else:
-        collector.add_limitation("cargo was not found on PATH")
+        collector.add_limitation("cargo was not found on PATH or via rustup")
     if rustc:
-        cap("meta.rustc_version_verbose", (rustc, "-vV"), required=True)
+        cap("meta.rustc_version_verbose", (rustc, "-vV"), required=True, timeout=60)
     else:
-        collector.add_limitation("rustc was not found on PATH")
+        collector.add_limitation("rustc was not found on PATH or via rustup")
 
 
 def capture_disk(collector: Collector) -> None:
@@ -813,6 +1140,8 @@ def capture_launchctl(collector: Collector, work: Path) -> None:
         required: bool = False,
         notes: str = "",
         timeout: int = DEFAULT_TIMEOUT,
+        publish_policy: str = "always",
+        publish_context: dict[str, str] | None = None,
     ) -> dict:
         return collector.capture(
             SampleSpec(
@@ -824,8 +1153,12 @@ def capture_launchctl(collector: Collector, work: Path) -> None:
                 required=required,
                 notes=notes,
                 timeout_seconds=timeout,
+                publish_policy=publish_policy,
+                publish_context=publish_context or {},
             )
         )
+
+    fixture_context = {"target": target, "label": label, "plist": str(plist)}
 
     try:
         cap(
@@ -847,6 +1180,8 @@ def capture_launchctl(collector: Collector, work: Path) -> None:
             ("/bin/launchctl", "print", target),
             required=bootstrapped,
             notes="RunAtLoad=false so the job is registered but never exited",
+            publish_policy="launchctl_fixture_only",
+            publish_context=fixture_context,
         )
         cap(
             "launchctl.kickstart",
@@ -857,6 +1192,8 @@ def capture_launchctl(collector: Collector, work: Path) -> None:
             "launchctl.print_running",
             ("/bin/launchctl", "print", target),
             notes="best-effort immediate read; the 2s job may already have exited",
+            publish_policy="launchctl_fixture_only",
+            publish_context=fixture_context,
         )
         deadline = time.monotonic() + 20
         while bootstrapped and time.monotonic() < deadline:
@@ -880,12 +1217,8 @@ def capture_launchctl(collector: Collector, work: Path) -> None:
             ("/bin/launchctl", "print", target),
             required=bootstrapped,
             notes="expected runs=1, active count=0, last exit code=0",
-        )
-        cap(
-            "launchctl.print_disabled_domain",
-            ("/bin/launchctl", "print-disabled", domain),
-            expected="any",
-            notes="domain-level disabled-service inventory, no job environment dump",
+            publish_policy="launchctl_fixture_only",
+            publish_context=fixture_context,
         )
         bootout = cap(
             "launchctl.bootout",
@@ -1063,8 +1396,17 @@ def capture_git(collector: Collector, work: Path) -> None:
         expected="nonzero",
     )
     cap(
-        "git.rev_parse_unknown",
+        "git.rev_parse_zero_oid",
         ("/usr/bin/git", "-C", str(repo), "rev-parse", "0" * 40),
+        expected="zero",
+        notes=(
+            "a syntactically valid 40-zero object name resolves successfully; "
+            "the all-zero pin placeholder must be rejected by an explicit validator"
+        ),
+    )
+    cap(
+        "git.rev_parse_missing_ref",
+        ("/usr/bin/git", "-C", str(repo), "rev-parse", "refs/heads/ferun-capture-missing"),
         expected="nonzero",
     )
     cap(
@@ -1193,8 +1535,8 @@ def capture_rust_and_macho(
     marker_line = dep_source.splitlines().index("    let owed = input.len() + 7;") + 1
     marker_text = "    let owed = input.len() + 7;"
 
-    cargo = shutil.which("cargo", path=collector.base_env["PATH"])
-    rustc = shutil.which("rustc", path=collector.base_env["PATH"])
+    cargo = collector.resolve_tool("cargo")
+    rustc = collector.resolve_tool("rustc")
     if not cargo or not rustc:
         collector.add_error(
             "rust", RuntimeError("the Rust toolchain (cargo/rustc) is unavailable")
@@ -1240,46 +1582,68 @@ def capture_rust_and_macho(
             )
         )
 
-    cap("cargo.version_verbose", "cargo", (cargo, "--version", "--verbose"), required=True)
-    cap("rustc.version_verbose", "cargo", (rustc, "-vV"), required=True)
+    cap(
+        "cargo.version_verbose",
+        "cargo",
+        (cargo, "--version", "--verbose"),
+        required=True,
+        timeout=60,
+    )
+    cap(
+        "rustc.version_verbose",
+        "cargo",
+        (rustc, "-vV"),
+        required=True,
+        timeout=60,
+    )
     cap(
         "cargo.metadata_no_deps",
         "cargo",
         (cargo, "metadata", "--format-version", "1", "--no-deps", "--offline"),
         required=True,
-        timeout=300,
+        timeout=120,
     )
     clean = cap(
         "cargo.build_json_clean",
         "cargo",
         (cargo, "build", "--offline", "--message-format=json"),
         required=True,
-        timeout=600,
+        timeout=180,
     )
-    cap(
+    if not clean["expectation_met"]:
+        collector.add_limitation(
+            "cargo clean build failed; skipping dependent Rust/Mach-O/DWARF/LLDB probes"
+        )
+        return
+    fresh = cap(
         "cargo.build_json_fresh",
         "cargo",
         (cargo, "build", "--offline", "--message-format=json"),
         required=True,
-        timeout=600,
+        timeout=180,
     )
+    if not fresh["expectation_met"]:
+        collector.add_limitation(
+            "cargo fresh build failed; skipping dependent Rust/Mach-O/DWARF/LLDB probes"
+        )
+        return
     cap(
         "cargo.build_verbose_fresh",
         "cargo",
         (cargo, "build", "--offline", "-v"),
-        timeout=600,
+        timeout=120,
     )
     cap(
         "cargo.tree",
         "cargo",
         (cargo, "tree", "--offline"),
-        timeout=300,
+        timeout=60,
     )
     cap(
         "cargo.metadata_full",
         "cargo",
         (cargo, "metadata", "--format-version", "1", "--offline"),
-        timeout=300,
+        timeout=120,
     )
 
     executable, dep_rlib, dep_object = find_project_paths(collector, clean, target)
@@ -1292,7 +1656,7 @@ def capture_rust_and_macho(
     caller_source_text = (
         "fn main() {\n"
         "    let value = dep::marker(\"capture\");\n"
-        "    println!(\"{value}\");\n"
+        "    println!(\"PROVENANCE_CALLED {value}\");\n"
         "}\n"
     )
     write_text(caller_source, caller_source_text)
@@ -1325,17 +1689,23 @@ def capture_rust_and_macho(
                 f"native={dep_object.parent}",
             ]
         )
-    cap(
+    caller_record = cap(
         "cargo.rustc_compile_extern",
         "cargo",
         caller_argv,
         required=True,
         notes=(
             "scenario compile_unit shape: stock rustc, debuginfo=0, exact "
-            "rlib via --extern, dependency/native search dirs"
+            "rlib via --extern, dependency/native search dirs; caller prints "
+            "PROVENANCE_CALLED at runtime"
         ),
-        timeout=300,
+        timeout=120,
     )
+    caller_ok = caller_record["expectation_met"]
+    if not caller_ok:
+        collector.add_limitation(
+            "external caller compile failed; LLDB probes on the caller are skipped"
+        )
 
     c_base = work / "c"
     c_source = c_base / "capture.c"
@@ -1358,8 +1728,10 @@ def capture_rust_and_macho(
     c_marker_line = c_source_text.splitlines().index("    int owed = input + 7;") + 1
     c_unsigned = c_base / "capture-c-unsigned"
     c_object = c_base / "capture-c-unsigned.o"
+    c_ok = False
+    c_object_ok = False
     if want_macho or want_dwarfdump or want_lldb:
-        cap(
+        c_compile = cap(
             "macho.clang_compile_unsigned",
             "macho",
             (
@@ -1372,9 +1744,14 @@ def capture_rust_and_macho(
                 str(c_source),
             ),
             required=True,
-            timeout=180,
+            timeout=120,
         )
-        cap(
+        c_ok = c_compile["expectation_met"]
+        if not c_ok:
+            collector.add_limitation(
+                "C executable compile failed; dependent C probes are skipped"
+            )
+        c_object_compile = cap(
             "macho.clang_compile_object",
             "macho",
             (
@@ -1387,8 +1764,13 @@ def capture_rust_and_macho(
                 str(c_source),
             ),
             required=True,
-            timeout=180,
+            timeout=120,
         )
+        c_object_ok = c_object_compile["expectation_met"]
+        if not c_object_ok:
+            collector.add_limitation(
+                "C object compile failed; dependent C object probes are skipped"
+            )
 
     if want_macho:
         cap("macho.file_app", "macho", ("/usr/bin/file", str(app_exe)), required=True)
@@ -1421,62 +1803,69 @@ def capture_rust_and_macho(
             cap("macho.otool_l_dep_object", "macho", ("/usr/bin/otool", "-l", str(dep_object)))
             cap("macho.size_dep_object", "macho", ("/usr/bin/size", str(dep_object)))
 
-        cap("macho.file_c_unsigned", "macho", ("/usr/bin/file", str(c_unsigned)), required=True)
-        cap("macho.otool_L_c_unsigned", "macho", ("/usr/bin/otool", "-L", str(c_unsigned)))
-        cap("macho.otool_l_c_unsigned", "macho", ("/usr/bin/otool", "-l", str(c_unsigned)))
-        cap("macho.file_c_object", "macho", ("/usr/bin/file", str(c_object)), required=True)
-        cap("macho.otool_l_c_object", "macho", ("/usr/bin/otool", "-l", str(c_object)))
-        cap(
-            "macho.codesign_display_c_unsigned",
-            "macho",
-            ("/usr/bin/codesign", "-dvvv", str(c_unsigned)),
-            expected="nonzero",
-            required=True,
-            notes="built with -Wl,-no_adhoc_codesign to capture the unsigned shape",
-        )
-        cap(
-            "macho.codesign_verify_c_unsigned",
-            "macho",
-            ("/usr/bin/codesign", "--verify", "--strict", "--verbose=4", str(c_unsigned)),
-            expected="nonzero",
-        )
-        cap(
-            "macho.codesign_entitlements_c_unsigned",
-            "macho",
-            ("/usr/bin/codesign", "-d", "--entitlements", ":-", str(c_unsigned)),
-            expected="nonzero",
-        )
-        cap(
-            "macho.codesign_sign_c",
-            "macho",
-            (
-                "/usr/bin/codesign",
-                "--force",
-                "--sign",
-                "-",
-                "--timestamp=none",
-                str(c_unsigned),
-            ),
-            required=True,
-        )
-        cap("macho.file_c_signed", "macho", ("/usr/bin/file", str(c_unsigned)))
-        cap(
-            "macho.codesign_display_c_signed",
-            "macho",
-            ("/usr/bin/codesign", "-dvvv", str(c_unsigned)),
-            required=True,
-        )
-        cap(
-            "macho.codesign_verify_c_signed",
-            "macho",
-            ("/usr/bin/codesign", "--verify", "--strict", "--verbose=4", str(c_unsigned)),
-            required=True,
-        )
-        cap(
-            "macho.codesign_entitlements_c_signed",
-            "macho",
-            ("/usr/bin/codesign", "-d", "--entitlements", ":-", str(c_unsigned)),
-        )
+        if c_ok:
+            cap(
+                "macho.file_c_unsigned",
+                "macho",
+                ("/usr/bin/file", str(c_unsigned)),
+                required=True,
+            )
+            cap("macho.otool_L_c_unsigned", "macho", ("/usr/bin/otool", "-L", str(c_unsigned)))
+            cap("macho.otool_l_c_unsigned", "macho", ("/usr/bin/otool", "-l", str(c_unsigned)))
+            cap(
+                "macho.codesign_display_c_unsigned",
+                "macho",
+                ("/usr/bin/codesign", "-dvvv", str(c_unsigned)),
+                expected="nonzero",
+                required=True,
+                notes="built with -Wl,-no_adhoc_codesign to capture the unsigned shape",
+            )
+            cap(
+                "macho.codesign_verify_c_unsigned",
+                "macho",
+                ("/usr/bin/codesign", "--verify", "--strict", "--verbose=4", str(c_unsigned)),
+                expected="nonzero",
+            )
+            cap(
+                "macho.codesign_entitlements_c_unsigned",
+                "macho",
+                ("/usr/bin/codesign", "-d", "--entitlements", ":-", str(c_unsigned)),
+                expected="nonzero",
+            )
+            cap(
+                "macho.codesign_sign_c",
+                "macho",
+                (
+                    "/usr/bin/codesign",
+                    "--force",
+                    "--sign",
+                    "-",
+                    "--timestamp=none",
+                    str(c_unsigned),
+                ),
+                required=True,
+            )
+            cap("macho.file_c_signed", "macho", ("/usr/bin/file", str(c_unsigned)))
+            cap(
+                "macho.codesign_display_c_signed",
+                "macho",
+                ("/usr/bin/codesign", "-dvvv", str(c_unsigned)),
+                required=True,
+            )
+            cap(
+                "macho.codesign_verify_c_signed",
+                "macho",
+                ("/usr/bin/codesign", "--verify", "--strict", "--verbose=4", str(c_unsigned)),
+                required=True,
+            )
+            cap(
+                "macho.codesign_entitlements_c_signed",
+                "macho",
+                ("/usr/bin/codesign", "-d", "--entitlements", ":-", str(c_unsigned)),
+            )
+        if c_object_ok:
+            cap("macho.file_c_object", "macho", ("/usr/bin/file", str(c_object)), required=True)
+            cap("macho.otool_l_c_object", "macho", ("/usr/bin/otool", "-l", str(c_object)))
 
     if want_dwarfdump:
         dwarfdump = "/usr/bin/xcrun"
@@ -1532,42 +1921,44 @@ def capture_rust_and_macho(
                 "dwarfdump",
                 (dwarfdump, "dwarfdump", "--debug-frame", str(dep_object)),
             )
-        cap(
-            "dwarfdump.debug_info_c",
-            "dwarfdump",
-            (dwarfdump, "dwarfdump", "--debug-info", str(c_unsigned)),
-            notes="linked executable; macOS may keep CU data only in object files",
-        )
-        cap(
-            "dwarfdump.debug_line_c",
-            "dwarfdump",
-            (dwarfdump, "dwarfdump", "--debug-line", str(c_unsigned)),
-        )
-        cap(
-            "dwarfdump.debug_frame_c",
-            "dwarfdump",
-            (dwarfdump, "dwarfdump", "--debug-frame", str(c_unsigned)),
-        )
-        cap(
-            "dwarfdump.debug_info_c_object",
-            "dwarfdump",
-            (dwarfdump, "dwarfdump", "--debug-info", str(c_object)),
-            required=True,
-            notes="tiny C object with a compact DWARF CU and source line",
-        )
-        cap(
-            "dwarfdump.debug_line_c_object",
-            "dwarfdump",
-            (dwarfdump, "dwarfdump", "--debug-line", str(c_object)),
-            required=True,
-        )
-        cap(
-            "dwarfdump.debug_frame_c_object",
-            "dwarfdump",
-            (dwarfdump, "dwarfdump", "--debug-frame", str(c_object)),
-        )
+        if c_ok:
+            cap(
+                "dwarfdump.debug_info_c",
+                "dwarfdump",
+                (dwarfdump, "dwarfdump", "--debug-info", str(c_unsigned)),
+                notes="linked executable; macOS may keep CU data only in object files",
+            )
+            cap(
+                "dwarfdump.debug_line_c",
+                "dwarfdump",
+                (dwarfdump, "dwarfdump", "--debug-line", str(c_unsigned)),
+            )
+            cap(
+                "dwarfdump.debug_frame_c",
+                "dwarfdump",
+                (dwarfdump, "dwarfdump", "--debug-frame", str(c_unsigned)),
+            )
+        if c_object_ok:
+            cap(
+                "dwarfdump.debug_info_c_object",
+                "dwarfdump",
+                (dwarfdump, "dwarfdump", "--debug-info", str(c_object)),
+                required=True,
+                notes="tiny C object with a compact DWARF CU and source line",
+            )
+            cap(
+                "dwarfdump.debug_line_c_object",
+                "dwarfdump",
+                (dwarfdump, "dwarfdump", "--debug-line", str(c_object)),
+                required=True,
+            )
+            cap(
+                "dwarfdump.debug_frame_c_object",
+                "dwarfdump",
+                (dwarfdump, "dwarfdump", "--debug-frame", str(c_object)),
+            )
 
-    if want_lldb:
+    if want_lldb and caller_ok:
         lldb_home = base / "lldb-home"
         lldb_home.mkdir(parents=True, exist_ok=True)
         lldb_env = {"HOME": str(lldb_home)}
@@ -1599,13 +1990,14 @@ def capture_rust_and_macho(
         cap(
             "lldb.rust_scenario",
             "lldb",
-            ("/usr/bin/lldb", "--batch", "--source", str(rust_scenario), str(app_exe)),
+            ("/usr/bin/lldb", "--batch", "--source", str(rust_scenario), str(caller_exe)),
             required=True,
             notes=(
-                f"scenario-one lldb_command_file shape; source {dep / 'src' / 'lib.rs'}:"
-                f"{marker_line} {marker_text!r}"
+                "scenario-one lldb_command_file shape on the external rustc "
+                f"caller (not the Cargo app); source {dep / 'src' / 'lib.rs'}:"
+                f"{marker_line} {marker_text!r}; caller prints PROVENANCE_CALLED"
             ),
-            timeout=600,
+            timeout=180,
             env=lldb_env,
         )
         rust_stack = collector.commands / "lldb-rust-stack.lldb"
@@ -1624,10 +2016,13 @@ def capture_rust_and_macho(
         cap(
             "lldb.rust_stack",
             "lldb",
-            ("/usr/bin/lldb", "--batch", "--source", str(rust_stack), str(app_exe)),
+            ("/usr/bin/lldb", "--batch", "--source", str(rust_stack), str(caller_exe)),
             required=True,
-            notes="debug/function/file/stack: frame info, image lookup, bt",
-            timeout=600,
+            notes=(
+                "debug/function/file/stack on the external rustc caller: "
+                "frame info, image lookup, bt"
+            ),
+            timeout=180,
             env=lldb_env,
         )
         cap(
@@ -1641,38 +2036,39 @@ def capture_rust_and_macho(
                 "image lookup -n dep::marker",
                 "-o",
                 "quit",
-                str(app_exe),
+                str(caller_exe),
             ),
-            notes="function/symbol lookup shape",
-            timeout=300,
+            notes="function/symbol lookup shape on the external rustc caller",
+            timeout=180,
             env=lldb_env,
         )
-        c_commands = collector.commands / "lldb-c-probe.lldb"
-        write_text(
-            c_commands,
-            "settings set target.process.stop-on-sharedlibrary-events false\n"
-            "settings set interpreter.prompt-on-quit false\n"
-            "breakpoint set --name capture_marker\n"
-            "run\n"
-            "frame info\n"
-            "frame variable\n"
-            "image lookup -v -a $pc\n"
-            "bt\n"
-            "source list --count 5\n"
-            "quit\n",
-        )
-        cap(
-            "lldb.c_probe",
-            "lldb",
-            ("/usr/bin/lldb", "--batch", "--source", str(c_commands), str(c_unsigned)),
-            required=True,
-            notes=(
-                f"tiny C fixture; source {c_source}:{c_marker_line} "
-                f"{c_source_text.splitlines()[c_marker_line - 1]!r}"
-            ),
-            timeout=600,
-            env=lldb_env,
-        )
+        if c_ok:
+            c_commands = collector.commands / "lldb-c-probe.lldb"
+            write_text(
+                c_commands,
+                "settings set target.process.stop-on-sharedlibrary-events false\n"
+                "settings set interpreter.prompt-on-quit false\n"
+                "breakpoint set --name capture_marker\n"
+                "run\n"
+                "frame info\n"
+                "frame variable\n"
+                "image lookup -v -a $pc\n"
+                "bt\n"
+                "source list --count 5\n"
+                "quit\n",
+            )
+            cap(
+                "lldb.c_probe",
+                "lldb",
+                ("/usr/bin/lldb", "--batch", "--source", str(c_commands), str(c_unsigned)),
+                required=True,
+                notes=(
+                    f"tiny C fixture; source {c_source}:{c_marker_line} "
+                    f"{c_source_text.splitlines()[c_marker_line - 1]!r}"
+                ),
+                timeout=180,
+                env=lldb_env,
+            )
 
 
 def main(argv: list[str]) -> int:
@@ -1682,16 +2078,10 @@ def main(argv: list[str]) -> int:
     )
     parser.add_argument("--out", default=None, help="artifact directory to write")
     parser.add_argument(
-        "--work",
-        default=None,
-        help="disposable work directory (default: sibling of --out named work)",
-    )
-    parser.add_argument(
         "--groups",
         default=None,
         help="comma-separated groups to run; default all",
     )
-    parser.add_argument("--keep-work", action="store_true", help="keep the disposable work tree")
     parser.add_argument("--list-groups", action="store_true", help="print groups and exit")
     args = parser.parse_args(argv)
     if args.list_groups:
@@ -1699,13 +2089,24 @@ def main(argv: list[str]) -> int:
         return 0
     if not args.out:
         parser.error("--out is required unless --list-groups is used")
-    selected = split_groups(args.groups)
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        parser.error(
+            "capture requires a GitHub-hosted runner (GITHUB_ACTIONS=true); "
+            "it creates an APFS image and a transient LaunchAgent"
+        )
+    runner_temp_raw = os.environ.get("RUNNER_TEMP")
+    if not runner_temp_raw or not Path(runner_temp_raw).is_absolute():
+        parser.error("RUNNER_TEMP must be an absolute hosted-runner path")
+    runner_temp = Path(runner_temp_raw).resolve()
     out = Path(args.out).resolve()
-    work = (
-        Path(args.work).resolve()
-        if args.work
-        else (out.parent / "work").resolve()
-    )
+    if out != runner_temp and runner_temp not in out.parents:
+        parser.error("--out must be under RUNNER_TEMP")
+    selected = split_groups(args.groups)
+    # Never reuse or recursively delete a caller-selected directory.  Allocate
+    # one fresh private work tree under the hosted runner's temporary root.
+    work = Path(
+        tempfile.mkdtemp(prefix="ferun-capture-work-", dir=runner_temp)
+    ).resolve()
     collector = Collector(out, work)
 
     def want(group: str) -> bool:
@@ -1744,22 +2145,29 @@ def main(argv: list[str]) -> int:
             print(f"phase {name} failed: {type(error).__name__}: {error}", file=sys.stderr)
             traceback.print_exc()
 
-    manifest = collector.write_artifacts()
+    try:
+        manifest = collector.write_artifacts()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
     summary = manifest["summary"]
     print(
         "capture summary: "
         f"total={summary['total']} met={summary['expectation_met']} "
         f"required_failures={len(summary['required_failures'])} "
+        f"withheld={summary['withheld']} "
         f"errors={len(manifest['errors'])} ok={manifest['ok']}",
         flush=True,
     )
+    if summary["withheld_ids"]:
+        print(
+            "security-withheld samples: " + ", ".join(summary["withheld_ids"]),
+            flush=True,
+        )
     if summary["required_failures"]:
         print(
             "required failures: " + ", ".join(summary["required_failures"]),
             file=sys.stderr,
         )
-    if not args.keep_work:
-        shutil.rmtree(work, ignore_errors=True)
     return 0 if manifest["ok"] else 1
 
 

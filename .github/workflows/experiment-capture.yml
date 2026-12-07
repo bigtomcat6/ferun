@@ -17,6 +17,11 @@
 # confined to the disposable runner temporary root (one sparse APFS image and
 # one uniquely named transient LaunchAgent).  There is no product install, no
 # ferun seed/maintain/--apply invocation, and no ambient environment dump.
+# The job provisions exact Rust 1.100.1 through runner rustup and resolves both
+# tools explicitly.  Runtime launchctl print bytes are published only after a
+# fixture-only verifier proves the job/plist/program/environment allowlist; an
+# inherited GUI environment is withheld with field/key names only (never
+# values), and failed verification contents are never printed.
 
 name: experiment-capture
 
@@ -62,6 +67,36 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Provision capture Rust 1.100.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup_bin="$(command -v rustup || true)"
+          if [ -z "$rustup_bin" ]; then
+            for candidate in \
+              /opt/homebrew/opt/rustup/bin/rustup \
+              /usr/local/opt/rustup/bin/rustup
+            do
+              if [ -x "$candidate" ]; then
+                rustup_bin="$candidate"
+                break
+              fi
+            done
+          fi
+          if [ -z "$rustup_bin" ]; then
+            echo "::error::rustup is unavailable; cannot provision the exact capture toolchain"
+            exit 1
+          fi
+          "$rustup_bin" toolchain install 1.100.1 --profile minimal --no-self-update
+          cargo_bin="$("$rustup_bin" which --toolchain 1.100.1 cargo)"
+          rustc_bin="$("$rustup_bin" which --toolchain 1.100.1 rustc)"
+          "$cargo_bin" --version
+          "$rustc_bin" -vV
+          {
+            printf 'CAPTURE_CARGO=%s\n' "$cargo_bin"
+            printf 'CAPTURE_RUSTC=%s\n' "$rustc_bin"
+          } >> "$GITHUB_ENV"
+
       - name: Capture hosted macOS samples
         shell: bash
         env:
@@ -99,6 +134,8 @@ jobs:
               "image_version": manifest["runner"]["image_version"],
               "run_id": manifest["github"].get("run_id"),
               "run_number": manifest["github"].get("run_number"),
+              "withheld": summary.get("withheld"),
+              "withheld_ids": summary.get("withheld_ids"),
               "summary": summary,
           }, indent=2, sort_keys=True))
           if not manifest["ok"]:
