@@ -18,10 +18,12 @@ rewrites a byte or flags captured whitespace.
   environment.  Those raw streams were **withheld and are not redistributed**;
   only the safe absence-shaped stream remains.  `manifest.json` records the
   withheld IDs and the reason.
-- `secure/manifest.json` and `secure/raw/` contain 13 byte-for-byte streams
+- `secure/manifest.json` and `secure/raw/` contain 12 byte-for-byte streams
   from secure hosted capture run `47845324951` (cargo, dwarfdump, lldb, and
   Mach-O).  The collector's present `launchctl print` path is exits-only by
-  design, so no inherited environment is present.
+  design, so no inherited environment is present.  The app `otool -L` stream
+  was overwritten by the `otool -l` stream on the case-insensitive runner, so
+  only the lowercase load-command sample survives and is retained.
 - `product/manifest.json` and `product/raw/` contain only the supplemental
   product outputs consumed by the replay from hosted `experiment` runs
   `47786309111` and `47714072262`.  Each record carries its run, head SHA,

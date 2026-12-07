@@ -174,6 +174,34 @@ class ManifestError(AssertionError):
     pass
 
 
+def _read_exact(root: Path, relative: Path) -> bytes:
+    """Read a fixture path only when every component matches an exact directory entry.
+
+    A case-insensitive macOS filesystem resolves ``raw/foo`` to ``raw/FOO``;
+    Linux does not.  Walking ``os.listdir`` makes that collision fail here too.
+    """
+
+    current = root
+    for part in relative.parts:
+        try:
+            entries = os.listdir(current)
+        except OSError as error:
+            raise ManifestError(
+                f"fixture directory is unreadable: {current}: {error}"
+            ) from error
+        if part not in entries:
+            near = sorted(
+                name for name in entries if name.casefold() == part.casefold()
+            )
+            detail = f"; case-insensitive match(es): {near}" if near else ""
+            raise ManifestError(
+                f"fixture path is missing with exact spelling: {relative} "
+                f"(component {part!r} under {current}){detail}"
+            )
+        current = current / part
+    return current.read_bytes()
+
+
 def _load_manifest(path: Path, root: Path, *, supplemental: bool = False) -> tuple[dict, dict[str, Sample]]:
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
@@ -206,7 +234,7 @@ def _load_manifest(path: Path, root: Path, *, supplemental: bool = False) -> tup
             relative_path = Path(relative)
             if relative_path.is_absolute() or ".." in relative_path.parts:
                 raise ManifestError(f"{path}: {sample_id}.{field}.path escapes the fixture")
-            data = (root / relative_path).read_bytes()
+            data = _read_exact(root, relative_path)
             expected_sha = item.get("sha256")
             if _sha256(data) != expected_sha:
                 raise ManifestError(
@@ -225,7 +253,7 @@ def _load_manifest(path: Path, root: Path, *, supplemental: bool = False) -> tup
         status_path = record.get("status_path")
         if not isinstance(status_path, str) or not status_path:
             raise ManifestError(f"{path}: {sample_id}.status_path is absent")
-        status_text = (root / status_path).read_text(encoding="ascii")
+        status_text = _read_exact(root, Path(status_path)).decode("ascii")
         if not re.fullmatch(r"-?[0-9]+\n", status_text):
             raise ManifestError(f"{path}: {sample_id}.status_path is not a decimal status")
         status = int(status_text.strip())
@@ -975,7 +1003,7 @@ class HostedSecureAdapterTests(HostedReplayBase):
         self.assertIn("Mach-O 64-bit object arm64", samples["macho.file_dep_object"].text)
         self.assertIn("Mach-O 64-bit object arm64", samples["macho.file_c_object"].text)
         for otool in (
-            "macho.otool_L_app", "macho.otool_l_app",
+            "macho.otool_l_app",
             "macho.otool_l_dep_rlib", "macho.otool_l_dep_object",
             "macho.otool_l_c_object",
         ):

@@ -49,6 +49,12 @@
       "id": "product.launchctl-print-success",
       "reason": "The supplemental product launchctl print before/after outputs also contain a host-inherited SSH_AUTH_SOCK=/var/run/com.apple.launchd.*/Listeners environment. They were withheld; the launchd live-identity replay is removed rather than fed unsafe bytes.",
       "required_for_full": false
+    },
+    {
+      "group": "macho",
+      "id": "macho.otool-L-app-collision",
+      "reason": "The secure capture wrote macho.otool_L_app and macho.otool_l_app to the same case-insensitive macOS path; the surviving stream is the authentic -l load-command output. The -L linked-libraries bytes were overwritten and are absent from artifact 47845324951, so the replay keeps only samples whose exact filenames exist.",
+      "required_for_full": false
     }
   ],
   "product_manifest": "product/manifest.json",
@@ -299,7 +305,6 @@
       "kind": "macho.capture-shape",
       "samples": [
         "macho.file_app",
-        "macho.otool_L_app",
         "macho.otool_l_app",
         "macho.file_dep_rlib",
         "macho.otool_l_dep_rlib",
