@@ -5280,6 +5280,25 @@ struct QuarantinedEntry {
     manifest: fs::File,
 }
 
+/// Narrow test-only synchronization at the real quarantine transaction seam.
+///
+/// Only a controlled unit-test subprocess sets these variables; production
+/// builds compile this hook out and no product option can reach it.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+fn quarantine_kill_seam(point: &str) {
+    let Ok(expected) = std::env::var("FERUN_TEST_GC_KILL_SEAM") else {
+        return;
+    };
+    if expected != point {
+        return;
+    }
+    let ready = std::env::var_os("FERUN_TEST_GC_KILL_READY").expect("kill-seam ready path");
+    fs::write(ready, b"ready").expect("write kill-seam readiness");
+    loop {
+        std::thread::park();
+    }
+}
+
 /// Create the manifest and move the candidate through checked parent handles.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
@@ -5374,7 +5393,11 @@ fn create_quarantine_entry(
     if let Some(guard) = guard {
         guard().map_err(quarantine_refusal)?;
     }
+    #[cfg(test)]
+    quarantine_kill_seam("before-rename");
     rename_into_quarantine(source_fd, &source_name, entry_fd, &payload)?;
+    #[cfg(test)]
+    quarantine_kill_seam("after-rename");
     Ok(QuarantinedEntry {
         base,
         entry,
@@ -7471,6 +7494,263 @@ mod tests {
         profile
             .join(QUARANTINE_BASE)
             .join(dest.entry.file_name().unwrap())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn gc_kill_candidate(root: &Path) -> PathBuf {
+        root.join("target/debug/incremental/foo-0123456789abcdef")
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn gc_kill_fixture(root: &Path) -> PathBuf {
+        let candidate = gc_kill_candidate(root);
+        let profile = root.join("target/debug");
+        fs::create_dir_all(candidate.join("s-abc")).unwrap();
+        fs::write(root.join("target/CACHEDIR.TAG"), TAG).unwrap();
+        fs::write(profile.join(".cargo-lock"), b"").unwrap();
+        fs::write(candidate.join("s-abc/dep-graph.bin"), b"graph").unwrap();
+        fs::write(candidate.join("s-abc/work-products.bin"), b"products").unwrap();
+        candidate
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn gc_kill_config(root: &Path) -> Config {
+        Config {
+            roots: vec![root.to_path_buf()],
+            idle_days: 0,
+            stale_days: 30,
+            ..Config::default()
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn gc_kill_digests(root: &Path) -> BTreeMap<PathBuf, [u8; 32]> {
+        fn walk(root: &Path, path: &Path, digests: &mut BTreeMap<PathBuf, [u8; 32]>) {
+            for entry in fs::read_dir(path).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                assert!(
+                    !meta.file_type().is_symlink(),
+                    "fixture must not contain a symlink: {}",
+                    path.display()
+                );
+                if meta.is_dir() {
+                    walk(root, &path, digests);
+                } else if meta.is_file() {
+                    let bytes = fs::read(&path).unwrap();
+                    digests.insert(
+                        path.strip_prefix(root).unwrap().to_path_buf(),
+                        *blake3::hash(&bytes).as_bytes(),
+                    );
+                } else {
+                    panic!(
+                        "fixture must contain only files and directories: {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        let mut digests = BTreeMap::new();
+        walk(root, root, &mut digests);
+        digests
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn gc_kill_quarantine_entry(profile: &Path) -> PathBuf {
+        let base = profile.join(QUARANTINE_BASE);
+        let mut entries = fs::read_dir(&base)
+            .unwrap_or_else(|error| panic!("read {}: {error}", base.display()))
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        entries.sort();
+        assert_eq!(
+            entries.len(),
+            1,
+            "expected exactly one real quarantine entry: {entries:?}"
+        );
+        entries.pop().unwrap()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn gc_quarantine_sigterm_child() {
+        let Some(root) = std::env::var_os("FERUN_TEST_GC_KILL_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let candidate = gc_kill_candidate(&root);
+        let profile = root.join("target/debug");
+        let config = gc_kill_config(&root);
+        let expected: BTreeSet<PathBuf> = [
+            PathBuf::from("s-abc/dep-graph.bin"),
+            PathBuf::from("s-abc/work-products.bin"),
+        ]
+        .into_iter()
+        .collect();
+        let proof = prove_candidate(&candidate, expected, &config).expect("prove kill fixture");
+        let destination = QuarantineDestination::plan(&profile, &candidate, &proof.tree, 452, &[])
+            .expect("plan kill quarantine");
+        quarantine_delete(QuarantineDeleteRequest {
+            profile: &profile,
+            path: &candidate,
+            proof: &proof,
+            destination: &destination,
+            action: ActionKind::Incremental,
+            excludes: &[],
+            created: &mut CreatedBases::new(),
+            guard: None,
+        })
+        .expect("the controlled kill must arrive at a seam, not fail the transaction");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn gc_sigterm_at_seam(root: &Path, seam: &str) -> std::process::ExitStatus {
+        use std::io::Read;
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command as ProcessCommand, Stdio};
+        use std::time::Instant;
+
+        let ready = root.join("kill-seam-ready");
+        let executable = std::env::current_exe().expect("test executable path");
+        let mut child = ProcessCommand::new(executable)
+            .arg("--exact")
+            .arg("gc::tests::gc_quarantine_sigterm_child")
+            .arg("--nocapture")
+            .env("FERUN_TEST_GC_KILL_SEAM", seam)
+            .env("FERUN_TEST_GC_KILL_READY", &ready)
+            .env("FERUN_TEST_GC_KILL_ROOT", root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn kill-seam child");
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !ready.is_file() {
+            if let Some(status) = child.try_wait().expect("poll kill-seam child") {
+                let mut stderr = String::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    let _ = pipe.read_to_string(&mut stderr);
+                }
+                panic!("kill-seam child exited before `{seam}`: {status}; stderr: {stderr}");
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let status = child.wait().expect("reap timed-out kill-seam child");
+                panic!("kill-seam child did not reach `{seam}` within 15s: {status}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            child
+                .try_wait()
+                .expect("poll paused kill-seam child")
+                .is_none(),
+            "kill-seam child must be alive while paused at `{seam}`"
+        );
+        let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        if rc != 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("kill(SIGTERM) failed: {}", std::io::Error::last_os_error());
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = child.try_wait().expect("poll terminated kill-seam child") {
+                assert_eq!(
+                    status.signal(),
+                    Some(libc::SIGTERM),
+                    "child must exit by the real SIGTERM signal, not a code: {status}"
+                );
+                assert_eq!(
+                    status.code(),
+                    None,
+                    "a signaled child must not report an exit code: {status}"
+                );
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let status = child.wait().expect("reap stuck kill-seam child");
+                panic!("kill-seam child did not exit after SIGTERM within 10s: {status}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn gc_quarantine_sigterm_before_rename_keeps_active_unit_intact() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = TempDir::new().unwrap();
+        let candidate = gc_kill_fixture(dir.path());
+        let profile = dir.path().join("target/debug");
+        let intact = gc_kill_digests(&candidate);
+        assert_eq!(intact.len(), 2, "fixture must start with two files");
+
+        let status = gc_sigterm_at_seam(dir.path(), "before-rename");
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+
+        let entry = gc_kill_quarantine_entry(&profile);
+        assert!(
+            entry.join(QUARANTINE_MANIFEST).is_file(),
+            "Ferun-owned staging may remain before the rename"
+        );
+        assert!(
+            !entry.join(QUARANTINE_PAYLOAD).exists(),
+            "SIGTERM before the rename must not move the active unit"
+        );
+        assert!(
+            candidate.is_dir(),
+            "SIGTERM before the rename must keep the active unit at its path"
+        );
+        assert_eq!(
+            gc_kill_digests(&candidate),
+            intact,
+            "SIGTERM before the rename must leave every active file byte-identical"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn gc_quarantine_sigterm_after_rename_leaves_whole_unit_quarantined() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = TempDir::new().unwrap();
+        let candidate = gc_kill_fixture(dir.path());
+        let profile = dir.path().join("target/debug");
+        let intact = gc_kill_digests(&candidate);
+        assert_eq!(intact.len(), 2, "fixture must start with two files");
+
+        let status = gc_sigterm_at_seam(dir.path(), "after-rename");
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+
+        assert!(
+            fs::symlink_metadata(&candidate)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+            "SIGTERM after the rename must leave the active path entirely absent"
+        );
+        assert!(
+            candidate.parent().expect("incremental parent").is_dir(),
+            "only the renamed unit, not its profile or parent, may disappear"
+        );
+        let entry = gc_kill_quarantine_entry(&profile);
+        let payload = entry.join(QUARANTINE_PAYLOAD);
+        assert!(
+            payload.is_dir(),
+            "SIGTERM before recursive unlink must leave the complete unit quarantined"
+        );
+        assert_eq!(
+            gc_kill_digests(&payload),
+            intact,
+            "the quarantined unit must contain every original file byte-identically"
+        );
+        assert!(
+            entry.join(QUARANTINE_MANIFEST).is_file(),
+            "quarantine residue and its diagnostic manifest are expected; no purge is claimed"
+        );
     }
 
     #[test]
