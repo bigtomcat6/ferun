@@ -157,6 +157,8 @@ A tiny two-crate workspace (`dep`, `capture-app`) with
   `macho.codesign_display_c_unsigned` (nonzero),
   `macho.codesign_verify_c_unsigned` (nonzero),
   `macho.codesign_entitlements_c_unsigned` (nonzero).
+* The compact C object: `macho.clang_compile_object`,
+  `macho.file_c_object`, `macho.otool_l_c_object`.
 * The same C fixture after ad-hoc signing:
   `macho.codesign_sign_c`, `macho.file_c_signed`,
   `macho.codesign_display_c_signed`, `macho.codesign_verify_c_signed`,
@@ -175,10 +177,14 @@ executable. The capture records both shapes:
   `dwarfdump.debug_line_dep_object`,
   `dwarfdump.debug_frame_dep_object` — exact Cargo loose object.
 * `dwarfdump.debug_info_c`, `dwarfdump.debug_line_c`,
-  `dwarfdump.debug_frame_c` — tiny C executable.
+  `dwarfdump.debug_frame_c` — tiny C executable (documenting the empty
+  linked-executable shape).
+* `dwarfdump.debug_info_c_object`, `dwarfdump.debug_line_c_object`,
+  `dwarfdump.debug_frame_c_object` — tiny C object with a compact DWARF CU.
 
 The Rust CU name has the `dep/src/lib.rs/@/dep.<hash>-cgu.N` shape the scenario
-parser's `crate_root_of()` expects.
+parser's `crate_root_of()` expects. The C object's CU has the direct
+`capture.c` file shape.
 
 ### lldb
 

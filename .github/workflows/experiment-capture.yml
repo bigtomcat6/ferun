@@ -53,6 +53,7 @@ jobs:
           echo "runner=${RUNNER_NAME:-unknown} os=${RUNNER_OS:-unknown} arch=${RUNNER_ARCH:-unknown} image=${ImageOS:-unknown} image_version=${ImageVersion:-unknown}"
           uname -a
           sw_vers
+          python3 --version
           df -kP /
           df -kP "$RUNNER_TEMP"
 

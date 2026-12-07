@@ -777,6 +777,7 @@ def capture_volume(collector: Collector, work: Path) -> None:
 def capture_launchctl(collector: Collector, work: Path) -> None:
     base = work / "launchctl"
     base.mkdir(parents=True, exist_ok=True)
+    base.chmod(0o700)
     run_id = os.environ.get("GITHUB_RUN_ID") or "local"
     label = f"io.github.ferun.capture.{run_id}.{uuid.uuid4().hex[:8]}"
     domain = f"gui/{os.getuid()}"
@@ -800,6 +801,7 @@ def capture_launchctl(collector: Collector, work: Path) -> None:
         "</dict>\n"
         "</plist>\n",
     )
+    plist.chmod(0o600)
     bootstrapped = False
     booted_out = False
 
@@ -1005,6 +1007,8 @@ def capture_git(collector: Collector, work: Path) -> None:
         "git.rev_parse_git_path_hooks",
         ("/usr/bin/git", "-C", str(repo), "rev-parse", "--git-path", "hooks"),
     )
+    if worktree.exists():
+        shutil.rmtree(worktree)
     cap(
         "git.worktree_add",
         (
@@ -1304,6 +1308,7 @@ def capture_rust_and_macho(
     write_text(collector.fixtures / "c" / "capture.c", c_source_text)
     c_marker_line = c_source_text.splitlines().index("    int owed = input + 7;") + 1
     c_unsigned = c_base / "capture-c-unsigned"
+    c_object = c_base / "capture-c-unsigned.o"
     if want_macho or want_dwarfdump or want_lldb:
         cap(
             "macho.clang_compile_unsigned",
@@ -1315,6 +1320,21 @@ def capture_rust_and_macho(
                 "-Wl,-no_adhoc_codesign",
                 "-o",
                 str(c_unsigned),
+                str(c_source),
+            ),
+            required=True,
+            timeout=180,
+        )
+        cap(
+            "macho.clang_compile_object",
+            "macho",
+            (
+                "/usr/bin/clang",
+                "-g",
+                "-O0",
+                "-c",
+                "-o",
+                str(c_object),
                 str(c_source),
             ),
             required=True,
@@ -1355,6 +1375,8 @@ def capture_rust_and_macho(
         cap("macho.file_c_unsigned", "macho", ("/usr/bin/file", str(c_unsigned)), required=True)
         cap("macho.otool_L_c_unsigned", "macho", ("/usr/bin/otool", "-L", str(c_unsigned)))
         cap("macho.otool_l_c_unsigned", "macho", ("/usr/bin/otool", "-l", str(c_unsigned)))
+        cap("macho.file_c_object", "macho", ("/usr/bin/file", str(c_object)), required=True)
+        cap("macho.otool_l_c_object", "macho", ("/usr/bin/otool", "-l", str(c_object)))
         cap(
             "macho.codesign_display_c_unsigned",
             "macho",
@@ -1465,18 +1487,35 @@ def capture_rust_and_macho(
             "dwarfdump.debug_info_c",
             "dwarfdump",
             (dwarfdump, "dwarfdump", "--debug-info", str(c_unsigned)),
-            required=True,
+            notes="linked executable; macOS may keep CU data only in object files",
         )
         cap(
             "dwarfdump.debug_line_c",
             "dwarfdump",
             (dwarfdump, "dwarfdump", "--debug-line", str(c_unsigned)),
-            required=True,
         )
         cap(
             "dwarfdump.debug_frame_c",
             "dwarfdump",
             (dwarfdump, "dwarfdump", "--debug-frame", str(c_unsigned)),
+        )
+        cap(
+            "dwarfdump.debug_info_c_object",
+            "dwarfdump",
+            (dwarfdump, "dwarfdump", "--debug-info", str(c_object)),
+            required=True,
+            notes="tiny C object with a compact DWARF CU and source line",
+        )
+        cap(
+            "dwarfdump.debug_line_c_object",
+            "dwarfdump",
+            (dwarfdump, "dwarfdump", "--debug-line", str(c_object)),
+            required=True,
+        )
+        cap(
+            "dwarfdump.debug_frame_c_object",
+            "dwarfdump",
+            (dwarfdump, "dwarfdump", "--debug-frame", str(c_object)),
         )
 
     if want_lldb:
@@ -1588,6 +1627,7 @@ def capture_rust_and_macho(
 
 
 def main(argv: list[str]) -> int:
+    os.umask(0o077)
     parser = argparse.ArgumentParser(
         description="Capture exact hosted macOS external-command samples for PR #5"
     )
