@@ -1,0 +1,114 @@
+# Standalone hosted macOS sample capture for PR #5 only.
+#
+# This workflow is deliberately outside the experiment workflow and outside
+# every preflight/formal/scenario path.  It captures exact raw stdout, stderr,
+# and exit status for the external commands parsed by PR #5's embedded
+# scenario parsers, then uploads the artifact plus a separate manifest and
+# catalog.  A replay-test author can consume the sample IDs without running a
+# benchmark, installing Ferun, seeding a space, or touching a developer host.
+#
+# Trigger: a push to feat/v0.1-experiment-harness (the PR #5 head) that changes
+# this workflow or the capture directory.  workflow_dispatch is also declared,
+# but GitHub only offers it once the file exists on the default branch; the
+# branch-scoped push trigger is the authoritative immediate path for Draft #5.
+#
+# Safety: read-only contents token, no secrets, no pull_request_target, no
+# self-hosted runner, every action pinned by full commit SHA, and every mutation
+# confined to the disposable runner temporary root (one sparse APFS image and
+# one uniquely named transient LaunchAgent).  There is no product install, no
+# ferun seed/maintain/--apply invocation, and no ambient environment dump.
+
+name: experiment-capture
+
+on:
+  push:
+    branches:
+      - feat/v0.1-experiment-harness
+    paths:
+      - ".github/workflows/experiment-capture.yml"
+      - "tools/experiment/capture/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ferun-experiment-capture-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  capture-macos-26:
+    name: capture-macos-26
+    if: >-
+      (github.event_name == 'push' &&
+       github.ref == 'refs/heads/feat/v0.1-experiment-harness') ||
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref == 'refs/heads/feat/v0.1-experiment-harness')
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Runner info (first step)
+        shell: bash
+        run: |
+          echo "runner=${RUNNER_NAME:-unknown} os=${RUNNER_OS:-unknown} arch=${RUNNER_ARCH:-unknown} image=${ImageOS:-unknown} image_version=${ImageVersion:-unknown}"
+          uname -a
+          sw_vers
+          df -kP /
+          df -kP "$RUNNER_TEMP"
+
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Capture hosted macOS samples
+        shell: bash
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python3 tools/experiment/capture/capture_hosted_samples.py \
+            --out "$RUNNER_TEMP/ferun-capture/artifact"
+
+      - name: Summarize capture
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          path = os.path.join(
+              os.environ["RUNNER_TEMP"],
+              "ferun-capture",
+              "artifact",
+              "manifest.json",
+          )
+          try:
+              with open(path, encoding="utf-8") as stream:
+                  manifest = json.load(stream)
+          except Exception as error:
+              print(f"::error::capture manifest is missing or unreadable: {error}")
+              raise SystemExit(0)
+          summary = manifest["summary"]
+          print(json.dumps({
+              "ok": manifest["ok"],
+              "status": manifest["status"],
+              "macos": manifest["macos"],
+              "image_os": manifest["runner"]["image_os"],
+              "image_version": manifest["runner"]["image_version"],
+              "run_id": manifest["github"].get("run_id"),
+              "run_number": manifest["github"].get("run_number"),
+              "summary": summary,
+          }, indent=2, sort_keys=True))
+          if not manifest["ok"]:
+              print("::error::hosted sample capture is incomplete; inspect manifest.json")
+          PY
+
+      - name: Upload samples
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ferun-hosted-sample-capture-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ferun-capture/artifact
+          if-no-files-found: error
+          retention-days: 14

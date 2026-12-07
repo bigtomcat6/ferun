@@ -1,0 +1,204 @@
+# Hosted macOS sample capture for PR #5
+
+This directory is the standalone sample-capture seam for the B/PR #5 scenario
+parsers. It records the exact raw output of the external commands those parsers
+consume on a disposable GitHub-hosted macOS runner. It is not part of the
+experiment matrix, the scenario preflight, or the replay-test suite.
+
+The immediate path is the branch-scoped `experiment-capture` workflow on a push
+to `feat/v0.1-experiment-harness` (the PR #5 head) that changes this directory
+or the workflow. `workflow_dispatch` is declared too, but GitHub only offers a
+manual dispatch for a workflow file that exists on the default branch; the push
+trigger is the authoritative path for Draft #5. The job only runs when
+`github.ref` is exactly that PR branch.
+
+## Safety boundary
+
+* `contents: read`, no secrets, no `pull_request_target`, no self-hosted
+  runner, and every action is pinned by a full commit SHA.
+* No Ferun install, seed, maintain, `--apply`, or launchctl mutation of a
+  developer machine. The capture script never imports or invokes Ferun.
+* The only mutations are on the disposable runner: one small sparse APFS image
+  under the runner temporary root, one uniquely named transient LaunchAgent in
+  the runner GUI domain, and tiny Git/Rust/C fixtures in the same temporary
+  root. The image is detached and removed; the LaunchAgent is booted out.
+* Raw stdout and stderr are never rewritten. A separate `manifest.json` records
+  argv, cwd, allowlisted environment overrides, expectations, hashes, macOS
+  build, runner image, and GitHub run identity. The manifest does not dump the
+  ambient environment or a secret.
+
+## Artifact layout
+
+```text
+artifact/
+  manifest.json                  # commands, macOS, image, run, hashes, summary
+  catalog.json                   # machine-readable sample catalog (id/argv/group)
+  commands/                      # LLDB command files used by the samples
+  fixtures/                      # tiny Rust and C source fixtures
+  raw/<sample-id>.stdout         # exact bytes, never modified
+  raw/<sample-id>.stderr         # exact bytes, never modified
+  raw/<sample-id>.status         # decimal exit status plus one newline
+```
+
+`raw/<sample-id>.status` is separate metadata, not part of raw stdout/stderr.
+A timeout is status `124`; an exec/spawn failure is status `127`; both are
+explicit in `manifest.json` (`timed_out`, `spawn_error`). The manifest's
+`expected` field is `zero`, `nonzero`, or `any`, and `required` identifies the
+samples whose absence or mismatch makes the capture incomplete.
+
+## Sample catalog
+
+### meta
+
+Runner and toolchain identity: `meta.sw_vers`,
+`meta.sw_vers_product_version`, `meta.sw_vers_build_version`,
+`meta.uname_a`, `meta.uname_m`, `meta.sysctl_ncpu`,
+`meta.sysctl_memsize`, `meta.df_root`, `meta.df_runner_temp`,
+`meta.xcode_select`, `meta.xcodebuild_version`, `meta.lldb_version`,
+`meta.xcrun_find_lldb`, `meta.xcrun_find_dwarfdump`,
+`meta.dwarfdump_version`, `meta.clang_version`,
+`meta.cargo_version_verbose`, `meta.rustc_version_verbose`.
+
+### disk
+
+Read-only system-volume evidence:
+
+* `disk.diskutil_plist_root`, `disk.diskutil_plist_data` — exact
+  `diskutil info -plist /` and `/System/Volumes/Data` bytes.
+* `disk.diskutil_text_root`, `disk.diskutil_text_data` — text counterparts.
+* `disk.df_root`, `disk.df_data` — `df -kP` used-KiB shape.
+* `disk.mount` — `/sbin/mount` lines used by `mount_source()`.
+* `disk.stat_identity_*`, `disk.stat_dev_*`, `disk.stat_mode_*`,
+  `disk.stat_lp_*`, `disk.stat_owner_*` — Darwin `stat -f` formats.
+* `disk.realpath_python_*` — `os.path.realpath`; `disk.python_stat_*` —
+  Python `os.stat` identity fields; `disk.realpath_command_*` —
+  `realpath(1)` when present, otherwise the macOS spawn-failure shape.
+* `disk.ls_blde_*` — `ls -blde` ancestry/ACL shape.
+* `disk.mdutil_status_*` — read-only Spotlight status on `/` and Data.
+
+### volume
+
+A disposable 1 GiB APFS sparse image. All paths are real paths under the
+runner temporary root.
+
+* `volume.hdiutil_create`, `volume.hdiutil_attach_plist` — exact
+  `hdiutil create` and `hdiutil attach -plist -nobrowse -mountpoint` bytes.
+* `volume.diskutil_plist`, `volume.diskutil_text`, `volume.mount`,
+  `volume.hdiutil_info_plist_attached`, `volume.df`,
+  `volume.stat_identity`, `volume.realpath_python`, `volume.ls_blde`.
+* `volume.chmod_acl_allow`, `volume.ls_acl_allow`,
+  `volume.chmod_acl_deny`, `volume.ls_acl_deny` — Darwin ACL rows.
+* `volume.mdutil_status_initial`, `volume.mdutil_enable`,
+  `volume.mdutil_status_enabled`, `volume.mdutil_disable`,
+  `volume.mdutil_status_disabled` — enabled and disabled parse shapes.
+* `volume.mdutil_status_sentinel`, `volume.mdutil_disable_sentinel`,
+  `volume.mdutil_status_disabled_sentinel` — the scenario's
+  `.metadata_never_index` / `.fseventsd/no_log` state.
+* `volume.hdiutil_detach` (and `volume.hdiutil_detach_force` if needed),
+  `volume.mount_after_detach`, `volume.hdiutil_info_plist_detached`,
+  `volume.diskutil_plist_after_detach` — present/absent transitions.
+
+### launchctl
+
+One uniquely named transient job in `gui/<uid>`, with `RunAtLoad=false` and a
+two-second `/bin/sleep` program. No product job, receipt, or plist is touched.
+
+* `launchctl.print_absent_before_bootstrap` — missing target shape.
+* `launchctl.plutil_lint`, `launchctl.bootstrap`.
+* `launchctl.print_present_idle` — registered, never exited.
+* `launchctl.kickstart`, `launchctl.print_running`.
+* `launchctl.print_completed` — `state = not running`, one run, exit zero.
+* `launchctl.print_disabled_domain` — `print-disabled` inventory.
+* `launchctl.bootout`, `launchctl.print_absent_after_bootout`,
+  `launchctl.print_absent_system` — absent shapes in both domains.
+
+### git
+
+An isolated `HOME`/`GIT_CONFIG_GLOBAL` fixture. No global developer config is
+read or written.
+
+* `git.version`, `git.init`, `git.status_before_add`, `git.add`,
+  `git.status_staged`, `git.commit`.
+* `git.rev_parse_head`, `git.rev_parse_show_toplevel`,
+  `git.rev_parse_git_common_dir`, `git.rev_parse_git_path_hooks`.
+* `git.worktree_add` — `git -c core.hooksPath=/dev/null worktree add --detach`.
+* `git.worktree_list_porcelain`, `git.status_worktree`,
+  `git.ls_files_stage`, `git.cat_file_commit`.
+* `git.config_hooks_absent`, `git.config_hooks_set`,
+  `git.config_hooks_present`, `git.config_hooks_unset`,
+  `git.config_hooks_absent_after_unset` — the exact unset exit shape.
+* `git.rev_parse_unknown`, `git.config_missing` — nonzero lookup shapes.
+* `git.worktree_remove`, `git.worktree_list_after_remove`.
+
+### cargo
+
+A tiny two-crate workspace (`dep`, `capture-app`) with
+`debug = 2`, `incremental = false`, `CARGO_INCREMENTAL=0`, and an isolated
+`CARGO_HOME`/target directory.
+
+* `cargo.version_verbose`, `rustc.version_verbose`.
+* `cargo.metadata_no_deps`, `cargo.metadata_full`.
+* `cargo.build_json_clean` — first clean build JSONL.
+* `cargo.build_json_fresh` — second build JSONL with `fresh: true`.
+* `cargo.build_verbose_fresh` — `-v` Fresh lines.
+* `cargo.tree`.
+
+### macho
+
+* `macho.file_app`, `macho.otool_L_app`, `macho.otool_l_app`,
+  `macho.otool_hv_app`, `macho.size_app`, `macho.nm_gU_app`.
+* `macho.codesign_display_app`, `macho.codesign_verify_app`,
+  `macho.codesign_entitlements_app` — linker-signed Rust executable.
+* `macho.file_dep_rlib`, `macho.otool_l_dep_rlib`; `macho.file_dep_object`,
+  `macho.otool_l_dep_object`, `macho.size_dep_object`.
+* A C fixture compiled with `-Wl,-no_adhoc_codesign`:
+  `macho.clang_compile_unsigned`, `macho.file_c_unsigned`,
+  `macho.otool_L_c_unsigned`, `macho.otool_l_c_unsigned`,
+  `macho.codesign_display_c_unsigned` (nonzero),
+  `macho.codesign_verify_c_unsigned` (nonzero),
+  `macho.codesign_entitlements_c_unsigned` (nonzero).
+* The same C fixture after ad-hoc signing:
+  `macho.codesign_sign_c`, `macho.file_c_signed`,
+  `macho.codesign_display_c_signed`, `macho.codesign_verify_c_signed`,
+  `macho.codesign_entitlements_c_signed`.
+
+### dwarfdump
+
+macOS keeps the Rust CU data in the `.rlib` member object, not in the linked
+executable. The capture records both shapes:
+
+* `dwarfdump.debug_info_app`, `dwarfdump.debug_line_app`,
+  `dwarfdump.uuid_app` — linked executable.
+* `dwarfdump.debug_info_rlib`, `dwarfdump.debug_line_rlib`,
+  `dwarfdump.debug_frame_rlib` — exact `target/debug/libdep.rlib`.
+* `dwarfdump.debug_info_dep_object`,
+  `dwarfdump.debug_line_dep_object`,
+  `dwarfdump.debug_frame_dep_object` — exact Cargo loose object.
+* `dwarfdump.debug_info_c`, `dwarfdump.debug_line_c`,
+  `dwarfdump.debug_frame_c` — tiny C executable.
+
+The Rust CU name has the `dep/src/lib.rs/@/dep.<hash>-cgu.N` shape the scenario
+parser's `crate_root_of()` expects.
+
+### lldb
+
+Tiny Rust and C fixtures. Command files are copied into `artifact/commands/`.
+
+* `lldb.rust_scenario` — the scenario's `lldb_command_file` shape:
+  breakpoint by absolute file:line, `run`, `frame info`,
+  `PROVENANCE_DISPLAYED`, `source list` markers, `continue`.
+* `lldb.rust_stack` — debug/function/file/stack:
+  `frame info`, `frame variable`, `image lookup -v -a $pc`, `bt`.
+* `lldb.rust_symbol_lookup` — `image lookup -n dep::marker`.
+* `lldb.c_probe` — `capture_marker`, `frame info`, `frame variable`,
+  `image lookup -v -a $pc`, `bt`, `source list --count 5`.
+
+## Consuming a sample from replay tests
+
+1. Read `manifest.json`; select the sample by `id`.
+2. Read `raw/<id>.stdout`, `raw/<id>.stderr`, and `raw/<id>.status` exactly.
+3. Use the manifest `argv`, `cwd`, `env_overrides`, and `notes` to bind the
+   sample to the parser seam under test.
+4. Treat dynamic values (device names, UUIDs, pids, run ids, absolute temporary
+   paths, addresses) as shape examples, not fixed goldens. The manifest
+   `catalog_version` identifies the sample layout.
