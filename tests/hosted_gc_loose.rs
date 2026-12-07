@@ -673,15 +673,18 @@ fn unit_loose_objects(
 
 #[test]
 fn frame_has_location_matches_real_rust_1_100_1_backtrace_and_rejects_lookalikes() {
-    // Verbatim frames 15-17 from run 47786309111
-    // `report/fixture-gc-loose.stderr.log`.
-    const REAL_BACKTRACE: &str = "\
-  15:        0x10271976b - core[481d7fce215bc918]::panicking::panic_fmt
-                               at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/panicking.rs:80:14
-  16:        0x1026dc244 - dep[cc1f4577f37d7fcb]::marker
-                               at /Users/runner/work/_temp/scenario-one/ferun-members/preflight-fixture/apfs/ferun-hosted-gc-loose-UbmgXR/workspace/dep/src/lib.rs:4:9
-  17:        0x1026dbc73 - loose_app[a734e030e7d57caf]::main
-                               at /Users/runner/work/_temp/scenario-one/ferun-members/preflight-fixture/apfs/ferun-hosted-gc-loose-UbmgXR/workspace/app/src/main.rs:3:20";
+    // The sample is the complete, byte-for-byte
+    // `report/fixture-gc-loose.stderr.log` captured from run 47786309111
+    // (artifact `scenario-one-preflight-ci-ferun-members-47786309111-1`, job
+    // `scenario-one-preflight-ci-ferun-members`). The transcript includes the
+    // failing outer assertion and the fixture binary's full Rust 1.100.1
+    // x86_64 backtrace; it is not a hand-selected frame excerpt. Its bytes and
+    // provenance are pinned in the hosted-output fixture registry and checked
+    // by `tests/hosted_output_contract.rs`.
+    const REAL_BACKTRACE: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/hosted-output/macos-26.6.1/fixture-gc-loose.stderr.log"
+    ));
     const DEP_SOURCE: &str = "/Users/runner/work/_temp/scenario-one/ferun-members/preflight-fixture/apfs/ferun-hosted-gc-loose-UbmgXR/workspace/dep/src/lib.rs";
     let source = Path::new(DEP_SOURCE);
     let frame_with = |symbol: &str, location: Option<&str>| {
@@ -697,7 +700,8 @@ fn frame_has_location_matches_real_rust_1_100_1_backtrace_and_rejects_lookalikes
 
     assert!(
         frame_has_location(REAL_BACKTRACE, "dep::marker", source, 4),
-        "real Rust 1.100.1 dependency frame must match"
+        "real Rust 1.100.1 dependency frame must match the observed hosted \
+         transcript:\n{REAL_BACKTRACE}"
     );
     assert!(
         frame_has_location(

@@ -230,6 +230,10 @@ fn hosted_output_samples_are_unedited_genuine_captures_and_are_referenced() {
             "tests/build_space_manager.rs",
             "macos-26.6.1/cargo-build-messages.jsonl",
         ),
+        (
+            "tests/hosted_gc_loose.rs",
+            "macos-26.6.1/fixture-gc-loose.stderr.log",
+        ),
     ] {
         let text = read(source);
         assert!(

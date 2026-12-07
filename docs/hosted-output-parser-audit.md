@@ -25,6 +25,7 @@ parsing it, except where the exit status is itself the sole signal:
 | `src/seed/entry.rs` `run_full_metadata_command` | `cargo metadata` | rejects nonzero before parsing | captured hosted metadata |
 | `tests/support/fixture.rs` `cargo_version_text` | `cargo --version` | command helper rejects nonzero; parser test is direct | captured hosted Cargo version |
 | `tests/support/process.rs` `parse_cargo_artifacts` | `cargo --message-format=json` | callers reject nonzero; malformed lines are skipped as Cargo progress text | captured hosted build messages |
+| `tests/hosted_gc_loose.rs` `frame_has_location` | full `RUST_BACKTRACE=full` stderr | the ignored live regression requires a nonzero panic exit before matching; the non-ignored matcher test reads the captured transcript directly | captured raw failing `hosted_gc_loose` stderr from run 47786309111 |
 
 Shell and PowerShell harness parsing was reviewed with the same rule. The
 existing `tests/hosted_install_contract.rs` and
@@ -42,3 +43,11 @@ syntax, and the fixture/contract checks without running an install or scheduler.
   provenance and Blake3 hashes. `tests/hosted_output_contract.rs` rejects edited,
   unreferenced, or unprovenanced samples and requires the static CI job and the
   root `AGENTS.md` rule.
+- `tests/hosted_gc_loose.rs` now reads the complete raw
+  `report/fixture-gc-loose.stderr.log` from run 47786309111 (artifact
+  `scenario-one-preflight-ci-ferun-members-47786309111-1`) instead of an inline
+  frame excerpt. The capture is a failing hosted transcript: it retains the
+  outer harness assertion and the fixture binary's full Rust 1.100.1 x86_64
+  backtrace. The non-ignored `frame_has_location` test consumes the whole
+  transcript as a static parser sample; the ignored live regression itself is
+  not exercised by the static parser jobs.

@@ -95,6 +95,24 @@
       "source_commit": "6a82b9298c079d2f400e991ba8ee7ad8cf66909f"
     },
     {
+      "id": "macos-gc-loose-stderr",
+      "path": "macos-26.6.1/fixture-gc-loose.stderr.log",
+      "platform": "macOS",
+      "runner": "macos-26-intel",
+      "runner_image": "macos26 / macOS 26.6.1 (25G76), x86_64",
+      "run_id": 47786309111,
+      "job": "scenario-one-preflight-ci-ferun-members",
+      "artifact": "scenario-one-preflight-ci-ferun-members-47786309111-1",
+      "artifact_path": "report/fixture-gc-loose.stderr.log",
+      "command": "cargo test --locked --test hosted_gc_loose -- --ignored --nocapture (Ferun B 0cadd30d48de5a97a4fd545587fb235002a6b807; stock Cargo 1.100.1 x86_64; FERUN_HOSTED_TEST_VOLUME and FERUN_TEST_CARGO point at the disposable APFS fixture)",
+      "capture": "github-actions-artifact",
+      "exact": true,
+      "notes": "The artifact stderr is copied byte-for-byte; its SHA-256 is 394e9d86b90e74fbfd0f716be0d90e006a5044e88a89bd3c3a8f01a459bb6700. This is the raw failing hosted_gc_loose transcript: the outer harness assertion precedes the fixture binary's full Rust 1.100.1 x86_64 backtrace. Tests use the whole transcript only as a parser sample; this capture does not claim the hosted regression passed.",
+      "blake3": "1d2277f2ded7615947fce83bbb2742a6a70371054dfb5a74eda23cc5609472d9",
+      "branch": "feat/v0.1-experiment-harness",
+      "source_commit": "20d9f97cc928f7c8dfce8f5494b68fbf71850312"
+    },
+    {
       "id": "ubuntu-systemctl-user-show",
       "path": "ubuntu-26.04/systemctl-user-show.txt",
       "platform": "Linux",

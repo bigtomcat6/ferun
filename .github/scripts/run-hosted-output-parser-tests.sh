@@ -40,6 +40,12 @@ run_test --lib seed::member_trial::tests::raw_dep_info_parser_accepts_actual_rus
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
   run_test --lib cargo_scope::tests::rustc_host_parser_accepts_actual_hosted_output
+  # The hosted_gc_loose test crate is compiled only on macOS. Its
+  # frame_has_location test is non-mutating and consumes the complete raw
+  # hosted stderr sample, so the always-static macOS job must run it even
+  # though it lives beside the #[ignore]d live regression.
+  run_test --test hosted_gc_loose \
+    frame_has_location_matches_real_rust_1_100_1_backtrace_and_rejects_lookalikes
 fi
 if [[ "$(uname -s)" == "Linux" ]]; then
   run_test --lib install::hook_runner::tests::df_parser_accepts_actual_hosted_linux_output
