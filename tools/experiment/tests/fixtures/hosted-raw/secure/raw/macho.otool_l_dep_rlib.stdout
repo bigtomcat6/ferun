@@ -1,0 +1,397 @@
+Archive : /Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/target/debug/libdep.rlib
+/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/target/debug/libdep.rlib(lib.rmeta):
+Load command 0
+      cmd LC_SEGMENT_64
+  cmdsize 152
+  segname 
+   vmaddr 0x0000000000000000
+   vmsize 0x0000000000000a40
+  fileoff 312
+ filesize 2624
+  maxprot 0x00000007
+ initprot 0x00000007
+   nsects 1
+    flags 0x0
+Section
+  sectname .rmeta
+   segname __DWARF
+      addr 0x0000000000000000
+      size 0x0000000000000a40
+    offset 312
+     align 2^0 (1)
+    reloff 0
+    nreloc 0
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Load command 1
+      cmd LC_BUILD_VERSION
+  cmdsize 24
+ platform 1
+    minos 11.0
+      sdk n/a
+   ntools 0
+Load command 2
+     cmd LC_SYMTAB
+ cmdsize 24
+  symoff 2936
+   nsyms 0
+  stroff 2936
+ strsize 8
+Load command 3
+            cmd LC_DYSYMTAB
+        cmdsize 80
+      ilocalsym 0
+      nlocalsym 0
+     iextdefsym 0
+     nextdefsym 0
+      iundefsym 0
+      nundefsym 0
+         tocoff 0
+           ntoc 0
+      modtaboff 0
+        nmodtab 0
+   extrefsymoff 0
+    nextrefsyms 0
+ indirectsymoff 0
+  nindirectsyms 0
+      extreloff 0
+        nextrel 0
+      locreloff 0
+        nlocrel 0
+/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/target/debug/libdep.rlib(lib.rmeta-link):
+Load command 0
+      cmd LC_SEGMENT_64
+  cmdsize 152
+  segname 
+   vmaddr 0x0000000000000000
+   vmsize 0x0000000000000047
+  fileoff 312
+ filesize 71
+  maxprot 0x00000007
+ initprot 0x00000007
+   nsects 1
+    flags 0x0
+Section
+  sectname .rmeta-link
+   segname __DWARF
+      addr 0x0000000000000000
+      size 0x0000000000000047
+    offset 312
+     align 2^0 (1)
+    reloff 0
+    nreloc 0
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Load command 1
+      cmd LC_BUILD_VERSION
+  cmdsize 24
+ platform 1
+    minos 11.0
+      sdk n/a
+   ntools 0
+Load command 2
+     cmd LC_SYMTAB
+ cmdsize 24
+  symoff 384
+   nsyms 0
+  stroff 384
+ strsize 8
+Load command 3
+            cmd LC_DYSYMTAB
+        cmdsize 80
+      ilocalsym 0
+      nlocalsym 0
+     iextdefsym 0
+     nextdefsym 0
+      iundefsym 0
+      nundefsym 0
+         tocoff 0
+           ntoc 0
+      modtaboff 0
+        nmodtab 0
+   extrefsymoff 0
+    nextrefsyms 0
+ indirectsymoff 0
+  nindirectsyms 0
+      extreloff 0
+        nextrel 0
+      locreloff 0
+        nlocrel 0
+/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/target/debug/libdep.rlib(dep-e7f20e99dd1e70da.dep.f4984c6a12ddd6a2-cgu.0.rcgu.o):
+Load command 0
+      cmd LC_SEGMENT_64
+  cmdsize 1592
+  segname 
+   vmaddr 0x0000000000000000
+   vmsize 0x000000000000835d
+  fileoff 1752
+ filesize 33629
+  maxprot 0x00000007
+ initprot 0x00000007
+   nsects 19
+    flags 0x0
+Section
+  sectname __text
+   segname __TEXT
+      addr 0x0000000000000000
+      size 0x00000000000009c4
+    offset 1752
+     align 2^2 (4)
+    reloff 35384
+    nreloc 66
+     flags 0x80000400
+ reserved1 0
+ reserved2 0
+Section
+  sectname __gcc_except_tab
+   segname __TEXT
+      addr 0x00000000000009c4
+      size 0x0000000000000024
+    offset 4252
+     align 2^2 (4)
+    reloff 0
+    nreloc 0
+     flags 0x00000000
+ reserved1 0
+ reserved2 0
+Section
+  sectname __cstring
+   segname __TEXT
+      addr 0x00000000000009e8
+      size 0x000000000000019c
+    offset 4288
+     align 2^0 (1)
+    reloff 0
+    nreloc 0
+     flags 0x00000002
+ reserved1 0
+ reserved2 0
+Section
+  sectname __const
+   segname __DATA
+      addr 0x0000000000000b88
+      size 0x0000000000000090
+    offset 4704
+     align 2^3 (8)
+    reloff 35912
+    nreloc 6
+     flags 0x00000000
+ reserved1 0
+ reserved2 0
+Section
+  sectname __const
+   segname __TEXT
+      addr 0x0000000000000c18
+      size 0x000000000000043c
+    offset 4848
+     align 2^0 (1)
+    reloff 0
+    nreloc 0
+     flags 0x00000000
+ reserved1 0
+ reserved2 0
+Section
+  sectname __literal16
+   segname __TEXT
+      addr 0x0000000000001058
+      size 0x0000000000000010
+    offset 5936
+     align 2^3 (8)
+    reloff 0
+    nreloc 0
+     flags 0x0000000e
+ reserved1 0
+ reserved2 0
+Section
+  sectname __debug_loc
+   segname __DWARF
+      addr 0x0000000000001068
+      size 0x0000000000000082
+    offset 5952
+     align 2^0 (1)
+    reloff 0
+    nreloc 0
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Section
+  sectname __debug_abbrev
+   segname __DWARF
+      addr 0x00000000000010ea
+      size 0x000000000000036b
+    offset 6082
+     align 2^0 (1)
+    reloff 0
+    nreloc 0
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Section
+  sectname __debug_info
+   segname __DWARF
+      addr 0x0000000000001455
+      size 0x00000000000021ab
+    offset 6957
+     align 2^0 (1)
+    reloff 35960
+    nreloc 73
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Section
+  sectname __debug_aranges
+   segname __DWARF
+      addr 0x0000000000003600
+      size 0x0000000000000030
+    offset 15576
+     align 2^0 (1)
+    reloff 36544
+    nreloc 1
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Section
+  sectname __debug_ranges
+   segname __DWARF
+      addr 0x0000000000003630
+      size 0x0000000000000330
+    offset 15624
+     align 2^0 (1)
+    reloff 0
+    nreloc 0
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Section
+  sectname __debug_str
+   segname __DWARF
+      addr 0x0000000000003960
+      size 0x000000000000223c
+    offset 16440
+     align 2^0 (1)
+    reloff 0
+    nreloc 0
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Section
+  sectname __apple_names
+   segname __DWARF
+      addr 0x0000000000005b9c
+      size 0x0000000000000bfc
+    offset 25204
+     align 2^0 (1)
+    reloff 0
+    nreloc 0
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Section
+  sectname __apple_objc
+   segname __DWARF
+      addr 0x0000000000006798
+      size 0x0000000000000024
+    offset 28272
+     align 2^0 (1)
+    reloff 0
+    nreloc 0
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Section
+  sectname __apple_namespac
+   segname __DWARF
+      addr 0x00000000000067bc
+      size 0x00000000000004a0
+    offset 28308
+     align 2^0 (1)
+    reloff 0
+    nreloc 0
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Section
+  sectname __apple_types
+   segname __DWARF
+      addr 0x0000000000006c5c
+      size 0x0000000000000824
+    offset 29492
+     align 2^0 (1)
+    reloff 0
+    nreloc 0
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Section
+  sectname __compact_unwind
+   segname __LD
+      addr 0x0000000000007480
+      size 0x0000000000000260
+    offset 31576
+     align 2^3 (8)
+    reloff 36552
+    nreloc 19
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Section
+  sectname __eh_frame
+   segname __TEXT
+      addr 0x00000000000076e0
+      size 0x0000000000000378
+    offset 32184
+     align 2^3 (8)
+    reloff 36704
+    nreloc 41
+     flags 0x6800000b
+ reserved1 0
+ reserved2 0
+Section
+  sectname __debug_line
+   segname __DWARF
+      addr 0x0000000000007a58
+      size 0x0000000000000905
+    offset 33072
+     align 2^0 (1)
+    reloff 37032
+    nreloc 1
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Load command 1
+      cmd LC_BUILD_VERSION
+  cmdsize 24
+ platform 1
+    minos 11.0
+      sdk n/a
+   ntools 0
+Load command 2
+     cmd LC_SYMTAB
+ cmdsize 24
+  symoff 37040
+   nsyms 62
+  stroff 38032
+ strsize 3296
+Load command 3
+            cmd LC_DYSYMTAB
+        cmdsize 80
+      ilocalsym 0
+      nlocalsym 41
+     iextdefsym 41
+     nextdefsym 9
+      iundefsym 50
+      nundefsym 12
+         tocoff 0
+           ntoc 0
+      modtaboff 0
+        nmodtab 0
+   extrefsymoff 0
+    nextrefsyms 0
+ indirectsymoff 0
+  nindirectsyms 0
+      extreloff 0
+        nextrel 0
+      locreloff 0
+        nlocrel 0

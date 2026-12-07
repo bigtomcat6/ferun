@@ -1,0 +1,237 @@
+# PR #5 hosted replay audit
+
+Scope: the external-output parsers and exit-only paths added by PR #5
+(`feat/v0.1-experiment-harness`, base `4f2f7f3`).  The replay suite is
+`tools/experiment/tests/test_scenario_one_hosted_replay.py`; its raw samples
+and bindings live outside the test code in
+`tools/experiment/tests/fixtures/hosted-raw/`.
+
+This audit intentionally separates three things:
+
+1. **Authentic replay** - the production parser is executed against raw bytes
+   captured from a real command on a real runner.
+2. **Mapped existing test** - a production parser is exercised by an existing
+   inert regression, but not yet against authentic raw bytes.
+3. **Gap** - no authentic sample exists yet, or the production seam is not
+   reachable from a static test without changing production lines.  A gap is
+   listed as a gap; it is not converted into a pass.
+
+No production acceptance rule was changed for this work.  Where the authentic
+sample exposes a policy question (for example the current trusted-ACL
+predicate or a missing `diskutil` plist field), the replay asserts the
+production behaviour as it is and records the observation here.
+
+## Captured samples and provenance
+
+| Source | Location | Provenance | Status |
+| --- | --- | --- | --- |
+| Hosted sample capture run `47840685697` attempt 1 | `fixtures/hosted-raw/manifest.json`, `raw/` | Public GitHub Actions artifact `ferun-hosted-sample-capture-47840685697-1`, head `afe5b2515ebc51b6fea11cab7379ebf7e43a628e`, macOS 26.7.2 (25G332), `macos-26` arm64 | Partial capture, pruned to the 15 streams actually consumed by the replay (45 stdout/stderr/status files). The original 103-sample artifact had disk/git/launchctl/meta/volume; cargo/rustc were unavailable, so cargo/macho/dwarfdump/lldb never ran. Three successful `launchctl print` streams contained host-inherited `SSH_AUTH_SOCK` and were withheld; only the safe absence stream remains. Unreferenced streams were pruned. |
+| Secure hosted sample capture run `47845324951` attempt 1 | `fixtures/hosted-raw/secure/manifest.json`, `secure/raw/` | Public GitHub Actions artifact `ferun-hosted-sample-capture-47845324951-1`, head `8b3ce4f270db945ac118d594378b66349a3624f5`, macOS 26.7.2 (25G332), `macos-26` arm64 | Selected 13 byte-for-byte streams for cargo, dwarfdump, lldb, and Mach-O. The collector's successful `launchctl print` path is exits-only by design; no inherited environment is captured. |
+| Product scenario preflight run `47786309111` attempt 1 | `fixtures/hosted-raw/product/manifest.json` and `product/raw/` | Public GitHub Actions artifact from `experiment`, head `20d9f97cc928f7c8dfce8f5494b68fbf71850312` | Supplemental hosted product outputs pruned to the 6 streams consumed by the replay: raw `ferun.install/v1` report, maintenance envelope/sidecar, GC report/audit, bootstrap-before. The product `launchctl print` before/after streams contained host-inherited `SSH_AUTH_SOCK` and were withheld. |
+| Product install-diagnostics run `47714072262` attempt 1 | `product/raw/product.bootstrap_before.stdout` | Public GitHub Actions artifact from `experiment`, head `2b0321f0396f446715365302f164c7729c1750ed` | Supplemental hosted product launchd diagnostic input actually consumed by the replay; unreferenced diagnostics outputs were pruned. |
+
+Raw files are byte-for-byte copies.  The replay manifest never rewrites them.
+The only transformation a replay may apply is the explicit disposable-root
+prefix substitution in the test (for example
+`/Users/runner/work/_temp/scenario-one/ferun-members` to a temporary root), so
+that filesystem assertions can run on the static runner.  The substitution is
+documented at the call site and is not used to change values or verdicts.
+
+The root `AGENTS.md` hosted-parser rule applies repo-wide; for this PR #5 harness the equivalent sample location is `tools/experiment/tests/fixtures/hosted-raw/` (the product `tests/fixtures/hosted-output/` layout belongs to the B #4 slice).
+
+The static workflow job sets `FERUN_HOSTED_REPLAY_REQUIRE_FULL=1`.  In that
+mode every declared parser group and every deferred adapter must run; a
+missing group is a hard failure.  Plain `unittest discover` (the smoke job)
+replays the available groups and reports the missing groups as skips with the
+exact reasons, so it cannot be mistaken for a full-capture pass.
+
+## Test map
+
+| Test | What it executes | Authentic sample | Status |
+| --- | --- | --- | --- |
+| `HostedReplayManifestTests.test_manifests_and_raw_hashes_are_fail_closed` | Manifest schema, per-file SHA-256/byte count, status file, sample references | all manifests | pass |
+| `HostedReplayManifestTests.test_required_capture_groups_are_present` | Declared group coverage, fail closed under the static gate | all three manifests | pass |
+| `HostedReplayManifestTests.test_declared_gaps_are_mapped_to_missing_groups` | Required gap list equals absent groups | manifest summary + `replays.json` | pass |
+| `HostedReplayManifestTests.test_required_groups_have_replay_bindings` | Every required group is actually referenced by a replay binding (no capture-only green) | all manifests + `replays.json` | pass |
+| `HostedReplayManifestTests.test_withheld_launchctl_streams_are_absent` | Withheld launchctl raw streams cannot be redistributed | withheld metadata | pass |
+| `ScenarioEmbeddedParserReplayTests.test_df_parser_replay_and_exit_paths` | `DF_SAMPLE_PY.read_df`, `main` stable/mismatch/invalid exits | `disk.df_root`, `disk.df_data`, `volume.df` | pass |
+| `ScenarioEmbeddedParserReplayTests.test_diskutil_parser_replay_and_nonzero_exit` | `VOLUME_VERIFY_PY.diskutil` success and nonzero return shape | `disk.diskutil_plist_root`, `disk.diskutil_plist_data`, `volume.diskutil_plist` | pass |
+| `ScenarioEmbeddedParserReplayTests.test_hdiutil_attach_and_inventory_replay` | `mounted_entity` exact/ambiguous/absent mount and `image_rows` | `volume.hdiutil_attach_plist`, `volume.hdiutil_info_plist_attached` | pass |
+| `ScenarioEmbeddedParserReplayTests.test_mount_parser_replay_and_ambiguity` | `mount_source` exact line, ambiguous duplicate, absent mount | `volume.mount` | pass |
+| `ScenarioEmbeddedParserReplayTests.test_launchctl_absent_shape_rejected` | `LAUNCHD_RUN_PY.state` rejects the absent/empty shape | `launchctl.print_absent_before_bootstrap` | pass; successful print state/identity replay withheld (host-inherited env) |
+| `ScenarioEmbeddedParserReplayTests.test_trusted_ancestry_acl_replay_keeps_current_policy` | `open_dir_nofollow(..., trusted=True)` ACL allowlist predicate | `disk.ls_blde_root`, `volume.ls_acl_allow`, `volume.ls_acl_deny` | pass (asserts current policy; see observation below) |
+| `ScenarioEmbeddedParserReplayTests.test_provenance_git_worktree_replay_and_donor_exits` | `git_worktree_list`, `donor_registered`, `remove_donor` already-absent and not-registered exits | `git.worktree_list_porcelain`, `git.worktree_list_after_remove` | pass |
+| `ScenarioEmbeddedParserReplayTests.test_provenance_main_exit_only_statuses` | Provenance `main` not-applicable, missing-tool, missing-worktree, missing-record, selection-failed exits | none (constructed minimal filesystem) | pass |
+| `HarnessExternalOutputReplayTests.test_gc_report_and_audit_replay` | `GC_EVIDENCE_PY.validate` report/audit reconciliation and missing-audit exit | `product.gc_report`, `product.gc_audit` | pass |
+| `HarnessExternalOutputReplayTests.test_maintenance_envelope_and_outcomes_verifier_replay` | Production maintenance-envelope/GC/sidecar parser, then `OUTCOMES_VERIFY_PY.main`; missing-sidecar exit | `product.maintenance_envelope`, `product.maintenance_sidecar` | pass |
+| `HarnessExternalOutputReplayTests.test_scenario_install_report_replay_is_fail_closed` | `INSTALL_REPORT_PY.main` against raw `ferun.install/v1` with absent owned files; payload and exit 3 | `product.install_report` | pass |
+| `HarnessExternalOutputReplayTests.test_launchd_failed_label_parser_replay` | Scenario inline parser of `bootstrap-before.json` service target; missing input | `product.bootstrap_before` | pass |
+
+| `HostedSecureAdapterTests.test_cargo_scenario_build_json_replay` | Scenario `run_metadata` index parser and `parse_build_json` compiler-artifact classifier | `cargo.metadata_full`, `cargo.build_json_clean` | pass |
+| `HostedSecureAdapterTests.test_dwarfdump_cu_adapter` | Provenance `parse_cus`/`inspect_cu` | `dwarfdump.debug_info_rlib` | pass |
+| `HostedSecureAdapterTests.test_lldb_log_adapter` | Provenance `parse_lldb` | `lldb.rust_scenario` | pass |
+| `HostedSecureAdapterTests.test_macho_capture_shape_replay` | Captured Mach-O `file`/`otool` shapes for the B product surface; no #5 production parser consumes them in this branch | `macho.file_*`, `macho.otool_*` | pass (capture integrity, not a parser replay) |
+
+## External parser inventory
+
+### `tools/experiment/scripts/scenario-one-apfs.sh`
+
+| Parser / external output | Production seam | Replay / existing coverage | Status |
+| --- | --- | --- | --- |
+| `df -kP` used/device and stable sampling | `DF_SAMPLE_PY.read_df`, `main` | `test_df_parser_replay_and_exit_paths`; `test_scenario_one_integrity.DfSamplingTests` | authentic + existing |
+| `diskutil info -plist` | `VOLUME_VERIFY_PY.diskutil` | `test_diskutil_parser_replay_and_nonzero_exit` | authentic |
+| `/sbin/mount` lines | `VOLUME_VERIFY_PY.mount_source` | `test_mount_parser_replay_and_ambiguity` | authentic |
+| `hdiutil attach -plist` system entities | `VOLUME_VERIFY_PY.mounted_entity` | `test_hdiutil_attach_and_inventory_replay`; `test_scenario_one_integrity` | authentic + existing |
+| `hdiutil info -plist` image inventory | `VOLUME_VERIFY_PY.image_rows` | `test_hdiutil_attach_and_inventory_replay` | authentic |
+| `ls -blde` ancestry ACL | `VOLUME_VERIFY_PY.open_dir_nofollow(trusted=True)` | `test_trusted_ancestry_acl_replay_keeps_current_policy`; `test_scenario_one_integrity` | authentic |
+| `mdutil -s` / `-i off` status text | `VOLUME_VERIFY_PY.run` and `main` decision branch | `test_scenario_one_integrity.VolumeVerificationRefusalTests` (synthetic mdutil shapes); capture has mdutil raw samples but no replay adapter yet | gap: adopt genuine mdutil samples into the full `main` authority replay |
+| `launchctl print` whole-job state | `LAUNCHD_RUN_PY.state`, `baseline`, `completed` | `test_launchctl_absent_shape_rejected`; `test_scenario_one_install_hook`; successful-print authentic replay withheld | gap: secure collector records present print as exits-only; success/identity not replayed |
+| `ferun install/v1` report and durable receipt | `INSTALL_REPORT_PY` | `test_scenario_install_report_replay_is_fail_closed` (authentic report, missing owned files); `test_scenario_one_install_hook` (synthetic full contract) | partial authentic; success path gap |
+| Hook seed evidence stderr line and df JSON | `HOOK_EVIDENCE_PY` | `test_scenario_one_install_hook` (synthetic shapes) | gap: raw seed stderr line not retained by hosted artifacts |
+| Additive maintenance outcomes | `OUTCOMES_VERIFY_PY` | `test_maintenance_envelope_and_outcomes_verifier_replay`; `test_scenario_one_install_hook` | authentic + existing |
+| `ferun.report/v1` GC + `ferun.audit/v1` JSONL | `GC_EVIDENCE_PY` | `test_gc_report_and_audit_replay`; `test_scenario_one_gc_evidence` | authentic + existing |
+| `package-index` JSON, Cargo compiler-artifact JSONL, GNU `ar` member bytes | `LOOSE_DIAGNOSTIC_PY` | `test_scenario_one_gc_evidence` (synthetic archive/JSONL); cargo raw adapter deferred | gap: authentic cargo/build sample |
+| Maintenance envelope, GC report, dedupe refusal sidecar | Scenario inline maintenance parser | `test_maintenance_envelope_and_outcomes_verifier_replay` | authentic |
+| `bootstrap-before.json` service target | Scenario inline `failed_label` parser | `test_launchd_failed_label_parser_replay` | authentic |
+| Build log `Running \`...\`` and `cargo metadata` | `incremental_logical_json`, `record_rustc_commands`, `parse_build_json` | `test_scenario_one_incremental_inventory` / `test_scenario_one_gc_evidence` | existing; authentic build log replay deferred with cargo sample |
+| `du -sk` / `df -k` / `stat -f` shell helpers | `du_kib`, `free_mib`, `stat_size`, `sha256_file` | exercised indirectly by scenario tests; no standalone raw replay | gap: no direct parser-seam test |
+| `tar -tzf` / `tar -tvzf` cargo asset | `fork_asset_validate_archive` | `test_scenario_one_fork_asset` | existing |
+| Hosted artifact SHA-256 allowlist | `hosted_artifact_verify` | `test_scenario_one_shared_cargo.HostedArtifactVerificationTests` | existing |
+| `ferun maintain --help` | `maintain_help_supports` | `test_scenario_one_gc_evidence.MaintainProbeTests` | existing |
+| Donor `git worktree list --porcelain` and removal | Provenance `git_worktree_list`, `donor_registered`, `remove_donor` | `test_provenance_git_worktree_replay_and_donor_exits` | authentic |
+| `dwarfdump --debug-info` CU text | Provenance `parse_cus`, `inspect_cu` | deferred adapter | gap: no authenticated hosted dwarfdump sample |
+| `lldb --batch` log | Provenance `parse_lldb`, `run_lldb` | deferred adapter | gap: no authenticated hosted LLDB sample |
+
+### `tools/experiment/scripts/launchd-diagnostic.sh` and `launchd-evidence.sh`
+
+| Parser / external output | Production seam | Replay / existing coverage | Status |
+| --- | --- | --- | --- |
+| Product plist timer/label/argv | `PLIST_CHECK_PY` | `test_launchd_diagnostic` (constructed plists) | gap: raw installed-product plist intentionally not uploaded |
+| Private bytes ownership/mode/size | `PRIVATE_CHECK_PY` | `test_launchd_diagnostic` | existing (stat only, not external output) |
+| `launchctl print` live reference/path/interval/digest | `live_identity_matches` inline parser | `test_launchd_diagnostic` fake launchctl | gap: authentic product print withheld for host-inherited `SSH_AUTH_SOCK` |
+| `launchctl print` absence error shape | Shell `captured_absence` | `test_launchd_diagnostic` (interrupted/wrong reference) | gap: shell predicate has no inert seam; capture has absence stderr samples |
+| `launchctl print` domain/label/print-disabled probes | `LAUNCHD_PROBES_PY`, `LAUNCHD_LABEL_SCAN_PY` | `test_launchd_diagnostic`; hosted launchd artifact exists | partial existing; authentic replay gap |
+| `plutil -lint` and plist facts | `LAUNCHD_PLIST_PY` | `test_launchd_diagnostic` | partial existing; raw plist gap |
+| `bootstrap-before.txt` / `bootstrap-result.json` sanitizers | `LAUNCHD_BEFORE_PY`, `LAUNCHD_RESULT_PY` | `test_launchd_diagnostic` imports sanitizer allowlists only | gap: authentic replay of the sanitizer with the product inputs |
+| Install/uninstall receipts around focused install | `focused_install` rc/stdout/stderr, `mode_run` attempt selection | `test_launchd_diagnostic` fake launchctl | gap: raw install/uninstall receipt JSON not in uploaded artifact |
+| `diskutil info` text owner/filesystem | `launchd_evidence_diskutil` | `test_launchd_diagnostic` | partial existing |
+| `log show` filtering | `launchd_evidence_log_show` | `test_launchd_diagnostic` | partial existing; authentic log gap |
+
+### Harness modules added by PR #5
+
+| Parser / external output | Production seam | Replay / existing coverage | Status |
+| --- | --- | --- | --- |
+| Ferun stdout JSON, audit slice, report/audit reconciliation | `ferun_cli.py`, `audit.py` | Assigned to the separate generic Ferun-output task; not duplicated here | assigned separately |
+
+
+| Cargo JSON and test-harness trailing text | `seed_cases.py`, `cargo.py` | Assigned to the separate generic Ferun-output task; the scenario build parsers still need the `capture.cargo` sample below | assigned separately |
+| `seed_cases` blocked/failed/unsafe exits | `seed_cases.py` | Assigned to the separate generic Ferun-output task; not duplicated here | assigned separately |
+| Git commands and worktree pinning | `repos.git`, `_verify_commit_features`, `clone_and_worktrees` | `test_harness` | existing |
+| Ferun version/help probing and capability | `FerunRunner.probe`, `smoke_sample._command_surface` | `test_smoke_sample`, `test_review_fixes` | existing |
+| GitHub release metadata/archive/tar | `parity_release.py` | `test_parity_release` | existing |
+| Process/progress parsing | `process.find_progress`, `run_process` | `test_review_fixes`, `test_harness` | existing |
+| Host spec commands (`uname`, `sysctl`, `df`, `sw_vers`) | `spec.py` | `test_harness` | existing |
+| Structural manifest and CoW probe | `materialize.py` | `test_harness`, `test_parity` | existing |
+| Parity workload version/status parsing | `parity_workload.py`, `parity.py` | `test_parity_workload`, `test_parity` | existing |
+| Result loading/report rendering | `report.load_results`, `build_summary` | `test_outputs`, `test_aggregate` | existing |
+
+## Exit-only path inventory
+
+| Exit path | Production location | Test | Status |
+| --- | --- | --- | --- |
+| DF bad read count / interval / non-directory / wrong device / unstable | `DF_SAMPLE_PY.main` | `test_df_parser_replay_and_exit_paths`; `DfSamplingTests` | authentic/reauthored partial (unstable covered by existing live test) |
+| Volume `diskutil` nonzero / unparsable plist | `VOLUME_VERIFY_PY.diskutil` | `test_diskutil_parser_replay_and_nonzero_exit` | authentic nonzero; unparsable plist gap |
+| hdiutil missing/duplicate mount entity | `VOLUME_VERIFY_PY.mounted_entity` | `test_hdiutil_attach_and_inventory_replay` | authentic |
+| mount ambiguous/absent line | `VOLUME_VERIFY_PY.mount_source` | `test_mount_parser_replay_and_ambiguity` | authentic |
+| Volume authority refusal before mutation | `VOLUME_VERIFY_PY.main` / `volume_operation` | `test_scenario_one_integrity.VolumeVerificationRefusalTests` | existing synthetic; authentic main path gap (requires device files) |
+| Launchd unknown/missing fields / non-idle baseline / no completion | `LAUNCHD_RUN_PY.state`, `baseline`, `completed` | `test_launchctl_absent_shape_rejected`; existing launchd test | partial: authentic success path withheld |
+| Provenance not-applicable / not-run / selection-failed | Provenance `main` | `test_provenance_main_exit_only_statuses` | constructed filesystem |
+| Provenance phase-1/phase-2 tool failure, CU assertion, donor removal, artifact mutation, unexpected error (rc 3/4/5/6) | Provenance `main`, `run_lldb`, `run_dwarfdump`, `remove_donor` | `test_provenance_main_exit_only_statuses` covers early rcs; `test_scenario_one_install_hook` covers donor/launchd semantics indirectly | gap: end-to-end rc 4/6/5 replay needs authentic dwarfdump/lldb/donor samples |
+| Install report missing hook/config/inputs/receipt | `INSTALL_REPORT_PY.main` | `test_scenario_install_report_replay_is_fail_closed` | authentic report + fail-closed exit 3 |
+| Hook evidence missing/duplicate/malformed line, df mismatch | `HOOK_EVIDENCE_PY.main` | `test_scenario_one_install_hook` | existing synthetic |
+| Outcomes unreadable / not a list / wrong order / refused executed / dedupe executed | `OUTCOMES_VERIFY_PY.main` | `test_maintenance_envelope_and_outcomes_verifier_replay`; `test_scenario_one_install_hook` | authentic + existing |
+| GC report missing/extra audit rows, totals mismatch, report-only mutation claim | `GC_EVIDENCE_PY.validate`, `main` | `test_gc_report_and_audit_replay`; `test_scenario_one_gc_evidence` | authentic + existing |
+| Maintenance envelope missing sidecar / report mismatch | Scenario inline maintenance parser | `test_maintenance_envelope_and_outcomes_verifier_replay` | authentic |
+| `failed_label` missing/malformed bootstrap-before | Scenario inline parser | `test_launchd_failed_label_parser_replay` | authentic |
+| Launchd live reference/path/type/interval/digest mismatch | `live_identity_matches` | `test_launchd_diagnostic` | gap: authentic sample withheld |
+| `PLIST_CHECK_PY` parse failure / unsafe trigger / wrong interval | `launchd-diagnostic.sh` | `test_launchd_diagnostic` | existing constructed plists; raw product plist gap |
+| Focused install interrupted / uninstall failure / attempt ambiguity | `launchd-diagnostic.sh` `focused_install`, `mode_run` | `test_launchd_diagnostic` fake launchctl | existing; authentic receipt gap |
+| `seed_cases` missing candidate, refusing candidate, unsafe config, redirected root, replaced output | `seed_cases.py` | Assigned to the separate generic Ferun-output task; not duplicated here | assigned separately |
+
+## Observations from authentic samples (policy unchanged)
+
+1. **Trusted ACL predicate.** `disk.ls_blde_root` has no ACL rows and is
+   accepted.  `volume.ls_acl_allow` contains
+   `0: group:everyone allow list` and the current predicate rejects it.
+   `volume.ls_acl_deny` contains `0: group:everyone deny delete` and the
+   current predicate accepts it.  The replay asserts this exact behaviour; it
+   does not change the rule.  If the intent is "no allow grants", the predicate
+   is already conservative for allow rows; if deny rows should also be
+   rejected, that is a separate production decision.
+2. **`diskutil info -plist` field drift.** The hosted macOS 26.7.2
+   `diskutil_plist` samples expose `FilesystemType = apfs` but do not include
+   `FileSystemPersonality`.  The replay asserts the fields actually present
+   and records the missing field here.  This is why the diskutil replay does
+   not claim the volume-authority acceptance rule was exercised end to end.
+3. **Capture completeness.** The original `47840685697` run was partial
+   (no cargo/rustc).  The secure `47845324951` run supplies cargo, dwarfdump,
+   lldb, and Mach-O streams, so every required parser group now has an
+   authentic sample and the strict static replay passes.  The landed old-run
+   fixture is pruned to only the safe streams consumed by the replay.
+4. **Host-inherited environment withheld.** Three successful old-run
+   `launchctl print` streams and the two product `launchctl print` streams
+   contained `SSH_AUTH_SOCK` pointing at a launchd `Listeners` socket.  No
+   credential was found, but the raw streams were removed rather than
+   redistributed.  The replay no longer feeds them; the absence-shaped stream
+   remains.  `manifest.json`, `product/manifest.json`, and the new secure
+   manifest record the withheld IDs/reason.  The secure collector's present
+   print is exits-only, so successful print state/identity remains a
+   documented non-gated gap.
+
+## Gap list (must not be read as passes)
+
+| Gap | Why it matters | Required authentic sample |
+| --- | --- | --- |
+| Mach-O production parser | The secure capture now has authentic Mach-O `file`/`otool` shapes, but this branch's #5 harness has no production Mach-O parser to replay; it is capture integrity only. | B product parser replay (separate slice) |
+| mdutil decision branch | `mdutil` samples exist but the replay does not drive the full `main` decision branch. | genuine `volume.mdutil_status_*`/`volume.mdutil_disable` replayed through the authority path (or a production seam) |
+| Product install receipt | `INSTALL_REPORT_PY` full success path needs the durable receipt JSON; the report replay stops at the missing-file exit. | raw `ferun.install.receipt/v1` from a disposable product install (C supplement) |
+| Product hook seed stderr | `HOOK_EVIDENCE_PY` success path needs the raw `FERUN_HOOK_SEED_EVIDENCE` line and df JSON; hosted reports retain only parsed JSON. | raw hook stderr plus before/after df samples |
+| Product seed stdout | The scenario seed parser success path needs raw `ferun seed --json` stdout; not retained in hosted preflight artifacts. | raw seed stdout |
+| Product maintenance plist | `PLIST_CHECK_PY` and launchd-evidence plist facts need raw installed-product plist bytes; not uploaded by design. | disposable C install plist, with provenance |
+| Focused install/uninstall receipts | `launchd-diagnostic.sh` focused install writes stdout/rc but not receipt JSON into the artifact. | raw install/uninstall receipt JSON from a disposable diagnostic run |
+| Launchd absence shell predicate | `captured_absence` has no inert seam; existing tests use a fake launchctl. | capture already has absence stderr; add a shell/parser seam or replay through a real inert entry point |
+| Successful `launchctl print` state/identity | Old capture/product print streams contained host-inherited `SSH_AUTH_SOCK`; they were withheld. The secure collector records present print as exits-only, so successful state/identity is not replayed. | exits-only or sanitized non-inheriting `launchctl print` shape |
+| Generic parser raw outputs | Sibling commit `3b4cf54` supplies byte-exact fixtures for `ferun_cli`, `audit`, and `seed_cases`. | `test_parser_raw_outputs.py` is wired into the static job separately; not duplicated in this replay |
+| Shell `df`/`du`/`stat` helpers | Not standalone parser tests. | low value; covered indirectly unless a regression appears |
+
+## Validation commands run
+
+```sh
+python3 -m unittest discover -s tools/experiment/tests \\
+  -p 'test_scenario_one_hosted_replay.py' -v
+```
+
+Result on this checkout: 21 tests, all passed.  The same command with `FERUN_HOSTED_REPLAY_REQUIRE_FULL=1` also passed.
+
+```sh
+python3 -m unittest discover -s tools/experiment/tests \
+  -p 'test_parser_raw_outputs.py' -v
+```
+
+Result: 13 passed.  This is the sibling generic parser fixture suite wired into
+the same static job.
+
+```sh
+FERUN_HOSTED_REPLAY_REQUIRE_FULL=1 python3 -m unittest discover \
+  -s tools/experiment/tests -p 'test_scenario_one_hosted_replay.py' -v
+```
+
+Result: 21 tests, all passed.  The launchctl success/identity replay is
+withheld rather than fed host-inherited bytes and is listed as a non-gated
+gap, not a green parser claim.
+
+The full existing harness suite was also run.  It reported 447 tests with 6
+failures in `test_seed_cases.SeedCasesOracleTests` that reproduce without any
+production change from this work (the failures are in the pre-existing seed
+case oracle's Cargo-output assumptions on this host, not in the replay
+fixtures).  The new replay module does not modify production code.

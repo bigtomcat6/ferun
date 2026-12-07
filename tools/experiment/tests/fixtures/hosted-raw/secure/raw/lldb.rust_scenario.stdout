@@ -1,0 +1,42 @@
+(lldb) target create "/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/diagnostic-caller"
+Current executable set to '/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/diagnostic-caller' (arm64).
+(lldb) command source -s 0 '/Users/runner/work/_temp/ferun-capture.w4wQk5GG/artifact/commands/lldb-rust-scenario.lldb'
+Executing commands in '/Users/runner/work/_temp/ferun-capture.w4wQk5GG/artifact/commands/lldb-rust-scenario.lldb'.
+(lldb) settings set target.process.stop-on-sharedlibrary-events false
+(lldb) settings set interpreter.prompt-on-quit false
+(lldb) breakpoint set --file "/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/dep/src/lib.rs" --line 3
+Breakpoint 1: where = diagnostic-caller`dep::marker + 24 at lib.rs:3:16, address = 0x0000000100000dbc
+(lldb) run
+Process 1809 launched: '/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/diagnostic-caller' (arm64)
+Process 1809 stopped
+* thread #1, name = 'main', queue = 'com.apple.main-thread', stop reason = breakpoint 1.1
+    frame #0: 0x0000000100000dbc diagnostic-caller`dep::marker(input=(data_ptr = "captureis_aligned_to: align is not a power-of-twounsafe precondition(s) violated: Vec::set_len requires that new_len <= capacity()\n\nThis indicates a bug in the program. This Undefined Behavior check is optional, and cannot be relied on for safety.unsafe precondition(s) violated: ptr::copy_nonoverlapping requires that both pointer arguments are aligned and non-null and the specified memory ranges do not overlap\n\nThis indicates a bug in the program. This Undefined Behavior check is optional, and cannot be relied on for safety.unsafe precondition(s) violated: hint::assert_unchecked must never be called when the condition is false\n\nThis indicates a bug in the program. This Undefined Behavior check is optional, and cannot be relied on for safety.is_nonoverlapping: `size_of::<T>() * count` overflows a usizeunsafe precondition(s) violated: slice::from_raw_parts requires the pointer to be aligned and non-null, and the total size of the slice not to exceed `isize::MAX`\n\nThis indicates a bug in the program. This Undefi"..., length = 7)) at lib.rs:3:16
+   1   	#[inline(never)]
+   2   	pub fn marker(input: &str) -> String {
+-> 3   	    let owed = input.len() + 7;
+    	               ^
+   4   	    format!("{input} {owed}")
+   5   	}
+Target 0: (diagnostic-caller) stopped.
+(lldb) frame info
+frame #0: 0x0000000100000dbc diagnostic-caller`dep::marker(input=(data_ptr = "captureis_aligned_to: align is not a power-of-twounsafe precondition(s) violated: Vec::set_len requires that new_len <= capacity()\n\nThis indicates a bug in the program. This Undefined Behavior check is optional, and cannot be relied on for safety.unsafe precondition(s) violated: ptr::copy_nonoverlapping requires that both pointer arguments are aligned and non-null and the specified memory ranges do not overlap\n\nThis indicates a bug in the program. This Undefined Behavior check is optional, and cannot be relied on for safety.unsafe precondition(s) violated: hint::assert_unchecked must never be called when the condition is false\n\nThis indicates a bug in the program. This Undefined Behavior check is optional, and cannot be relied on for safety.is_nonoverlapping: `size_of::<T>() * count` overflows a usizeunsafe precondition(s) violated: slice::from_raw_parts requires the pointer to be aligned and non-null, and the total size of the slice not to exceed `isize::MAX`\n\nThis indicates a bug in the program. This Undefi"..., length = 7)) at lib.rs:3:16
+(lldb) script import lldb; f=lldb.frame; le=(f.GetLineEntry() if f else None); print("PROVENANCE_DISPLAYED=%s:%s" % (le.GetFileSpec().fullpath if le else "none", le.GetLine() if le else 0))
+PROVENANCE_DISPLAYED=/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/dep/src/lib.rs:3
+(lldb) script import lldb; f=lldb.frame; le=(f.GetLineEntry() if f else None); p=(le.GetFileSpec().fullpath if le else ""); n=(le.GetLine() if le else 0); ci=lldb.debugger.GetCommandInterpreter(); ro=lldb.SBCommandReturnObject(); ci.HandleCommand('source list -f "%s" -l %d -c 5' % (p, max(1, n - 2)), ro); print("PROVENANCE_SOURCE_BEGIN"); print(ro.GetOutput()); print("PROVENANCE_SOURCE_END"); print("PROVENANCE_SOURCE_ERR_BEGIN"); print(ro.GetError() or ""); print("PROVENANCE_SOURCE_ERR_END")
+2
+PROVENANCE_SOURCE_BEGIN
+   1   	#[inline(never)]
+   2   	pub fn marker(input: &str) -> String {
+   3   	    let owed = input.len() + 7;
+   4   	    format!("{input} {owed}")
+   5   	}
+
+PROVENANCE_SOURCE_END
+PROVENANCE_SOURCE_ERR_BEGIN
+
+PROVENANCE_SOURCE_ERR_END
+(lldb) continue
+PROVENANCE_CALLED capture 14
+Process 1809 resuming
+Process 1809 exited with status = 0 (0x00000000)
+(lldb) quit

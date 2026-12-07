@@ -1,0 +1,325 @@
+{
+  "capture_manifest": "manifest.json",
+  "description": "Replay bindings from genuine hosted raw samples to PR #5 production parsers. Raw files are never modified; only an explicit disposable-root prefix substitution is applied at replay time.",
+  "gaps": [
+    {
+      "group": "product",
+      "id": "product.install-receipt",
+      "reason": "No raw ferun.install.receipt/v1 JSON is uploaded from the hosted scenario/product runs; INSTALL_REPORT_PY receipt-success path remains uncovered by authentic replay.",
+      "required_for_full": false
+    },
+    {
+      "group": "product",
+      "id": "product.hook-evidence",
+      "reason": "The hosted scenario report stores parsed hook-evidence JSON, not the raw FERUN_HOOK_SEED_EVIDENCE stderr line; HOOK_EVIDENCE_PY success path remains synthetic-only.",
+      "required_for_full": false
+    },
+    {
+      "group": "product",
+      "id": "product.seed-stdout",
+      "reason": "No raw ferun seed stdout is retained in the hosted preflight artifacts; the production seed parser is covered only by existing synthetic tests.",
+      "required_for_full": false
+    },
+    {
+      "group": "product",
+      "id": "product.maintenance-plist",
+      "reason": "The product launchd plist bytes are intentionally not uploaded (private); PLIST_CHECK_PY and launchd-evidence plist facts cannot be replayed authentic until C supplies a disposable installed-product plist.",
+      "required_for_full": false
+    },
+    {
+      "group": "product",
+      "id": "product.install-uninstall-receipts",
+      "reason": "launchd-diagnostic focused_install writes install/uninstall stdout and rc but no receipt JSON is in the uploaded artifact; the receipt parser path remains unobserved.",
+      "required_for_full": false
+    },
+    {
+      "group": "harness",
+      "id": "seed-cases.exit-only",
+      "reason": "seed_cases.py exit-only tests are assigned to the separate generic Ferun-output task and are not duplicated in this replay suite.",
+      "required_for_full": false
+    },
+    {
+      "group": "launchctl",
+      "id": "capture.launchctl-print-success",
+      "reason": "Three successful launchctl print outputs from capture 47840685697 contain a host-inherited SSH_AUTH_SOCK=/var/run/com.apple.launchd.*/Listeners environment. The raw streams were withheld and are not redistributed; a new secure collector must supply a sanitized or non-inheriting shape before the state/identity replay returns.",
+      "required_for_full": false
+    },
+    {
+      "group": "product",
+      "id": "product.launchctl-print-success",
+      "reason": "The supplemental product launchctl print before/after outputs also contain a host-inherited SSH_AUTH_SOCK=/var/run/com.apple.launchd.*/Listeners environment. They were withheld; the launchd live-identity replay is removed rather than fed unsafe bytes.",
+      "required_for_full": false
+    }
+  ],
+  "product_manifest": "product/manifest.json",
+  "replays": [
+    {
+      "expect": {
+        "device": "/dev/disk2s1s1",
+        "used_kib": 12348376
+      },
+      "id": "df.system-root",
+      "kind": "df.kP",
+      "samples": [
+        "disk.df_root"
+      ]
+    },
+    {
+      "expect": {
+        "device": "/dev/disk2s5",
+        "used_kib": 213446928
+      },
+      "id": "df.system-data",
+      "kind": "df.kP",
+      "samples": [
+        "disk.df_data"
+      ]
+    },
+    {
+      "expect": {
+        "device": "/dev/disk8s1",
+        "used_kib": 28
+      },
+      "id": "df.volume",
+      "kind": "df.kP",
+      "samples": [
+        "volume.df"
+      ]
+    },
+    {
+      "expect": {
+        "fields": {
+          "DeviceIdentifier": "disk2s1s1",
+          "DeviceNode": "/dev/disk2s1s1",
+          "FilesystemType": "apfs",
+          "MountPoint": "/"
+        }
+      },
+      "id": "diskutil.root",
+      "kind": "diskutil.info",
+      "samples": [
+        "disk.diskutil_plist_root"
+      ]
+    },
+    {
+      "expect": {
+        "fields": {
+          "DeviceIdentifier": "disk2s5",
+          "DeviceNode": "/dev/disk2s5",
+          "FilesystemType": "apfs",
+          "MountPoint": "/System/Volumes/Data"
+        }
+      },
+      "id": "diskutil.data",
+      "kind": "diskutil.info",
+      "samples": [
+        "disk.diskutil_plist_data"
+      ]
+    },
+    {
+      "expect": {
+        "fields": {
+          "DeviceIdentifier": "disk8s1",
+          "DeviceNode": "/dev/disk8s1",
+          "FilesystemType": "apfs",
+          "MountPoint": "/Users/runner/work/_temp/ferun-capture/work/volume/apfs"
+        }
+      },
+      "id": "diskutil.volume",
+      "kind": "diskutil.info",
+      "samples": [
+        "volume.diskutil_plist"
+      ]
+    },
+    {
+      "expect": {
+        "device": "/dev/disk8s1",
+        "mount": "/Users/runner/work/_temp/ferun-capture/work/volume/apfs"
+      },
+      "id": "hdiutil.attach",
+      "kind": "hdiutil.attach",
+      "samples": [
+        "volume.hdiutil_attach_plist"
+      ]
+    },
+    {
+      "expect": {
+        "image_path": "/Users/runner/work/_temp/ferun-capture/work/volume/fixture.sparseimage"
+      },
+      "id": "hdiutil.info",
+      "kind": "hdiutil.info",
+      "samples": [
+        "volume.hdiutil_info_plist_attached"
+      ]
+    },
+    {
+      "expect": {
+        "mount": "/Users/runner/work/_temp/ferun-capture/work/volume/apfs",
+        "source": "/dev/disk8s1"
+      },
+      "id": "mount.volume",
+      "kind": "mount.table",
+      "samples": [
+        "volume.mount"
+      ]
+    },
+    {
+      "expect": {
+        "trusted_accepted": true
+      },
+      "id": "ls.acl.root-no-acl",
+      "kind": "ls.acl",
+      "samples": [
+        "disk.ls_blde_root"
+      ]
+    },
+    {
+      "expect": {
+        "trusted_accepted": false
+      },
+      "id": "ls.acl.allow-row",
+      "kind": "ls.acl",
+      "samples": [
+        "volume.ls_acl_allow"
+      ]
+    },
+    {
+      "expect": {
+        "trusted_accepted": true
+      },
+      "id": "ls.acl.deny-row",
+      "kind": "ls.acl",
+      "samples": [
+        "volume.ls_acl_deny"
+      ]
+    },
+    {
+      "expect": {
+        "donor": "/Users/runner/work/_temp/ferun-capture/work/git/worktree",
+        "registered": true
+      },
+      "id": "git.worktree.list",
+      "kind": "git.worktree",
+      "samples": [
+        "git.worktree_list_porcelain"
+      ]
+    },
+    {
+      "expect": {
+        "audit_action_counts": {
+          "remove-loose-object": 2
+        },
+        "mutation_count": 2,
+        "report_action_counts": {
+          "remove-loose-object": 2
+        }
+      },
+      "id": "ferun.gc.report-audit",
+      "kind": "ferun.gc",
+      "samples": [
+        "product.gc_report",
+        "product.gc_audit"
+      ]
+    },
+    {
+      "expect": {
+        "executed_count": 1,
+        "ok": true,
+        "refused_count": 1
+      },
+      "id": "scenario.maintenance.envelope",
+      "kind": "scenario.maintenance",
+      "samples": [
+        "product.maintenance_envelope",
+        "product.maintenance_sidecar"
+      ]
+    },
+    {
+      "expect": {
+        "ok": false,
+        "receipt_label": "io.github.ferun.maintenance.f38b5284decbe61690984be57bac0aa7",
+        "service_target": "gui/501/io.github.ferun.maintenance.f38b5284decbe61690984be57bac0aa7"
+      },
+      "id": "scenario.install.report",
+      "kind": "scenario.install",
+      "samples": [
+        "product.install_report"
+      ]
+    },
+    {
+      "expect": {
+        "failed_label": "io.github.ferun.maintenance.216621e2e6b3e6eef5529529197b1498"
+      },
+      "id": "scenario.bootstrap.before",
+      "kind": "scenario.boot-before",
+      "samples": [
+        "product.bootstrap_before"
+      ]
+    },
+    {
+      "expect": {},
+      "id": "dwarfdump.debug-info",
+      "kind": "dwarfdump.cu",
+      "samples": [
+        "dwarfdump.debug_info_rlib"
+      ]
+    },
+    {
+      "expect": {},
+      "id": "lldb.rust-scenario",
+      "kind": "lldb.log",
+      "samples": [
+        "lldb.rust_scenario"
+      ]
+    },
+    {
+      "expect": {},
+      "id": "launchctl.absence",
+      "kind": "launchctl.absence",
+      "samples": [
+        "launchctl.print_absent_before_bootstrap"
+      ]
+    },
+    {
+      "expect": {
+        "compiled": 2,
+        "compiler_artifacts": 2,
+        "fresh": 0
+      },
+      "id": "cargo.scenario-build",
+      "kind": "cargo.scenario-build",
+      "samples": [
+        "cargo.build_json_clean",
+        "cargo.metadata_full"
+      ]
+    },
+    {
+      "expect": {},
+      "id": "macho.capture-shape",
+      "kind": "macho.capture-shape",
+      "samples": [
+        "macho.file_app",
+        "macho.otool_L_app",
+        "macho.otool_l_app",
+        "macho.file_dep_rlib",
+        "macho.otool_l_dep_rlib",
+        "macho.file_dep_object",
+        "macho.otool_l_dep_object",
+        "macho.file_c_object",
+        "macho.otool_l_c_object"
+      ]
+    }
+  ],
+  "required_capture_groups": [
+    "disk",
+    "git",
+    "launchctl",
+    "volume",
+    "cargo",
+    "macho",
+    "dwarfdump",
+    "lldb"
+  ],
+  "schema": "ferun.scenario-one.hosted-replay/v1",
+  "version": 1
+}

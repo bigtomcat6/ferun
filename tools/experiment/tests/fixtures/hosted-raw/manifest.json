@@ -1,0 +1,642 @@
+{
+  "base_env": {
+    "CARGO_TERM_COLOR": "never",
+    "GIT_ASKPASS": "/usr/bin/false",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_TERMINAL_PROMPT": "0",
+    "HOME": "/Users/runner",
+    "LANG": "C",
+    "LC_ALL": "C",
+    "NO_COLOR": "1",
+    "PATH": "/Users/runner/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+    "PYTHONHASHSEED": "0",
+    "SSH_ASKPASS": "/usr/bin/false",
+    "TERM": "dumb",
+    "TMPDIR": "/Users/runner/work/_temp/ferun-capture/work/tmp",
+    "TZ": "UTC"
+  },
+  "catalog_version": "2026-12-08.1",
+  "errors": [
+    {
+      "error": "RuntimeError: the Rust toolchain (cargo/rustc) is unavailable",
+      "phase": "rust",
+      "recorded_at": "2026-12-07T14:20:58Z",
+      "traceback": "NoneType: None\n"
+    }
+  ],
+  "generated_at": "2026-12-07T14:20:58Z",
+  "github": {
+    "actions": "true",
+    "event_name": "push",
+    "job": "capture-macos-26",
+    "ref": "refs/heads/feat/v0.1-experiment-harness",
+    "ref_name": "feat/v0.1-experiment-harness",
+    "repository": "bigtomcat6/ferun",
+    "run_attempt": "1",
+    "run_id": "47840685697",
+    "run_number": "1",
+    "server_url": "https://github.com",
+    "sha": "afe5b2515ebc51b6fea11cab7379ebf7e43a628e",
+    "workflow": "experiment-capture"
+  },
+  "limitations": [
+    "cargo was not found on PATH",
+    "rustc was not found on PATH"
+  ],
+  "macos": {
+    "build_version": "25G332",
+    "product_name": "macOS",
+    "product_version": "26.7.2"
+  },
+  "ok": false,
+  "pruned_samples": {
+    "reason": "Raw files not referenced by an authentic replay test were removed before landing; their original hosted artifact provenance remains the capture run recorded above."
+  },
+  "runner": {
+    "image_os": "macos26",
+    "image_version": "20261130.0538.1",
+    "kernel_release": "25.6.0",
+    "machine": "arm64",
+    "platform": "Darwin",
+    "python": "3.15.2",
+    "python_executable": "/opt/homebrew/opt/python@3.15/bin/python3.15",
+    "runner_arch": "ARM64",
+    "runner_os": "macOS"
+  },
+  "sample_naming": {
+    "commands_dir": "commands",
+    "fixtures_dir": "fixtures",
+    "manifest": "manifest.json",
+    "raw_dir": "raw",
+    "status": "raw/<sample-id>.status",
+    "status_format": "decimal process exit status followed by one newline",
+    "stderr": "raw/<sample-id>.stderr",
+    "stdout": "raw/<sample-id>.stdout"
+  },
+  "samples": [
+    {
+      "argv": [
+        "/bin/df",
+        "-kP",
+        "/"
+      ],
+      "captured_at": "2026-12-07T14:20:39Z",
+      "cwd": "/",
+      "duration_ms": 13,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "disk",
+      "id": "disk.df_root",
+      "notes": "",
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/disk.df_root.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/disk.df_root.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 127,
+        "path": "raw/disk.df_root.stdout",
+        "sha256": "a13c1882369162a99c00f86072f142f894815f8b7dc36c08f2fd7fd877cfbc90"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "/bin/df",
+        "-kP",
+        "/System/Volumes/Data"
+      ],
+      "captured_at": "2026-12-07T14:20:39Z",
+      "cwd": "/",
+      "duration_ms": 3,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "disk",
+      "id": "disk.df_data",
+      "notes": "",
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/disk.df_data.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/disk.df_data.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 142,
+        "path": "raw/disk.df_data.stdout",
+        "sha256": "db1b219fa333a99bf50607901b287fc3c7e5fd92c5cfff9b5a03123864dcb90c"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "/bin/df",
+        "-kP",
+        "/Users/runner/work/_temp/ferun-capture/work/volume/apfs"
+      ],
+      "captured_at": "2026-12-07T14:20:42Z",
+      "cwd": "/Users/runner/work/_temp/ferun-capture/work/volume",
+      "duration_ms": 4,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "volume",
+      "id": "volume.df",
+      "notes": "",
+      "required": false,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/volume.df.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/volume.df.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 167,
+        "path": "raw/volume.df.stdout",
+        "sha256": "c7cd6b4f41bcaf9c066443a78f5176d192c828d79a79f555e14ba7685fb3af96"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "/usr/sbin/diskutil",
+        "info",
+        "-plist",
+        "/"
+      ],
+      "captured_at": "2026-12-07T14:20:39Z",
+      "cwd": "/",
+      "duration_ms": 160,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "disk",
+      "id": "disk.diskutil_plist_root",
+      "notes": "",
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/disk.diskutil_plist_root.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/disk.diskutil_plist_root.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 3662,
+        "path": "raw/disk.diskutil_plist_root.stdout",
+        "sha256": "48bfe71a89d5d863a01a73f5d442e491988306de8df6e6d7342268d317ec20fb"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "/usr/sbin/diskutil",
+        "info",
+        "-plist",
+        "/System/Volumes/Data"
+      ],
+      "captured_at": "2026-12-07T14:20:39Z",
+      "cwd": "/",
+      "duration_ms": 96,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "disk",
+      "id": "disk.diskutil_plist_data",
+      "notes": "",
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/disk.diskutil_plist_data.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/disk.diskutil_plist_data.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 3290,
+        "path": "raw/disk.diskutil_plist_data.stdout",
+        "sha256": "f6352eb580d612c17ef9bbfabbfcf62db9aeee96b4f6640567e845d886f6e53c"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "/usr/sbin/diskutil",
+        "info",
+        "-plist",
+        "/Users/runner/work/_temp/ferun-capture/work/volume/apfs"
+      ],
+      "captured_at": "2026-12-07T14:20:41Z",
+      "cwd": "/Users/runner/work/_temp/ferun-capture/work/volume",
+      "duration_ms": 121,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "volume",
+      "id": "volume.diskutil_plist",
+      "notes": "",
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/volume.diskutil_plist.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/volume.diskutil_plist.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 3036,
+        "path": "raw/volume.diskutil_plist.stdout",
+        "sha256": "0a1eedaebbcc7a8c0d2ea43b0787d8afb284b5d5af7ca53ba2f73c6ddb0d5dbb"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "/usr/bin/hdiutil",
+        "attach",
+        "-plist",
+        "-nobrowse",
+        "-mountpoint",
+        "/Users/runner/work/_temp/ferun-capture/work/volume/apfs",
+        "/Users/runner/work/_temp/ferun-capture/work/volume/fixture.sparseimage"
+      ],
+      "captured_at": "2026-12-07T14:20:41Z",
+      "cwd": "/Users/runner/work/_temp/ferun-capture/work/volume",
+      "duration_ms": 673,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "volume",
+      "id": "volume.hdiutil_attach_plist",
+      "notes": "",
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/volume.hdiutil_attach_plist.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/volume.hdiutil_attach_plist.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 1531,
+        "path": "raw/volume.hdiutil_attach_plist.stdout",
+        "sha256": "fdbcb393f5782cb50a71a0b4afb07e5c5ac43929558425e3a1d403eada10322c"
+      },
+      "timed_out": false,
+      "timeout_seconds": 300
+    },
+    {
+      "argv": [
+        "/usr/bin/hdiutil",
+        "info",
+        "-plist"
+      ],
+      "captured_at": "2026-12-07T14:20:42Z",
+      "cwd": "/Users/runner/work/_temp/ferun-capture/work/volume",
+      "duration_ms": 20,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "volume",
+      "id": "volume.hdiutil_info_plist_attached",
+      "notes": "",
+      "required": false,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/volume.hdiutil_info_plist_attached.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/volume.hdiutil_info_plist_attached.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 4482,
+        "path": "raw/volume.hdiutil_info_plist_attached.stdout",
+        "sha256": "6d5e37e4045b08f872a7bac65b6486e556071cdee2a4c31d82bb88dac9c664d8"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "/sbin/mount"
+      ],
+      "captured_at": "2026-12-07T14:20:42Z",
+      "cwd": "/",
+      "duration_ms": 10,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "volume",
+      "id": "volume.mount",
+      "notes": "",
+      "required": false,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/volume.mount.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/volume.mount.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 1305,
+        "path": "raw/volume.mount.stdout",
+        "sha256": "dc497ea15150496bada952c70b3597d7e7070bd7e2071f2b7afa59312a9d3a46"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "/bin/ls",
+        "-blde",
+        "/"
+      ],
+      "captured_at": "2026-12-07T14:20:39Z",
+      "cwd": "/",
+      "duration_ms": 9,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "disk",
+      "id": "disk.ls_blde_root",
+      "notes": "",
+      "required": false,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/disk.ls_blde_root.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/disk.ls_blde_root.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 47,
+        "path": "raw/disk.ls_blde_root.stdout",
+        "sha256": "5207b6e2f95cb0dc592373d6ebcab2b9be059d6f6250b9f3426bbe675f48384e"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "/bin/ls",
+        "-blde",
+        "/Users/runner/work/_temp/ferun-capture/work/volume/apfs/acl-allow"
+      ],
+      "captured_at": "2026-12-07T14:20:42Z",
+      "cwd": "/Users/runner/work/_temp/ferun-capture/work/volume",
+      "duration_ms": 7,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "volume",
+      "id": "volume.ls_acl_allow",
+      "notes": "",
+      "required": false,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/volume.ls_acl_allow.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/volume.ls_acl_allow.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 141,
+        "path": "raw/volume.ls_acl_allow.stdout",
+        "sha256": "18d5f72354219a57298f1a1d84c17cb21bfbd59342bce65306358a6005a892a4"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "/bin/ls",
+        "-blde",
+        "/Users/runner/work/_temp/ferun-capture/work/volume/apfs/acl-deny"
+      ],
+      "captured_at": "2026-12-07T14:20:42Z",
+      "cwd": "/Users/runner/work/_temp/ferun-capture/work/volume",
+      "duration_ms": 9,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "volume",
+      "id": "volume.ls_acl_deny",
+      "notes": "",
+      "required": false,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/volume.ls_acl_deny.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/volume.ls_acl_deny.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 141,
+        "path": "raw/volume.ls_acl_deny.stdout",
+        "sha256": "9228e902b0812823fa1f48b06c602cffeda8e65ab34634a8e105a2a3c9244963"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "/usr/bin/git",
+        "-C",
+        "/Users/runner/work/_temp/ferun-capture/work/git/repo",
+        "worktree",
+        "list",
+        "--porcelain"
+      ],
+      "captured_at": "2026-12-07T14:20:58Z",
+      "cwd": "/Users/runner/work/_temp/ferun-capture/work/git",
+      "duration_ms": 18,
+      "env_overrides": {
+        "GIT_AUTHOR_DATE": "2026-01-01T00:00:00+0000",
+        "GIT_AUTHOR_EMAIL": "capture@example.invalid",
+        "GIT_AUTHOR_NAME": "Ferun Capture",
+        "GIT_COMMITTER_DATE": "2026-01-01T00:00:00+0000",
+        "GIT_COMMITTER_EMAIL": "capture@example.invalid",
+        "GIT_COMMITTER_NAME": "Ferun Capture",
+        "GIT_CONFIG_GLOBAL": "/Users/runner/work/_temp/ferun-capture/work/git/home/.gitconfig",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "HOME": "/Users/runner/work/_temp/ferun-capture/work/git/home",
+        "XDG_CONFIG_HOME": "/Users/runner/work/_temp/ferun-capture/work/git/home/.config"
+      },
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "git",
+      "id": "git.worktree_list_porcelain",
+      "notes": "",
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/git.worktree_list_porcelain.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/git.worktree_list_porcelain.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 254,
+        "path": "raw/git.worktree_list_porcelain.stdout",
+        "sha256": "a2b7f9cbb09284db22acc78ff272e0c87cbc2d650cf5b6d6db6aa77fcf2ac025"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "/usr/bin/git",
+        "-C",
+        "/Users/runner/work/_temp/ferun-capture/work/git/repo",
+        "worktree",
+        "list",
+        "--porcelain"
+      ],
+      "captured_at": "2026-12-07T14:20:58Z",
+      "cwd": "/Users/runner/work/_temp/ferun-capture/work/git",
+      "duration_ms": 22,
+      "env_overrides": {
+        "GIT_AUTHOR_DATE": "2026-01-01T00:00:00+0000",
+        "GIT_AUTHOR_EMAIL": "capture@example.invalid",
+        "GIT_AUTHOR_NAME": "Ferun Capture",
+        "GIT_COMMITTER_DATE": "2026-01-01T00:00:00+0000",
+        "GIT_COMMITTER_EMAIL": "capture@example.invalid",
+        "GIT_COMMITTER_NAME": "Ferun Capture",
+        "GIT_CONFIG_GLOBAL": "/Users/runner/work/_temp/ferun-capture/work/git/home/.gitconfig",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "HOME": "/Users/runner/work/_temp/ferun-capture/work/git/home",
+        "XDG_CONFIG_HOME": "/Users/runner/work/_temp/ferun-capture/work/git/home/.config"
+      },
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "git",
+      "id": "git.worktree_list_after_remove",
+      "notes": "",
+      "required": false,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/git.worktree_list_after_remove.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/git.worktree_list_after_remove.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 132,
+        "path": "raw/git.worktree_list_after_remove.stdout",
+        "sha256": "5ca6ada926f67a1f8ad2d2d49f46a2c032535600519b2664cbfbdda92b01fbb0"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "/bin/launchctl",
+        "print",
+        "gui/501/io.github.ferun.capture.47840685697.a287d81e"
+      ],
+      "captured_at": "2026-12-07T14:20:54Z",
+      "cwd": "/Users/runner/work/_temp/ferun-capture/work/launchctl",
+      "duration_ms": 19,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "nonzero",
+      "group": "launchctl",
+      "id": "launchctl.print_absent_before_bootstrap",
+      "notes": "unique transient target gui/501/io.github.ferun.capture.47840685697.a287d81e",
+      "required": true,
+      "spawn_error": null,
+      "status": 113,
+      "status_path": "raw/launchctl.print_absent_before_bootstrap.status",
+      "stderr": {
+        "bytes": 111,
+        "path": "raw/launchctl.print_absent_before_bootstrap.stderr",
+        "sha256": "5398ca3c56830ea585a36acb80b364d7d5ecf27cc8796b47bdf8bd3044ff746f"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 0,
+        "path": "raw/launchctl.print_absent_before_bootstrap.stdout",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    }
+  ],
+  "schema": "ferun.hosted-sample-capture/v1",
+  "started_at": "2026-12-07T14:20:30Z",
+  "status": "partial",
+  "summary": {
+    "by_group": {
+      "disk": 5,
+      "git": 2,
+      "launchctl": 1,
+      "volume": 7
+    },
+    "expectation_met": 15,
+    "required": 8,
+    "required_failures": [],
+    "spawn_errors": 0,
+    "timed_out": 0,
+    "total": 15
+  },
+  "withheld_samples": [
+    {
+      "group": "launchctl",
+      "id": "launchctl.print_present_idle",
+      "reason": "Host-inherited SSH_AUTH_SOCK / /var/run/com.apple.launchd.*/Listeners environment in the raw launchctl print output; raw stream withheld and not redistributed. A new secure collector must supply a sanitized or non-inheriting shape."
+    },
+    {
+      "group": "launchctl",
+      "id": "launchctl.print_running",
+      "reason": "Host-inherited SSH_AUTH_SOCK / /var/run/com.apple.launchd.*/Listeners environment in the raw launchctl print output; raw stream withheld and not redistributed. A new secure collector must supply a sanitized or non-inheriting shape."
+    },
+    {
+      "group": "launchctl",
+      "id": "launchctl.print_completed",
+      "reason": "Host-inherited SSH_AUTH_SOCK / /var/run/com.apple.launchd.*/Listeners environment in the raw launchctl print output; raw stream withheld and not redistributed. A new secure collector must supply a sanitized or non-inheriting shape."
+    }
+  ]
+}

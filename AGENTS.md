@@ -25,3 +25,17 @@ for green, and add the label again. Fork pull requests are not queued.
 
 The `mergespan-pr` and `mergespan-usage` skills are authoritative when the
 harness provides them; this section is the fallback.
+
+## Hosted command-output parsers
+
+Every parser that consumes stdout, stderr, or another external command artifact
+(production code or shared test support) must have a test fed by a **genuine sample** captured from the real host or hosted runner that produced it. Store
+the capture under `tests/fixtures/hosted-output/` with provenance (exact
+command, runner, run/artifact, and content hash). Do not hand-write, normalize,
+or edit the sample bytes; select sections in test code instead. A parser
+comparison failure must print the **observed output** (or the observed
+line/value) and the expected value. If a required platform sample is missing,
+add or extend a read-only hosted sample collector; never fabricate output and
+never run `ferun install`, `ferun seed`, `ferun maintain`, `--apply`, or a
+scheduler to obtain a sample. The `static-output-fixtures` verify job and
+`cargo test --locked --test hosted_output_contract` enforce this contract.

@@ -1,0 +1,37 @@
+# Hosted raw samples for PR #5 replay
+
+The files in this directory are exact copies of public GitHub Actions artifact
+content.  They are not hand-written and must not be normalized or edited.
+`.gitattributes` marks every fixture as `-text -whitespace` so Git never
+rewrites a byte or flags captured whitespace.
+
+- `manifest.json` and `raw/` contain only the streams actually consumed by
+  `test_scenario_one_hosted_replay.py`, copied byte-for-byte from hosted sample
+  capture run `47840685697` attempt 1
+  (`ferun-hosted-sample-capture-47840685697-1`, head
+  `afe5b2515ebc51b6fea11cab7379ebf7e43a628e`).  The capture was partial:
+  cargo/rustc were unavailable, so the cargo, macho, dwarfdump, and lldb groups
+  never ran.  Unreferenced streams were pruned before landing; the original
+  artifact remains the provenance source.
+- Three successful `launchctl print` streams from that artifact contained a
+  host-inherited `SSH_AUTH_SOCK` / `/var/run/com.apple.launchd.*/Listeners`
+  environment.  Those raw streams were **withheld and are not redistributed**;
+  only the safe absence-shaped stream remains.  `manifest.json` records the
+  withheld IDs and the reason.
+- `secure/manifest.json` and `secure/raw/` contain 13 byte-for-byte streams
+  from secure hosted capture run `47845324951` (cargo, dwarfdump, lldb, and
+  Mach-O).  The collector's present `launchctl print` path is exits-only by
+  design, so no inherited environment is present.
+- `product/manifest.json` and `product/raw/` contain only the supplemental
+  product outputs consumed by the replay from hosted `experiment` runs
+  `47786309111` and `47714072262`.  Each record carries its run, head SHA,
+  artifact path, command, byte count, and SHA-256.  The product
+  `launchctl print` before/after streams also contained host-inherited
+  `SSH_AUTH_SOCK`; they were withheld and are not redistributed.
+- `replays.json` maps sample IDs to production parser seams and records the
+  required groups and honest gaps.
+
+The replay test never rewrites raw bytes.  It may apply only the explicit
+disposable-root prefix substitution declared in the test so filesystem
+assertions can run on the static runner.  See `../../HOSTED-REPLAY.md` for the
+parser/test map and gap list.
