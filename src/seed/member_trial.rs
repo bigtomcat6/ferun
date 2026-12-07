@@ -862,13 +862,16 @@ fn require_pinned_cargo(
         )
     })?;
     let version = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     let expected = format!("cargo {MODERN_CARGO_VERSION} ");
     if !output.status.success() || !version.starts_with(&expected) {
         return Err(PlanError::new(
             "metadata",
             format!(
-                "package inventory requires cargo {MODERN_CARGO_VERSION}, observed {:?}",
-                version.trim()
+                "package inventory requires cargo {MODERN_CARGO_VERSION}; observed status {}, stdout {:?}, stderr {:?}",
+                output.status,
+                version.trim(),
+                stderr.trim()
             ),
         ));
     }
@@ -5260,6 +5263,11 @@ mod tests {
     use std::process::Command;
     use tempfile::TempDir;
 
+    const HOSTED_METADATA: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/hosted-output/macos-26.6.1/cargo-metadata.json"
+    ));
+
     fn set_test_mtime(path: &Path, nanos: i128) {
         let time = time_from_ns(nanos).expect("representable test mtime");
         let file = OpenOptions::new()
@@ -5307,6 +5315,135 @@ crate/src/lib.rs:
         assert!(parse_rustc_dep_info(disagreeing).is_err());
         let missing_phony = b"a: one\n";
         assert!(parse_rustc_dep_info(missing_phony).is_err());
+    }
+
+    #[test]
+    fn cargo_metadata_parser_accepts_actual_hosted_metadata() {
+        let metadata = parse_cargo_metadata(HOSTED_METADATA).unwrap_or_else(|error| {
+            panic!(
+                "actual hosted cargo metadata failed to parse: {error}\nobserved bytes:\n{}",
+                String::from_utf8_lossy(HOSTED_METADATA)
+            )
+        });
+        assert_eq!(
+            metadata.workspace_root,
+            PathBuf::from("/Users/runner/work/_temp/scenario-one/ferun/apfs/leptos/wt-0")
+        );
+        assert_eq!(metadata.packages.len(), 3);
+        assert_eq!(metadata.workspace_members.len(), 2);
+        assert!(metadata.packages.iter().any(|package| {
+            package.name == "itoa"
+                && package.source.as_deref()
+                    == Some("registry+https://github.com/rust-lang/crates.io-index")
+        }));
+        assert!(
+            metadata
+                .packages
+                .iter()
+                .any(|package| { package.name == "leptos" && package.source.is_none() })
+        );
+    }
+
+    #[test]
+    fn raw_dep_info_parser_accepts_actual_rustc_output() {
+        let dir = TempDir::new().unwrap();
+        let root = canonical_real_dir("dep-info fixture", dir.path()).unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::create_dir(root.join("out")).unwrap();
+        fs::write(root.join("src/lib.rs"), b"pub fn fixture() -> u32 { 1 }\n").unwrap();
+        let rustc = std::env::var_os("RUSTC")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("rustc"));
+        let output = Command::new(&rustc)
+            .current_dir(&root)
+            .args([
+                "--crate-name",
+                "dep_fixture",
+                "--crate-type",
+                "lib",
+                "--emit=dep-info",
+                "--out-dir",
+                "out",
+                "src/lib.rs",
+            ])
+            .output()
+            .unwrap_or_else(|error| panic!("run {}: {error}", rustc.display()));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{} failed with {}\nstdout:\n{}\nstderr:\n{stderr}",
+            rustc.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let dep_path = root.join("out/dep_fixture.d");
+        let bytes = fs::read(&dep_path).unwrap_or_else(|error| {
+            panic!("read actual rustc dep-info {}: {error}", dep_path.display())
+        });
+        let parsed = parse_rustc_dep_info(&bytes).unwrap_or_else(|error| {
+            panic!(
+                "actual rustc dep-info failed to parse: {error}\nobserved bytes:\n{}",
+                String::from_utf8_lossy(&bytes)
+            )
+        });
+        assert_eq!(parsed.targets, vec![PathBuf::from("out/dep_fixture.d")]);
+        assert_eq!(parsed.sources, vec![PathBuf::from("src/lib.rs")]);
+        assert!(parsed.env.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_list_parser_accepts_actual_cargo_output() {
+        let dir = TempDir::new().unwrap();
+        let root = canonical_real_dir("package-list fixture", dir.path()).unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::create_dir(root.join("cargo-home")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            b"[package]\nname = \"sampler\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/lib.rs"), b"pub fn fixture() {}\n").unwrap();
+        let cargo = std::env::var_os("CARGO")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("cargo"));
+        let output = Command::new(&cargo)
+            .current_dir(&root)
+            .args([
+                "package",
+                "--list",
+                "--locked",
+                "--offline",
+                "--allow-dirty",
+                "--exclude-lockfile",
+                "--quiet",
+            ])
+            .env("CARGO_HOME", root.join("cargo-home"))
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .env("CARGO_NET_OFFLINE", "true")
+            .output()
+            .unwrap_or_else(|error| panic!("run {} package --list: {error}", cargo.display()));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{} package --list failed with {}\nstdout:\n{stdout}\nstderr:\n{}",
+            cargo.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let package = MetadataPackage {
+            name: "sampler".to_owned(),
+            ..MetadataPackage::default()
+        };
+        let files = parse_package_list(&root, &root, &output.stdout, &package, None)
+            .unwrap_or_else(|error| {
+                panic!("actual cargo package --list output failed to parse: {error}\nobserved output:\n{stdout}")
+            });
+        assert_eq!(
+            files,
+            BTreeSet::from([PathBuf::from("Cargo.toml"), PathBuf::from("src/lib.rs")]),
+            "observed cargo package --list output:\n{stdout}"
+        );
     }
 
     #[test]

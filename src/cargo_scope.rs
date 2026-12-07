@@ -553,6 +553,27 @@ impl CargoInvocation {
     }
 }
 
+/// Accept only Cargo's own `cargo <semver> ...` identity line and preserve its
+/// exact trimmed spelling for later equality checks.
+fn parse_cargo_version(stdout: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stdout);
+    let text = text.trim();
+    text.starts_with("cargo ").then(|| text.to_owned())
+}
+
+/// Extract the exact host triple from `rustc -vV` output. The first
+/// non-empty `host:` value is authoritative; a missing or empty value is not
+/// guessed from the build target or platform.
+#[cfg(target_os = "macos")]
+fn parse_rustc_host(version: &str) -> Option<String> {
+    version
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .map(str::to_owned)
+}
+
 /// Discover the host triple and the built-in cross-target directories that
 /// actually exist immediately under the canonical donor target root.
 ///
@@ -576,18 +597,13 @@ pub(crate) fn metadata_filter_platforms(
             truncate(&version, 1024)
         ));
     }
-    let host = version
-        .lines()
-        .find_map(|line| line.strip_prefix("host: "))
-        .map(str::trim)
-        .filter(|host| !host.is_empty())
-        .ok_or_else(|| {
-            format!(
-                "rustc {} -vV did not report a host target triple",
-                rustc.display()
-            )
-        })?
-        .to_owned();
+    let host = parse_rustc_host(&version).ok_or_else(|| {
+        format!(
+            "rustc {} -vV did not report a host target triple; observed output:\n{}",
+            rustc.display(),
+            truncate(&version, 1024)
+        )
+    })?;
     let target_list = run_rustc(rustc, environment, &["--print", "target-list"])?;
     let builtins: BTreeSet<&str> = target_list
         .lines()
@@ -2239,18 +2255,15 @@ where
             reason: "--version exited unsuccessfully".into(),
         });
     }
-    let version_text = String::from_utf8_lossy(&version_output.stdout)
-        .trim()
-        .to_owned();
-    if !version_text.starts_with("cargo ") {
+    let Some(version_text) = parse_cargo_version(&version_output.stdout) else {
         return Err(ScopeError::CargoUnavailable {
             program: invocation.program.clone(),
             reason: format!(
                 "--version did not identify Cargo: {}",
-                truncate(&version_text, 512)
+                truncate(&String::from_utf8_lossy(&version_output.stdout), 512)
             ),
         });
-    }
+    };
     if let Some(expected) = &expected
         && let Some(version) = expected.version
         && version_text != version
@@ -2326,6 +2339,19 @@ mod tests {
     use tempfile::TempDir;
 
     const TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+    const HOSTED_METADATA: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/hosted-output/macos-26.6.1/cargo-metadata.json"
+    ));
+    #[cfg(target_os = "macos")]
+    const HOSTED_RUSTC_VV: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/hosted-output/macos-26.6.1/rustc-vV.txt"
+    ));
+    const HOSTED_CARGO_VERSION: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/hosted-output/macos-26.6.1/cargo-version.txt"
+    ));
 
     fn cargo_for_tests() -> Option<PathBuf> {
         if let Some(path) = env::var_os("FERUN_TEST_CARGO") {
@@ -2573,6 +2599,59 @@ mod tests {
         assert_eq!(facts.workspace_root, PathBuf::from("/ws"));
         assert_eq!(facts.target_directory, Some(PathBuf::from("/ws/target")));
         assert_eq!(facts.build_directory, Some(PathBuf::from("/ws/target")));
+    }
+
+    #[test]
+    fn parses_actual_hosted_cargo_metadata_sample() {
+        let facts = parse_metadata(HOSTED_METADATA).unwrap_or_else(|error| {
+            panic!(
+                "actual hosted cargo metadata failed to parse: {error}\nobserved bytes:\n{}",
+                String::from_utf8_lossy(HOSTED_METADATA)
+            )
+        });
+        assert_eq!(facts.version, 1);
+        assert_eq!(
+            facts.workspace_root,
+            PathBuf::from("/Users/runner/work/_temp/scenario-one/ferun/apfs/leptos/wt-0")
+        );
+        assert_eq!(
+            facts.target_directory,
+            Some(PathBuf::from(
+                "/Users/runner/work/_temp/scenario-one/ferun/apfs/leptos/wt-0/target"
+            ))
+        );
+        assert_eq!(
+            facts.build_directory,
+            Some(PathBuf::from(
+                "/Users/runner/work/_temp/scenario-one/ferun/apfs/leptos/wt-0/target"
+            ))
+        );
+    }
+
+    #[test]
+    fn cargo_version_parser_accepts_actual_hosted_output() {
+        assert_eq!(
+            parse_cargo_version(HOSTED_CARGO_VERSION.as_bytes()).as_deref(),
+            Some("cargo 1.100.1 (3acc79c0c 2026-11-05)"),
+            "observed cargo --version output: {HOSTED_CARGO_VERSION:?}"
+        );
+        assert_eq!(parse_cargo_version(b"not-cargo\n"), None);
+        assert_eq!(parse_cargo_version(b"cargo\n"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rustc_host_parser_accepts_actual_hosted_output() {
+        assert_eq!(
+            parse_rustc_host(HOSTED_RUSTC_VV).as_deref(),
+            Some("x86_64-apple-darwin"),
+            "observed rustc -vV output:\n{HOSTED_RUSTC_VV}"
+        );
+        assert_eq!(parse_rustc_host("rustc 1.100.1\n"), None);
+        assert_eq!(
+            parse_rustc_host("host:   x86_64-unknown-linux-gnu  \n"),
+            Some("x86_64-unknown-linux-gnu".to_owned())
+        );
     }
 
     #[test]

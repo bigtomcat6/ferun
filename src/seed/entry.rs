@@ -2399,6 +2399,25 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    const HOSTED_METADATA: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/hosted-output/macos-26.6.1/cargo-metadata.json"
+    ));
+
+    #[test]
+    fn metadata_document_parser_accepts_actual_hosted_metadata() {
+        let document = parse_metadata_document(HOSTED_METADATA, "hosted")
+            .unwrap_or_else(|error| {
+                panic!(
+                    "actual hosted cargo metadata document failed to parse: {error}\nobserved bytes:\n{}",
+                    String::from_utf8_lossy(HOSTED_METADATA)
+                )
+            });
+        assert_eq!(document["version"], 1);
+        assert_eq!(document["packages"].as_array().unwrap().len(), 3);
+        assert_eq!(document["workspace_members"].as_array().unwrap().len(), 2);
+    }
+
     #[test]
     fn seed_probes_use_verified_absolute_tools_when_caller_leaves_them_unset() {
         use std::os::unix::fs::PermissionsExt;

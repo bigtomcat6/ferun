@@ -58,8 +58,40 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  static-output-fixtures:
+    name: static-output-fixtures
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Rust toolchain
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+          cargo fmt --version
+      - name: Verify parser samples, command guards, formatting, and script syntax
+        shell: bash
+        run: |
+          # These checks read fixtures and scripts only. They never run ferun
+          # install/seed/maintain, an apply operation, or a scheduler.
+          cargo fmt --check
+          cargo test --locked --test hosted_command_env --test hosted_output_contract
+          for script in .github/scripts/*.sh; do
+            bash -n "$script"
+          done
+
   verify-linux-xfs:
     name: verify-linux-xfs
+    needs: static-output-fixtures
     if: >-
       github.event_name == 'pull_request' ||
       (github.event_name == 'push' &&

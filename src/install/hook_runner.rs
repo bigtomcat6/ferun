@@ -490,9 +490,13 @@ fn parse_df_reading(stdout: &str) -> Result<DfReading, String> {
             line.trim()
         ));
     }
-    let used_kib = fields[2]
-        .parse::<u64>()
-        .map_err(|_| format!("/bin/df -kP used column is not an integer: {}", fields[2]))?;
+    let used_kib = fields[2].parse::<u64>().map_err(|_| {
+        format!(
+            "/bin/df -kP used column is not an integer: {} (observed line: {})",
+            fields[2],
+            line.trim()
+        )
+    })?;
     Ok(DfReading {
         device: fields[0].to_owned(),
         used_kib,
@@ -786,6 +790,11 @@ mod tests {
     use super::*;
     use std::fs;
 
+    const HOSTED_DF_MACOS: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/hosted-output/macos-26.6.1/df-kp-apfs.txt"
+    ));
+
     #[cfg(unix)]
     fn fixture_git(root: &Path) -> (PathBuf, PathBuf) {
         let home = root.join("home");
@@ -1005,6 +1014,72 @@ mod tests {
             parse_df_reading("/dev/disk1 1 not-a-number 3 4% /r\n").is_err(),
             "the used column must be an integer"
         );
+    }
+
+    #[test]
+    fn df_parser_accepts_actual_hosted_macos_output() {
+        let reading = parse_df_reading(HOSTED_DF_MACOS).unwrap_or_else(|error| {
+            panic!(
+                "actual hosted macOS df output failed to parse: {error}\nobserved output:\n{HOSTED_DF_MACOS}"
+            )
+        });
+        assert_eq!(
+            reading.device, "/dev/disk3s1",
+            "observed output:\n{HOSTED_DF_MACOS}"
+        );
+        assert_eq!(
+            reading.used_kib, 3292,
+            "observed output:\n{HOSTED_DF_MACOS}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn df_parser_accepts_actual_hosted_linux_output() {
+        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+            eprintln!("skipping: set GITHUB_ACTIONS=true to run the hosted Linux df probe");
+            return;
+        }
+        let output = Command::new("/bin/df")
+            .args(["-kP", "/"])
+            .output()
+            .expect("run /bin/df -kP on the hosted Linux root");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "/bin/df -kP failed with {}\nstdout:\n{stdout}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let reading = parse_df_reading(&stdout).unwrap_or_else(|error| {
+            panic!(
+                "actual hosted Linux df output failed to parse: {error}\nobserved output:\n{stdout}"
+            )
+        });
+        assert!(!reading.device.is_empty(), "observed output:\n{stdout}");
+        assert!(reading.used_kib > 0, "observed output:\n{stdout}");
+    }
+
+    #[test]
+    fn git_rev_parse_path_parser_accepts_actual_git_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let (home, global) = fixture_git(&root);
+        let git = Git {
+            home: Some(&home),
+            global: Some(&global),
+        };
+        let status = git.command(&root).args(["init", "-q"]).status().unwrap();
+        assert!(status.success(), "git init failed with {status}");
+        let top = resolve_git_path(&git, &root, &["rev-parse", "--show-toplevel"]).unwrap_or_else(
+            |error| panic!("actual git rev-parse --show-toplevel output was not accepted: {error}"),
+        );
+        assert_eq!(top, root);
+        let common = resolve_git_path(&git, &root, &["rev-parse", "--git-common-dir"])
+            .unwrap_or_else(|error| {
+                panic!("actual git rev-parse --git-common-dir failed: {error}")
+            });
+        assert_eq!(common, root.join(".git"));
     }
 
     #[test]

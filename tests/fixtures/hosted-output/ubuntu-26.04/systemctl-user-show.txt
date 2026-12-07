@@ -1,0 +1,18 @@
+=== systemctl --user show ferun-maintenance.3ec6400d3babd2d7b2f4a95b8f8d5b79.timer ===
+LoadState=loaded
+ActiveState=active
+SubState=waiting
+FragmentPath=/home/runner/.config/systemd/user/ferun-maintenance.3ec6400d3babd2d7b2f4a95b8f8d5b79.timer
+DropInPaths=
+UnitFileState=enabled
+TimersCalendar={ OnCalendar=*-*-* *:00:00 ; next_elapse=Mon 2026-12-07 01:00:00 UTC }
+NextElapseUSecRealtime=Mon 2026-12-07 01:00:00 UTC
+
+=== systemctl --user show ferun-maintenance.3ec6400d3babd2d7b2f4a95b8f8d5b79.service ===
+LoadState=loaded
+ActiveState=inactive
+FragmentPath=/home/runner/.config/systemd/user/ferun-maintenance.3ec6400d3babd2d7b2f4a95b8f8d5b79.service
+DropInPaths=
+UnitFileState=static
+Result=success
+ExecMainStatus=0

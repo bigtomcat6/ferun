@@ -236,7 +236,12 @@ fn parse_show(bytes: &[u8]) -> Result<UnitShow, String> {
         fields
             .get(key)
             .map(|value| (*value).to_owned())
-            .ok_or_else(|| format!("missing property {key}"))
+            .ok_or_else(|| {
+                format!(
+                    "missing property {key}; observed systemctl output:\n{}",
+                    text.trim_end()
+                )
+            })
     };
     let fragment = required("FragmentPath")?;
     let need_daemon_reload = match fields.get("NeedDaemonReload").copied() {
@@ -294,7 +299,9 @@ fn parse_unit_paths(bytes: &[u8]) -> Result<Vec<PathBuf>, String> {
         }
     }
     if quoted.is_some() || escaped {
-        return Err("manager reported malformed UnitPath quoting".to_owned());
+        return Err(format!(
+            "manager reported malformed UnitPath quoting; observed value: {value:?}"
+        ));
     }
     fields.push(&value[start..]);
     Ok(fields
@@ -922,6 +929,25 @@ mod tests {
     use super::*;
 
     const NONCE: &str = "12345678123456781234567812345678";
+    const HOSTED_SHOW: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/hosted-output/ubuntu-26.04/systemctl-user-show.txt"
+    ));
+
+    /// Select the exact bytes between one captured command header and the next
+    /// blank line. The fixture stays byte-for-byte as captured; only the
+    /// already-separated command section is selected.
+    fn hosted_show_section(header: &str) -> &'static str {
+        let start = HOSTED_SHOW.find(header).unwrap_or_else(|| {
+            panic!("captured systemctl output has no section {header:?}:\n{HOSTED_SHOW}")
+        });
+        let rest = &HOSTED_SHOW[start + header.len()..];
+        let rest = rest.strip_prefix('\n').unwrap_or_else(|| {
+            panic!("captured section {header:?} has no newline after its header")
+        });
+        let end = rest.find("\n\n").unwrap_or(rest.len());
+        &rest[..end]
+    }
 
     fn files() -> Vec<SchedulerFile> {
         render_definitions(
@@ -981,6 +1007,143 @@ mod tests {
         assert_eq!(state.need_daemon_reload, Some(false));
         assert!(parse_show(b"LoadState=loaded\nLoadState=loaded\n").is_err());
         assert!(parse_show(b"LoadState=loaded\n").is_err());
+    }
+
+    #[test]
+    fn show_parser_accepts_actual_hosted_ubuntu_output() {
+        let header = "=== systemctl --user show ferun-maintenance.3ec6400d3babd2d7b2f4a95b8f8d5b79.timer ===";
+        let section = hosted_show_section(header);
+        let state = parse_show(section.as_bytes()).unwrap_or_else(|error| {
+            panic!(
+                "actual hosted systemctl show output failed to parse: {error}\nobserved section:\n{section}\nfull captured output:\n{HOSTED_SHOW}"
+            )
+        });
+        assert_eq!(state.load_state, "loaded", "observed section:\n{section}");
+        assert_eq!(
+            state.unit_file_state, "enabled",
+            "observed section:\n{section}"
+        );
+        assert_eq!(
+            state.fragment_path.as_deref(),
+            Some(Path::new(
+                "/home/runner/.config/systemd/user/ferun-maintenance.3ec6400d3babd2d7b2f4a95b8f8d5b79.timer"
+            )),
+            "observed section:\n{section}"
+        );
+        assert!(
+            state.drop_in_paths.is_empty(),
+            "observed section:\n{section}"
+        );
+        assert_eq!(
+            state.need_daemon_reload, None,
+            "observed section:\n{section}"
+        );
+        assert_eq!(state.active_state, "active", "observed section:\n{section}");
+        assert_eq!(state.sub_state, "waiting", "observed section:\n{section}");
+        assert_eq!(state.job, None, "observed section:\n{section}");
+
+        // The captured service section deliberately omits SubState because the
+        // hosted harness did not request it. A required property must still
+        // fail closed with the observed section named.
+        let service_header = "=== systemctl --user show ferun-maintenance.3ec6400d3babd2d7b2f4a95b8f8d5b79.service ===";
+        let service = hosted_show_section(service_header);
+        let error = parse_show(service.as_bytes()).expect_err("missing SubState must be refused");
+        assert!(error.contains("missing property SubState"), "{error}");
+        assert!(error.contains("observed"), "{error}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn show_parser_accepts_live_hosted_user_manager_output() {
+        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+            eprintln!("skipping: set GITHUB_ACTIONS=true to run the hosted systemd show probe");
+            return;
+        }
+        let component = "ferun-parser-fixture-absent.service";
+        let output = match run(
+            SYSTEMCTL,
+            &[
+                "--user",
+                "show",
+                component,
+                "--all",
+                "--no-pager",
+                "-p",
+                "LoadState",
+                "-p",
+                "UnitFileState",
+                "-p",
+                "FragmentPath",
+                "-p",
+                "DropInPaths",
+                "-p",
+                "NeedDaemonReload",
+                "-p",
+                "ActiveState",
+                "-p",
+                "SubState",
+                "-p",
+                "Job",
+            ],
+        ) {
+            Ok(output) => output,
+            Err(error) => {
+                eprintln!("skipping: hosted systemctl show could not spawn: {error}");
+                return;
+            }
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() {
+            eprintln!(
+                "skipping: hosted user manager unavailable ({}): {}\nstdout:\n{stdout}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let state = parse_show(&output.stdout).unwrap_or_else(|error| {
+            panic!("live hosted systemctl show output failed to parse: {error}\nobserved output:\n{stdout}")
+        });
+        assert_eq!(state.load_state, "not-found", "observed output:\n{stdout}");
+        assert_eq!(state.active_state, "inactive", "observed output:\n{stdout}");
+        assert_eq!(state.job, Some(0), "observed output:\n{stdout}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unit_path_parser_accepts_live_hosted_manager_output() {
+        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+            eprintln!("skipping: set GITHUB_ACTIONS=true to run the hosted systemd UnitPath probe");
+            return;
+        }
+        let output = match run(
+            SYSTEMCTL,
+            &["--user", "show", "--no-pager", "-p", "UnitPath", "--value"],
+        ) {
+            Ok(output) => output,
+            Err(error) => {
+                eprintln!("skipping: hosted systemctl UnitPath could not spawn: {error}");
+                return;
+            }
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() {
+            eprintln!(
+                "skipping: hosted user manager unavailable ({}): {}\nstdout:\n{stdout}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let paths = parse_unit_paths(&output.stdout).unwrap_or_else(|error| {
+            panic!("live hosted systemctl UnitPath output failed to parse: {error}\nobserved output:\n{stdout}")
+        });
+        let home = std::env::var_os("HOME").expect("hosted Linux HOME is set");
+        let expected = PathBuf::from(home).join(".config/systemd/user");
+        assert!(
+            paths.iter().any(|path| path == &expected),
+            "observed UnitPath output:\n{stdout}\nexpected {expected:?} in {paths:?}"
+        );
     }
 
     #[test]
