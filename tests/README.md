@@ -47,6 +47,9 @@ is warm (no `Compiling` lines).
 | `FERUN_FIXTURE_LLDB_UNAVAILABLE` | Explicit opt-out for the macOS LLDB evidence check. Missing LLDB is **not** treated as a pass without this flag. |
 | `FERUN_FIXTURE_LEGACY_CARGO` | Optional absolute path to a real Cargo binary that writes only `.cargo-lock` (pre-1.96 pipeline). Used by the positive clone/eviction/kill fixtures when the runner toolchain is not legacy. No rustup or Cargo config is changed. |
 | `FERUN_FIXTURE_TRANSITIONAL_CARGO` | Optional absolute path to a real Cargo binary that writes the complete three-lock protocol while keeping the legacy `deps`/`.fingerprint` tree (1.96–1.99). Used by the transitional refusal fixture. |
+| `FERUN_HOSTED_SOURCE_ROOT` | Optional absolute source-tree root for transported hosted test executables. Defaults to the compile-time `CARGO_MANIFEST_DIR` for local runs; when set it must name an existing directory. |
+| `FERUN_HOSTED_BINARY` | Optional absolute Ferun executable for transported hosted test executables. Defaults to the compile-time `CARGO_BIN_EXE_ferun`. |
+| `FERUN_HOSTED_SEED_PLATFORMS` | Exact value `1` opts the installed-hook seed-platform regression into its hosted run; it also requires `GITHUB_ACTIONS=true`, `FERUN_HOSTED_TEST_VOLUME`, and `FERUN_TEST_CARGO`. |
 
 The fixture sets an isolated `CARGO_HOME`, `CARGO_NET_OFFLINE=true`,
 `CARGO_INCREMENTAL=0`, and removes inherited target/build-dir, wrapper, and

@@ -258,6 +258,8 @@ struct ProbeInputs {
     cargo_home: BTreeMap<String, Vec<u8>>,
     rustc: PathBuf,
     rustc_stamp: FileStamp,
+    /// Host plus the built-in target directories present in the donor target.
+    metadata_platforms: Vec<String>,
     rustdoc: Option<PathBuf>,
     rustdoc_stamp: Option<FileStamp>,
 }
@@ -349,7 +351,9 @@ fn validate_probe_inputs(
             rustc.display()
         ))
     })?;
-    verify_rustc_version(&rustc, environment)?;
+    let metadata_platforms =
+        crate::cargo_scope::metadata_filter_platforms(&rustc, environment, donor_target)
+            .map_err(TrialError::Refused)?;
     let rustc_stamp_after = FileStamp::of_file(&rustc).map_err(|error| {
         TrialError::Refused(format!(
             "cannot restamp verified rustc {}: {error}",
@@ -378,6 +382,7 @@ fn validate_probe_inputs(
         cargo_home: cargo_home_inputs,
         rustc,
         rustc_stamp,
+        metadata_platforms,
         rustdoc,
         rustdoc_stamp,
     })
@@ -472,41 +477,6 @@ fn canonical_probe_executable(role: &str, path: &Path) -> Result<PathBuf, TrialE
         )));
     }
     Ok(canonical)
-}
-
-fn verify_rustc_version(rustc: &Path, environment: &EnvironmentSnapshot) -> Result<(), TrialError> {
-    let mut command = Command::new(rustc);
-    command
-        .arg("-vV")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    command.env_clear();
-    for (key, value) in environment.iter() {
-        command.env(key, value);
-    }
-    let output = command.output().map_err(|error| {
-        TrialError::Refused(format!(
-            "cannot run verified rustc {} -vV: {error}",
-            rustc.display()
-        ))
-    })?;
-    if !output.status.success() {
-        return Err(TrialError::Refused(format!(
-            "verified rustc {} -vV failed ({}): {}",
-            rustc.display(),
-            output.status,
-            truncate_text(&output.stderr, 8 * 1024)
-        )));
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    if !text.starts_with("rustc ") {
-        return Err(TrialError::Refused(format!(
-            "verified rustc {} -vV did not identify rustc: {}",
-            rustc.display(),
-            truncate_text(&output.stdout, 1024)
-        )));
-    }
-    Ok(())
 }
 
 fn cargo_home_path(environment: &EnvironmentSnapshot) -> Result<Option<PathBuf>, TrialError> {
@@ -964,8 +934,9 @@ fn run_seed_engine(request: SeedRunRequest<'_>) -> Result<SeedTrialReport, Trial
         &donor_target,
         &destination_target,
     )?;
-    let invocation =
-        invocation.with_seed_probe_tools(&probe_inputs.rustc, probe_inputs.rustdoc.as_deref());
+    let invocation = invocation
+        .with_seed_probe_tools(&probe_inputs.rustc, probe_inputs.rustdoc.as_deref())
+        .with_metadata_filter_platforms(probe_inputs.metadata_platforms.iter().cloned());
     let proof = prove_scope(&invocation, &donor_target)?;
     ensure_workspace_is(&proof, &donor)?;
     if !proof.invocation().args().is_empty() {
@@ -1514,10 +1485,12 @@ fn run_full_metadata_command(
     cwd: &Path,
     target_dir: Option<&Path>,
 ) -> Result<Vec<u8>, TrialError> {
+    let metadata_args =
+        invocation.metadata_args(&["metadata", "--offline", "--locked", "--format-version", "1"]);
     let mut command = Command::new(invocation.program());
     command
         .current_dir(cwd)
-        .args(["metadata", "--offline", "--locked", "--format-version", "1"])
+        .args(&metadata_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command.env_clear();
@@ -1534,11 +1507,16 @@ fn run_full_metadata_command(
         ))
     })?;
     if !output.status.success() {
+        let mut stderr = truncate_text(&output.stderr, 8 * 1024);
+        match crate::cargo_scope::effective_cargo_home(invocation.probe_environment(), cwd) {
+            Some(home) => stderr.push_str(&format!("\neffective CARGO_HOME: {}", home.display())),
+            None => stderr.push_str("\neffective CARGO_HOME: unavailable"),
+        }
         return Err(TrialError::Refused(format!(
             "full cargo metadata in {} failed ({}): {}",
             cwd.display(),
             output.status,
-            truncate_text(&output.stderr, 8 * 1024)
+            stderr
         )));
     }
     Ok(output.stdout)
@@ -2432,12 +2410,24 @@ mod tests {
         let target = donor.join("target");
         let profile = target.join("debug");
         fs::create_dir_all(&profile).unwrap();
+        fs::create_dir(target.join("fixture-cross")).unwrap();
+        fs::create_dir(target.join("custom-json-target")).unwrap();
+        std::os::unix::fs::symlink("fixture-cross", target.join("fixture-link")).unwrap();
         fs::create_dir(&recipient).unwrap();
         for worktree in [&donor, &recipient] {
             fs::write(worktree.join("Cargo.toml"), "[workspace]\n").unwrap();
         }
         for (name, contents) in [
-            ("rustc", "#!/bin/sh\nprintf 'rustc fixture\\n'\n"),
+            (
+                "rustc",
+                r#"#!/bin/sh
+case "$1" in
+  -vV) printf 'rustc fixture\nhost: fixture-host\n';;
+  --print) printf 'fixture-host\nfixture-cross\nfixture-link\nfixture-unused\n';;
+  *) exit 30;;
+esac
+"#,
+            ),
             ("rustdoc", "#!/bin/sh\nexit 0\n"),
             (
                 "cargo",
@@ -2447,7 +2437,26 @@ test "$RUSTDOC" = "${0%/*}/rustdoc" || exit 32
 test "$CARGO_CACHE_RUSTC_INFO" = 0 || exit 33
 case "$1" in
   --version) printf 'cargo 1.100.1 fixture\n';;
-  metadata) printf '{"version":1,"workspace_root":"%s","target_directory":"%s","build_directory":"%s"}\n' "$PWD" "${CARGO_TARGET_DIR:-$PWD/target}" "${CARGO_TARGET_DIR:-$PWD/target}";;
+  metadata)
+    shift
+    filter_host=0
+    filter_cross=0
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --filter-platform)
+          case "$2" in
+            fixture-host) filter_host=1;;
+            fixture-cross) filter_cross=1;;
+            *) exit 36;;
+          esac
+          shift
+          ;;
+      esac
+      shift
+    done
+    [ "$filter_host" = 1 ] || exit 35
+    [ "$filter_cross" = 1 ] || exit 35
+    printf '{"version":1,"workspace_root":"%s","target_directory":"%s","build_directory":"%s"}\n' "$PWD" "${CARGO_TARGET_DIR:-$PWD/target}" "${CARGO_TARGET_DIR:-$PWD/target}";;
   package) printf 'Cargo.toml\n';;
   *) exit 34;;
 esac
@@ -2477,8 +2486,14 @@ esac
             &recipient.join("target"),
         )
         .unwrap();
-        let invocation = invocation.with_seed_probe_tools(&inputs.rustc, inputs.rustdoc.as_deref());
+        let invocation = invocation
+            .with_seed_probe_tools(&inputs.rustc, inputs.rustdoc.as_deref())
+            .with_metadata_filter_platforms(inputs.metadata_platforms.iter().cloned());
         assert_eq!(invocation.environment(), &observed);
+        assert_eq!(
+            inputs.metadata_platforms,
+            vec!["fixture-host".to_owned(), "fixture-cross".to_owned()]
+        );
         let proof = prove_scope(&invocation, &target).unwrap();
         let _ = proof.revalidate_scope_only(&profile).unwrap();
         run_full_metadata(proof.invocation(), &donor).unwrap();

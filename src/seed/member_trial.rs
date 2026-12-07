@@ -909,8 +909,9 @@ fn run_package_list(
         .map_err(|error| format!("cannot run cargo package --list: {error}"))?;
     if !output.status.success() {
         return Err(format!(
-            "cargo package --list failed for {}: {}",
+            "cargo package --list failed for {} (CARGO_HOME {}): {}",
             manifest.display(),
+            scratch_cargo_home.display(),
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
@@ -6591,10 +6592,25 @@ crate/src/lib.rs:
         }
 
         fn metadata(cargo: &Path, donor: &Path) -> CargoMetadata {
-            let output = command(cargo, donor)
-                .args(["metadata", "--offline", "--locked", "--format-version", "1"])
-                .output()
-                .expect("metadata runs");
+            let rustc = cargo
+                .parent()
+                .expect("cargo has a toolchain sibling directory")
+                .join("rustc");
+            let environment =
+                crate::cargo_scope::EnvironmentSnapshot::from_pairs(std::env::vars_os())
+                    .expect("unique process environment");
+            let platforms = crate::cargo_scope::metadata_filter_platforms(
+                &rustc,
+                &environment,
+                &donor.join("target"),
+            )
+            .expect("metadata platforms");
+            let mut command = command(cargo, donor);
+            command.args(["metadata", "--offline", "--locked", "--format-version", "1"]);
+            for platform in platforms {
+                command.arg("--filter-platform").arg(platform);
+            }
+            let output = command.output().expect("metadata runs");
             assert!(
                 output.status.success(),
                 "metadata failed: {}",

@@ -15,6 +15,7 @@
 
 use super::inputs::{MaintenanceInputs, MaintenanceTarget, trusted_directory, trusted_path};
 use serde::Serialize;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -53,6 +54,9 @@ struct HookSeedEvidence<'a> {
     used_before_kib: u64,
     used_after_kib: u64,
     seed_exit_code: i32,
+    /// Exact Cargo home the seed child metadata environment resolves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effective_cargo_home: Option<&'a str>,
     seed: serde_json::Value,
 }
 
@@ -67,6 +71,8 @@ struct HookSeedEvidenceDiagnostic<'a> {
     donor: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     seed_exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effective_cargo_home: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<&'a str>,
 }
@@ -160,6 +166,12 @@ fn run_hook_seed_with(
     if no_local_reuse {
         command.arg("--no-local-reuse");
     }
+    // Resolve the exact Cargo home this seed child will use before spawn. Only
+    // the evidence request observes it; default hook behavior is unchanged.
+    let effective_cargo_home = evidence
+        .then(|| seed_child_effective_cargo_home(&command))
+        .flatten();
+    let effective_cargo_home_text = effective_cargo_home.as_deref().and_then(Path::to_str);
     // The recipient is already checked out. Measure the mount containing it
     // immediately before and after the real scoped seed so the host can
     // subtract only seed work, never the worktree checkout itself.
@@ -181,6 +193,7 @@ fn run_hook_seed_with(
                 &worktree,
                 Some(&donor.worktree),
                 output.status.code(),
+                effective_cargo_home_text,
                 "ferun seed exited without successful evidence",
             );
         }
@@ -199,6 +212,7 @@ fn run_hook_seed_with(
             used_before,
             used_after,
             output.status.code().unwrap_or(0),
+            effective_cargo_home_text,
             &output.stdout,
         );
     }
@@ -209,6 +223,31 @@ fn run_hook_seed_with(
         Some(cargo.to_path_buf()),
         Some(0),
     ))
+}
+
+/// Resolve Cargo home from the exact environment changes on the seed child.
+///
+/// The child inherits the hook process environment except for the explicit
+/// `env_remove` entries above. Relative `CARGO_HOME` or platform-home values are
+/// joined to the child's initial working directory, matching Cargo's own
+/// resolution.
+fn seed_child_effective_cargo_home(command: &Command) -> Option<PathBuf> {
+    let explicit: Vec<(&OsStr, Option<&OsStr>)> = command.get_envs().collect();
+    let child_value = |key: &str| -> Option<OsString> {
+        if let Some((_, value)) = explicit
+            .iter()
+            .rev()
+            .find(|(name, _)| *name == OsStr::new(key))
+        {
+            return value.map(OsStr::to_os_string);
+        }
+        std::env::var_os(key)
+    };
+    let cwd = command
+        .get_current_dir()
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())?;
+    crate::cargo_scope::effective_cargo_home_from(child_value, &cwd)
 }
 
 fn eligible_donor<'a>(
@@ -304,12 +343,20 @@ fn emit_measured_evidence(
     used_before: Option<Result<u64, String>>,
     used_after: Option<Result<u64, String>>,
     seed_exit_code: i32,
+    effective_cargo_home: Option<&str>,
     seed_stdout: &[u8],
 ) {
     let (used_before, used_after) = match (used_before, used_after) {
         (Some(Ok(before)), Some(Ok(after))) => (before, after),
         (Some(Err(error)), _) | (_, Some(Err(error))) => {
-            emit_evidence_diagnostic("df-unavailable", worktree, Some(donor), Some(0), &error);
+            emit_evidence_diagnostic(
+                "df-unavailable",
+                worktree,
+                Some(donor),
+                Some(0),
+                effective_cargo_home,
+                &error,
+            );
             return;
         }
         _ => {
@@ -318,6 +365,7 @@ fn emit_measured_evidence(
                 worktree,
                 Some(donor),
                 Some(0),
+                effective_cargo_home,
                 "df measurements were not collected",
             );
             return;
@@ -326,7 +374,14 @@ fn emit_measured_evidence(
     let seed = match validate_seed_report(seed_stdout, worktree, donor) {
         Ok(seed) => seed,
         Err(error) => {
-            emit_evidence_diagnostic("seed-json-invalid", worktree, Some(donor), Some(0), &error);
+            emit_evidence_diagnostic(
+                "seed-json-invalid",
+                worktree,
+                Some(donor),
+                Some(0),
+                effective_cargo_home,
+                &error,
+            );
             return;
         }
     };
@@ -336,6 +391,7 @@ fn emit_measured_evidence(
         used_before,
         used_after,
         seed_exit_code,
+        effective_cargo_home,
         seed,
     ) {
         Ok(line) => eprintln!("{line}"),
@@ -344,6 +400,7 @@ fn emit_measured_evidence(
             worktree,
             Some(donor),
             Some(0),
+            effective_cargo_home,
             &error,
         ),
     }
@@ -392,6 +449,7 @@ fn seed_evidence_line(
     used_before_kib: u64,
     used_after_kib: u64,
     seed_exit_code: i32,
+    effective_cargo_home: Option<&str>,
     seed: serde_json::Value,
 ) -> Result<String, String> {
     let evidence = HookSeedEvidence {
@@ -405,6 +463,7 @@ fn seed_evidence_line(
         used_before_kib,
         used_after_kib,
         seed_exit_code,
+        effective_cargo_home,
         seed,
     };
     let json = serde_json::to_string(&evidence)
@@ -417,6 +476,7 @@ fn emit_evidence_diagnostic(
     worktree: &Path,
     donor: Option<&Path>,
     seed_exit_code: Option<i32>,
+    effective_cargo_home: Option<&str>,
     detail: &str,
 ) {
     let diagnostic = HookSeedEvidenceDiagnostic {
@@ -425,6 +485,7 @@ fn emit_evidence_diagnostic(
         worktree: worktree.to_str(),
         donor: donor.and_then(Path::to_str),
         seed_exit_code,
+        effective_cargo_home,
         detail: Some(detail),
     };
     match serde_json::to_string(&diagnostic) {
@@ -831,6 +892,7 @@ mod tests {
             0,
             u64::MAX,
             0,
+            Some("/exact/cargo-home"),
             seed,
         )
         .unwrap();
@@ -847,7 +909,91 @@ mod tests {
         assert_eq!(value["used_before_kib"].as_u64(), Some(0));
         assert_eq!(value["used_after_kib"].as_u64(), Some(u64::MAX));
         assert_eq!(value["seed_exit_code"].as_i64(), Some(0));
+        assert_eq!(value["effective_cargo_home"], "/exact/cargo-home");
         assert_eq!(value["seed"]["schema"], SEED_REPORT_SCHEMA);
         assert_eq!(value["seed"]["destination_worktree"], "/recipient");
+    }
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::*;
+    use std::fs;
+
+    fn resolve_home(
+        cargo_home: Option<&OsStr>,
+        home: Option<&OsStr>,
+        cwd: &Path,
+    ) -> Option<PathBuf> {
+        crate::cargo_scope::effective_cargo_home_from(
+            |key| match key {
+                "CARGO_HOME" => cargo_home.map(OsStr::to_os_string),
+                "HOME" | "USERPROFILE" => home.map(OsStr::to_os_string),
+                _ => None,
+            },
+            cwd,
+        )
+    }
+
+    #[test]
+    fn effective_cargo_home_honors_absolute_relative_and_home_fallbacks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let cwd = root.join("hook").join("cwd");
+        fs::create_dir_all(&cwd).unwrap();
+        let absolute = root.join("cargo").join("home");
+        assert_eq!(
+            resolve_home(Some(absolute.as_os_str()), None, &cwd),
+            Some(absolute.clone())
+        );
+        assert_eq!(
+            resolve_home(Some(OsStr::new("relative-cargo")), None, &cwd),
+            Some(cwd.join("relative-cargo"))
+        );
+        assert_eq!(resolve_home(Some(OsStr::new("")), None, &cwd), None);
+        let home = root.join("home");
+        assert_eq!(
+            resolve_home(None, Some(home.as_os_str()), &cwd),
+            Some(home.join(".cargo"))
+        );
+        assert_eq!(
+            resolve_home(None, Some(OsStr::new("relative-home")), &cwd),
+            Some(cwd.join("relative-home").join(".cargo"))
+        );
+        assert_eq!(
+            resolve_home(Some(OsStr::new("")), Some(home.as_os_str()), &cwd),
+            Some(home.join(".cargo"))
+        );
+        assert_eq!(resolve_home(None, None, &cwd), None);
+        assert_eq!(resolve_home(None, Some(OsStr::new("")), &cwd), None);
+    }
+
+    #[test]
+    fn seed_child_environment_honors_command_removal_and_override() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .current_dir(&root)
+            .env_remove("CARGO_HOME")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home);
+        assert_eq!(
+            seed_child_effective_cargo_home(&command),
+            Some(home.join(".cargo"))
+        );
+
+        command
+            .env("CARGO_HOME", "child-cargo")
+            .env_remove("HOME")
+            .env_remove("USERPROFILE")
+            .env_remove("HOMEDRIVE")
+            .env_remove("HOMEPATH");
+        assert_eq!(
+            seed_child_effective_cargo_home(&command),
+            Some(root.join("child-cargo"))
+        );
     }
 }

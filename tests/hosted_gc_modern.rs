@@ -59,6 +59,8 @@ use std::process::{Command, Output};
 
 const VOLUME_ENV: &str = "FERUN_HOSTED_TEST_VOLUME";
 const CARGO_ENV: &str = "FERUN_TEST_CARGO";
+const BINARY_ENV: &str = "FERUN_HOSTED_BINARY";
+const SOURCE_ROOT_ENV: &str = "FERUN_HOSTED_SOURCE_ROOT";
 const KEEP_ENV: &str = "FERUN_HOSTED_TEST_KEEP";
 const CARGO_VERSION: &str = "1.100.1";
 
@@ -128,12 +130,7 @@ fn ordinary_cli_gc_apply_evicts_real_cargo_100_incremental() {
         "point it at the absolute real Cargo 1.100.1 executable",
     );
     assert_cargo_version(&cargo);
-    let ferun = PathBuf::from(env!("CARGO_BIN_EXE_ferun"));
-    assert!(
-        ferun.is_absolute() && ferun.is_file(),
-        "CARGO_BIN_EXE_ferun must name the just-built Ferun binary, got {}",
-        ferun.display()
-    );
+    let ferun = hosted_binary();
 
     let mut root = tempfile::Builder::new()
         .prefix("ferun-hosted-gc-modern-")
@@ -790,6 +787,56 @@ fn required_canonical_dir(name: &str, hint: &str) -> PathBuf {
     canonical
 }
 
+/// Runtime binary for delivered test executables; the compile-time path stays
+/// the default when the runtime override is absent.
+fn hosted_source_root() -> PathBuf {
+    match std::env::var_os(SOURCE_ROOT_ENV) {
+        Some(value) => {
+            let path = PathBuf::from(value);
+            assert!(
+                path.is_absolute(),
+                "{SOURCE_ROOT_ENV} must be an absolute source root, got {}",
+                path.display()
+            );
+            let canonical = fs::canonicalize(&path).unwrap_or_else(|error| {
+                panic!(
+                    "{SOURCE_ROOT_ENV} must name an existing runtime source root {}: {error}",
+                    path.display()
+                )
+            });
+            assert!(
+                fs::metadata(&canonical)
+                    .unwrap_or_else(|error| panic!(
+                        "inspect {SOURCE_ROOT_ENV}={}: {error}",
+                        canonical.display()
+                    ))
+                    .is_dir(),
+                "{SOURCE_ROOT_ENV} must name a directory: {}",
+                canonical.display()
+            );
+            canonical
+        }
+        None => fs::canonicalize(env!("CARGO_MANIFEST_DIR"))
+            .expect("canonicalize the local compile-time source root"),
+    }
+}
+
+fn hosted_binary() -> PathBuf {
+    let (path, role) = match std::env::var_os(BINARY_ENV) {
+        Some(value) => (PathBuf::from(value), BINARY_ENV),
+        None => (
+            PathBuf::from(env!("CARGO_BIN_EXE_ferun")),
+            "CARGO_BIN_EXE_ferun",
+        ),
+    };
+    assert!(
+        path.is_absolute() && path.is_file(),
+        "{role} must name an absolute existing Ferun binary, got {}",
+        path.display()
+    );
+    path
+}
+
 fn required_canonical_executable(name: &str, hint: &str) -> PathBuf {
     let path = required_absolute_path(name, hint);
     let canonical = fs::canonicalize(&path)
@@ -876,11 +923,10 @@ fn require_dedicated_apfs_mount(volume: &Path) {
         "{VOLUME_ENV}={} is a system/host volume, not a disposable fixture",
         mount_path.display()
     );
-    let repository = fs::canonicalize(env!("CARGO_MANIFEST_DIR"))
-        .expect("canonicalize the Ferun test repository");
+    let repository = hosted_source_root();
     assert!(
         !repository.starts_with(volume) && !volume.starts_with(&repository),
-        "{VOLUME_ENV}={} must be disjoint from the Ferun repository {}",
+        "{VOLUME_ENV}={} must be disjoint from the Ferun source root {}",
         volume.display(),
         repository.display()
     );

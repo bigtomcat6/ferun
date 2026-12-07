@@ -30,6 +30,8 @@ use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
 
 const CARGO_ENV: &str = "FERUN_TEST_CARGO";
+const BINARY_ENV: &str = "FERUN_HOSTED_BINARY";
+const SOURCE_ROOT_ENV: &str = "FERUN_HOSTED_SOURCE_ROOT";
 const CARGO_VERSION: &str = "1.100.1";
 
 #[test]
@@ -41,10 +43,17 @@ fn maintain_reports_positive_gc_and_proved_dedupe_refusal() {
     }
     let cargo = required_cargo();
     assert_cargo_version(&cargo);
-    let ferun = PathBuf::from(env!("CARGO_BIN_EXE_ferun"));
-    assert!(ferun.is_absolute() && ferun.is_file());
+    let ferun = hosted_binary();
 
+    let source_root = hosted_source_root();
     let root = tempfile::tempdir().unwrap();
+    let fixture_root = fs::canonicalize(root.path()).expect("canonicalize maintenance fixture");
+    assert!(
+        !fixture_root.starts_with(&source_root) && !source_root.starts_with(&fixture_root),
+        "hosted maintenance fixture {} must be disjoint from the Ferun source root {}",
+        fixture_root.display(),
+        source_root.display()
+    );
     let cargo_home = root.path().join("cargo-home");
     fs::create_dir(&cargo_home).unwrap();
     let modern = root.path().join("modern");
@@ -330,6 +339,56 @@ fn audit_rows(path: &Path) -> Vec<Value> {
                 .unwrap_or_else(|error| panic!("parse audit row {line:?}: {error}"))
         })
         .collect()
+}
+
+/// Runtime binary for delivered test executables; the compile-time path stays
+/// the default when the runtime override is absent.
+fn hosted_source_root() -> PathBuf {
+    match std::env::var_os(SOURCE_ROOT_ENV) {
+        Some(value) => {
+            let path = PathBuf::from(value);
+            assert!(
+                path.is_absolute(),
+                "{SOURCE_ROOT_ENV} must be an absolute source root, got {}",
+                path.display()
+            );
+            let canonical = fs::canonicalize(&path).unwrap_or_else(|error| {
+                panic!(
+                    "{SOURCE_ROOT_ENV} must name an existing runtime source root {}: {error}",
+                    path.display()
+                )
+            });
+            assert!(
+                fs::metadata(&canonical)
+                    .unwrap_or_else(|error| panic!(
+                        "inspect {SOURCE_ROOT_ENV}={}: {error}",
+                        canonical.display()
+                    ))
+                    .is_dir(),
+                "{SOURCE_ROOT_ENV} must name a directory: {}",
+                canonical.display()
+            );
+            canonical
+        }
+        None => fs::canonicalize(env!("CARGO_MANIFEST_DIR"))
+            .expect("canonicalize the local compile-time source root"),
+    }
+}
+
+fn hosted_binary() -> PathBuf {
+    let (path, role) = match std::env::var_os(BINARY_ENV) {
+        Some(value) => (PathBuf::from(value), BINARY_ENV),
+        None => (
+            PathBuf::from(env!("CARGO_BIN_EXE_ferun")),
+            "CARGO_BIN_EXE_ferun",
+        ),
+    };
+    assert!(
+        path.is_absolute() && path.is_file(),
+        "{role} must name an absolute existing Ferun binary, got {}",
+        path.display()
+    );
+    path
 }
 
 fn required_cargo() -> PathBuf {

@@ -73,6 +73,8 @@
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
+#[cfg(target_os = "macos")]
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -417,6 +419,7 @@ pub struct CargoInvocation {
     args: Vec<OsString>,
     environment: EnvironmentSnapshot,
     seed_probe_environment: Option<EnvironmentSnapshot>,
+    metadata_filter_platforms: Vec<OsString>,
     observed_from_ambient: bool,
 }
 
@@ -466,6 +469,7 @@ impl CargoInvocation {
             args,
             environment,
             seed_probe_environment: None,
+            metadata_filter_platforms: Vec::new(),
             observed_from_ambient,
         })
     }
@@ -519,11 +523,219 @@ impl CargoInvocation {
             .unwrap_or(&self.environment)
     }
 
+    /// Pin the repeatable `--filter-platform` set used by every metadata call.
+    ///
+    /// Seed derives these from its verified rustc and the donor target. Other
+    /// callers keep an empty set, preserving their existing metadata arguments.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn with_metadata_filter_platforms(
+        mut self,
+        platforms: impl IntoIterator<Item = String>,
+    ) -> Self {
+        self.metadata_filter_platforms = platforms.into_iter().map(OsString::from).collect();
+        self
+    }
+
+    /// Exact metadata arguments with the pinned platform filters appended.
+    pub(crate) fn metadata_args(&self, base: &[&str]) -> Vec<OsString> {
+        let mut args = base.iter().map(OsString::from).collect::<Vec<_>>();
+        for platform in &self.metadata_filter_platforms {
+            args.push(OsString::from("--filter-platform"));
+            args.push(platform.clone());
+        }
+        args
+    }
+
     /// Whether this invocation was observed from the current ambient process.
     #[must_use]
     pub fn observed_from_ambient(&self) -> bool {
         self.observed_from_ambient
     }
+}
+
+/// Discover the host triple and the built-in cross-target directories that
+/// actually exist immediately under the canonical donor target root.
+///
+/// The caller must pass the exact rustc selected for the Cargo invocation. The
+/// host is always first and the remaining triples are a stable sorted,
+/// deduplicated intersection with `rustc --print target-list`. A directory is
+/// considered only when it is an immediate real directory: symlinks, files and
+/// custom target JSON spellings not reported by rustc are ignored rather than
+/// guessed.
+#[cfg(target_os = "macos")]
+pub(crate) fn metadata_filter_platforms(
+    rustc: &Path,
+    environment: &EnvironmentSnapshot,
+    target_root: &Path,
+) -> Result<Vec<String>, String> {
+    let version = run_rustc(rustc, environment, &["-vV"])?;
+    if !version.starts_with("rustc ") {
+        return Err(format!(
+            "rustc {} -vV did not identify rustc: {}",
+            rustc.display(),
+            truncate(&version, 1024)
+        ));
+    }
+    let host = version
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "rustc {} -vV did not report a host target triple",
+                rustc.display()
+            )
+        })?
+        .to_owned();
+    let target_list = run_rustc(rustc, environment, &["--print", "target-list"])?;
+    let builtins: BTreeSet<&str> = target_list
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if !builtins.contains(host.as_str()) {
+        return Err(format!(
+            "rustc {} reported host {host} outside its built-in target list",
+            rustc.display()
+        ));
+    }
+
+    let entries = match fs::read_dir(target_root) {
+        Ok(entries) => entries,
+        // Tests and callers that have not built a donor yet still get the
+        // required host filter. Production seeds already proved the donor
+        // target exists before this call.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(vec![host]);
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot read donor target root {} for supported target directories: {error}",
+                target_root.display()
+            ));
+        }
+    };
+    let mut triples = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "cannot read an entry in donor target root {}: {error}",
+                target_root.display()
+            )
+        })?;
+        let file_type = entry.file_type().map_err(|error| {
+            format!(
+                "cannot inspect donor target entry {}: {error}",
+                entry.path().display()
+            )
+        })?;
+        // `DirEntry::file_type` does not follow symlinks. This deliberately
+        // excludes symlinked platform directories.
+        if !file_type.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name != host && builtins.contains(name.as_str()) {
+            triples.insert(name);
+        }
+    }
+
+    let mut platforms = vec![host];
+    platforms.extend(triples);
+    Ok(platforms)
+}
+
+/// The Cargo home inferable from an invocation's environment.
+///
+/// `None` means the path is unavailable to diagnostics, not that Cargo has no
+/// home directory.
+pub(crate) fn effective_cargo_home(
+    environment: &EnvironmentSnapshot,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    effective_cargo_home_from(|key| environment.get(key).map(OsStr::to_os_string), cwd)
+}
+
+/// Shared Cargo-compatible home resolution for metadata diagnostics and the
+/// installed hook child.
+///
+/// An empty `CARGO_HOME` is ignored. A relative value is joined to the process
+/// working directory. The default uses `USERPROFILE` on Windows and `HOME`
+/// elsewhere. Without a nonempty `USERPROFILE`, Cargo queries the Windows
+/// profile API; this environment-only diagnostic returns `None` rather than
+/// guessing from `HOMEDRIVE`/`HOMEPATH`. Known path spelling is preserved.
+pub(crate) fn effective_cargo_home_from(
+    mut get: impl FnMut(&str) -> Option<OsString>,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    if let Some(value) = get("CARGO_HOME").filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(value);
+        return Some(if path.is_absolute() {
+            path
+        } else {
+            cwd.join(path)
+        });
+    }
+
+    #[cfg(windows)]
+    let home = get("USERPROFILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    #[cfg(not(windows))]
+    let home = get("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+
+    let home = home?;
+    let home = if home.is_absolute() {
+        home
+    } else {
+        cwd.join(home)
+    };
+    Some(home.join(".cargo"))
+}
+
+#[cfg(target_os = "macos")]
+fn run_rustc(
+    rustc: &Path,
+    environment: &EnvironmentSnapshot,
+    args: &[&str],
+) -> Result<String, String> {
+    let mut command = Command::new(rustc);
+    command
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.env_clear();
+    for (key, value) in environment.iter() {
+        command.env(key, value);
+    }
+    let output = command.output().map_err(|error| {
+        format!(
+            "cannot run rustc {} {}: {error}",
+            rustc.display(),
+            args.join(" ")
+        )
+    })?;
+    if !output.status.success() {
+        return Err(format!(
+            "rustc {} {} failed ({}): {}",
+            rustc.display(),
+            args.join(" "),
+            output.status,
+            truncate(&String::from_utf8_lossy(&output.stderr), MAX_STDERR_BYTES)
+        ));
+    }
+    String::from_utf8(output.stdout).map_err(|error| {
+        format!(
+            "rustc {} {} output is not UTF-8: {error}",
+            rustc.display(),
+            args.join(" ")
+        )
+    })
 }
 
 impl fmt::Debug for CargoInvocation {
@@ -2014,7 +2226,7 @@ where
         });
     }
 
-    let version_output = run_command(invocation, &["--version"])?;
+    let version_output = run_command(invocation, &[OsString::from("--version")])?;
     let stamp_after_version = map_io(file_stamp(&invocation.program))?;
     if stamp_after_version != stamp_before {
         return Err(ScopeError::ExecutableChanged {
@@ -2048,7 +2260,8 @@ where
         });
     }
 
-    let metadata_output = run_command(invocation, &METADATA_ARGS)?;
+    let metadata_args = invocation.metadata_args(&METADATA_ARGS);
+    let metadata_output = run_command(invocation, &metadata_args)?;
     let stamp_after_metadata = map_io(file_stamp(&invocation.program))?;
     if stamp_after_metadata != stamp_before {
         return Err(ScopeError::ExecutableChanged {
@@ -2056,19 +2269,26 @@ where
         });
     }
     if !metadata_output.status.success() {
+        let mut stderr = truncate(
+            &String::from_utf8_lossy(&metadata_output.stderr),
+            MAX_STDERR_BYTES,
+        );
+        match effective_cargo_home(invocation.probe_environment(), &invocation.cwd) {
+            Some(home) => {
+                stderr.push_str(&format!("\neffective CARGO_HOME: {}", home.display()));
+            }
+            None => stderr.push_str("\neffective CARGO_HOME: unavailable"),
+        }
         return Err(ScopeError::CargoFailed {
             status: Some(metadata_output.status),
-            stderr: truncate(
-                &String::from_utf8_lossy(&metadata_output.stderr),
-                MAX_STDERR_BYTES,
-            ),
+            stderr,
         });
     }
     let facts = parse_metadata(&metadata_output.stdout)?;
     Ok((facts, stamp_before, version_text))
 }
 
-fn run_command(invocation: &CargoInvocation, args: &[&str]) -> Result<Output, ScopeError> {
+fn run_command(invocation: &CargoInvocation, args: &[OsString]) -> Result<Output, ScopeError> {
     let mut command = Command::new(&invocation.program);
     command
         .current_dir(&invocation.cwd)
@@ -2984,6 +3204,53 @@ mod tests {
             ScopeError::ExecutableChanged { reason: "x".into() }.reason_code(),
             "executable-changed"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seed_metadata_filter_platforms_are_repeated_in_declared_order() {
+        let tmp = TempDir::new().unwrap();
+        let invocation =
+            CargoInvocation::from_exact("/bin/echo", tmp.path(), Vec::new(), clean_env())
+                .unwrap()
+                .with_metadata_filter_platforms(vec![
+                    "aarch64-apple-darwin".to_owned(),
+                    "x86_64-unknown-linux-gnu".to_owned(),
+                ]);
+        let args = invocation.metadata_args(&METADATA_ARGS);
+        let expected: Vec<OsString> = [
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--locked",
+            "--format-version",
+            "1",
+            "--filter-platform",
+            "aarch64-apple-darwin",
+            "--filter-platform",
+            "x86_64-unknown-linux-gnu",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(args, expected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_effective_cargo_home_is_unknown_without_nonempty_userprofile() {
+        for profile in [None, Some("")] {
+            let home = effective_cargo_home_from(
+                |key| match key {
+                    "USERPROFILE" => profile.map(OsString::from),
+                    "HOMEDRIVE" => Some(OsString::from("H:")),
+                    "HOMEPATH" => Some(OsString::from(r"\redirected-home")),
+                    _ => None,
+                },
+                Path::new(r"C:\workspace"),
+            );
+            assert_eq!(home, None, "USERPROFILE={profile:?}");
+        }
     }
 
     #[cfg(windows)]
