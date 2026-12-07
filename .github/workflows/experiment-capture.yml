@@ -17,11 +17,9 @@
 # confined to the disposable runner temporary root (one sparse APFS image and
 # one uniquely named transient LaunchAgent).  There is no product install, no
 # ferun seed/maintain/--apply invocation, and no ambient environment dump.
-# The job provisions exact Rust 1.100.1 through runner rustup and resolves both
-# tools explicitly.  Runtime launchctl print bytes are published only after a
-# fixture-only verifier proves the job/plist/program/environment allowlist; an
-# inherited GUI environment is withheld with field/key names only (never
-# values), and failed verification contents are never printed.
+# The job provisions Rust 1.100.1 and pins both Cargo and its compiler.
+# Only the exact GUI missing-service diagnostic may publish launchctl print
+# bytes; all other print probes publish exit metadata only.
 
 name: experiment-capture
 
@@ -50,7 +48,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' &&
        github.ref == 'refs/heads/feat/v0.1-experiment-harness')
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - name: Runner info (first step)
         shell: bash
@@ -68,6 +66,7 @@ jobs:
           persist-credentials: false
 
       - name: Provision capture Rust 1.100.1
+        timeout-minutes: 3
         shell: bash
         run: |
           set -euo pipefail
@@ -98,32 +97,34 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Capture hosted macOS samples
+        id: capture
+        timeout-minutes: 5
         shell: bash
         env:
           PYTHONUNBUFFERED: "1"
         run: |
-          python3 tools/experiment/capture/capture_hosted_samples.py \
-            --out "$RUNNER_TEMP/ferun-capture/artifact"
+          set -euo pipefail
+          capture_root="$(mktemp -d "$RUNNER_TEMP/ferun-capture.XXXXXXXX")"
+          out="$capture_root/artifact"
+          printf 'artifact=%s\n' "$out" >> "$GITHUB_OUTPUT"
+          python3 tools/experiment/capture/capture_hosted_samples.py --out "$out"
 
       - name: Summarize capture
-        if: always()
+        if: always() && steps.capture.outputs.artifact != ''
         shell: bash
+        env:
+          CAPTURE_ARTIFACT: ${{ steps.capture.outputs.artifact }}
         run: |
           python3 - <<'PY'
           import json
           import os
 
-          path = os.path.join(
-              os.environ["RUNNER_TEMP"],
-              "ferun-capture",
-              "artifact",
-              "manifest.json",
-          )
+          path = os.path.join(os.environ["CAPTURE_ARTIFACT"], "manifest.json")
           try:
               with open(path, encoding="utf-8") as stream:
                   manifest = json.load(stream)
-          except Exception as error:
-              print(f"::error::capture manifest is missing or unreadable: {error}")
+          except (OSError, ValueError):
+              print("::error::capture manifest is missing or unreadable")
               raise SystemExit(0)
           summary = manifest["summary"]
           print(json.dumps({
@@ -143,10 +144,10 @@ jobs:
           PY
 
       - name: Upload samples
-        if: always()
+        if: always() && steps.capture.outputs.artifact != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ferun-hosted-sample-capture-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ferun-capture/artifact
+          path: ${{ steps.capture.outputs.artifact }}
           if-no-files-found: error
           retention-days: 14

@@ -16,19 +16,15 @@ Raw stdout, stderr, and exit status are stored byte-for-byte.  A separate
 image, macOS build, GitHub run identity, hashes, and per-sample expectations.
 No ambient environment dump and no secret is recorded.
 
-``launchctl print`` raw output is published only after a fixture-only verifier
-proves the target, plist, program, fixed arguments, GUI domain, and environment
-allowlist, with no inherited environment.  Otherwise the raw files stay in the
-private work tree and the manifest records only booleans, field/key names, and
-a limitation; failed verification content is never printed.
+``launchctl print`` publishes only status unless both streams exactly match
+the known GUI missing-service diagnostic. No job body is ever published.
 
-The tool requires ``GITHUB_ACTIONS=true`` and an absolute ``RUNNER_TEMP``.  It
+The tool requires GitHub-hosted macOS and an absolute ``RUNNER_TEMP``. It
 allocates its own fresh private work directory under ``RUNNER_TEMP`` and
 removes only that directory; ``--out`` must also be under ``RUNNER_TEMP``.
 
 Usage:
-    GITHUB_ACTIONS=true RUNNER_TEMP=/path capture_hosted_samples.py \
-        --out ARTIFACT_DIR [--groups GROUPS]
+    capture_hosted_samples.py --out ARTIFACT_DIR [--groups GROUPS]
 
 Groups: meta, disk, volume, launchctl, git, cargo, macho, dwarfdump, lldb.
 """
@@ -56,8 +52,11 @@ from typing import Callable, Iterable
 
 SCHEMA = "ferun.hosted-sample-capture/v1"
 CATALOG_SCHEMA = "ferun.hosted-sample-catalog/v1"
-CATALOG_VERSION = "2026-12-08.1"
-DEFAULT_TIMEOUT = 120
+CATALOG_VERSION = "2026-12-08.2"
+DEFAULT_TIMEOUT = 20
+MAX_SAMPLE_TIMEOUT = 45
+CAPTURE_BUDGET = 240
+CLEANUP_TIMEOUT = 8
 GROUP_ORDER = (
     "meta",
     "disk",
@@ -156,218 +155,17 @@ class SampleSpec:
     env: dict[str, str] = field(default_factory=dict)
     stdin: bytes | None = None
     timeout_seconds: int = DEFAULT_TIMEOUT
-    publish_policy: str = "always"
-    publish_context: dict[str, str] = field(default_factory=dict)
 
 
-LAUNCHCTL_ENV_KEYS = frozenset({"OSLogRateLimit", "XPC_SERVICE_NAME"})
-LAUNCHCTL_DEFAULT_KEYS = frozenset({"PATH"})
-LAUNCHCTL_DEFAULT_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
-LAUNCHCTL_COALITION_KEYS = frozenset({"ID", "type", "state", "active count", "name"})
-LAUNCHCTL_PLAIN_FIELDS = tuple(
-    re.compile(pattern)
-    for pattern in (
-        r"active count = [0-9]+",
-        r"state = .+",
-        r"asid = [0-9]+",
-        r"minimum runtime = [0-9]+",
-        r"exit timeout = [0-9]+",
-        r"runs = [0-9]+",
-        r"pid = [0-9]+",
-        r"last exit code = .+",
-        r"immediate reason = .+",
-        r"forks = [0-9]+",
-        r"execs = [0-9]+",
-        r"initialized = [0-9]+",
-        r"trampolined = [0-9]+",
-        r"started suspended = [0-9]+",
-        r"proxy started suspended = [0-9]+",
-        r"checked allocations = .+",
-        r"checked allocations reason = .+",
-        r"checked allocations flags = .+",
-        r"spawn type = .+",
-        r"jetsam priority = .+",
-        r"jetsam memory limit \(active\) = .+",
-        r"jetsam memory limit \(inactive\) = .+",
-        r"jetsamproperties category = .+",
-        r"jetsam thread limit = .+",
-        r"cpumon = .+",
-        r"properties = .+",
-    )
-)
-
-
-def _withheld_launchctl(
-    result: dict, reason: str, field_name: str | None = None
-) -> dict:
-    result["safe"] = False
-    result["reason"] = reason
-    if field_name:
-        result["unexpected_field_names"].append(field_name)
-    return result
-
-
-def verify_launchctl_fixture(
-    stdout: bytes,
-    stderr: bytes,
-    *,
-    target: str,
-    label: str,
-    plist: str,
-) -> dict:
-    """Verify a launchctl print is a fixture-only job before publishing bytes.
-
-    The verifier deliberately never returns or logs a value.  It only reports
-    booleans and field/key names, so a failed verification can be recorded in
-    the manifest without copying inherited host environment into the artifact.
-    """
-
-    result = {
-        "safe": False,
-        "reason": "",
-        "stderr_empty": not stderr,
-        "has_inherited_environment": False,
-        "inherited_environment_key_names": [],
-        "environment_key_names": [],
-        "default_environment_key_names": [],
-        "unexpected_field_names": [],
-        "fixture_identity_match": False,
-    }
-    if stderr:
-        return _withheld_launchctl(result, "stderr is not empty")
-    try:
-        text = stdout.decode("utf-8")
-    except UnicodeDecodeError:
-        return _withheld_launchctl(result, "stdout is not valid UTF-8")
-    lines = text.splitlines()
-    if len(lines) < 2 or lines[0] != f"{target} = {{" or lines[-1] != "}":
-        return _withheld_launchctl(result, "target header or footer mismatch")
-    section: str | None = None
-    saw_path = False
-    saw_program = False
-    arguments: list[str] = []
-    for line in lines[1:-1]:
-        if not line.strip():
-            continue
-        if line.startswith("\t\t"):
-            if section is None:
-                return _withheld_launchctl(result, "indented content outside a section")
-            content = line.strip()
-            if section == "inherited":
-                key, separator, _ = content.partition(" => ")
-                result["inherited_environment_key_names"].append(
-                    key if separator else "<malformed>"
-                )
-                continue
-            if section == "environment":
-                key, separator, _ = content.partition(" => ")
-                if not separator or key not in LAUNCHCTL_ENV_KEYS:
-                    return _withheld_launchctl(
-                        result,
-                        "environment key outside fixture allowlist",
-                        key if separator else "<malformed>",
-                    )
-                result["environment_key_names"].append(key)
-                continue
-            if section == "default":
-                key, separator, value = content.partition(" => ")
-                if (
-                    not separator
-                    or key not in LAUNCHCTL_DEFAULT_KEYS
-                    or value != LAUNCHCTL_DEFAULT_PATH
-                ):
-                    return _withheld_launchctl(
-                        result,
-                        "default environment is not the fixed fixture PATH",
-                        key if separator else "<malformed>",
-                    )
-                result["default_environment_key_names"].append(key)
-                continue
-            if section == "arguments":
-                if content not in ("/bin/sleep", "2"):
-                    return _withheld_launchctl(
-                        result, "arguments are not the fixed fixture program"
-                    )
-                arguments.append(content)
-                continue
-            if section in ("resource coalition", "jetsam coalition"):
-                key, separator, value = content.partition(" = ")
-                if not separator or key not in LAUNCHCTL_COALITION_KEYS:
-                    return _withheld_launchctl(
-                        result,
-                        "coalition field outside fixture allowlist",
-                        key if separator else "<malformed>",
-                    )
-                if key == "name" and value != label:
-                    return _withheld_launchctl(
-                        result, "coalition name is not the fixture label"
-                    )
-                continue
-            return _withheld_launchctl(result, "unknown indented section")
-        if not line.startswith("\t"):
-            return _withheld_launchctl(result, "non-indented content")
-        field = line.strip()
-        if field == "}":
-            if section == "inherited":
-                return _withheld_launchctl(
-                    result, "inherited environment section is present"
-                )
-            section = None
-            continue
-        if section is not None:
-            return _withheld_launchctl(result, "unterminated section")
-        if field == "inherited environment = {":
-            section = "inherited"
-            result["has_inherited_environment"] = True
-            continue
-        if field == "environment = {":
-            section = "environment"
-            continue
-        if field == "default environment = {":
-            section = "default"
-            continue
-        if field == "arguments = {":
-            section = "arguments"
-            continue
-        if field == "resource coalition = {":
-            section = "resource coalition"
-            continue
-        if field == "jetsam coalition = {":
-            section = "jetsam coalition"
-            continue
-        if field.startswith("path = "):
-            if field != f"path = {plist}":
-                return _withheld_launchctl(result, "path is not the fixture plist")
-            saw_path = True
-            continue
-        if field.startswith("program = "):
-            if field != "program = /bin/sleep":
-                return _withheld_launchctl(result, "program is not the fixture program")
-            saw_program = True
-            continue
-        if field.startswith("type = "):
-            if field != "type = LaunchAgent":
-                return _withheld_launchctl(result, "type is not LaunchAgent")
-            continue
-        if field.startswith("domain = "):
-            if not re.fullmatch(r"domain = gui/[0-9]+ \[[0-9]+\]", field):
-                return _withheld_launchctl(result, "domain is not the fixture GUI domain")
-            continue
-        if not any(pattern.fullmatch(field) for pattern in LAUNCHCTL_PLAIN_FIELDS):
-            name = field.split(" = ", 1)[0] if " = " in field else "<unrecognized-line>"
-            return _withheld_launchctl(
-                result, "top-level field outside fixture allowlist", name
-            )
-    if section is not None:
-        return _withheld_launchctl(result, "unterminated section")
-    if result["has_inherited_environment"]:
-        return _withheld_launchctl(result, "inherited environment section is present")
-    if not saw_path or not saw_program or sorted(arguments) != ["/bin/sleep", "2"]:
-        return _withheld_launchctl(result, "fixture identity fields did not match")
-    result["fixture_identity_match"] = True
-    result["safe"] = True
-    result["reason"] = "fixture-only"
-    return result
+def is_exact_gui_absence(argv: list[str], status: int, stdout: bytes, stderr: bytes) -> bool:
+    if len(argv) != 3 or status != 113 or stdout:
+        return False
+    target = re.fullmatch(r"gui/([0-9]+)/(io\.github\.ferun\.capture\.[0-9a-f]{32})", argv[2])
+    if target is None:
+        return False
+    uid, label = target.groups()
+    expected = f'Bad request.\nCould not find service "{label}" in domain for user gui: {uid}'.encode("ascii")
+    return stderr.replace(b"\r\n", b"\n").removesuffix(b"\n") == expected
 
 
 class Collector:
@@ -377,14 +175,13 @@ class Collector:
         self.raw = out / "raw"
         self.commands = out / "commands"
         self.fixtures = out / "fixtures"
-        self.staging = work / "staging"
+        self.deadline = time.monotonic() + CAPTURE_BUDGET
         for directory in (
             self.out,
             self.raw,
             self.commands,
             self.fixtures,
             self.work,
-            self.staging,
         ):
             directory.mkdir(parents=True, exist_ok=True)
         self.started_at = utc_now()
@@ -454,40 +251,24 @@ class Collector:
         self.limitations.append(text)
 
     def resolve_tool(self, name: str) -> str | None:
-        """Resolve an exact tool path, preferring the workflow-pinned export."""
-
-        explicit = os.environ.get(f"CAPTURE_{name.upper()}")
-        if explicit:
-            candidate = Path(explicit)
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                return str(candidate)
-        found = shutil.which(name, path=self.base_env["PATH"])
-        if found:
-            return found
-        rustup = shutil.which("rustup", path=self.base_env["PATH"])
-        if rustup:
-            try:
-                completed = subprocess.run(
-                    [rustup, "which", "--toolchain", "1.100.1", name],
-                    env=self.base_env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    timeout=30,
-                    check=False,
-                )
-            except (OSError, subprocess.SubprocessError):
-                return None
-            value = completed.stdout.strip()
-            if completed.returncode == 0 and value and Path(value).is_file():
-                return value
+        candidate = Path(os.environ.get(f"CAPTURE_{name.upper()}", ""))
+        if candidate.is_absolute() and candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate.resolve())
         return None
+
+    def probe_timeout(self, seconds: float) -> float:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("capture budget exhausted")
+        return min(seconds, MAX_SAMPLE_TIMEOUT, remaining)
 
     def capture(self, spec: SampleSpec) -> dict:
         if spec.id in self.ids:
             raise ValueError(f"duplicate sample id: {spec.id}")
         self.ids.add(spec.id)
         argv = [str(part) for part in spec.argv]
+        launchctl_print = len(argv) >= 2 and Path(argv[0]).name == "launchctl" and argv[1] == "print"
+        timeout = self.probe_timeout(spec.timeout_seconds)
         env = dict(self.base_env)
         env.update(spec.env)
         started = time.monotonic()
@@ -501,7 +282,7 @@ class Collector:
             "env": env,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
-            "timeout": spec.timeout_seconds,
+            "timeout": timeout,
             "check": False,
         }
         if spec.stdin is not None:
@@ -523,16 +304,9 @@ class Collector:
             if isinstance(stderr, str):
                 stderr = stderr.encode("utf-8", "replace")
         except OSError as error:
-            spawn_error = str(error)
+            spawn_error = type(error).__name__ if launchctl_print else str(error)
             status = 127
         duration_ms = int((time.monotonic() - started) * 1000)
-
-        staging_stdout = self.staging / f"{spec.id}.stdout"
-        staging_stderr = self.staging / f"{spec.id}.stderr"
-        staging_status = self.staging / f"{spec.id}.status"
-        staging_stdout.write_bytes(stdout)
-        staging_stderr.write_bytes(stderr)
-        staging_status.write_text(f"{status}\n", encoding="ascii")
 
         if spec.expected == "zero":
             expectation_met = status == 0 and not timed_out and spawn_error is None
@@ -541,36 +315,15 @@ class Collector:
         else:
             expectation_met = not timed_out and spawn_error is None
 
-        published = True
-        publish_verification: dict | None = None
-        withheld_reason: str | None = None
-        if spec.publish_policy == "launchctl_fixture_only":
-            publish_verification = verify_launchctl_fixture(
-                stdout, stderr, **spec.publish_context
-            )
-            published = bool(publish_verification["safe"])
-            if not published:
-                withheld_reason = str(publish_verification["reason"])
-                self.add_limitation(
-                    f"{spec.id} raw output withheld: {withheld_reason}; "
-                    "has_inherited_environment="
-                    f"{publish_verification['has_inherited_environment']}; "
-                    "inherited_environment_key_names="
-                    f"{publish_verification['inherited_environment_key_names']}; "
-                    "environment_key_names="
-                    f"{publish_verification['environment_key_names']}; "
-                    "default_environment_key_names="
-                    f"{publish_verification['default_environment_key_names']}"
-                )
-        elif spec.publish_policy != "always":
-            raise ValueError(f"unknown publish policy: {spec.publish_policy}")
+        published = not launchctl_print or (
+            spec.expected == "nonzero" and is_exact_gui_absence(argv, status, stdout, stderr)
+        )
 
+        status_path = f"raw/{spec.id}.status"
+        (self.out / status_path).write_text(f"{status}\n", encoding="ascii")
         if published:
             (self.raw / f"{spec.id}.stdout").write_bytes(stdout)
             (self.raw / f"{spec.id}.stderr").write_bytes(stderr)
-            (self.raw / f"{spec.id}.status").write_text(
-                f"{status}\n", encoding="ascii"
-            )
 
         record = {
             "id": spec.id,
@@ -582,37 +335,28 @@ class Collector:
             "notes": spec.notes,
             "env_overrides": dict(spec.env),
             "stdin_bytes": len(spec.stdin or b""),
-            "timeout_seconds": spec.timeout_seconds,
+            "timeout_seconds": timeout,
             "status": status,
             "timed_out": timed_out,
             "spawn_error": spawn_error,
             "duration_ms": duration_ms,
             "expectation_met": expectation_met,
             "published": published,
-            "publish_policy": spec.publish_policy,
-            "stdout": {
-                "bytes": len(stdout),
-                "sha256": sha256_bytes(stdout),
-            },
-            "stderr": {
-                "bytes": len(stderr),
-                "sha256": sha256_bytes(stderr),
-            },
-            "status_path": None,
+            "status_path": status_path,
             "captured_at": utc_now(),
         }
         if published:
-            record["stdout"]["path"] = f"raw/{spec.id}.stdout"
-            record["stderr"]["path"] = f"raw/{spec.id}.stderr"
-            record["status_path"] = f"raw/{spec.id}.status"
+            for stream, data in (("stdout", stdout), ("stderr", stderr)):
+                record[stream] = {
+                    "path": f"raw/{spec.id}.{stream}",
+                    "bytes": len(data),
+                    "sha256": sha256_bytes(data),
+                }
         else:
-            record["withheld_reason"] = withheld_reason
-        if publish_verification is not None:
-            record["publish_verification"] = publish_verification
+            record["withheld_reason"] = "launchctl print output outside the exact GUI absence allowlist"
         self.records.append(record)
         print(
             f"[{spec.group}] {spec.id}: status={status} "
-            f"stdout={len(stdout)} stderr={len(stderr)} "
             f"met={expectation_met} published={published}",
             flush=True,
         )
@@ -1087,8 +831,10 @@ def capture_volume(collector: Collector, work: Path) -> None:
         if attached and not detached:
             subprocess.run(
                 ["/usr/bin/hdiutil", "detach", "-force", str(mount)],
+                env=collector.base_env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                timeout=CLEANUP_TIMEOUT,
                 check=False,
             )
         try:
@@ -1105,8 +851,7 @@ def capture_launchctl(collector: Collector, work: Path) -> None:
     base = work / "launchctl"
     base.mkdir(parents=True, exist_ok=True)
     base.chmod(0o700)
-    run_id = os.environ.get("GITHUB_RUN_ID") or "local"
-    label = f"io.github.ferun.capture.{run_id}.{uuid.uuid4().hex[:8]}"
+    label = f"io.github.ferun.capture.{uuid.uuid4().hex}"
     domain = f"gui/{os.getuid()}"
     target = f"{domain}/{label}"
     plist = base / f"{label}.plist"
@@ -1139,9 +884,6 @@ def capture_launchctl(collector: Collector, work: Path) -> None:
         expected: str = "zero",
         required: bool = False,
         notes: str = "",
-        timeout: int = DEFAULT_TIMEOUT,
-        publish_policy: str = "always",
-        publish_context: dict[str, str] | None = None,
     ) -> dict:
         return collector.capture(
             SampleSpec(
@@ -1152,22 +894,20 @@ def capture_launchctl(collector: Collector, work: Path) -> None:
                 expected=expected,
                 required=required,
                 notes=notes,
-                timeout_seconds=timeout,
-                publish_policy=publish_policy,
-                publish_context=publish_context or {},
+                timeout_seconds=8,
             )
         )
 
-    fixture_context = {"target": target, "label": label, "plist": str(plist)}
-
     try:
-        cap(
+        before = cap(
             "launchctl.print_absent_before_bootstrap",
             ("/bin/launchctl", "print", target),
             expected="nonzero",
             required=True,
             notes=f"unique transient target {target}",
         )
+        if not before["published"]:
+            raise RuntimeError("could not verify fixture target absence; refusing to bootstrap")
         cap("launchctl.plutil_lint", ("/usr/bin/plutil", "-lint", str(plist)), required=True)
         bootstrap = cap(
             "launchctl.bootstrap",
@@ -1175,15 +915,15 @@ def capture_launchctl(collector: Collector, work: Path) -> None:
             required=True,
         )
         bootstrapped = bootstrap["expectation_met"]
+        if not bootstrapped:
+            return
         cap(
             "launchctl.print_present_idle",
             ("/bin/launchctl", "print", target),
             required=bootstrapped,
             notes="RunAtLoad=false so the job is registered but never exited",
-            publish_policy="launchctl_fixture_only",
-            publish_context=fixture_context,
         )
-        cap(
+        kickstart = cap(
             "launchctl.kickstart",
             ("/bin/launchctl", "kickstart", target),
             required=bootstrapped,
@@ -1192,33 +932,14 @@ def capture_launchctl(collector: Collector, work: Path) -> None:
             "launchctl.print_running",
             ("/bin/launchctl", "print", target),
             notes="best-effort immediate read; the 2s job may already have exited",
-            publish_policy="launchctl_fixture_only",
-            publish_context=fixture_context,
         )
-        deadline = time.monotonic() + 20
-        while bootstrapped and time.monotonic() < deadline:
-            completed = subprocess.run(
-                ["/bin/launchctl", "print", target],
-                env=collector.base_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=10,
-                check=False,
-            )
-            if (
-                completed.returncode == 0
-                and b"state = not running" in completed.stdout
-                and b"last exit code = 0" in completed.stdout
-            ):
-                break
-            time.sleep(0.5)
+        if kickstart["expectation_met"]:
+            time.sleep(collector.probe_timeout(2.2))
         cap(
             "launchctl.print_completed",
             ("/bin/launchctl", "print", target),
             required=bootstrapped,
             notes="expected runs=1, active count=0, last exit code=0",
-            publish_policy="launchctl_fixture_only",
-            publish_context=fixture_context,
         )
         bootout = cap(
             "launchctl.bootout",
@@ -1234,7 +955,7 @@ def capture_launchctl(collector: Collector, work: Path) -> None:
         )
         cap(
             "launchctl.print_absent_system",
-            ("/bin/launchctl", "print", f"system/io.github.ferun.capture.absent.{uuid.uuid4().hex[:8]}"),
+            ("/bin/launchctl", "print", f"system/io.github.ferun.capture.{uuid.uuid4().hex}"),
             expected="nonzero",
             notes="system-domain absent-label shape",
         )
@@ -1245,6 +966,7 @@ def capture_launchctl(collector: Collector, work: Path) -> None:
                 env=collector.base_env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                timeout=CLEANUP_TIMEOUT,
                 check=False,
             )
 
@@ -1546,6 +1268,7 @@ def capture_rust_and_macho(
         "CARGO_TARGET_DIR": str(target),
         "CARGO_INCREMENTAL": "0",
         "CARGO_HOME": str(base / "cargo-home"),
+        "RUSTC": rustc,
         "RUSTFLAGS": "",
         "RUST_BACKTRACE": "0",
     }
@@ -2089,9 +1812,13 @@ def main(argv: list[str]) -> int:
         return 0
     if not args.out:
         parser.error("--out is required unless --list-groups is used")
-    if os.environ.get("GITHUB_ACTIONS") != "true":
+    if (
+        os.environ.get("GITHUB_ACTIONS") != "true"
+        or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+        or platform.system() != "Darwin"
+    ):
         parser.error(
-            "capture requires a GitHub-hosted runner (GITHUB_ACTIONS=true); "
+            "capture requires a GitHub-hosted macOS runner; "
             "it creates an APFS image and a transient LaunchAgent"
         )
     runner_temp_raw = os.environ.get("RUNNER_TEMP")
@@ -2099,9 +1826,13 @@ def main(argv: list[str]) -> int:
         parser.error("RUNNER_TEMP must be an absolute hosted-runner path")
     runner_temp = Path(runner_temp_raw).resolve()
     out = Path(args.out).resolve()
-    if out != runner_temp and runner_temp not in out.parents:
-        parser.error("--out must be under RUNNER_TEMP")
+    if runner_temp == Path("/") or not runner_temp.is_dir() or runner_temp not in out.parents:
+        parser.error("--out must be strictly below an existing RUNNER_TEMP")
     selected = split_groups(args.groups)
+    try:
+        out.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        parser.error("--out must not already exist")
     # Never reuse or recursively delete a caller-selected directory.  Allocate
     # one fresh private work tree under the hosted runner's temporary root.
     work = Path(
@@ -2140,6 +1871,10 @@ def main(argv: list[str]) -> int:
     for name, phase in phases:
         try:
             phase()
+        except TimeoutError as error:
+            collector.add_error(name, error)
+            print(f"phase {name}: capture budget exhausted", file=sys.stderr)
+            break
         except Exception as error:
             collector.add_error(name, error)
             print(f"phase {name} failed: {type(error).__name__}: {error}", file=sys.stderr)

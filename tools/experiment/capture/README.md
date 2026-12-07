@@ -26,18 +26,18 @@ trigger is the authoritative path for Draft #5. The job only runs when
   argv, cwd, allowlisted environment overrides, expectations, hashes, macOS
   build, runner image, and GitHub run identity. The manifest does not dump the
   ambient environment or a secret.
-* `launchctl print` of a GUI job can inherit host/GUI environment. Raw
-  present/running/completed output is published only after a fixture-only
-  verifier proves the target, plist path, program, fixed arguments, GUI domain,
-  and environment-key allowlist, with no `inherited environment` section.
-  Otherwise the raw files are withheld from the artifact and the manifest
-  records booleans/key names only (never values) plus a limitation. Failed
-  verification content is never printed.
-* The capture script requires `GITHUB_ACTIONS=true` and an absolute
-  `RUNNER_TEMP`. It allocates its own fresh `ferun-capture-work-*` directory
-  there and removes only that directory; `--out` must also be under
-  `RUNNER_TEMP`. There is no `--work`/`--keep-work` option that can adopt or
-  recursively remove an existing directory.
+* Any `launchctl print` may return a live job and its environment, even for
+  a target expected to be absent. Only the exact GUI missing-service diagnostic
+  for the requested fixture, with empty stdout and exit 113, is eligible for
+  raw publication. Newlines are normalized only for comparison. All other
+  print results retain status but never expose raw streams, keys, values, or
+  stream hashes/lengths.
+* The capture script requires GitHub-hosted macOS and an absolute `RUNNER_TEMP`.
+  It creates its own private work directory there and requires a fresh `--out`
+  strictly below `RUNNER_TEMP`. The workflow creates a fresh upload root each
+  run. Probes share a four-minute budget with a 45-second per-probe ceiling;
+  emergency cleanup calls have an independent eight-second timeout. The
+  capture step has a five-minute hard limit.
 
 ## Artifact layout
 
@@ -58,10 +58,9 @@ explicit in `manifest.json` (`timed_out`, `spawn_error`). The manifest's
 `expected` field is `zero`, `nonzero`, or `any`, and `required` identifies the
 samples whose absence or mismatch makes the capture incomplete.
 
-Each manifest sample also has `published`. If `published` is `false`, there is
-no `raw/<id>.*` file; the record keeps the byte count/hash, the verifier's
-boolean/key-name-only `publish_verification`, and `withheld_reason`. The
-top-level `summary` has `withheld` and `withheld_ids`.
+Each manifest sample also has `published`. If `published` is `false`, only
+`raw/<id>.status` is available; `withheld_reason` is fixed text. The top-level
+`summary` has `withheld` and `withheld_ids`.
 
 ## Sample catalog
 
@@ -128,12 +127,10 @@ two-second `/bin/sleep` program. No product job, receipt, or plist is touched.
 * `launchctl.bootout`, `launchctl.print_absent_after_bootout`,
   `launchctl.print_absent_system` — absent shapes in both domains.
 
-`print_present_idle`, `print_running`, and `print_completed` are captured with
-the fixture-only publish policy above. On a hosted GUI domain the actual
-`launchctl print` often contains an `inherited environment` section; those raw
-bytes are deliberately withheld and only the field/key-name allowlist result is
-published. The missing-target shapes contain no job environment and remain
-published. There is no host-wide `print-disabled` sample in this capture.
+The idle, running, completed, and system-domain print probes are exit-only.
+The GUI absence streams are replayable only when the exact diagnostic matches;
+if it does not match before bootstrap, the job is not bootstrapped. There is no
+host-wide `print-disabled` sample in this capture.
 
 ### git
 
@@ -160,9 +157,9 @@ read or written.
 A tiny two-crate workspace (`dep`, `capture-app`) with
 `debug = 2`, `incremental = false`, `CARGO_INCREMENTAL=0`, and an isolated
 `CARGO_HOME`/target directory. The workflow provisions the exact Rust 1.100.1
-toolchain with runner `rustup` and exports `CAPTURE_CARGO`/`CAPTURE_RUSTC`; the
-script resolves those first, then falls back to PATH and
-`rustup which --toolchain 1.100.1`. The sequential build probes have bounded
+toolchain with runner `rustup` and exports absolute `CAPTURE_CARGO` and
+`CAPTURE_RUSTC` paths. The script requires those paths and sets `RUSTC` for
+Cargo rather than using a compiler from PATH. The sequential build probes have bounded
 timeouts and dependent Rust/DWARF/LLDB probes are skipped if the clean or fresh
 Cargo build fails.
 
@@ -242,10 +239,9 @@ prints `PROVENANCE_CALLED` after the stopped dependency frame continues.
 ## Consuming a sample from replay tests
 
 1. Read `manifest.json`; select the sample by `id`.
-2. Require `published: true` before reading `raw/<id>.stdout`,
-   `raw/<id>.stderr`, and `raw/<id>.status` exactly. A withheld sample has no
-   raw file; use its `withheld_reason`/`publish_verification` only for test
-   selection, never as a source of host values.
+2. Require `published: true` before reading `raw/<id>.stdout` and
+   `raw/<id>.stderr`. Exit-only replay can read `raw/<id>.status` even when
+   both streams are withheld.
 3. Use the manifest `argv`, `cwd`, `env_overrides`, and `notes` to bind the
    sample to the parser seam under test.
 4. Treat dynamic values (device names, UUIDs, pids, run ids, absolute temporary
