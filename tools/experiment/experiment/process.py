@@ -1,0 +1,668 @@
+"""Subprocess execution with explicit process-tree kill evidence.
+
+The experiment distinguishes between "a kill was attempted" and "a process
+was really running when the kill was sent".  ``ProcessResult.alive_at_kill``
+is sampled immediately before the signal; a kill on an already-exited
+process is recorded as *not counted* by the arm logic.
+
+A kill is only useful as fault evidence when the specific invocation reached
+a verifiable checkpoint (staging entry, audit append, or a newly written
+artifact) and then was forced to terminate while still running.  Stdout,
+stderr and a live PID are not sufficient on their own.  ``progress_evidence``
+holds the filesystem evidence that was observed before the signal, and
+``termination`` records whether the process tree actually went away after it.
+"""
+
+from __future__ import annotations
+
+import os
+import select
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence
+
+from .util import monotonic_ms, now_unix_ms
+
+
+def confirmed_interruption(invocation: dict) -> bool:
+    termination = invocation.get("termination") or {}
+    return (
+        os.name == "posix"
+        and invocation.get("alive_at_kill") is True
+        and invocation.get("killed") is True
+        and not invocation.get("timed_out")
+        and invocation.get("exit_code") == -signal.SIGKILL
+        and termination.get("returncode") == -signal.SIGKILL
+        and termination.get("confirmed") is True
+        and termination.get("natural_exit") is False
+        and termination.get("signal_sent") is True
+        and termination.get("group_extinct") is True
+    )
+
+
+def find_progress(
+    paths: Iterable[os.PathLike],
+    *,
+    since_ns: int,
+    name_contains: Sequence[str] = (),
+    suffixes: Sequence[str] = (),
+    max_depth: int = 0,
+    limit: int = 64,
+) -> List[dict]:
+    """Return entries under ``paths`` that changed since ``since_ns``.
+
+    Only filesystem state is evidence.  ``max_depth=0`` inspects immediate
+    entries; deeper scans are intended for small, pre-selected directories,
+    never a whole target tree on every poll.
+    """
+    found: List[dict] = []
+    needles = tuple(name_contains)
+    exts = tuple(suffixes)
+
+    def matches(name: str) -> bool:
+        if needles and not any(needle in name for needle in needles):
+            return False
+        if exts and not name.endswith(exts):
+            return False
+        return True
+
+    def record(path: Path, explicit: bool = False) -> None:
+        try:
+            info = path.lstat()
+        except OSError:
+            return
+        if info.st_mtime_ns < since_ns or (not explicit and not matches(path.name)):
+            return
+        kind = "symlink" if stat.S_ISLNK(info.st_mode) else "file"
+        if stat.S_ISDIR(info.st_mode):
+            kind = "directory"
+        found.append(
+            {
+                "path": str(path),
+                "kind": kind,
+                "mtime_ns": info.st_mtime_ns,
+                "size": info.st_size,
+            }
+        )
+
+    def walk(path: Path, depth: int) -> None:
+        if len(found) >= limit:
+            return
+        try:
+            entries = list(os.scandir(path))
+        except OSError:
+            return
+        for entry in entries:
+            if len(found) >= limit:
+                return
+            child = Path(entry.path)
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                is_dir = False
+            if is_dir:
+                # Directories are evidence only when an explicit staging
+                # name filter was requested; ordinary build progress is
+                # carried by the files written into them.
+                if needles:
+                    record(child)
+                if depth > 0:
+                    walk(child, depth - 1)
+            else:
+                record(child)
+
+    for raw in paths:
+        path = Path(raw)
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            walk(path, max_depth)
+        else:
+            # Caller explicitly named this file (for example an audit log),
+            # so its mtime/size change is evidence without name filtering.
+            record(path, explicit=True)
+    return found
+
+
+class ProcessRegistry:
+    """Thread-safe registry used to stop in-flight maintenance before restore."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._processes: List["RunningProcess"] = []
+
+    def add(self, process: "RunningProcess") -> None:
+        with self._lock:
+            self._processes.append(process)
+
+    def remove(self, process: "RunningProcess") -> None:
+        with self._lock:
+            if process.stopped and process in self._processes:
+                self._processes.remove(process)
+
+    def active(self) -> List["RunningProcess"]:
+        with self._lock:
+            return [p for p in self._processes if not p.stopped]
+
+    def cancel_all(self) -> int:
+        with self._lock:
+            processes = list(self._processes)
+        cancelled = 0
+        for process in processes:
+            if process.kill(cancel=True):
+                cancelled += 1
+            self.remove(process)
+        return cancelled
+
+
+@dataclass
+class ProcessResult:
+    argv: List[str]
+    cwd: str
+    started_unix_ms: int
+    ended_unix_ms: int
+    duration_ms: float
+    exit_code: Optional[int]
+    stdout_path: str
+    stderr_path: str
+    timed_out: bool = False
+    killed: bool = False
+    cancelled: bool = False
+    alive_at_kill: Optional[bool] = None
+    activity_observed: Optional[bool] = None
+    kill_method: Optional[str] = None
+    kill_trigger: Optional[str] = None
+    progress_evidence: List[dict] = field(default_factory=list)
+    termination: Dict[str, object] = field(default_factory=dict)
+    error: Optional[str] = None
+    extra: Dict[str, object] = field(default_factory=dict)
+
+    def as_dict(self) -> dict:
+        return {
+            "argv": self.argv,
+            "cwd": self.cwd,
+            "started_unix_ms": self.started_unix_ms,
+            "ended_unix_ms": self.ended_unix_ms,
+            "duration_ms": round(self.duration_ms, 3),
+            "exit_code": self.exit_code,
+            "stdout_path": self.stdout_path,
+            "stderr_path": self.stderr_path,
+            "timed_out": self.timed_out,
+            "killed": self.killed,
+            "cancelled": self.cancelled,
+            "alive_at_kill": self.alive_at_kill,
+            "activity_observed": self.activity_observed,
+            "kill_method": self.kill_method,
+            "kill_trigger": self.kill_trigger,
+            "progress_evidence": self.progress_evidence,
+            "termination": self.termination,
+            "error": self.error,
+            "extra": self.extra,
+        }
+
+
+def _file_size(path: Optional[Path]) -> int:
+    if path is None:
+        return 0
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def _mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+class RunningProcess:
+    """A spawned process that can be observed and killed while it runs."""
+
+    def __init__(
+        self,
+        argv: Sequence[str],
+        cwd: Path,
+        env: Dict[str, str],
+        stdout_path: Path,
+        stderr_path: Path,
+    ) -> None:
+        if os.name == "posix" and signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+            raise RuntimeError("cannot pin process-group identity with a non-default SIGCHLD handler")
+        self.argv = [str(a) for a in argv]
+        self.cwd = str(cwd)
+        self.stdout_path = Path(stdout_path)
+        self.stderr_path = Path(stderr_path)
+        self.stdout_path.parent.mkdir(parents=True, exist_ok=True)
+        self.stderr_path.parent.mkdir(parents=True, exist_ok=True)
+        self._stdout = self.stdout_path.open("wb")
+        self._stderr = self.stderr_path.open("wb")
+        self.started_unix_ms = now_unix_ms()
+        self._started_mono = monotonic_ms()
+        self._started_ns = time.time_ns()
+        kwargs = {
+            "cwd": self.cwd,
+            "env": env,
+            "stdout": self._stdout,
+            "stderr": self._stderr,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
+        else:
+            kwargs["start_new_session"] = True
+        try:
+            self.popen = subprocess.Popen(self.argv, **kwargs)
+        except BaseException:
+            self._stdout.close()
+            self._stderr.close()
+            raise
+        self.pid = self.popen.pid
+        self._kill_lock = threading.Lock()
+        self._exit_lock = threading.Lock()
+        self._exited = False
+        self.stopped = False
+        self._group_signalled = False
+        self._exit_queue = None
+        if os.name == "posix" and not hasattr(os, "waitid") and hasattr(select, "kqueue"):
+            self._exit_queue = select.kqueue()
+            try:
+                self._exit_queue.control([select.kevent(
+                    self.pid, filter=select.KQ_FILTER_PROC,
+                    flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT,
+                )], 0)
+            except ProcessLookupError:  # already a zombie, but not reaped
+                self._exited = True
+        self.killed = False
+        self.cancelled = False
+        self.alive_at_kill: Optional[bool] = None
+        self.activity_observed: Optional[bool] = None
+        self.kill_method: Optional[str] = None
+        self.kill_trigger: Optional[str] = None
+        self.progress_evidence: List[dict] = []
+        self.termination: Dict[str, object] = {}
+        self.error: Optional[str] = None
+
+    def exited(self) -> bool:
+        # Do not reap the POSIX session leader yet: its reserved PID pins
+        # the PGID assigned by start_new_session, even if it becomes a zombie.
+        with self._exit_lock:
+            if self._exited:
+                return True
+            if os.name == "nt":
+                self._exited = self.popen.poll() is not None
+            elif self._exit_queue is not None:
+                self._exited = bool(self._exit_queue.control([], 1, 0))
+            else:
+                self._exited = os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+            return self._exited
+
+    def _wait_exit(self, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while not self.exited():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+        return True
+
+    def wait(self, timeout: float = 30.0) -> Optional[int]:
+        if self._wait_exit(timeout):
+            with self._kill_lock:
+                if self._group_stopped():
+                    return self._reap()
+        return None
+
+    def output_size(self) -> int:
+        return _file_size(self.stdout_path) + _file_size(self.stderr_path)
+
+    def progress(
+        self,
+        paths: Iterable[os.PathLike] = (),
+        *,
+        since_ns: Optional[int] = None,
+        name_contains: Sequence[str] = (),
+        suffixes: Sequence[str] = (),
+        max_depth: int = 0,
+    ) -> List[dict]:
+        threshold = self._started_ns if since_ns is None else since_ns
+        return find_progress(
+            paths,
+            since_ns=threshold,
+            name_contains=name_contains,
+            suffixes=suffixes,
+            max_depth=max_depth,
+        )
+
+    def activity(
+        self,
+        paths: Iterable[os.PathLike] = (),
+        *,
+        since_ns: Optional[int] = None,
+        name_contains: Sequence[str] = (),
+        suffixes: Sequence[str] = (),
+        max_depth: int = 0,
+    ) -> bool:
+        """Return true if a watched path changed; stdout is not evidence."""
+        return bool(
+            self.progress(
+                paths,
+                since_ns=since_ns,
+                name_contains=name_contains,
+                suffixes=suffixes,
+                max_depth=max_depth,
+            )
+            or self.progress_evidence
+        )
+
+    def _capture_progress(self, evidence: List[dict]) -> None:
+        if not evidence:
+            return
+        seen = {
+            str(item.get("path"))
+            for item in self.progress_evidence
+        }
+        for item in evidence:
+            if str(item.get("path")) not in seen:
+                self.progress_evidence.append(item)
+
+    def wait_for_activity(
+        self,
+        paths: Iterable[os.PathLike] = (),
+        *,
+        timeout_s: float = 30.0,
+        poll_s: float = 0.01,
+        since_ns: Optional[int] = None,
+        name_contains: Sequence[str] = (),
+        suffixes: Sequence[str] = (),
+        max_depth: int = 0,
+        probe: Optional[Any] = None,
+    ) -> bool:
+        # Callers may tie a staging-name filter to this exact invocation by
+        # using the ``{pid}`` placeholder in the requested needle.
+        needles = [needle.replace("{pid}", f"{self.pid:08x}") for needle in name_contains]
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if probe is not None:
+                try:
+                    custom = probe(self.pid, self._started_ns)
+                except Exception:  # probe errors are not evidence
+                    custom = None
+                if custom:
+                    self._capture_progress([custom])
+                    self.activity_observed = True
+                    return True
+            evidence = self.progress(
+                paths,
+                since_ns=since_ns,
+                name_contains=needles,
+                suffixes=suffixes,
+                max_depth=max_depth,
+            )
+            if evidence:
+                self._capture_progress(evidence)
+                self.activity_observed = True
+                return True
+            if self.exited():
+                if probe is not None:
+                    try:
+                        custom = probe(self.pid, self._started_ns)
+                    except Exception:
+                        custom = None
+                    if custom:
+                        self._capture_progress([custom])
+                        self.activity_observed = True
+                        return True
+                evidence = self.progress(
+                    paths,
+                    since_ns=since_ns,
+                    name_contains=needles,
+                    suffixes=suffixes,
+                    max_depth=max_depth,
+                )
+                self._capture_progress(evidence)
+                self.activity_observed = bool(evidence)
+                return bool(evidence)
+            time.sleep(poll_s)
+        self.activity_observed = False
+        return False
+
+    def _group_stopped(self) -> bool:
+        if self.stopped:
+            return True
+        if not self.exited():
+            return False
+        if os.name == "nt":  # Windows mutation cells are blocked separately.
+            return not self.killed
+        try:
+            if sys.platform == "linux" and not self._group_signalled:
+                # Linux ps walks /proc; seal the group before that non-atomic scan.
+                # Darwin ps takes a kernel snapshot and killpg on zombies returns EPERM.
+                self._signal_group()
+            # Zombies cannot write or fork. In particular, an orphaned child
+            # may stay a zombie under an init that doesn't reap promptly.
+            rows = subprocess.check_output(
+                ["/bin/ps", "-axo", "pid=,pgid=,stat="], text=True, timeout=5,
+            ).splitlines()
+            members = {
+                int(pid): state for pid, pgid, state in (row.split() for row in rows)
+                if int(pgid) == self.pid
+            }
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return False
+        return self.pid in members and all(state.startswith("Z") for state in members.values())
+
+    def _signal_group(self) -> bool:
+        try:
+            os.killpg(self.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            self._group_signalled = True
+            return False
+        self._group_signalled = True
+        return True
+
+    def _reap(self) -> int:
+        code = self.popen.wait()
+        self.stopped = True
+        if self._exit_queue is not None:
+            self._exit_queue.close()
+            self._exit_queue = None
+        return code
+
+    def kill(self, *, cancel: bool = False) -> bool:
+        """Stop the pinned group even if its leader already exited."""
+        with self._kill_lock:
+            if self.stopped:
+                return False  # Never signal a PGID after releasing its identity.
+            if self._group_stopped():
+                self._reap()
+                return False
+            self.cancelled |= cancel
+            self.alive_at_kill = not self.exited()
+            if cancel or self.kill_trigger is None:
+                self.kill_trigger = "cancel" if cancel else "manual"
+            try:
+                if os.name == "nt":
+                    self.popen.kill()
+                    self.kill_method = "popen-kill"
+                elif self._signal_group():
+                    self.kill_method = "SIGKILL-process-group"
+            except ProcessLookupError:
+                pass  # Exit raced the signal; still verify the group below.
+            except OSError as err:
+                self.error = f"kill failed: {err}"
+            self.killed = self.kill_method is not None
+            code: Optional[int] = None
+            if self._wait_exit(30):
+                deadline = time.monotonic() + 5
+                while not self._group_stopped() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                if self._group_stopped():
+                    code = self._reap()
+            forced = bool(
+                self.alive_at_kill
+                and self.killed
+                and self.stopped
+                and os.name == "posix"
+                and code == -signal.SIGKILL
+            )
+            self.termination = {
+                "confirmed": forced,
+                "natural_exit": False,
+                "signal_sent": self.killed,
+                "returncode": code,
+                "group_extinct": self.stopped,
+                "timed_out": code is None,
+            }
+            if not self.stopped:
+                self.error = self.error or "process group shutdown was not confirmed"
+            return self.killed
+
+    def finish(self, extra: Optional[Dict[str, object]] = None) -> ProcessResult:
+        ended = now_unix_ms()
+        duration_ms = monotonic_ms() - self._started_mono
+        code = self.wait(timeout=0)
+        if not self.stopped:
+            self.kill()
+            code = self.popen.returncode
+        self._stdout.flush()
+        self._stderr.flush()
+        self._stdout.close()
+        self._stderr.close()
+        termination = dict(self.termination)
+        if not self.killed:
+            # Never retain a stale kill termination on a natural exit.
+            termination = {
+                "confirmed": code is not None,
+                "natural_exit": True,
+                "signal_sent": False,
+                "returncode": code,
+                "group_extinct": None,
+                "timed_out": code is None,
+            }
+        return ProcessResult(
+            argv=list(self.argv),
+            cwd=self.cwd,
+            started_unix_ms=self.started_unix_ms,
+            ended_unix_ms=ended,
+            duration_ms=duration_ms,
+            exit_code=code,
+            stdout_path=str(self.stdout_path),
+            stderr_path=str(self.stderr_path),
+            killed=self.killed,
+            cancelled=self.cancelled,
+            alive_at_kill=self.alive_at_kill,
+            activity_observed=self.activity_observed,
+            kill_method=self.kill_method,
+            kill_trigger=self.kill_trigger,
+            progress_evidence=list(self.progress_evidence),
+            termination=termination,
+            error=self.error,
+            extra=dict(extra or {}),
+        )
+
+
+def run_process(
+    argv: Sequence[str],
+    cwd: os.PathLike,
+    env: Dict[str, str],
+    stdout_path: os.PathLike,
+    stderr_path: os.PathLike,
+    *,
+    timeout_s: float = 1800.0,
+    kill_after_ms: Optional[float] = None,
+    kill_after_activity_ms: Optional[float] = None,
+    activity_paths: Iterable[os.PathLike] = (),
+    activity_name_contains: Sequence[str] = (),
+    activity_suffixes: Sequence[str] = (),
+    activity_max_depth: int = 0,
+    activity_probe: Optional[Any] = None,
+    activity_recheck: bool = False,
+    activity_poll_s: float = 0.01,
+    kill_activity_timeout_s: float = 30.0,
+    registry: Optional[ProcessRegistry] = None,
+    extra: Optional[Dict[str, object]] = None,
+) -> ProcessResult:
+    """Run one process, optionally killing it after a verified checkpoint.
+
+    The checkpoint must be visible in the filesystem (or a pre-existing
+    path's mtime while the process runs).  Output alone is never enough.  If
+    no checkpoint arrives before ``kill_activity_timeout_s`` the process is
+    stopped for cleanup but the kill is marked ``activity-timeout`` and must
+    not be counted as landed fault evidence by callers.
+    """
+    proc = RunningProcess(argv, Path(cwd), env, Path(stdout_path), Path(stderr_path))
+    if registry is not None:
+        registry.add(proc)
+    killer: Optional[threading.Thread] = None
+
+    def do_kill() -> None:
+        observed = False
+        if kill_after_activity_ms is not None:
+            observed = proc.wait_for_activity(
+                activity_paths,
+                timeout_s=kill_activity_timeout_s,
+                poll_s=activity_poll_s,
+                name_contains=activity_name_contains,
+                suffixes=activity_suffixes,
+                max_depth=activity_max_depth,
+                probe=activity_probe,
+            )
+            if observed:
+                proc.kill_trigger = "activity"
+                time.sleep(max(0.0, kill_after_activity_ms / 1000.0))
+            else:
+                proc.kill_trigger = "activity-timeout"
+        elif kill_after_ms is not None:
+            time.sleep(max(0.0, kill_after_ms / 1000.0))
+            proc.kill_trigger = "timer"
+
+        def same_checkpoint() -> bool:
+            try:
+                return bool(activity_probe and proc.progress_evidence
+                            and activity_probe(proc.pid, proc._started_ns) == proc.progress_evidence[0])
+            except (OSError, ValueError):
+                return False
+
+        if activity_recheck and observed and not same_checkpoint():
+            proc.kill_trigger = "checkpoint-lost"
+            return  # Let an invocation that may have committed finish normally.
+        proc.kill()
+        if activity_recheck and observed and not same_checkpoint():
+            proc.kill_trigger = "checkpoint-lost"
+
+    if kill_after_ms is not None or kill_after_activity_ms is not None:
+        killer = threading.Thread(target=do_kill, name="ferun-killer", daemon=True)
+        killer.start()
+
+    timed_out = False
+    try:
+        timed_out = not proc._wait_exit(timeout_s)
+        if timed_out:
+            proc.kill_trigger = proc.kill_trigger or "process-timeout"
+            proc.kill()
+        if killer is not None:
+            killer.join(timeout=35)
+    finally:
+        result = proc.finish(extra)
+        if registry is not None:
+            registry.remove(proc)
+    result.timed_out = timed_out
+    return result
+
+
+def start_process(
+    argv: Sequence[str],
+    cwd: os.PathLike,
+    env: Dict[str, str],
+    stdout_path: os.PathLike,
+    stderr_path: os.PathLike,
+) -> RunningProcess:
+    return RunningProcess(argv, Path(cwd), env, Path(stdout_path), Path(stderr_path))

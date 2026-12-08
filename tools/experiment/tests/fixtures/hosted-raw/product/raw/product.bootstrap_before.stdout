@@ -1,0 +1,66 @@
+{
+  "commands": {
+    "domain_print": {
+      "program": "/bin/launchctl",
+      "status": "Some(0)",
+      "stdout_bytes": "99539",
+      "success": "true"
+    },
+    "label_print": {
+      "program": "/bin/launchctl",
+      "status": "Some(113)",
+      "stdout_bytes": "0",
+      "success": "false"
+    },
+    "plist_lint": {
+      "program": "/usr/bin/plutil",
+      "status": "Some(0)",
+      "stdout_bytes": "12",
+      "success": "true"
+    }
+  },
+  "fields": {
+    "definition.error": "None",
+    "definition.gid": "Some(20)",
+    "definition.kind": "file",
+    "definition.len": "Some(1899)",
+    "definition.mode": "Some(33188)",
+    "definition.nlink": "Some(1)",
+    "definition.path": "<HOME>/work/_temp/scenario-one/ferun/measured-home/Library/LaunchAgents/io.github.ferun.maintenance.plist",
+    "definition.uid": "Some(501)",
+    "definition_artifact": "None",
+    "definition_parent.error": "None",
+    "definition_parent.gid": "Some(20)",
+    "definition_parent.kind": "directory",
+    "definition_parent.len": "Some(96)",
+    "definition_parent.mode": "Some(16877)",
+    "definition_parent.nlink": "Some(3)",
+    "definition_parent.path": "<HOME>/work/_temp/scenario-one/ferun/measured-home/Library/LaunchAgents",
+    "definition_parent.uid": "Some(501)",
+    "definition_path": "<HOME>/work/_temp/scenario-one/ferun/measured-home/Library/LaunchAgents/io.github.ferun.maintenance.plist",
+    "definition_sha256": "4696e7280fe8b29748bb85801d4e5a8bbd5a66598cf2f1f5ef38b160e875f204",
+    "domain": "gui/501",
+    "label_identity_matches_receipt": "false",
+    "plist_lint_written": "true",
+    "schema": "ferun.launchd.bootstrap-before/v1",
+    "service_target": "gui/501/io.github.ferun.maintenance.216621e2e6b3e6eef5529529197b1498",
+    "stderr_log.error": "None",
+    "stderr_log.gid": "Some(20)",
+    "stderr_log.kind": "file",
+    "stderr_log.len": "Some(0)",
+    "stderr_log.mode": "Some(33152)",
+    "stderr_log.nlink": "Some(1)",
+    "stderr_log.path": "<HOME>/work/_temp/scenario-one/ferun/measured-home/Library/Application Support/ferun/io.github.ferun.maintenance.216621e2e6b3e6eef5529529197b1498.stderr.log",
+    "stderr_log.uid": "Some(501)",
+    "stdout_log.error": "None",
+    "stdout_log.gid": "Some(20)",
+    "stdout_log.kind": "file",
+    "stdout_log.len": "Some(0)",
+    "stdout_log.mode": "Some(33152)",
+    "stdout_log.nlink": "Some(1)",
+    "stdout_log.path": "<HOME>/work/_temp/scenario-one/ferun/measured-home/Library/Application Support/ferun/io.github.ferun.maintenance.216621e2e6b3e6eef5529529197b1498.stdout.log",
+    "stdout_log.uid": "Some(501)"
+  },
+  "schema": "ferun.launchd.bootstrap-before-sanitized/v1",
+  "source_sha256": "6609954f86d06a838c28158a3b9844a23b46403613437ec619a258a44701f328"
+}

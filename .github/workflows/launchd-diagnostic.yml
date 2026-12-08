@@ -1,0 +1,169 @@
+# Focused hosted launchd bootstrap diagnostic.
+#
+# Diagnostic-only.  This workflow never starts the formal scenario-one matrix,
+# never depends on a preflight result, and never converts a bootstrap failure
+# into a pass.  Manual runs (if registered on the default branch) require a
+# confirmation string; there is no push trigger.
+#
+# It consumes the PR4 FERUN_LAUNCHD_DIAGNOSTICS_DIR opt-in inside the same
+# hosted job: one focused `ferun install`, exactly one fresh
+# attempt-<nonce>/definition.plist.bytes child, then a sequential
+# actual-vs-/usr/bin/true x real-HOME-vs-isolated-APFS-HOME bootstrap replay.
+# The exact private bytes stay in the runner-private work directory; only
+# redacted result/probe/stat/owners/log artifacts are uploaded.
+#
+# The static script checks job is the earliest dependency.  Actions are pinned
+# to full commit SHAs; there are no secrets and no pull_request_target.
+
+name: launchd-diagnostic
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr4_pin:
+        description: "Validated 40-hex PR4 commit with the launchd diagnostics opt-in"
+        required: false
+        type: string
+      confirm:
+        description: "Type run-ferun-launchd-diagnostic to confirm this diagnostic-only run"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: launchd-diagnostic-${{ github.ref }}-${{ inputs.pr4_pin }}
+  cancel-in-progress: false
+
+jobs:
+  static-script-checks:
+    name: static-script-checks
+    if: >-
+      github.repository == 'bigtomcat6/ferun' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.confirm == 'run-ferun-launchd-diagnostic'
+    uses: ./.github/workflows/static-script-checks.yml
+    with:
+      pr4_pin: ${{ inputs.pr4_pin || '469fcc0ae59427d4ac36605ff9e4e81d8fed9656' }}
+    permissions:
+      contents: read
+
+  launchd-diagnostic:
+    name: launchd-diagnostic
+    needs: static-script-checks
+    if: >-
+      github.repository == 'bigtomcat6/ferun' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.confirm == 'run-ferun-launchd-diagnostic'
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    steps:
+      - name: Runner info (first step)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "runner=${RUNNER_NAME:-unknown} os=${RUNNER_OS:-unknown} arch=${RUNNER_ARCH:-unknown} image=${ImageOS:-unknown}"
+          uname -a
+          sw_vers || true
+          sysctl -n hw.ncpu hw.memsize || true
+          df -kP /
+          df -kP "$RUNNER_TEMP"
+          test "$(uname -m)" = "x86_64"
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Validate the diagnostic pin
+        shell: bash
+        env:
+          PR4_PIN: ${{ inputs.pr4_pin || '469fcc0ae59427d4ac36605ff9e4e81d8fed9656' }}
+        run: |
+          set -euo pipefail
+          [[ "$PR4_PIN" =~ ^[0-9a-f]{40}$ ]] &&
+            [[ "$PR4_PIN" != "0000000000000000000000000000000000000000" ]] || {
+            echo "::error::pr4_pin must be the frozen 40-hex PR4 commit"
+            exit 1
+          }
+          echo "PR4 pin accepted: $PR4_PIN"
+      - name: Validate the diagnostic confirmation (workflow_dispatch only)
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          [[ "$CONFIRM" == "run-ferun-launchd-diagnostic" ]] || {
+            echo "::error::confirm must be exactly run-ferun-launchd-diagnostic"
+            exit 1
+          }
+      - name: Build the pinned PR4 product (focused install only)
+        shell: bash
+        env:
+          PR4_PIN: ${{ inputs.pr4_pin || '469fcc0ae59427d4ac36605ff9e4e81d8fed9656' }}
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/ferun-pr4"
+          rm -rf "$src"
+          git init --quiet "$src"
+          git -C "$src" remote add origin https://github.com/bigtomcat6/ferun.git
+          if ! GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+            git -C "$src" fetch --no-tags --depth=1 origin "$PR4_PIN"; then
+            # A public branch tip fallback still verifies the exact commit.
+            GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+              git -C "$src" fetch --no-tags --depth=1 origin \
+              feat/v0.1-compression-parity
+          fi
+          git -C "$src" cat-file -e "$PR4_PIN^{commit}"
+          git -C "$src" checkout --quiet --detach "$PR4_PIN"
+          [ "$(git -C "$src" rev-parse HEAD)" = "$PR4_PIN" ] || {
+            echo "::error::checked-out PR4 HEAD does not match the validated pin"
+            exit 1
+          }
+          ( cd "$src" && cargo build --locked --release --bin ferun )
+          binary="$src/target/release/ferun"
+          [ -x "$binary" ] || {
+            echo "::error::pinned PR4 build did not produce target/release/ferun"
+            exit 1
+          }
+          printf 'FERUN_BIN=%s\n' "$binary" >>"$GITHUB_ENV"
+          "$binary" --version || true
+      - name: Inert diagnostic check
+        shell: bash
+        run: bash tools/experiment/scripts/launchd-diagnostic.sh --check
+      - name: Run the focused install and private 2x2 replay
+        id: diagnostic
+        shell: bash
+        run: |
+          set +e
+          bash tools/experiment/scripts/launchd-diagnostic.sh run \
+            --product-bin "$FERUN_BIN" \
+            --out "$RUNNER_TEMP/launchd-diagnostic/evidence"
+          rc=$?
+          set -e
+          echo "diagnostic_exit_code=$rc"
+          exit "$rc"
+      - name: Clean up diagnostic state
+        if: always()
+        shell: bash
+        run: |
+          bash tools/experiment/scripts/launchd-diagnostic.sh cleanup \
+            --out "$RUNNER_TEMP/launchd-diagnostic/evidence"
+      - name: Publish diagnostic summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f "$RUNNER_TEMP/launchd-diagnostic/evidence/summary.md" ]; then
+            cat "$RUNNER_TEMP/launchd-diagnostic/evidence/summary.md" >>"$GITHUB_STEP_SUMMARY"
+          else
+            echo "## Focused launchd diagnostic: no summary produced" >>"$GITHUB_STEP_SUMMARY"
+            echo "The run failed before evidence; this is not a pass." >>"$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload redacted diagnostic evidence (never private bytes)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: launchd-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/launchd-diagnostic/evidence
+          if-no-files-found: warn
+          retention-days: 14

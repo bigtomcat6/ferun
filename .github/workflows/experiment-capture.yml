@@ -1,0 +1,133 @@
+# Minimal hosted APFS identity and parser-signal capture.
+#
+# This workflow occupies the already-registered experiment-capture workflow
+# path on purpose.  It is dispatch-only: the operator runs it explicitly from a
+# short-lived branch after reviewing the exact commit.  There is no push, pull
+# request, schedule, or gate path.
+#
+# The APFS mode creates a tiny disposable APFS image, attaches it at a private
+# runner-temp mountpoint, records the exact diskutil/hdiutil observables and
+# the Python st_dev/f_fsid/st_rdev identifiers around the attach lifecycle,
+# then detaches and removes only that image and mountpoint.
+#
+# The signals mode is a much smaller read-only capture: one deliberate no-argv
+# mdutil usage error for the non-zero status branch, one mdutil status probe
+# against a known-missing private temp path (status-zero invalid-path negative),
+# and one exact `stat -f '%z'` probe against a known scratch file.  The usage
+# error is explicitly not a normal `mdutil -s path` invocation.
+#
+# Neither mode runs the benchmark, the scenario script, or the product.
+
+name: experiment-capture
+
+on:
+  workflow_dispatch:
+    inputs:
+      capture:
+        description: "Capture set"
+        required: true
+        default: apfs
+        type: choice
+        options:
+          - apfs
+          - signals
+
+permissions:
+  contents: read
+
+jobs:
+  capture-apfs-identity:
+    name: capture-apfs-identity
+    if: inputs.capture == 'apfs'
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Capture APFS identity evidence
+        id: capture
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          out="$(mktemp -d "$RUNNER_TEMP/ferun-apfs-identity.XXXXXXXX")"
+          printf 'artifact=%s\n' "$out" >> "$GITHUB_OUTPUT"
+          python3 tools/experiment/capture/capture_apfs_identity.py --out "$out"
+
+      - name: Summarize capture
+        if: always() && steps.capture.outputs.artifact != ''
+        shell: bash
+        env:
+          CAPTURE_ARTIFACT: ${{ steps.capture.outputs.artifact }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          path = os.path.join(os.environ["CAPTURE_ARTIFACT"], "report.json")
+          with open(path, encoding="utf-8") as stream:
+              report = json.load(stream)
+          fields = {
+              "schema": report.get("schema"),
+              "ok": report.get("ok"),
+              "status": report.get("status"),
+              "errors": report.get("errors"),
+              "stage_hashes": report.get("image", {}).get("sha256"),
+              "global_streams": report.get("global_streams"),
+              "attach": report.get("attach", {}).get("device"),
+              "mount": report.get("attach", {}).get("mount"),
+              "authority_all_pass": report.get("authority", {}).get("all_pass"),
+              "authority_mismatches": report.get("authority", {}).get("failed_checks"),
+              "cleanup": report.get("cleanup", {}).get("attachment_cleared"),
+          }
+          print(json.dumps(fields, indent=2, sort_keys=True))
+          if not report.get("ok"):
+              print("::error::APFS identity capture did not complete; inspect report.json")
+          elif not report.get("authority", {}).get("all_pass"):
+              print("::warning::capture completed; existing authority assumptions did not all match")
+          elif not report.get("global_streams", {}).get("full_b_claim_possible"):
+              reason = report.get("global_streams", {}).get("reason_code")
+              print(f"::warning::capture completed; full global B evidence withheld ({reason})")
+          PY
+
+      - name: Upload capture evidence
+        if: always() && steps.capture.outputs.artifact != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ferun-apfs-identity-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.capture.outputs.artifact }}
+          if-no-files-found: error
+          retention-days: 14
+
+  capture-signals:
+    name: capture-signals
+    if: inputs.capture == 'signals'
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Capture mdutil and stat signals
+        id: capture
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          out="$(mktemp -d "$RUNNER_TEMP/ferun-signal-samples.XXXXXXXX")"
+          printf 'artifact=%s\n' "$out" >> "$GITHUB_OUTPUT"
+          python3 tools/experiment/capture/capture_signal_samples.py --out "$out"
+
+      - name: Upload signal evidence
+        if: always() && steps.capture.outputs.artifact != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ferun-signal-samples-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.capture.outputs.artifact }}
+          if-no-files-found: error
+          retention-days: 14

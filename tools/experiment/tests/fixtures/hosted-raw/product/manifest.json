@@ -1,0 +1,315 @@
+{
+  "base_env": {},
+  "catalog_version": "2026-12-08.1-product-supplement",
+  "errors": [],
+  "generated_at": "2026-12-08T00:00:00Z",
+  "github": {
+    "event_name": "push",
+    "ref_name": "feat/v0.1-experiment-harness",
+    "repository": "bigtomcat6/ferun",
+    "run_attempt": "1",
+    "run_id": "47786309111",
+    "sha": "20d9f97cc928f7c8dfce8f5494b68fbf71850312",
+    "supplemental_runs": [
+      "47786309111",
+      "47714072262"
+    ],
+    "workflow": "experiment"
+  },
+  "limitations": [
+    "Supplemental historical hosted product artifacts copied byte-for-byte from public GitHub Actions run artifacts.",
+    "These are not produced by tools/experiment/capture/capture_hosted_samples.py and do not replace the preflight prerequisite capture."
+  ],
+  "macos": {
+    "build_version": "hosted",
+    "product_version": "26.x"
+  },
+  "ok": true,
+  "pruned_samples": {
+    "reason": "Raw files not referenced by an authentic replay test were removed before landing; their original hosted artifact provenance remains recorded in github.supplemental_runs and the audit doc."
+  },
+  "runner": {
+    "image_os": "macos26",
+    "machine": "x86_64",
+    "platform": "Darwin",
+    "runner_arch": "X64",
+    "runner_os": "macOS"
+  },
+  "sample_naming": {
+    "manifest": "manifest.json",
+    "raw_dir": "raw",
+    "status": "raw/<sample-id>.status",
+    "status_format": "decimal process exit status followed by one newline",
+    "stderr": "raw/<sample-id>.stderr",
+    "stdout": "raw/<sample-id>.stdout"
+  },
+  "samples": [
+    {
+      "argv": [
+        "artifact:product.install_report"
+      ],
+      "capture": "github-actions-artifact",
+      "captured_at": "2026-12-08T00:00:00Z",
+      "command": "ferun install --inputs <absolute ferun.maintenance.inputs/v1> --hook-root <absolute git root> --cargo <absolute stock cargo> --json (launchd arm)",
+      "cwd": "/",
+      "duration_ms": 0,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "product",
+      "id": "product.install_report",
+      "notes": "Historical hosted product artifact; byte-for-byte copy.",
+      "origin": {
+        "artifact_path": "product.install_report",
+        "head_sha": "20d9f97cc928f7c8dfce8f5494b68fbf71850312",
+        "run_attempt": "1",
+        "run_id": "47786309111",
+        "workflow": "experiment"
+      },
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/product.install_report.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/product.install_report.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 4355,
+        "path": "raw/product.install_report.stdout",
+        "sha256": "f40ad36e6a6e5b70a5c5015a73660f8da0d318ff5a600d4a98b78dbe78213492"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "artifact:product.gc_report"
+      ],
+      "capture": "github-actions-artifact",
+      "captured_at": "2026-12-08T00:00:00Z",
+      "command": "ferun gc <absolute target> --cargo <absolute stock cargo> --apply --audit <absolute audit> --json",
+      "cwd": "/",
+      "duration_ms": 0,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "product",
+      "id": "product.gc_report",
+      "notes": "Historical hosted product artifact; byte-for-byte copy.",
+      "origin": {
+        "artifact_path": "product.gc_report",
+        "head_sha": "20d9f97cc928f7c8dfce8f5494b68fbf71850312",
+        "run_attempt": "1",
+        "run_id": "47786309111",
+        "workflow": "experiment"
+      },
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/product.gc_report.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/product.gc_report.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 5135,
+        "path": "raw/product.gc_report.stdout",
+        "sha256": "b50ed262b5c099f20017af5b6989477829fbe500f9e045a87f726f90dcd136da"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "artifact:product.gc_audit"
+      ],
+      "capture": "github-actions-artifact",
+      "captured_at": "2026-12-08T00:00:00Z",
+      "command": "same ferun gc --apply invocation (audit JSONL)",
+      "cwd": "/",
+      "duration_ms": 0,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "product",
+      "id": "product.gc_audit",
+      "notes": "Historical hosted product artifact; byte-for-byte copy.",
+      "origin": {
+        "artifact_path": "product.gc_audit",
+        "head_sha": "20d9f97cc928f7c8dfce8f5494b68fbf71850312",
+        "run_attempt": "1",
+        "run_id": "47786309111",
+        "workflow": "experiment"
+      },
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/product.gc_audit.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/product.gc_audit.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 2898,
+        "path": "raw/product.gc_audit.stdout",
+        "sha256": "52e043c622e970b490ce74fd9321dfedd913eb6a06197b7b517fd6d892d530d5"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "artifact:product.maintenance_envelope"
+      ],
+      "capture": "github-actions-artifact",
+      "captured_at": "2026-12-08T00:00:00Z",
+      "command": "launchd kickstart of the receipt-owned ferun maintain --inputs job (fresh stdout appended JSON)",
+      "cwd": "/",
+      "duration_ms": 0,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "product",
+      "id": "product.maintenance_envelope",
+      "notes": "Historical hosted product artifact; byte-for-byte copy.",
+      "origin": {
+        "artifact_path": "product.maintenance_envelope",
+        "head_sha": "20d9f97cc928f7c8dfce8f5494b68fbf71850312",
+        "run_attempt": "1",
+        "run_id": "47786309111",
+        "workflow": "experiment"
+      },
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/product.maintenance_envelope.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/product.maintenance_envelope.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 11070,
+        "path": "raw/product.maintenance_envelope.stdout",
+        "sha256": "73fbc541fe16f954b6dcfc5ad2b13392945cb62805489125b96ba5fe4ac4b868"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "artifact:product.maintenance_sidecar"
+      ],
+      "capture": "github-actions-artifact",
+      "captured_at": "2026-12-08T00:00:00Z",
+      "command": "same launchd ferun maintain --inputs invocation (dedupe refusal proof sidecar)",
+      "cwd": "/",
+      "duration_ms": 0,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "product",
+      "id": "product.maintenance_sidecar",
+      "notes": "Historical hosted product artifact; byte-for-byte copy.",
+      "origin": {
+        "artifact_path": "product.maintenance_sidecar",
+        "head_sha": "20d9f97cc928f7c8dfce8f5494b68fbf71850312",
+        "run_attempt": "1",
+        "run_id": "47786309111",
+        "workflow": "experiment"
+      },
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/product.maintenance_sidecar.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/product.maintenance_sidecar.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 1226,
+        "path": "raw/product.maintenance_sidecar.stdout",
+        "sha256": "432e61c7c9b333c653b5988117bcebb1876738d61ffb09ce01f6e6fe78f58970"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "artifact:product.bootstrap_before"
+      ],
+      "capture": "github-actions-artifact",
+      "captured_at": "2026-12-08T00:00:00Z",
+      "command": "ferun install opt-in FERUN_LAUNCHD_DIAGNOSTICS_DIR bootstrap-before.txt (sanitized artifact)",
+      "cwd": "/",
+      "duration_ms": 0,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "product",
+      "id": "product.bootstrap_before",
+      "notes": "Historical hosted product artifact; byte-for-byte copy.",
+      "origin": {
+        "artifact_path": "product.bootstrap_before",
+        "head_sha": "2b0321f0396f446715365302f164c7729c1750ed",
+        "run_attempt": "1",
+        "run_id": "47714072262",
+        "workflow": "experiment"
+      },
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/product.bootstrap_before.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/product.bootstrap_before.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 2743,
+        "path": "raw/product.bootstrap_before.stdout",
+        "sha256": "6b9714f1fd75362d1c761544658804956ec860a1ff1502d5f5fb8ed319f6bac0"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    }
+  ],
+  "schema": "ferun.hosted-sample-capture/v1",
+  "started_at": "2026-12-08T00:00:00Z",
+  "status": "complete",
+  "summary": {
+    "by_group": {
+      "product": 6
+    },
+    "expectation_met": 6,
+    "required": 6,
+    "required_failures": [],
+    "spawn_errors": 0,
+    "timed_out": 0,
+    "total": 6
+  },
+  "supplemental": true,
+  "withheld_samples": [
+    {
+      "group": "product",
+      "id": "product.launchd_print_before",
+      "reason": "Host-inherited SSH_AUTH_SOCK / /var/run/com.apple.launchd.*/Listeners environment in the raw launchctl print output; raw stream withheld and not redistributed. A new secure collector must supply a sanitized or non-inheriting shape."
+    },
+    {
+      "group": "product",
+      "id": "product.launchd_print_after",
+      "reason": "Host-inherited SSH_AUTH_SOCK / /var/run/com.apple.launchd.*/Listeners environment in the raw launchctl print output; raw stream withheld and not redistributed. A new secure collector must supply a sanitized or non-inheriting shape."
+    }
+  ]
+}

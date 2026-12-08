@@ -1,0 +1,332 @@
+{
+  "capture": {
+    "artifact": "ferun-apfs-identity-47952961679-1",
+    "platform": "macos-26-intel",
+    "run_attempt": "1",
+    "run_id": "47952961679",
+    "sha": "472d408edf2ec1861c64b9a95a0c100c4279b58e",
+    "workflow": "experiment-capture"
+  },
+  "samples": [
+    {
+      "argv": [
+        "/usr/sbin/diskutil",
+        "info",
+        "-plist",
+        "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt"
+      ],
+      "captured_at": "2026-12-08T00:21:57Z",
+      "cwd": null,
+      "duration_ms": 219,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "volume",
+      "id": "apfs.diskutil_plist_mount",
+      "notes": "Exact artifact stream from APFS identity capture run 47952961679",
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/apfs.diskutil_plist_mount.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/apfs.diskutil_plist_mount.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 3044,
+        "path": "raw/apfs.diskutil_plist_mount.stdout",
+        "sha256": "b08a3f2571d6cbe19cc596c5d8d31c5b0512edfba47e356cbbef619f7d10db37"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "/usr/sbin/diskutil",
+        "info",
+        "-plist",
+        "/"
+      ],
+      "captured_at": "2026-12-08T00:21:57Z",
+      "cwd": null,
+      "duration_ms": 118,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "volume",
+      "id": "apfs.diskutil_plist_root",
+      "notes": "Exact artifact stream from APFS identity capture run 47952961679",
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/apfs.diskutil_plist_root.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/apfs.diskutil_plist_root.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 3682,
+        "path": "raw/apfs.diskutil_plist_root.stdout",
+        "sha256": "a7129228331b79419e1a7a0f6bbae86b71726dd655bd921b61bac750025314b7"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "/usr/sbin/diskutil",
+        "info",
+        "-plist",
+        "/System/Volumes/Data"
+      ],
+      "captured_at": "2026-12-08T00:21:57Z",
+      "cwd": null,
+      "duration_ms": 119,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "volume",
+      "id": "apfs.diskutil_plist_data",
+      "notes": "Exact artifact stream from APFS identity capture run 47952961679",
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/apfs.diskutil_plist_data.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/apfs.diskutil_plist_data.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 3340,
+        "path": "raw/apfs.diskutil_plist_data.stdout",
+        "sha256": "3e365277816fb959aefa8ecefaf9eff71445129f2f58e52cd3ca79c26cc545f1"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "/usr/bin/hdiutil",
+        "info",
+        "-plist"
+      ],
+      "captured_at": "2026-12-08T00:21:56Z",
+      "cwd": null,
+      "duration_ms": 56,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "volume",
+      "id": "apfs.hdiutil_info_attached",
+      "notes": "Exact artifact stream from APFS identity capture run 47952961679",
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/apfs.hdiutil_info_attached.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/apfs.hdiutil_info_attached.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 1912,
+        "path": "raw/apfs.hdiutil_info_attached.stdout",
+        "sha256": "ae3d1aa9cc2243ec92f49e59f3c82359cc32d1d40458ca72fd77db19fa2e5d8e"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "/usr/bin/hdiutil",
+        "attach",
+        "-plist",
+        "-nobrowse",
+        "-mountpoint",
+        "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt",
+        "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage"
+      ],
+      "captured_at": "2026-12-08T00:21:56Z",
+      "cwd": null,
+      "duration_ms": 781,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "volume",
+      "id": "apfs.hdiutil_attach_plist",
+      "notes": "Exact artifact stream from APFS identity capture run 47952961679",
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/apfs.hdiutil_attach_plist.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/apfs.hdiutil_attach_plist.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 1529,
+        "path": "raw/apfs.hdiutil_attach_plist.stdout",
+        "sha256": "91af571b1c7f44f96dd4056f69997ede12cd80e4488336226be692696c2d0017"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "/sbin/mount"
+      ],
+      "captured_at": "2026-12-08T00:21:57Z",
+      "cwd": "/",
+      "duration_ms": 37,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "volume",
+      "id": "apfs.mount_attached",
+      "notes": "Exact artifact stream from APFS identity capture run 47952961679",
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/apfs.mount_attached.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/apfs.mount_attached.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 646,
+        "path": "raw/apfs.mount_attached.stdout",
+        "sha256": "90b3cd2c6493238c90122b30a20de930e9301ef448fc47a89d663a7dbda199ea"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "/usr/bin/hdiutil",
+        "imageinfo",
+        "-plist",
+        "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage"
+      ],
+      "captured_at": "2026-12-08T00:21:54Z",
+      "cwd": null,
+      "duration_ms": 1146,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "volume",
+      "id": "apfs.hdiutil_imageinfo_before",
+      "notes": "Exact artifact stream from APFS identity capture run 47952961679",
+      "required": false,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/apfs.hdiutil_imageinfo_before.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/apfs.hdiutil_imageinfo_before.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 4576,
+        "path": "raw/apfs.hdiutil_imageinfo_before.stdout",
+        "sha256": "14aeb58c8f0cce9ab36715408a51750cf749e510f125967217e7f3e3a08003ce"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "/usr/bin/hdiutil",
+        "imageinfo",
+        "-plist",
+        "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage"
+      ],
+      "captured_at": "2026-12-08T00:21:57Z",
+      "cwd": null,
+      "duration_ms": 208,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "volume",
+      "id": "apfs.hdiutil_imageinfo_attached",
+      "notes": "Exact artifact stream from APFS identity capture run 47952961679",
+      "required": false,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/apfs.hdiutil_imageinfo_attached.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/apfs.hdiutil_imageinfo_attached.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 4576,
+        "path": "raw/apfs.hdiutil_imageinfo_attached.stdout",
+        "sha256": "14aeb58c8f0cce9ab36715408a51750cf749e510f125967217e7f3e3a08003ce"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    },
+    {
+      "argv": [
+        "/usr/bin/hdiutil",
+        "imageinfo",
+        "-plist",
+        "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage"
+      ],
+      "captured_at": "2026-12-08T00:22:00Z",
+      "cwd": null,
+      "duration_ms": 336,
+      "env_overrides": {},
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "volume",
+      "id": "apfs.hdiutil_imageinfo_after",
+      "notes": "Exact artifact stream from APFS identity capture run 47952961679",
+      "required": false,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/apfs.hdiutil_imageinfo_after.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/apfs.hdiutil_imageinfo_after.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 4576,
+        "path": "raw/apfs.hdiutil_imageinfo_after.stdout",
+        "sha256": "14aeb58c8f0cce9ab36715408a51750cf749e510f125967217e7f3e3a08003ce"
+      },
+      "timed_out": false,
+      "timeout_seconds": 120
+    }
+  ],
+  "schema": "ferun.hosted-sample-capture/v1",
+  "status": "complete",
+  "summary": {
+    "by_group": {
+      "volume": 9
+    },
+    "expectation_met": 9,
+    "required": 6,
+    "required_failures": [],
+    "spawn_errors": 0,
+    "timed_out": 0,
+    "total": 9
+  },
+  "supplemental": true,
+  "withheld_samples": []
+}

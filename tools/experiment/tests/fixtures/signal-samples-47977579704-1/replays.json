@@ -1,0 +1,36 @@
+{
+  "schema": "ferun.signal-sample-replay/v1",
+  "source_manifest": "manifest.json",
+  "source": {
+    "artifact": "ferun-signal-samples-47977579704-1",
+    "head_sha": "eb76a9f72377ee77b79f66bcf787c2ba81ed7a48",
+    "run_attempt": 1,
+    "run_id": 47977579704,
+    "workflow": "experiment-capture",
+    "job": "capture-signals"
+  },
+  "replays": [
+    {
+      "id": "mdutil.missing_path",
+      "seam": "mdutil_reports_disabled (VOLUME_VERIFY_PY)",
+      "expected": "zero",
+      "expected_stdout_sha256": "26dd585ccc9f4059f15b9dd13b57df3597c34ee51d5f58c028a71fba7acec89c",
+      "historical_manifest_expected": "nonzero",
+      "historical_expectation_met": false,
+      "interpretation": "The known-missing path is a status-zero invalid-path negative: mdutil prints Error: invalid path on stdout and exits 0. It is not evidence of the non-zero production gate, and the hosted manifest's nonzero expectation was wrong."
+    },
+    {
+      "id": "stat.size_exact",
+      "seam": "stat_size (scenario-one-apfs.sh)",
+      "expected": "zero",
+      "expected_stdout_sha256": "06e9d52c1720fca412803e3b07c4b228ff113e303f4c7ab94665319d832bbfb7",
+      "interpretation": "Exact production stat -f %z argv for the six-byte scratch file, with the exact six-newline stdout."
+    }
+  ],
+  "gaps": [
+    {
+      "id": "mdutil.nonzero_status_path",
+      "reason": "No authentic normal `mdutil -s path` invocation with a non-zero status is known; run 47977579704 shows the known-missing path exits zero with invalid-path text. The collector adds a no-argv usage probe to exercise the status gate, but that is explicitly not a normal -s path invocation and has no captured replay yet."
+    }
+  ]
+}

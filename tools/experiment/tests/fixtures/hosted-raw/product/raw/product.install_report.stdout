@@ -1,0 +1,69 @@
+{
+  "schema": "ferun.install/v1",
+  "action": "install",
+  "changed": true,
+  "argv": [
+    "/Users/runner/work/_temp/scenario-one-hosted/ferun",
+    "maintain",
+    "--inputs",
+    "/Users/runner/work/_temp/scenario-one/ferun-members/maintenance/inputs.json"
+  ],
+  "inputs": "/Users/runner/work/_temp/scenario-one/ferun-members/maintenance/inputs.json",
+  "hook": {
+    "hooks_dir": "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos",
+    "hook_path": "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/post-checkout",
+    "sha256": "6a372b1a8da496a62d7170850b8dfe929c4303b3e2febd51105d9fafc8109e30",
+    "chained": [
+      "repository_default"
+    ],
+    "original_backup": null,
+    "forwarders": [
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/applypatch-msg",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/pre-applypatch",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/post-applypatch",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/pre-commit",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/pre-merge-commit",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/prepare-commit-msg",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/commit-msg",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/post-commit",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/pre-rebase",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/post-merge",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/pre-push",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/pre-receive",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/update",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/proc-receive",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/post-receive",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/post-update",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/reference-transaction",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/push-to-checkout",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/pre-auto-gc",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/post-rewrite",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/sendemail-validate",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/fsmonitor-watchman",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/p4-changelist",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/p4-prepare-changelist",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/p4-post-changelist",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/p4-pre-submit",
+      "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/post-index-change"
+    ],
+    "set_global_hooks_path": true
+  },
+  "profile": {
+    "path": "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/home/.cargo/config.toml",
+    "sha256": "cb4bf3a38bf1eb7bb19d5a72ea171f2a56ed04652653ff4fe82fa372fa2c1d24",
+    "installed": true
+  },
+  "scheduler": {
+    "platform": "launchd",
+    "definition_dir": "/Users/runner/work/_temp/scenario-one/ferun-members/measured-home/Library/LaunchAgents",
+    "files": [
+      "/Users/runner/work/_temp/scenario-one/ferun-members/measured-home/Library/LaunchAgents/io.github.ferun.maintenance.plist"
+    ],
+    "registered": true,
+    "service_target": "gui/501/io.github.ferun.maintenance.f38b5284decbe61690984be57bac0aa7",
+    "stdout_path": "/Users/runner/work/_temp/scenario-one/ferun-members/measured-home/Library/Application Support/ferun/io.github.ferun.maintenance.f38b5284decbe61690984be57bac0aa7.stdout.log",
+    "stderr_path": "/Users/runner/work/_temp/scenario-one/ferun-members/measured-home/Library/Application Support/ferun/io.github.ferun.maintenance.f38b5284decbe61690984be57bac0aa7.stderr.log"
+  },
+  "receipt": "/Users/runner/work/_temp/scenario-one/ferun-members/measured-home/Library/Application Support/ferun/install-receipt.json",
+  "maintenance_apply_supported": true
+}

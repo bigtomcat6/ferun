@@ -1,0 +1,13 @@
+
+running 3 tests
+test member_seed_preserves_ordinary_option_env_and_cargo_recompiles_on_value_change ... FAILED
+test member_seed_rebuilds_manifest_dir_package_and_reuses_pure_leaf ... ok
+test member_seed_omits_proc_macro_consumer_after_untracked_consumer_input_edit ... ok
+
+failures:
+
+failures:
+    member_seed_preserves_ordinary_option_env_and_cargo_recompiles_on_value_change
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.01s
+

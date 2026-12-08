@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>framework</key>
+	<string>683.160.3</string>
+	<key>images</key>
+	<array>
+		<dict>
+			<key>autodiskmount</key>
+			<true/>
+			<key>blockcount</key>
+			<integer>2097152</integer>
+			<key>blocksize</key>
+			<integer>512</integer>
+			<key>diskimages2</key>
+			<false/>
+			<key>hdid-pid</key>
+			<integer>36877</integer>
+			<key>icon-path</key>
+			<string>/System/Library/PrivateFrameworks/DiskImages.framework/Resources/CDiskImage.icns</string>
+			<key>image-encrypted</key>
+			<false/>
+			<key>image-path</key>
+			<string>/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage</string>
+			<key>image-type</key>
+			<string>sparse disk image</string>
+			<key>owner-uid</key>
+			<integer>501</integer>
+			<key>removable</key>
+			<true/>
+			<key>system-entities</key>
+			<array>
+				<dict>
+					<key>content-hint</key>
+					<string>GUID_partition_scheme</string>
+					<key>dev-entry</key>
+					<string>/dev/disk2</string>
+				</dict>
+				<dict>
+					<key>content-hint</key>
+					<string>7C3457EF-0000-11AA-AA11-00306543ECAC</string>
+					<key>dev-entry</key>
+					<string>/dev/disk2s1</string>
+				</dict>
+				<dict>
+					<key>content-hint</key>
+					<string>EF57347C-0000-11AA-AA11-00306543ECAC</string>
+					<key>dev-entry</key>
+					<string>/dev/disk3</string>
+				</dict>
+				<dict>
+					<key>content-hint</key>
+					<string>41504653-0000-11AA-AA11-00306543ECAC</string>
+					<key>dev-entry</key>
+					<string>/dev/disk3s1</string>
+					<key>mount-point</key>
+					<string>/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt</string>
+				</dict>
+			</array>
+			<key>writeable</key>
+			<true/>
+		</dict>
+	</array>
+	<key>revision</key>
+	<string>683.160.3</string>
+	<key>vendor</key>
+	<string>Apple</string>
+</dict>
+</plist>

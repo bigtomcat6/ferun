@@ -1,0 +1,11 @@
+# Actionlint configuration for the hosted experiment workflow.
+#
+# The repository's actionlint 1.7.12 release predates GitHub's documented
+# `xcode-27` / `xcode-27-xlarge` hosted images, so its built-in runner-label
+# table rejects the label even though actions/runner-images lists it.
+# Allowlisting the exact label is documentation for that one gap; do not add
+# arbitrary self-hosted labels here.  Delete this file when actionlint's
+# bundled table includes `xcode-27`.
+self-hosted-runner:
+  labels:
+    - xcode-27

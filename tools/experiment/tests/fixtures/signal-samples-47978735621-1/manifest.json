@@ -1,0 +1,233 @@
+{
+  "argv": [
+    "/usr/local/opt/python@3.14/bin/python3.14",
+    "tools/experiment/capture/capture_signal_samples.py",
+    "--out",
+    "/Users/runner/work/_temp/ferun-signal-samples.tEOyaQB3"
+  ],
+  "environment": {
+    "HOME": "/Users/runner",
+    "LANG": "C",
+    "LC_ALL": "C",
+    "NO_COLOR": "1",
+    "PATH": "/usr/local/lib/ruby/gems/3.4.0/bin:/usr/local/opt/ruby@3.4/bin:/usr/local/opt/pipx_bin:/Users/runner/.cargo/bin:/usr/local/opt/curl/bin:/usr/local/bin:/usr/local/sbin:/Users/runner/bin:/Users/runner/.yarn/bin:/Users/runner/Library/Android/sdk/tools:/Users/runner/Library/Android/sdk/platform-tools:/Library/Frameworks/Python.framework/Versions/Current/bin:/Library/Frameworks/Mono.framework/Versions/Current/Commands:/usr/bin:/bin:/usr/sbin:/sbin:/Users/runner/.dotnet/tools",
+    "TERM": "dumb",
+    "TMPDIR": "/Users/runner/work/_temp/ferun-signal-work.eq94y_yy/tmp",
+    "TZ": "UTC"
+  },
+  "errors": [],
+  "generated_at": "2026-12-08T03:26:01Z",
+  "ok": true,
+  "provenance": {
+    "command": [
+      "/usr/local/opt/python@3.14/bin/python3.14",
+      "tools/experiment/capture/capture_signal_samples.py",
+      "--out",
+      "/Users/runner/work/_temp/ferun-signal-samples.tEOyaQB3"
+    ],
+    "cwd": "/Users/runner/work/ferun/ferun",
+    "euid": 501,
+    "github": {
+      "event_name": "workflow_dispatch",
+      "job": "capture-signals",
+      "ref": "refs/heads/trial/b4-signals",
+      "ref_name": "trial/b4-signals",
+      "run_attempt": "1",
+      "run_id": "47978735621",
+      "sha": "c006a71c0e4fd9387cde4425b650e5615f3674df",
+      "workflow": "experiment-capture"
+    },
+    "image": {
+      "ImageOS": "macos26",
+      "ImageVersion": "20260824.0517.1"
+    },
+    "machine_assertion": {
+      "expected": "x86_64",
+      "observed": "x86_64",
+      "ok": true,
+      "runner_arch": "X64"
+    },
+    "macos": {
+      "sw_vers": {
+        "argv": [
+          "/usr/bin/sw_vers"
+        ],
+        "status": 0,
+        "stderr": "",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout": "ProductName:\t\tmacOS\nProductVersion:\t\t26.6.1\nBuildVersion:\t\t25G76\n",
+        "stdout_sha256": "65d64dac219c6f8889e5d23ad99d56b412cc9b2d9d82f663de36a69a05c82aa2"
+      },
+      "uname_all": {
+        "argv": [
+          "/usr/bin/uname",
+          "-a"
+        ],
+        "status": 0,
+        "stderr": "",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout": "Darwin sat12-jr310-0c376cbc-74b6-47d8-adf2-0ab7929dc311-0EE6C767EF2E.local 25.6.0 Darwin Kernel Version 25.6.0: Sat Jul 11 15:22:40 PDT 2026; root:xnu-12377.161.13~4/RELEASE_X86_64 x86_64\n",
+        "stdout_sha256": "75702c2b22c15e04b6cc1083c7b59b5c7db6bacb79edc7c1853c9fb7d28a3de4"
+      },
+      "uname_machine": {
+        "argv": [
+          "/usr/bin/uname",
+          "-m"
+        ],
+        "status": 0,
+        "stderr": "",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout": "x86_64\n",
+        "stdout_sha256": "aaf631698ae5160ceb04a97681a14887fdcab47cd6e0f163c87485b3b1340b62"
+      }
+    },
+    "python": {
+      "executable": "/usr/local/opt/python@3.14/bin/python3.14",
+      "machine": "x86_64",
+      "release": "25.6.0",
+      "system": "Darwin",
+      "version": "3.14.7"
+    },
+    "runner": {
+      "arch": "X64",
+      "environment": "github-hosted",
+      "name": "GitHub Actions 1000008269",
+      "os": "macOS",
+      "temp": "/Users/runner/work/_temp"
+    },
+    "uid": 501
+  },
+  "samples": [
+    {
+      "argv": [
+        "/usr/bin/mdutil"
+      ],
+      "captured_at": "2026-12-08T03:26:01Z",
+      "cwd": "/Users/runner/work/_temp/ferun-signal-work.eq94y_yy",
+      "duration_ms": 13,
+      "expectation_met": true,
+      "expected": "nonzero",
+      "expected_stdout": null,
+      "group": "signals",
+      "id": "mdutil.usage_no_argv",
+      "notes": "deliberate missing-argument usage error; this is not a normal `mdutil -s path` invocation and exercises only the non-zero status branch, because a genuinely non-zero normal status path is not known",
+      "published": true,
+      "required": true,
+      "spawn_error": null,
+      "status": 64,
+      "status_path": "raw/mdutil.usage_no_argv.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/mdutil.usage_no_argv.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 1280,
+        "path": "raw/mdutil.usage_no_argv.stdout",
+        "sha256": "a3b0deb7c0d098ebff041a8f8bf0cfbce6d0f39de380c5671108e937b8e16646"
+      },
+      "subject": {
+        "argv": [
+          "/usr/bin/mdutil"
+        ],
+        "kind": "usage_error"
+      },
+      "timed_out": false,
+      "timeout_seconds": 20
+    },
+    {
+      "argv": [
+        "/usr/bin/mdutil",
+        "-s",
+        "/Users/runner/work/_temp/ferun-signal-work.eq94y_yy/mdutil-missing/absent"
+      ],
+      "captured_at": "2026-12-08T03:26:01Z",
+      "cwd": "/Users/runner/work/_temp/ferun-signal-work.eq94y_yy",
+      "duration_ms": 15,
+      "expectation_met": true,
+      "expected": "zero",
+      "expected_stdout": {
+        "bytes": 97,
+        "sha256": "f721e2ea5884b832275588921f5db924d403bd8be5350c76c5335c8418a90a31",
+        "text": "Error: invalid path `/Users/runner/work/_temp/ferun-signal-work.eq94y_yy/mdutil-missing/absent'.\n"
+      },
+      "group": "signals",
+      "id": "mdutil.missing_path",
+      "notes": "known-missing private temp path; hosted run 47977579704 proved mdutil prints `Error: invalid path` on stdout and exits zero, so this is a status-zero invalid-path negative, not the non-zero production gate",
+      "published": true,
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/mdutil.missing_path.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/mdutil.missing_path.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 97,
+        "path": "raw/mdutil.missing_path.stdout",
+        "sha256": "f721e2ea5884b832275588921f5db924d403bd8be5350c76c5335c8418a90a31"
+      },
+      "subject": {
+        "exists_before": false,
+        "kind": "missing_path",
+        "path": "/Users/runner/work/_temp/ferun-signal-work.eq94y_yy/mdutil-missing/absent"
+      },
+      "timed_out": false,
+      "timeout_seconds": 20
+    },
+    {
+      "argv": [
+        "/usr/bin/stat",
+        "-f",
+        "%z",
+        "/Users/runner/work/_temp/ferun-signal-work.eq94y_yy/stat-size-scratch.txt"
+      ],
+      "captured_at": "2026-12-08T03:26:01Z",
+      "cwd": "/Users/runner/work/_temp/ferun-signal-work.eq94y_yy",
+      "duration_ms": 5,
+      "expectation_met": true,
+      "expected": "zero",
+      "expected_stdout": {
+        "bytes": 2,
+        "sha256": "06e9d52c1720fca412803e3b07c4b228ff113e303f4c7ab94665319d832bbfb7",
+        "text": "6\n"
+      },
+      "group": "signals",
+      "id": "stat.size_exact",
+      "notes": "exact production stat_size argv and output for a scratch file whose byte size is known",
+      "published": true,
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/stat.size_exact.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/stat.size_exact.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 2,
+        "path": "raw/stat.size_exact.stdout",
+        "sha256": "06e9d52c1720fca412803e3b07c4b228ff113e303f4c7ab94665319d832bbfb7"
+      },
+      "subject": {
+        "bytes": 6,
+        "content_utf8": "ferun\n",
+        "kind": "scratch_file",
+        "path": "/Users/runner/work/_temp/ferun-signal-work.eq94y_yy/stat-size-scratch.txt",
+        "sha256": "84c17973f7b3b47e21c1f780a2461fc9a648ef27aeac77841ef9745d624c8c7f"
+      },
+      "timed_out": false,
+      "timeout_seconds": 20
+    }
+  ],
+  "schema": "ferun.signal-sample-capture/v1",
+  "status": "complete",
+  "summary": {
+    "expectation_met": 3,
+    "required_failures": [],
+    "total": 3
+  }
+}

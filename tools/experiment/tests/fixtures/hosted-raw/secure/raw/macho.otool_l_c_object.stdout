@@ -1,0 +1,180 @@
+/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/c/capture-c-unsigned.o:
+Load command 0
+      cmd LC_SEGMENT_64
+  cmdsize 952
+  segname 
+   vmaddr 0x0000000000000000
+   vmsize 0x00000000000005a3
+  fileoff 1112
+ filesize 1443
+  maxprot 0x00000007
+ initprot 0x00000007
+   nsects 11
+    flags 0x0
+Section
+  sectname __text
+   segname __TEXT
+      addr 0x0000000000000000
+      size 0x000000000000006c
+    offset 1112
+     align 2^2 (4)
+    reloff 2560
+    nreloc 4
+     flags 0x80000400
+ reserved1 0
+ reserved2 0
+Section
+  sectname __cstring
+   segname __TEXT
+      addr 0x000000000000006c
+      size 0x0000000000000004
+    offset 1220
+     align 2^0 (1)
+    reloff 0
+    nreloc 0
+     flags 0x00000002
+ reserved1 0
+ reserved2 0
+Section
+  sectname __debug_abbrev
+   segname __DWARF
+      addr 0x0000000000000070
+      size 0x00000000000000a0
+    offset 1224
+     align 2^0 (1)
+    reloff 0
+    nreloc 0
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Section
+  sectname __debug_info
+   segname __DWARF
+      addr 0x0000000000000110
+      size 0x0000000000000089
+    offset 1384
+     align 2^0 (1)
+    reloff 0
+    nreloc 0
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Section
+  sectname __debug_str_offs
+   segname __DWARF
+      addr 0x0000000000000199
+      size 0x000000000000003c
+    offset 1521
+     align 2^0 (1)
+    reloff 0
+    nreloc 0
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Section
+  sectname __debug_str
+   segname __DWARF
+      addr 0x00000000000001d5
+      size 0x000000000000015c
+    offset 1581
+     align 2^0 (1)
+    reloff 0
+    nreloc 0
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Section
+  sectname __debug_addr
+   segname __DWARF
+      addr 0x0000000000000331
+      size 0x0000000000000020
+    offset 1929
+     align 2^0 (1)
+    reloff 2592
+    nreloc 3
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Section
+  sectname __debug_names
+   segname __DWARF
+      addr 0x0000000000000354
+      size 0x00000000000000b0
+    offset 1964
+     align 2^2 (4)
+    reloff 0
+    nreloc 0
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Section
+  sectname __compact_unwind
+   segname __LD
+      addr 0x0000000000000408
+      size 0x0000000000000040
+    offset 2144
+     align 2^3 (8)
+    reloff 2616
+    nreloc 2
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Section
+  sectname __debug_line
+   segname __DWARF
+      addr 0x0000000000000448
+      size 0x000000000000009f
+    offset 2208
+     align 2^0 (1)
+    reloff 2632
+    nreloc 1
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Section
+  sectname __debug_line_str
+   segname __DWARF
+      addr 0x00000000000004e7
+      size 0x00000000000000bc
+    offset 2367
+     align 2^0 (1)
+    reloff 0
+    nreloc 0
+     flags 0x02000000
+ reserved1 0
+ reserved2 0
+Load command 1
+      cmd LC_BUILD_VERSION
+  cmdsize 24
+ platform 1
+    minos 26.0
+      sdk 26.5
+   ntools 0
+Load command 2
+     cmd LC_SYMTAB
+ cmdsize 24
+  symoff 2640
+   nsyms 7
+  stroff 2752
+ strsize 56
+Load command 3
+            cmd LC_DYSYMTAB
+        cmdsize 80
+      ilocalsym 0
+      nlocalsym 4
+     iextdefsym 4
+     nextdefsym 2
+      iundefsym 6
+      nundefsym 1
+         tocoff 0
+           ntoc 0
+      modtaboff 0
+        nmodtab 0
+   extrefsymoff 0
+    nextrefsyms 0
+ indirectsymoff 0
+  nindirectsyms 0
+      extreloff 0
+        nextrel 0
+      locreloff 0
+        nlocrel 0
