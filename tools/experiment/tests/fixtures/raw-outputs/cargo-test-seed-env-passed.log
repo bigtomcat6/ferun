@@ -1,0 +1,9 @@
+
+running 4 tests
+test member_seed_rebuilds_manifest_dir_package_and_reuses_pure_leaf ... ok
+test member_seed_common_timestamp_reuses_worktree_added_recipient_and_rebuilds_newer_edit ... ok
+test member_seed_preserves_ordinary_option_env_and_cargo_recompiles_on_value_change ... ok
+test member_seed_omits_proc_macro_consumer_after_untracked_consumer_input_edit ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.91s
+

@@ -1,0 +1,7 @@
+[workspace]
+members = ["app", "dep"]
+resolver = "2"
+
+[profile.dev]
+debug = 2
+incremental = false

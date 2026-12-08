@@ -1,0 +1,138 @@
+{
+  "schema": "ferun.formal-artifact-replay/v1",
+  "capture": {
+    "run": {
+      "id": "47956854960",
+      "attempt": 1,
+      "workflow": "experiment",
+      "head_sha": "39528135b3fa31a5f5493b8e199538e53158d890"
+    },
+    "artifacts": {
+      "ci_fork": "scenario-one-formal-ci-fork-47956854960-1",
+      "on_ferun_members": "scenario-one-formal-on-ferun-members-47956854960-1"
+    }
+  },
+  "notes": [
+    "Every file under raw/ is copied byte-for-byte from the public run artifact; no normalization, reserialization, or redaction is applied.",
+    "A replay may apply only the explicit disposable-root prefix substitution declared in test_scenario_one_formal_replay.py so filesystem assertions can run on a static runner.",
+    "install.stdout.json is the public ferun.install/v1 command output. It is not a ferun.install.receipt/v1 durable receipt and is never replayed as one."
+  ],
+  "samples": [
+    {
+      "artifact": "scenario-one-formal-on-ferun-members-47956854960-1",
+      "bytes": 8119,
+      "description": "Genuine single-line FERUN_HOOK_SEED_EVIDENCE from the passing ferun-members formal cell; before_df and after_df each retain three equal readings and zero drift.",
+      "durable_receipt": false,
+      "id": "formal.hook-seed-evidence",
+      "kind": "scenario.hook-evidence",
+      "path": "raw/hook-seed-evidence-worktree-add-1.stderr",
+      "sha256": "87c9c03f4db40d0638a78b9d05c856db99846f30a69d82adbaef2b4e5870c6ca",
+      "source_path": "raw/logs/worktree-add-1.stderr"
+    },
+    {
+      "artifact": "scenario-one-formal-ci-fork-47956854960-1",
+      "bytes": 99,
+      "description": "Direct stdout of the fork cell's du -sk of the hard-coded shared Cargo target directory.",
+      "durable_receipt": false,
+      "id": "formal.du-cargo-targets-shared",
+      "kind": "du.sk",
+      "path": "raw/cargo-targets-shared.txt",
+      "sha256": "8a1c8f2d367bb1ce8bbc63db4f9dfe59cc604fd2e0d7504db4a85595127cdfff",
+      "source_path": "report/df/cargo-targets-shared.txt"
+    },
+    {
+      "artifact": "scenario-one-formal-on-ferun-members-47956854960-1",
+      "bytes": 5075,
+      "description": "Public ferun.install/v1 install stdout captured from the passing ferun-members formal cell.",
+      "durable_receipt": false,
+      "id": "formal.install.stdout",
+      "kind": "ferun.install.stdout",
+      "path": "raw/install.stdout.json",
+      "sha256": "654e4a141e92b0d602c3da34dc02b8b74f3b82d8f7778e789e79376621ec3b33",
+      "source_path": "raw/logs/install.stdout.json"
+    },
+    {
+      "artifact": "scenario-one-formal-on-ferun-members-47956854960-1",
+      "bytes": 1586,
+      "description": "Public ferun.uninstall/v1 uninstall stdout captured from the passing ferun-members formal cell.",
+      "durable_receipt": false,
+      "id": "formal.uninstall.stdout",
+      "kind": "ferun.uninstall.stdout",
+      "path": "raw/uninstall.stdout.json",
+      "sha256": "485d4e9c7ff706b13b0da04580cc9486664b2dea5009642a6d0ce67a204f7981",
+      "source_path": "raw/logs/uninstall.stdout.json"
+    }
+  ],
+  "replays": [
+    {
+      "expect": {
+        "after_drift_kib": 0,
+        "after_git_kib": 1053500,
+        "after_samples_used_kib": [
+          1053012,
+          1053012,
+          1053012
+        ],
+        "after_used_kib": 1053012,
+        "before_drift_kib": 0,
+        "before_git_kib": 1051000,
+        "before_samples_used_kib": [
+          1052000,
+          1052000,
+          1052000
+        ],
+        "before_used_kib": 1052000,
+        "git_delta_kib": 2500,
+        "overhead_kib": 488,
+        "seed_admitted": 12,
+        "seed_delta_kib": 1012,
+        "seed_excluded": 22,
+        "seed_mode": "members",
+        "seed_schema": "ferun.seed/v1",
+        "worktree_delta_kib": 1000
+      },
+      "id": "formal.hook-seed-evidence",
+      "kind": "scenario.hook-evidence",
+      "samples": [
+        "formal.hook-seed-evidence"
+      ]
+    },
+    {
+      "expect": {
+        "kib": 765732,
+        "path": "/Users/runner/work/_temp/scenario-one/fork/private-volume-2tv_oges/apfs/home/.cargo/targets"
+      },
+      "id": "formal.du-cargo-targets-shared",
+      "kind": "du.sk",
+      "samples": [
+        "formal.du-cargo-targets-shared"
+      ]
+    },
+    {
+      "expect": {
+        "action": "install",
+        "changed": true,
+        "durable_receipt": false,
+        "schema": "ferun.install/v1"
+      },
+      "id": "formal.install.stdout",
+      "kind": "ferun.install.stdout",
+      "samples": [
+        "formal.install.stdout"
+      ]
+    },
+    {
+      "expect": {
+        "action": "uninstall",
+        "durable_receipt": false,
+        "removed": true,
+        "schema": "ferun.uninstall/v1"
+      },
+      "id": "formal.uninstall.stdout",
+      "kind": "ferun.uninstall.stdout",
+      "samples": [
+        "formal.uninstall.stdout"
+      ]
+    }
+  ]
+}

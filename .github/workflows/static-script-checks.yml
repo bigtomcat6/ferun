@@ -1,0 +1,282 @@
+# Static script checks used as the earliest dependency of both the normal
+# scenario-one preflight and the focused launchd diagnostic.
+#
+# The gates are deliberately narrow:
+#   * ShellCheck runs at error severity only on the benchmark Bash scripts; a
+#     style warning is not a gate.
+#   * PSScriptAnalyzer is pinned to one exact module version and fails only on
+#     Error severity plus the single PSAvoidAssignmentToAutomaticVariable
+#     warning.  The current PR4 script at the supplied validated pin is the
+#     positive target; the exact public 2e78b97 blob is an immutable negative
+#     control that must trip the rule.  The control is parsed only and is
+#     never executed.
+#
+# No secrets, no pull_request_target, no self-hosted runner.  Every action is
+# pinned to a full commit SHA.
+
+name: static-script-checks
+
+on:
+  workflow_call:
+    inputs:
+      pr4_pin:
+        description: "Validated 40-hex PR4 commit containing the current hosted-install-windows.ps1"
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      pr4_pin:
+        description: "Validated 40-hex PR4 commit containing the current hosted-install-windows.ps1"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck-errors:
+    name: shellcheck-errors
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Runner info (first step)
+        shell: bash
+        run: |
+          echo "runner=${RUNNER_NAME:-unknown} os=${RUNNER_OS:-unknown} arch=${RUNNER_ARCH:-unknown} image=${ImageOS:-unknown}"
+          uname -a || true
+          df -h . || true
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: ShellCheck errors only on benchmark Bash
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/static-shellcheck"
+          mkdir -p "$out"
+          command -v shellcheck >/dev/null 2>&1 || {
+            echo "::error::shellcheck is unavailable on this runner; refusing to claim a pass"
+            exit 1
+          }
+          shellcheck --version | tee "$out/shellcheck-version.txt"
+          status=0
+          : >"$out/shellcheck.txt"
+          for script in tools/experiment/scripts/*.sh; do
+            echo "== $script" | tee -a "$out/shellcheck.txt"
+            bash -n "$script" || status=1
+            shellcheck --severity=error "$script" 2>&1 | tee -a "$out/shellcheck.txt" || status=1
+          done
+          if [ "$status" -ne 0 ]; then
+            echo "::error::ShellCheck error-severity findings in the benchmark Bash scripts"
+            exit 1
+          fi
+      - name: Upload ShellCheck evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: static-shellcheck-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/static-shellcheck
+          if-no-files-found: warn
+          retention-days: 14
+
+  hosted-replay:
+    name: hosted-replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # The dedicated static gate requires every declared parser group; local
+      # discovery may replay the available groups without claiming full
+      # capture.  A missing group is a hard failure here, never a skip.
+      FERUN_HOSTED_REPLAY_REQUIRE_FULL: "1"
+    steps:
+      - name: Runner info (first step)
+        shell: bash
+        run: |
+          echo "runner=${RUNNER_NAME:-unknown} os=${RUNNER_OS:-unknown} arch=${RUNNER_ARCH:-unknown} image=${ImageOS:-unknown}"
+          uname -a || true
+          df -h . || true
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Replay generic parser raw outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/hosted-replay"
+          mkdir -p "$out"
+          python3 -m unittest discover -s tools/experiment/tests \
+            -p 'test_parser_raw_outputs.py' -v 2>&1 | tee "$out/parser-raw-outputs.txt"
+      - name: Replay authentic hosted samples through production parsers
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/hosted-replay"
+          mkdir -p "$out"
+          python3 -m unittest discover -s tools/experiment/tests \
+            -p 'test_scenario_one_hosted_replay.py' -v 2>&1 | tee "$out/replay.txt"
+      - name: Replay formal artifact full-stream samples
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/hosted-replay"
+          mkdir -p "$out"
+          python3 -m unittest discover -s tools/experiment/tests \
+            -p 'test_scenario_one_formal_replay.py' -v 2>&1 | tee "$out/formal-replay.txt"
+      - name: Replay APFS identity collector parsers
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/hosted-replay"
+          mkdir -p "$out"
+          python3 -m unittest discover -s tools/experiment/tests \
+            -p 'test_apfs_identity_capture.py' -v 2>&1 | tee "$out/apfs-identity.txt"
+      - name: Replay signal capture samples
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/hosted-replay"
+          mkdir -p "$out"
+          python3 -m unittest discover -s tools/experiment/tests \
+            -p 'test_signal_samples.py' -v 2>&1 | tee "$out/signal-samples.txt"
+      - name: Upload hosted replay evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: static-hosted-replay-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/hosted-replay
+          if-no-files-found: warn
+          retention-days: 14
+
+  powershell-analyzer:
+    name: powershell-analyzer
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PR4_PIN: ${{ inputs.pr4_pin }}
+      PSSA_VERSION: "1.25.0"
+      NEGATIVE_CONTROL_COMMIT: "2e78b97ff4fd88013eabd08bb1d6658b4f8dec5e"
+      NEGATIVE_CONTROL_SHA256: "fc9c8991fe7c26cf11d80cf0c07f9a24ed58d4aa0f6fc62a7bb4b094a0c52c99"
+    steps:
+      - name: Runner info (first step)
+        shell: pwsh
+        run: |
+          "runner=$env:RUNNER_NAME os=$env:RUNNER_OS arch=$env:RUNNER_ARCH image=$env:ImageOS"
+          Get-ComputerInfo | Select-Object WindowsProductName, WindowsVersion | Format-List
+
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Validate PR4 pin and materialize the analyzer targets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pin = $env:PR4_PIN
+          if ($pin -cnotmatch '\A[0-9a-f]{40}\z' -or $pin -eq ('0' * 40)) {
+            throw 'PR4_PIN must be the validated 40-hex PR4 commit'
+          }
+          $root = Join-Path $env:RUNNER_TEMP 'pssa'
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          # Fetch the exact public commits explicitly; never trust a moving
+          # branch tip and never execute either script.
+          git fetch --no-tags --depth=1 https://github.com/bigtomcat6/ferun.git $pin
+          if ($LASTEXITCODE -ne 0) { throw 'Could not fetch PR4 pin' }
+          git cat-file -e "${pin}^{commit}"
+          if ($LASTEXITCODE -ne 0) { throw 'PR4 pin is not a commit' }
+          git fetch --no-tags --depth=1 https://github.com/bigtomcat6/ferun.git $env:NEGATIVE_CONTROL_COMMIT
+          if ($LASTEXITCODE -ne 0) { throw 'Could not fetch negative control' }
+          git cat-file -e "${env:NEGATIVE_CONTROL_COMMIT}^{commit}"
+          if ($LASTEXITCODE -ne 0) { throw 'Negative control is not a commit' }
+          $current = Join-Path $root 'current.ps1'
+          $control = Join-Path $root 'negative-control-2e78b97.ps1'
+          # Binary-safe: `Set-Content`/`>` can transcode or add a BOM and
+          # change the bytes the analyzer sees.  Use Python write_bytes and
+          # the exact blob output.
+          $blob = "import subprocess, sys, pathlib; pathlib.Path(sys.argv[1]).write_bytes(subprocess.check_output(['git', 'cat-file', 'blob', sys.argv[2]]))"
+          python -c $blob $current "${pin}:.github/scripts/hosted-install-windows.ps1"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not materialize PR4 script' }
+          python -c $blob $control "${env:NEGATIVE_CONTROL_COMMIT}:.github/scripts/hosted-install-windows.ps1"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not materialize negative control script' }
+          $controlHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $control).Hash.ToLowerInvariant()
+          if ($controlHash -ne $env:NEGATIVE_CONTROL_SHA256) {
+            throw "negative control blob changed: $controlHash"
+          }
+          "current_sha256=$((Get-FileHash -Algorithm SHA256 -LiteralPath $current).Hash.ToLowerInvariant())" | Set-Content -LiteralPath (Join-Path $root 'blobs.txt')
+          "negative_control_sha256=$controlHash" | Add-Content -LiteralPath (Join-Path $root 'blobs.txt')
+          "negative_control_commit=$env:NEGATIVE_CONTROL_COMMIT" | Add-Content -LiteralPath (Join-Path $root 'blobs.txt')
+
+      - name: Install pinned PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Get-Module -ListAvailable -Name PSScriptAnalyzer |
+              Where-Object { $_.Version.ToString() -eq $env:PSSA_VERSION }) {
+            Import-Module PSScriptAnalyzer -RequiredVersion $env:PSSA_VERSION -Force
+          } else {
+            Install-Module PSScriptAnalyzer -RequiredVersion $env:PSSA_VERSION `
+              -Scope CurrentUser -Repository PSGallery -Force
+            Import-Module PSScriptAnalyzer -RequiredVersion $env:PSSA_VERSION -Force
+          }
+          $actual = (Get-Module PSScriptAnalyzer).Version.ToString()
+          if ($actual -ne $env:PSSA_VERSION) {
+            throw "PSScriptAnalyzer version $actual != pinned $env:PSSA_VERSION"
+          }
+          "PSScriptAnalyzer=$actual" | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'pssa\versions.txt')
+          "PowerShell=$($PSVersionTable.PSVersion)" | Add-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'pssa\versions.txt')
+
+      - name: Gate the current PR4 script and prove the negative control
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'pssa'
+          $current = Join-Path $root 'current.ps1'
+          $control = Join-Path $root 'negative-control-2e78b97.ps1'
+          $currentFindings = @(Invoke-ScriptAnalyzer -Path $current -Severity Error, Warning)
+          ConvertTo-Json -InputObject $currentFindings -Depth 8 |
+            Set-Content -LiteralPath (Join-Path $root 'current.json') -Encoding utf8
+          $gated = @($currentFindings | Where-Object {
+            $_.Severity -eq 'Error' -or $_.RuleName -eq 'PSAvoidAssignmentToAutomaticVariable'
+          })
+          if ($gated.Count -gt 0) {
+            $gated | Format-Table RuleName, Severity, Line, Message -AutoSize | Out-String |
+              Write-Output
+            throw "current PR4 script has $($gated.Count) gated finding(s): Error or PSAvoidAssignmentToAutomaticVariable"
+          }
+          # Negative control: the immutable old public blob must trip exactly
+          # the warning class the gate is meant to catch.  Analyze only; never run.
+          $controlFindings = @(Invoke-ScriptAnalyzer -Path $control -Severity Error, Warning)
+          $controlFindings | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $root 'negative-control.json') -Encoding utf8
+          $expected = @($controlFindings | Where-Object {
+            $_.RuleName -eq 'PSAvoidAssignmentToAutomaticVariable'
+          })
+          if ($expected.Count -eq 0) {
+            throw "negative control 2e78b97 did not trip PSAvoidAssignmentToAutomaticVariable"
+          }
+          # The rule must flag the old assignment itself, not another variable.
+          $controlLines = Get-Content -LiteralPath $control
+          $homeDiag = @($expected | Where-Object {
+            $_.Line -gt 0 -and $_.Line -le $controlLines.Count -and
+            $controlLines[$_.Line - 1] -match '^\s*\$home\s*='
+          })
+          if ($homeDiag.Count -eq 0) {
+            throw "negative control missing PSAvoidAssignmentToAutomaticVariable diagnostic for home"
+          }
+          "gate=pass" | Set-Content -LiteralPath (Join-Path $root 'gate.txt')
+          "negative_control=detected" | Add-Content -LiteralPath (Join-Path $root 'gate.txt')
+
+      - name: Upload analyzer evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: static-pssa-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pssa
+          if-no-files-found: warn
+          retention-days: 14

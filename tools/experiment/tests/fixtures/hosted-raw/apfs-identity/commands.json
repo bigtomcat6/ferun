@@ -1,0 +1,662 @@
+{
+  "commands": [
+    {
+      "argv": [
+        "/usr/bin/sw_vers"
+      ],
+      "cwd": null,
+      "duration_ms": 50,
+      "id": "sw_vers",
+      "published": true,
+      "spawn_error": null,
+      "started_at": "2026-12-08T00:21:51Z",
+      "status": {
+        "bytes": 2,
+        "path": "raw/001-sw-vers.status",
+        "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/001-sw-vers.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 65,
+        "path": "raw/001-sw-vers.stdout",
+        "sha256": "65d64dac219c6f8889e5d23ad99d56b412cc9b2d9d82f663de36a69a05c82aa2"
+      },
+      "timed_out": false,
+      "withheld": false,
+      "withheld_reason": null
+    },
+    {
+      "argv": [
+        "/usr/bin/uname",
+        "-a"
+      ],
+      "cwd": null,
+      "duration_ms": 11,
+      "id": "uname_all",
+      "published": true,
+      "spawn_error": null,
+      "started_at": "2026-12-08T00:21:51Z",
+      "status": {
+        "bytes": 2,
+        "path": "raw/002-uname-all.status",
+        "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/002-uname-all.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 188,
+        "path": "raw/002-uname-all.stdout",
+        "sha256": "6f845b4cbcfcf00008dbc2c90673a8a7fa0b0434f94e8b174c45c4a98d065f2c"
+      },
+      "timed_out": false,
+      "withheld": false,
+      "withheld_reason": null
+    },
+    {
+      "argv": [
+        "/usr/bin/uname",
+        "-m"
+      ],
+      "cwd": null,
+      "duration_ms": 11,
+      "id": "uname_machine",
+      "published": true,
+      "spawn_error": null,
+      "started_at": "2026-12-08T00:21:51Z",
+      "status": {
+        "bytes": 2,
+        "path": "raw/003-uname-machine.status",
+        "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/003-uname-machine.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 7,
+        "path": "raw/003-uname-machine.stdout",
+        "sha256": "aaf631698ae5160ceb04a97681a14887fdcab47cd6e0f163c87485b3b1340b62"
+      },
+      "timed_out": false,
+      "withheld": false,
+      "withheld_reason": null
+    },
+    {
+      "argv": [
+        "/usr/bin/arch"
+      ],
+      "cwd": null,
+      "duration_ms": 89,
+      "id": "arch",
+      "published": true,
+      "spawn_error": null,
+      "started_at": "2026-12-08T00:21:51Z",
+      "status": {
+        "bytes": 2,
+        "path": "raw/004-arch.status",
+        "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/004-arch.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 4,
+        "path": "raw/004-arch.stdout",
+        "sha256": "dcfe83f89f01bf7858bac6f03be1c14a5d03eef68b7d24116d5a80111445189c"
+      },
+      "timed_out": false,
+      "withheld": false,
+      "withheld_reason": null
+    },
+    {
+      "argv": [
+        "/usr/local/opt/python@3.14/bin/python3.14",
+        "--version"
+      ],
+      "cwd": null,
+      "duration_ms": 142,
+      "id": "python_version",
+      "published": true,
+      "spawn_error": null,
+      "started_at": "2026-12-08T00:21:51Z",
+      "status": {
+        "bytes": 2,
+        "path": "raw/005-python-version.status",
+        "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/005-python-version.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 14,
+        "path": "raw/005-python-version.stdout",
+        "sha256": "0366d77cc1f1ac88ea458231ba4f639323d5caf34de0d50b7618277fd4395f1f"
+      },
+      "timed_out": false,
+      "withheld": false,
+      "withheld_reason": null
+    },
+    {
+      "argv": [
+        "/usr/bin/hdiutil",
+        "create",
+        "-quiet",
+        "-type",
+        "SPARSE",
+        "-size",
+        "1g",
+        "-fs",
+        "APFS",
+        "-volname",
+        "FerunApfsIdentity",
+        "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage"
+      ],
+      "cwd": null,
+      "duration_ms": 2392,
+      "id": "hdiutil_create",
+      "published": true,
+      "spawn_error": null,
+      "started_at": "2026-12-08T00:21:52Z",
+      "status": {
+        "bytes": 2,
+        "path": "raw/006-hdiutil-create.status",
+        "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/006-hdiutil-create.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 0,
+        "path": "raw/006-hdiutil-create.stdout",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "timed_out": false,
+      "withheld": false,
+      "withheld_reason": null
+    },
+    {
+      "argv": [
+        "/usr/bin/hdiutil",
+        "imageinfo",
+        "-plist",
+        "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage"
+      ],
+      "cwd": null,
+      "duration_ms": 1146,
+      "id": "hdiutil_imageinfo_after_create",
+      "published": true,
+      "spawn_error": null,
+      "started_at": "2026-12-08T00:21:54Z",
+      "status": {
+        "bytes": 2,
+        "path": "raw/007-hdiutil-imageinfo-after-create.status",
+        "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/007-hdiutil-imageinfo-after-create.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 4576,
+        "path": "raw/007-hdiutil-imageinfo-after-create.stdout",
+        "sha256": "14aeb58c8f0cce9ab36715408a51750cf749e510f125967217e7f3e3a08003ce"
+      },
+      "timed_out": false,
+      "withheld": false,
+      "withheld_reason": null
+    },
+    {
+      "argv": [
+        "/usr/bin/hdiutil",
+        "info",
+        "-plist"
+      ],
+      "cwd": null,
+      "duration_ms": 36,
+      "id": "hdiutil_info_before_attach",
+      "published": true,
+      "spawn_error": null,
+      "started_at": "2026-12-08T00:21:56Z",
+      "status": {
+        "bytes": 2,
+        "path": "raw/008-hdiutil-info-before-attach.status",
+        "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/008-hdiutil-info-before-attach.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 359,
+        "path": "raw/008-hdiutil-info-before-attach.stdout",
+        "sha256": "a69b71579f66e204297541105f78393d142db2098a0a23d9ef162c30c11502b8"
+      },
+      "timed_out": false,
+      "withheld": false,
+      "withheld_reason": null
+    },
+    {
+      "argv": [
+        "/sbin/mount"
+      ],
+      "cwd": "/",
+      "duration_ms": 32,
+      "id": "mount_before_attach",
+      "published": true,
+      "spawn_error": null,
+      "started_at": "2026-12-08T00:21:56Z",
+      "status": {
+        "bytes": 2,
+        "path": "raw/009-mount-before-attach.status",
+        "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/009-mount-before-attach.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 497,
+        "path": "raw/009-mount-before-attach.stdout",
+        "sha256": "c3ff5453fc406a74f61ef587892ad9c0323b9b091256bab74a9b39402b918ae5"
+      },
+      "timed_out": false,
+      "withheld": false,
+      "withheld_reason": null
+    },
+    {
+      "argv": [
+        "/usr/bin/hdiutil",
+        "attach",
+        "-plist",
+        "-nobrowse",
+        "-mountpoint",
+        "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt",
+        "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage"
+      ],
+      "cwd": null,
+      "duration_ms": 781,
+      "id": "hdiutil_attach",
+      "published": true,
+      "spawn_error": null,
+      "started_at": "2026-12-08T00:21:56Z",
+      "status": {
+        "bytes": 2,
+        "path": "raw/010-hdiutil-attach.status",
+        "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/010-hdiutil-attach.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 1529,
+        "path": "raw/010-hdiutil-attach.stdout",
+        "sha256": "91af571b1c7f44f96dd4056f69997ede12cd80e4488336226be692696c2d0017"
+      },
+      "timed_out": false,
+      "withheld": false,
+      "withheld_reason": null
+    },
+    {
+      "argv": [
+        "/usr/bin/hdiutil",
+        "info",
+        "-plist"
+      ],
+      "cwd": null,
+      "duration_ms": 56,
+      "id": "hdiutil_info_attached",
+      "published": true,
+      "spawn_error": null,
+      "started_at": "2026-12-08T00:21:56Z",
+      "status": {
+        "bytes": 2,
+        "path": "raw/011-hdiutil-info-attached.status",
+        "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/011-hdiutil-info-attached.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 1912,
+        "path": "raw/011-hdiutil-info-attached.stdout",
+        "sha256": "ae3d1aa9cc2243ec92f49e59f3c82359cc32d1d40458ca72fd77db19fa2e5d8e"
+      },
+      "timed_out": false,
+      "withheld": false,
+      "withheld_reason": null
+    },
+    {
+      "argv": [
+        "/sbin/mount"
+      ],
+      "cwd": "/",
+      "duration_ms": 37,
+      "id": "mount_attached",
+      "published": true,
+      "spawn_error": null,
+      "started_at": "2026-12-08T00:21:57Z",
+      "status": {
+        "bytes": 2,
+        "path": "raw/012-mount-attached.status",
+        "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/012-mount-attached.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 646,
+        "path": "raw/012-mount-attached.stdout",
+        "sha256": "90b3cd2c6493238c90122b30a20de930e9301ef448fc47a89d663a7dbda199ea"
+      },
+      "timed_out": false,
+      "withheld": false,
+      "withheld_reason": null
+    },
+    {
+      "argv": [
+        "/usr/bin/hdiutil",
+        "imageinfo",
+        "-plist",
+        "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage"
+      ],
+      "cwd": null,
+      "duration_ms": 208,
+      "id": "hdiutil_imageinfo_attached",
+      "published": true,
+      "spawn_error": null,
+      "started_at": "2026-12-08T00:21:57Z",
+      "status": {
+        "bytes": 2,
+        "path": "raw/013-hdiutil-imageinfo-attached.status",
+        "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/013-hdiutil-imageinfo-attached.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 4576,
+        "path": "raw/013-hdiutil-imageinfo-attached.stdout",
+        "sha256": "14aeb58c8f0cce9ab36715408a51750cf749e510f125967217e7f3e3a08003ce"
+      },
+      "timed_out": false,
+      "withheld": false,
+      "withheld_reason": null
+    },
+    {
+      "argv": [
+        "/usr/sbin/diskutil",
+        "info",
+        "-plist",
+        "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt"
+      ],
+      "cwd": null,
+      "duration_ms": 219,
+      "id": "diskutil_info_mount",
+      "published": true,
+      "spawn_error": null,
+      "started_at": "2026-12-08T00:21:57Z",
+      "status": {
+        "bytes": 2,
+        "path": "raw/014-diskutil-info-mount.status",
+        "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/014-diskutil-info-mount.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 3044,
+        "path": "raw/014-diskutil-info-mount.stdout",
+        "sha256": "b08a3f2571d6cbe19cc596c5d8d31c5b0512edfba47e356cbbef619f7d10db37"
+      },
+      "timed_out": false,
+      "withheld": false,
+      "withheld_reason": null
+    },
+    {
+      "argv": [
+        "/usr/sbin/diskutil",
+        "info",
+        "-plist",
+        "/"
+      ],
+      "cwd": null,
+      "duration_ms": 118,
+      "id": "diskutil_info_root",
+      "published": true,
+      "spawn_error": null,
+      "started_at": "2026-12-08T00:21:57Z",
+      "status": {
+        "bytes": 2,
+        "path": "raw/015-diskutil-info-root.status",
+        "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/015-diskutil-info-root.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 3682,
+        "path": "raw/015-diskutil-info-root.stdout",
+        "sha256": "a7129228331b79419e1a7a0f6bbae86b71726dd655bd921b61bac750025314b7"
+      },
+      "timed_out": false,
+      "withheld": false,
+      "withheld_reason": null
+    },
+    {
+      "argv": [
+        "/usr/sbin/diskutil",
+        "info",
+        "-plist",
+        "/System/Volumes/Data"
+      ],
+      "cwd": null,
+      "duration_ms": 119,
+      "id": "diskutil_info_data",
+      "published": true,
+      "spawn_error": null,
+      "started_at": "2026-12-08T00:21:57Z",
+      "status": {
+        "bytes": 2,
+        "path": "raw/016-diskutil-info-data.status",
+        "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/016-diskutil-info-data.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 3340,
+        "path": "raw/016-diskutil-info-data.stdout",
+        "sha256": "3e365277816fb959aefa8ecefaf9eff71445129f2f58e52cd3ca79c26cc545f1"
+      },
+      "timed_out": false,
+      "withheld": false,
+      "withheld_reason": null
+    },
+    {
+      "argv": [
+        "/usr/bin/hdiutil",
+        "info",
+        "-plist"
+      ],
+      "cwd": null,
+      "duration_ms": 23,
+      "id": "hdiutil_info_before_detach",
+      "published": true,
+      "spawn_error": null,
+      "started_at": "2026-12-08T00:21:57Z",
+      "status": {
+        "bytes": 2,
+        "path": "raw/017-hdiutil-info-before-detach.status",
+        "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/017-hdiutil-info-before-detach.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 1912,
+        "path": "raw/017-hdiutil-info-before-detach.stdout",
+        "sha256": "ae3d1aa9cc2243ec92f49e59f3c82359cc32d1d40458ca72fd77db19fa2e5d8e"
+      },
+      "timed_out": false,
+      "withheld": false,
+      "withheld_reason": null
+    },
+    {
+      "argv": [
+        "/usr/bin/hdiutil",
+        "detach",
+        "/dev/disk3s1"
+      ],
+      "cwd": null,
+      "duration_ms": 2169,
+      "id": "hdiutil_detach",
+      "published": true,
+      "spawn_error": null,
+      "started_at": "2026-12-08T00:21:57Z",
+      "status": {
+        "bytes": 2,
+        "path": "raw/018-hdiutil-detach.status",
+        "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/018-hdiutil-detach.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 17,
+        "path": "raw/018-hdiutil-detach.stdout",
+        "sha256": "8e7424d5bae883508e399372acd069c965cf7a3d8d04f370bb4d33df3325d734"
+      },
+      "timed_out": false,
+      "withheld": false,
+      "withheld_reason": null
+    },
+    {
+      "argv": [
+        "/usr/bin/hdiutil",
+        "info",
+        "-plist"
+      ],
+      "cwd": null,
+      "duration_ms": 34,
+      "id": "hdiutil_info_after_detach",
+      "published": true,
+      "spawn_error": null,
+      "started_at": "2026-12-08T00:21:59Z",
+      "status": {
+        "bytes": 2,
+        "path": "raw/019-hdiutil-info-after-detach.status",
+        "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/019-hdiutil-info-after-detach.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 359,
+        "path": "raw/019-hdiutil-info-after-detach.stdout",
+        "sha256": "a69b71579f66e204297541105f78393d142db2098a0a23d9ef162c30c11502b8"
+      },
+      "timed_out": false,
+      "withheld": false,
+      "withheld_reason": null
+    },
+    {
+      "argv": [
+        "/sbin/mount"
+      ],
+      "cwd": "/",
+      "duration_ms": 16,
+      "id": "mount_after_detach",
+      "published": true,
+      "spawn_error": null,
+      "started_at": "2026-12-08T00:22:00Z",
+      "status": {
+        "bytes": 2,
+        "path": "raw/020-mount-after-detach.status",
+        "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/020-mount-after-detach.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 497,
+        "path": "raw/020-mount-after-detach.stdout",
+        "sha256": "c3ff5453fc406a74f61ef587892ad9c0323b9b091256bab74a9b39402b918ae5"
+      },
+      "timed_out": false,
+      "withheld": false,
+      "withheld_reason": null
+    },
+    {
+      "argv": [
+        "/usr/bin/hdiutil",
+        "imageinfo",
+        "-plist",
+        "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage"
+      ],
+      "cwd": null,
+      "duration_ms": 336,
+      "id": "hdiutil_imageinfo_after_detach",
+      "published": true,
+      "spawn_error": null,
+      "started_at": "2026-12-08T00:22:00Z",
+      "status": {
+        "bytes": 2,
+        "path": "raw/021-hdiutil-imageinfo-after-detach.status",
+        "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/021-hdiutil-imageinfo-after-detach.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 4576,
+        "path": "raw/021-hdiutil-imageinfo-after-detach.stdout",
+        "sha256": "14aeb58c8f0cce9ab36715408a51750cf749e510f125967217e7f3e3a08003ce"
+      },
+      "timed_out": false,
+      "withheld": false,
+      "withheld_reason": null
+    }
+  ],
+  "schema": "ferun.apfs-identity-capture.commands/v1"
+}

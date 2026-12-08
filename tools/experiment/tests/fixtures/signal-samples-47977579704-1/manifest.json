@@ -1,0 +1,196 @@
+{
+  "argv": [
+    "/usr/local/opt/python@3.14/bin/python3.14",
+    "tools/experiment/capture/capture_signal_samples.py",
+    "--out",
+    "/Users/runner/work/_temp/ferun-signal-samples.d0wwKgdR"
+  ],
+  "environment": {
+    "HOME": "/Users/runner",
+    "LANG": "C",
+    "LC_ALL": "C",
+    "NO_COLOR": "1",
+    "PATH": "/usr/local/lib/ruby/gems/3.4.0/bin:/usr/local/opt/ruby@3.4/bin:/usr/local/opt/pipx_bin:/Users/runner/.cargo/bin:/usr/local/opt/curl/bin:/usr/local/bin:/usr/local/sbin:/Users/runner/bin:/Users/runner/.yarn/bin:/Users/runner/Library/Android/sdk/tools:/Users/runner/Library/Android/sdk/platform-tools:/Library/Frameworks/Python.framework/Versions/Current/bin:/Library/Frameworks/Mono.framework/Versions/Current/Commands:/usr/bin:/bin:/usr/sbin:/sbin:/Users/runner/.dotnet/tools",
+    "TERM": "dumb",
+    "TMPDIR": "/Users/runner/work/_temp/ferun-signal-work.3scada73/tmp",
+    "TZ": "UTC"
+  },
+  "errors": [
+    "required sample expectation not met: mdutil.missing_path"
+  ],
+  "generated_at": "2026-12-08T03:17:11Z",
+  "ok": false,
+  "provenance": {
+    "command": [
+      "/usr/local/opt/python@3.14/bin/python3.14",
+      "tools/experiment/capture/capture_signal_samples.py",
+      "--out",
+      "/Users/runner/work/_temp/ferun-signal-samples.d0wwKgdR"
+    ],
+    "cwd": "/Users/runner/work/ferun/ferun",
+    "euid": 501,
+    "github": {
+      "event_name": "workflow_dispatch",
+      "job": "capture-signals",
+      "ref": "refs/heads/trial/b4-signals",
+      "ref_name": "trial/b4-signals",
+      "run_attempt": "1",
+      "run_id": "47977579704",
+      "sha": "eb76a9f72377ee77b79f66bcf787c2ba81ed7a48",
+      "workflow": "experiment-capture"
+    },
+    "image": {
+      "ImageOS": "macos26",
+      "ImageVersion": "20260824.0517.1"
+    },
+    "machine_assertion": {
+      "expected": "x86_64",
+      "observed": "x86_64",
+      "ok": true,
+      "runner_arch": "X64"
+    },
+    "macos": {
+      "sw_vers": {
+        "argv": [
+          "/usr/bin/sw_vers"
+        ],
+        "status": 0,
+        "stderr": "",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout": "ProductName:\t\tmacOS\nProductVersion:\t\t26.6.1\nBuildVersion:\t\t25G76\n",
+        "stdout_sha256": "65d64dac219c6f8889e5d23ad99d56b412cc9b2d9d82f663de36a69a05c82aa2"
+      },
+      "uname_all": {
+        "argv": [
+          "/usr/bin/uname",
+          "-a"
+        ],
+        "status": 0,
+        "stderr": "",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout": "Darwin iad01-ar515-7bda81c8-f115-4150-9159-e446dcdf8bb3-5E79485159F2.local 25.6.0 Darwin Kernel Version 25.6.0: Sat Jul 11 15:22:40 PDT 2026; root:xnu-12377.161.13~4/RELEASE_X86_64 x86_64\n",
+        "stdout_sha256": "d8af2fba72c1bb59442171b07fc161748b004334471f5ba4e60bbf97709dc88b"
+      },
+      "uname_machine": {
+        "argv": [
+          "/usr/bin/uname",
+          "-m"
+        ],
+        "status": 0,
+        "stderr": "",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout": "x86_64\n",
+        "stdout_sha256": "aaf631698ae5160ceb04a97681a14887fdcab47cd6e0f163c87485b3b1340b62"
+      }
+    },
+    "python": {
+      "executable": "/usr/local/opt/python@3.14/bin/python3.14",
+      "machine": "x86_64",
+      "release": "25.6.0",
+      "system": "Darwin",
+      "version": "3.14.7"
+    },
+    "runner": {
+      "arch": "X64",
+      "environment": "github-hosted",
+      "name": "GitHub Actions 1000008259",
+      "os": "macOS",
+      "temp": "/Users/runner/work/_temp"
+    },
+    "uid": 501
+  },
+  "samples": [
+    {
+      "argv": [
+        "/usr/bin/mdutil",
+        "-s",
+        "/Users/runner/work/_temp/ferun-signal-work.3scada73/mdutil-missing/absent"
+      ],
+      "captured_at": "2026-12-08T03:17:11Z",
+      "cwd": "/Users/runner/work/_temp/ferun-signal-work.3scada73",
+      "duration_ms": 27,
+      "expectation_met": false,
+      "expected": "nonzero",
+      "expected_stdout": null,
+      "group": "signals",
+      "id": "mdutil.missing_path",
+      "notes": "known-missing private temp path; mdutil_reports_disabled accepts disabled text only when the exit status is zero, so this is the authentic non-zero boundary",
+      "published": true,
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/mdutil.missing_path.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/mdutil.missing_path.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 97,
+        "path": "raw/mdutil.missing_path.stdout",
+        "sha256": "26dd585ccc9f4059f15b9dd13b57df3597c34ee51d5f58c028a71fba7acec89c"
+      },
+      "subject": {
+        "exists_before": false,
+        "kind": "missing_path",
+        "path": "/Users/runner/work/_temp/ferun-signal-work.3scada73/mdutil-missing/absent"
+      },
+      "timed_out": false,
+      "timeout_seconds": 20
+    },
+    {
+      "argv": [
+        "/usr/bin/stat",
+        "-f",
+        "%z",
+        "/Users/runner/work/_temp/ferun-signal-work.3scada73/stat-size-scratch.txt"
+      ],
+      "captured_at": "2026-12-08T03:17:11Z",
+      "cwd": "/Users/runner/work/_temp/ferun-signal-work.3scada73",
+      "duration_ms": 7,
+      "expectation_met": true,
+      "expected": "zero",
+      "expected_stdout": {
+        "bytes": 2,
+        "sha256": "06e9d52c1720fca412803e3b07c4b228ff113e303f4c7ab94665319d832bbfb7",
+        "text": "6\n"
+      },
+      "group": "signals",
+      "id": "stat.size_exact",
+      "notes": "exact production stat_size argv and output for a scratch file whose byte size is known",
+      "published": true,
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/stat.size_exact.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/stat.size_exact.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdout": {
+        "bytes": 2,
+        "path": "raw/stat.size_exact.stdout",
+        "sha256": "06e9d52c1720fca412803e3b07c4b228ff113e303f4c7ab94665319d832bbfb7"
+      },
+      "subject": {
+        "bytes": 6,
+        "content_utf8": "ferun\n",
+        "kind": "scratch_file",
+        "path": "/Users/runner/work/_temp/ferun-signal-work.3scada73/stat-size-scratch.txt",
+        "sha256": "84c17973f7b3b47e21c1f780a2461fc9a648ef27aeac77841ef9745d624c8c7f"
+      },
+      "timed_out": false,
+      "timeout_seconds": 20
+    }
+  ],
+  "schema": "ferun.signal-sample-capture/v1",
+  "status": "partial",
+  "summary": {
+    "expectation_met": 1,
+    "required_failures": [
+      "mdutil.missing_path"
+    ],
+    "total": 2
+  }
+}

@@ -1,0 +1,56 @@
+(lldb) target create "/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/diagnostic-caller"
+Current executable set to '/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/diagnostic-caller' (arm64).
+(lldb) command source -s 0 '/Users/runner/work/_temp/ferun-capture.w4wQk5GG/artifact/commands/lldb-rust-stack.lldb'
+Executing commands in '/Users/runner/work/_temp/ferun-capture.w4wQk5GG/artifact/commands/lldb-rust-stack.lldb'.
+(lldb) settings set target.process.stop-on-sharedlibrary-events false
+(lldb) settings set interpreter.prompt-on-quit false
+(lldb) breakpoint set --file "/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/dep/src/lib.rs" --line 3
+Breakpoint 1: where = diagnostic-caller`dep::marker + 24 at lib.rs:3:16, address = 0x0000000100000dbc
+(lldb) run
+Process 1878 launched: '/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/diagnostic-caller' (arm64)
+Process 1878 stopped
+* thread #1, name = 'main', queue = 'com.apple.main-thread', stop reason = breakpoint 1.1
+    frame #0: 0x0000000100000dbc diagnostic-caller`dep::marker(input=(data_ptr = "captureis_aligned_to: align is not a power-of-twounsafe precondition(s) violated: Vec::set_len requires that new_len <= capacity()\n\nThis indicates a bug in the program. This Undefined Behavior check is optional, and cannot be relied on for safety.unsafe precondition(s) violated: ptr::copy_nonoverlapping requires that both pointer arguments are aligned and non-null and the specified memory ranges do not overlap\n\nThis indicates a bug in the program. This Undefined Behavior check is optional, and cannot be relied on for safety.unsafe precondition(s) violated: hint::assert_unchecked must never be called when the condition is false\n\nThis indicates a bug in the program. This Undefined Behavior check is optional, and cannot be relied on for safety.is_nonoverlapping: `size_of::<T>() * count` overflows a usizeunsafe precondition(s) violated: slice::from_raw_parts requires the pointer to be aligned and non-null, and the total size of the slice not to exceed `isize::MAX`\n\nThis indicates a bug in the program. This Undefi"..., length = 7)) at lib.rs:3:16
+   1   	#[inline(never)]
+   2   	pub fn marker(input: &str) -> String {
+-> 3   	    let owed = input.len() + 7;
+    	               ^
+   4   	    format!("{input} {owed}")
+   5   	}
+Target 0: (diagnostic-caller) stopped.
+(lldb) frame info
+frame #0: 0x0000000100000dbc diagnostic-caller`dep::marker(input=(data_ptr = "captureis_aligned_to: align is not a power-of-twounsafe precondition(s) violated: Vec::set_len requires that new_len <= capacity()\n\nThis indicates a bug in the program. This Undefined Behavior check is optional, and cannot be relied on for safety.unsafe precondition(s) violated: ptr::copy_nonoverlapping requires that both pointer arguments are aligned and non-null and the specified memory ranges do not overlap\n\nThis indicates a bug in the program. This Undefined Behavior check is optional, and cannot be relied on for safety.unsafe precondition(s) violated: hint::assert_unchecked must never be called when the condition is false\n\nThis indicates a bug in the program. This Undefined Behavior check is optional, and cannot be relied on for safety.is_nonoverlapping: `size_of::<T>() * count` overflows a usizeunsafe precondition(s) violated: slice::from_raw_parts requires the pointer to be aligned and non-null, and the total size of the slice not to exceed `isize::MAX`\n\nThis indicates a bug in the program. This Undefi"..., length = 7)) at lib.rs:3:16
+(lldb) frame variable
+(&str) input = (data_ptr = "captureis_aligned_to: align is not a power-of-twounsafe precondition(s) violated: Vec::set_len requires that new_len <= capacity()\n\nThis indicates a bug in the program. This Undefined Behavior check is optional, and cannot be relied on for safety.unsafe precondition(s) violated: ptr::copy_nonoverlapping requires that both pointer arguments are aligned and non-null and the specified memory ranges do not overlap\n\nThis indicates a bug in the program. This Undefined Behavior check is optional, and cannot be relied on for safety.unsafe precondition(s) violated: hint::assert_unchecked must never be called when the condition is false\n\nThis indicates a bug in the program. This Undefined Behavior check is optional, and cannot be relied on for safety.is_nonoverlapping: `size_of::<T>() * count` overflows a usizeunsafe precondition(s) violated: slice::from_raw_parts requires the pointer to be aligned and non-null, and the total size of the slice not to exceed `isize::MAX`\n\nThis indicates a bug in the program. This Undefi"..., length = 7)
+(lldb) image lookup -v -a $pc
+      Address: diagnostic-caller[0x0000000100000dbc] (diagnostic-caller.__TEXT.__text + 1276)
+      Summary: diagnostic-caller`dep::marker + 24 at lib.rs:3:16
+       Module: file = "/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/diagnostic-caller", arch = "arm64"
+  CompileUnit: id = {0x00000000}, file = "/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/dep/src/lib.rs/@/dep.f4984c6a12ddd6a2-cgu.0", language = "rust"
+     Function: id = {0x4000000000001e74}, name = "dep::marker", mangled = "_RNvCskZYkcLdO80w_3dep6marker", range = [0x0000000100000da4-0x0000000100000e64)
+     FuncType: id = {0x4000000000001e74}, byte-size = 0, decl = lib.rs:2, compiler_type = "struct alloc::string::String (struct &str)"
+       Blocks: id = {0x4000000000001e74}, range = [0x100000da4-0x100000e64)
+    LineEntry: [0x0000000100000dbc-0x0000000100000dc4): /Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/dep/src/lib.rs:3:16
+       Symbol: id = {0x00000242}, range = [0x0000000100000da4-0x0000000100000e64), name="dep::marker", mangled="_RNvCskZYkcLdO80w_3dep6marker"
+     Variable: id = {0x4000000000001e91}, name = "input", type = "&str", valid ranges = <block>, location = DW_OP_breg31 WSP+32, decl = lib.rs:2
+
+(lldb) bt
+* thread #1, name = 'main', queue = 'com.apple.main-thread', stop reason = breakpoint 1.1
+  * frame #0: 0x0000000100000dbc diagnostic-caller`dep::marker(input=(data_ptr = "captureis_aligned_to: align is not a power-of-twounsafe precondition(s) violated: Vec::set_len requires that new_len <= capacity()\n\nThis indicates a bug in the program. This Undefined Behavior check is optional, and cannot be relied on for safety.unsafe precondition(s) violated: ptr::copy_nonoverlapping requires that both pointer arguments are aligned and non-null and the specified memory ranges do not overlap\n\nThis indicates a bug in the program. This Undefined Behavior check is optional, and cannot be relied on for safety.unsafe precondition(s) violated: hint::assert_unchecked must never be called when the condition is false\n\nThis indicates a bug in the program. This Undefined Behavior check is optional, and cannot be relied on for safety.is_nonoverlapping: `size_of::<T>() * count` overflows a usizeunsafe precondition(s) violated: slice::from_raw_parts requires the pointer to be aligned and non-null, and the total size of the slice not to exceed `isize::MAX`\n\nThis indicates a bug in the program. This Undefi"..., length = 7)) at lib.rs:3:16
+    frame #1: 0x0000000100000a30 diagnostic-caller`caller::main + 40
+    frame #2: 0x0000000100000aec diagnostic-caller`<fn() as core::ops::function::FnOnce<()>>::call_once + 16
+    frame #3: 0x00000001000009bc diagnostic-caller`std::sys::backtrace::__rust_begin_short_backtrace::<fn(), ()> + 16
+    frame #4: 0x00000001000009d8 diagnostic-caller`std::rt::lang_start::<()>::{closure#0} + 16
+    frame #5: 0x0000000100019424 diagnostic-caller`<&dyn core::ops::function::Fn<(), Output = i32> + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe as core::ops::function::FnOnce<()>>::call_once at function.rs:287:21 [opt] [inlined]
+    frame #6: 0x000000010001941c diagnostic-caller`std::panicking::catch_unwind::do_call::<&dyn core::ops::function::Fn<(), Output = i32> + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe, i32> at panicking.rs:573:43 [opt] [inlined]
+    frame #7: 0x0000000100019418 diagnostic-caller`std::panicking::catch_unwind::<i32, &dyn core::ops::function::Fn<(), Output = i32> + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe> at panicking.rs:541:19 [opt] [inlined]
+    frame #8: 0x0000000100019414 diagnostic-caller`std::panic::catch_unwind::<&dyn core::ops::function::Fn<(), Output = i32> + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe, i32> at panic.rs:359:14 [opt] [inlined]
+    frame #9: 0x0000000100019414 diagnostic-caller`std::rt::lang_start_internal::{closure#0} at rt.rs:175:24 [opt] [inlined]
+    frame #10: 0x000000010001909c diagnostic-caller`std::panicking::catch_unwind::do_call::<std::rt::lang_start_internal::{closure#0}, isize> at panicking.rs:573:43 [opt] [inlined]
+    frame #11: 0x000000010001909c diagnostic-caller`std::panicking::catch_unwind::<isize, std::rt::lang_start_internal::{closure#0}> at panicking.rs:541:19 [opt] [inlined]
+    frame #12: 0x0000000100019090 diagnostic-caller`std::panic::catch_unwind::<std::rt::lang_start_internal::{closure#0}, isize> at panic.rs:359:14 [opt] [inlined]
+    frame #13: 0x0000000100019090 diagnostic-caller`std::rt::lang_start_internal at rt.rs:171:5 [opt]
+    frame #14: 0x00000001000009a0 diagnostic-caller`std::rt::lang_start::<()> + 60
+    frame #15: 0x0000000100000b50 diagnostic-caller`main + 36
+    frame #16: 0x0000000183c6d4e4 dyld`start + 6992
+(lldb) quit

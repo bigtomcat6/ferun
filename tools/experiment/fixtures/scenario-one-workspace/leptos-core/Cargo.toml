@@ -1,0 +1,8 @@
+[package]
+name = "leptos-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+itoa = "=1.0.11"

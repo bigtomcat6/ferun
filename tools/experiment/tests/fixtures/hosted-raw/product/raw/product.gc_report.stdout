@@ -1,0 +1,118 @@
+{
+  "audit_path": "/Users/runner/work/_temp/scenario-one/ferun-members/maintenance/audit-0.json",
+  "command": "gc",
+  "complete": true,
+  "config": {
+    "audit": "/Users/runner/work/_temp/scenario-one/ferun-members/maintenance/audit-0.json",
+    "idle_days": 7,
+    "min_file_size": 16384,
+    "stale_days": 30
+  },
+  "excludes": [],
+  "generated_at_unix_ms": 1796634655477,
+  "items": [
+    {
+      "action": "remove-loose-object",
+      "bytes": 2528,
+      "layout": "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/wt-0/target",
+      "path": "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/wt-0/target/debug/build/leptos/175f3757e00d8407/out/leptos-175f3757e00d8407.leptos.2975d4c3931ac8ce-cgu.0.rcgu.o",
+      "reason": "modern lib unit /Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/wt-0/target/debug/build/leptos/175f3757e00d8407 is the exclusive owner of /Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/wt-0/target/debug/build/leptos/175f3757e00d8407/out/libleptos-175f3757e00d8407.rlib; the rlib embeds the unique identical member leptos-175f3757e00d8407.leptos.2975d4c3931ac8ce-cgu.0.rcgu.o and no managed loadable references the loose path directly",
+      "reclaim_basis": "logical",
+      "reclaimable_bytes": 2528,
+      "status": "evicted",
+      "unit": {
+        "artifact_paths": [
+          "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/wt-0/target/debug/build/leptos/175f3757e00d8407/out/leptos-175f3757e00d8407.leptos.2975d4c3931ac8ce-cgu.0.rcgu.o",
+          "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/wt-0/target/debug/build/leptos/175f3757e00d8407/out/libleptos-175f3757e00d8407.rlib"
+        ],
+        "crate_name": "leptos",
+        "layout": "loose-object",
+        "layout_hash": "175f3757e00d8407",
+        "package": "leptos",
+        "stable_id": "loose:leptos:175f3757e00d8407:leptos-175f3757e00d8407.leptos.2975d4c3931ac8ce-cgu.0.rcgu.o"
+      }
+    },
+    {
+      "action": "remove-loose-object",
+      "bytes": 29576,
+      "layout": "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/wt-0/target",
+      "path": "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/wt-0/target/debug/build/leptos-core/3ea78ed77b62269e/out/leptos_core-3ea78ed77b62269e.leptos_core.c87412bc985c0503-cgu.0.rcgu.o",
+      "reason": "modern lib unit /Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/wt-0/target/debug/build/leptos-core/3ea78ed77b62269e is the exclusive owner of /Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/wt-0/target/debug/build/leptos-core/3ea78ed77b62269e/out/libleptos_core-3ea78ed77b62269e.rlib; the rlib embeds the unique identical member leptos_core-3ea78ed77b62269e.leptos_core.c87412bc985c0503-cgu.0.rcgu.o and no managed loadable references the loose path directly",
+      "reclaim_basis": "logical",
+      "reclaimable_bytes": 29576,
+      "status": "evicted",
+      "unit": {
+        "artifact_paths": [
+          "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/wt-0/target/debug/build/leptos-core/3ea78ed77b62269e/out/leptos_core-3ea78ed77b62269e.leptos_core.c87412bc985c0503-cgu.0.rcgu.o",
+          "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/wt-0/target/debug/build/leptos-core/3ea78ed77b62269e/out/libleptos_core-3ea78ed77b62269e.rlib"
+        ],
+        "crate_name": "leptos_core",
+        "layout": "loose-object",
+        "layout_hash": "3ea78ed77b62269e",
+        "package": "leptos-core",
+        "stable_id": "loose:leptos_core:3ea78ed77b62269e:leptos_core-3ea78ed77b62269e.leptos_core.c87412bc985c0503-cgu.0.rcgu.o"
+      }
+    }
+  ],
+  "layouts": [
+    {
+      "bytes": 757298,
+      "files": 41,
+      "known": true,
+      "last_build_unix_ms": 1796634654492,
+      "layout": "modern",
+      "path": "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/wt-0/target",
+      "stale": false,
+      "status": "known",
+      "target_root": "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/wt-0/target"
+    },
+    {
+      "bytes": 757298,
+      "files": 41,
+      "known": true,
+      "last_build_unix_ms": 1796634654492,
+      "layout": "modern",
+      "path": "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/wt-0/target/debug",
+      "stale": false,
+      "status": "known",
+      "target_root": "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/wt-0/target"
+    }
+  ],
+  "mode": "apply",
+  "roots": [
+    "/Users/runner/work/_temp/scenario-one/ferun-members/apfs/leptos/wt-0/target"
+  ],
+  "schema": "ferun.report/v1",
+  "schema_version": 1,
+  "status": "applied",
+  "totals": {
+    "evicted": {
+      "bytes": 32104,
+      "items": 2
+    },
+    "failed": {
+      "bytes": 0,
+      "items": 0
+    },
+    "known": {
+      "bytes": 0,
+      "items": 0
+    },
+    "planned": {
+      "bytes": 32104,
+      "items": 2
+    },
+    "reclaimed": {
+      "bytes": 32104,
+      "items": 2
+    },
+    "skipped": {
+      "bytes": 0,
+      "items": 0
+    },
+    "unresolved": {
+      "bytes": 0,
+      "items": 0
+    }
+  }
+}

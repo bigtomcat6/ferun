@@ -1,0 +1,47 @@
+{
+  "schema": "ferun.signal-sample-replay/v1",
+  "source_manifest": "manifest.json",
+  "source": {
+    "artifact": "ferun-signal-samples-47978735621-1",
+    "head_sha": "c006a71c0e4fd9387cde4425b650e5615f3674df",
+    "run_attempt": 1,
+    "run_id": 47978735621,
+    "workflow": "experiment-capture",
+    "job": "capture-signals"
+  },
+  "replays": [
+    {
+      "id": "mdutil.usage_no_argv",
+      "seam": "mdutil_reports_disabled (VOLUME_VERIFY_PY)",
+      "scope": "usage-only",
+      "expected": "refused",
+      "captured_status": 64,
+      "expected_stdout_sha256": "a3b0deb7c0d098ebff041a8f8bf0cfbce6d0f39de380c5671108e937b8e16646",
+      "normal_path_nonzero": false,
+      "normal_path_missing_status": 0,
+      "interpretation": "The no-argv usage error exits 64 and prints the mdutil usage text. It exercises only the non-zero status branch; the production mdutil_reports_disabled gate must refuse it. This is not a normal `mdutil -s path` observation, so it is not evidence of a normal-path non-zero status. The sibling missing-path sample shows a normal `mdutil -s <missing>` still exits zero."
+    },
+    {
+      "id": "mdutil.missing_path",
+      "seam": "mdutil_reports_disabled (VOLUME_VERIFY_PY)",
+      "expected": "zero",
+      "captured_status": 0,
+      "expected_stdout_sha256": "f721e2ea5884b832275588921f5db924d403bd8be5350c76c5335c8418a90a31",
+      "interpretation": "Known-missing private temp path is a status-zero invalid-path negative: mdutil prints `Error: invalid path` on stdout and exits zero. It is not the non-zero production gate and is not fabricated as one."
+    },
+    {
+      "id": "stat.size_exact",
+      "seam": "stat_size (scenario-one-apfs.sh)",
+      "expected": "zero",
+      "captured_status": 0,
+      "expected_stdout_sha256": "06e9d52c1720fca412803e3b07c4b228ff113e303f4c7ab94665319d832bbfb7",
+      "interpretation": "Exact production `stat -f %z` argv for the six-byte scratch file, with the exact six-newline stdout."
+    }
+  ],
+  "gaps": [
+    {
+      "id": "mdutil.nonzero_status_path",
+      "reason": "Still no authentic normal `mdutil -s path` invocation with a non-zero status. Run 47978735621 captured only a usage-only status 64 and a status-zero invalid-path negative; neither is a normal-path non-zero, and none is fabricated here."
+    }
+  ]
+}

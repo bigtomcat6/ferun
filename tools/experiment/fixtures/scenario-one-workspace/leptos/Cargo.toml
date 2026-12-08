@@ -1,0 +1,16 @@
+[package]
+name = "leptos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]
+leptos-core = { path = "../leptos-core" }
+itoa = "=1.0.11"
+
+# Deliberately Windows-only and tiny.  The hosted preflight fetches with an
+# explicit pinned host target and verifies this real registry archive is not
+# downloaded; it is never compiled on the macOS/iOS experiment hosts.
+[target.'cfg(windows)'.dependencies]
+windows-link = "=0.2.1"

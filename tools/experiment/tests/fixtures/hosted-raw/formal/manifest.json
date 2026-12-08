@@ -1,0 +1,100 @@
+{
+  "base_env": {},
+  "catalog_version": "2026-12-08.1-formal-supplement",
+  "errors": [],
+  "generated_at": "2026-12-08T00:00:00Z",
+  "github": {
+    "artifact_name": "scenario-one-formal-on-ferun-members-47956854960-1",
+    "event_name": "workflow_dispatch",
+    "job": "scenario-one-formal-on-ferun-members",
+    "job_id": "147112696405",
+    "ref_name": "feat/v0.1-experiment-harness",
+    "repository": "bigtomcat6/ferun",
+    "run_attempt": "1",
+    "run_id": "47956854960",
+    "sha": "39528135b3fa31a5f5493b8e199538e53158d890",
+    "workflow": "experiment"
+  },
+  "limitations": [
+    "Supplemental formal-scenario artifact copied byte-for-byte from the public scenario-one-formal-on-ferun-members job; only the no-hit LLDB stream consumed by the PR #5 replay is retained.",
+    "This is not produced by tools/experiment/capture/capture_hosted_samples.py and does not replace the preflight prerequisite capture."
+  ],
+  "macos": {
+    "build_version": "25G76",
+    "product_name": "macOS",
+    "product_version": "26.6.1"
+  },
+  "ok": true,
+  "pruned_samples": {
+    "reason": "Only the exact LLDB no-hit log referenced by the authentic replay is retained; the remaining formal-scenario provenance, report, and log streams stay in the public artifact and are not duplicated here."
+  },
+  "runner": {
+    "image_os": "macos26",
+    "machine": "x86_64",
+    "platform": "Darwin",
+    "runner_arch": "X64",
+    "runner_label": "macos-26-intel",
+    "runner_name": "GitHub Actions 1000008213",
+    "runner_os": "macOS"
+  },
+  "schema": "ferun.hosted-sample-capture/v1",
+  "sample_naming": {
+    "manifest": "manifest.json",
+    "raw_dir": "raw",
+    "status": "raw/<sample-id>.status",
+    "status_format": "decimal process exit status followed by one newline",
+    "stderr": "raw/<sample-id>.stderr",
+    "stdout": "raw/<sample-id>.stdout"
+  },
+  "samples": [
+    {
+      "argv": [
+        "/usr/bin/lldb",
+        "--batch",
+        "--source",
+        "/Users/runner/work/_temp/scenario-one/ferun-members/report/provenance/unit-fresh-hydration_context/lldb-phase1-recipient.commands",
+        "/Users/runner/work/_temp/scenario-one/ferun-members/report/provenance/unit-fresh-hydration_context/diagnostic"
+      ],
+      "command": "lldb --batch --source <artifact>/report/provenance/unit-fresh-hydration_context/lldb-phase1-recipient.commands <artifact>/report/provenance/unit-fresh-hydration_context/diagnostic",
+      "cwd": "/Users/runner/work/_temp/scenario-one/ferun-members",
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "lldb",
+      "id": "lldb.fresh_hydration_no_hit",
+      "notes": "Authentic run_recipient_debug_provenance recipient probe: the breakpoint was pending with no locations, the process launched and printed PROVENANCE_CALLED, then exited zero without stopping. This is the genuine ran-no-hit shape, not a stopped/source-render probe.",
+      "published": true,
+      "required": true,
+      "source_path": "report/provenance/unit-fresh-hydration_context/lldb-phase1-recipient.log",
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/lldb.fresh_hydration_no_hit.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/lldb.fresh_hydration_no_hit.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 1325,
+        "path": "raw/lldb.fresh_hydration_no_hit.stdout",
+        "sha256": "c0380592808840346b80973e2f1f88cbffad8cd5a381045301f41234bf0c608b"
+      },
+      "timed_out": false,
+      "timeout_seconds": 600
+    }
+  ],
+  "started_at": "2026-12-08T00:00:00Z",
+  "status": "complete",
+  "summary": {
+    "by_group": {
+      "lldb": 1
+    },
+    "expectation_met": 1,
+    "required": 1,
+    "required_failures": [],
+    "spawn_errors": 0,
+    "timed_out": 0,
+    "total": 1
+  },
+  "supplemental": true
+}

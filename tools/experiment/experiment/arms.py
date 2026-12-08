@@ -1,0 +1,1621 @@
+"""Experiment preparation, Arm A/B execution, maintenance, and fault injection."""
+
+from __future__ import annotations
+
+import os
+import platform
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+from . import EXPERIMENT_SCHEMA
+from .audit import validate_audit
+from .cargo import CargoRunner, cargo_evidence_problem, cargo_step_invocations
+from .ferun_cli import FerunRunner, apply_capability, read_audit_slice
+from .process import ProcessRegistry, confirmed_interruption
+from .materialize import (
+    compare_structural,
+    disk_usage,
+    remove_tree,
+    snapshot_tree,
+    structural_manifest,
+    tree_usage,
+)
+from .repos import PinSet, clone_and_worktrees, git, load_pins, resolve_update_plan
+from .schedule import (
+    SMOKE_ITERATIONS,
+    generate_schedule,
+    generate_smoke_schedule,
+    load_schedule,
+    save_schedule,
+)
+from .spec import capture_spec
+from .util import (
+    append_jsonl,
+    now_unix_ms,
+    sha256_file,
+    tail_text,
+    utc_now_iso,
+    write_json,
+)
+
+
+class ExperimentError(RuntimeError):
+    pass
+
+
+def log(message: str) -> None:
+    print(f"[experiment] {message}", flush=True)
+
+
+def arm_order_for(seed: int, repeat: int) -> List[str]:
+    """Deterministic, seed-derived A/B order that alternates by repeat."""
+    if (int(seed) + int(repeat)) % 2 == 0:
+        return ["a", "b"]
+    return ["b", "a"]
+
+
+def edit_marker(seed: int, step_index: int) -> str:
+    """Byte-identical source-edit marker for both arms."""
+    return f"\n// ferun-experiment {seed} step {step_index}\n"
+
+
+def dedupe_fault_capability(
+    system: Optional[str] = None,
+    mode: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Whether the platform exposes an attributable checkpoint for a clone kill."""
+    name = system or platform.system()
+    if mode == "local":
+        return {
+            "status": "supported",
+            "supported": True,
+            "system": name,
+            "reason": (
+                "local mode uses the generated test double, which exposes a "
+                "staging/audit checkpoint; this is not formal backend evidence"
+            ),
+        }
+    if name == "Linux":
+        return {
+            "status": "blocked",
+            "supported": False,
+            "system": name,
+            "reason": (
+                "Linux in-place FICLONE/reflink has no externally attributable staging "
+                "checkpoint without Task 1 instrumentation; the dedupe-kill cell is "
+                "blocked and its baseline result is kept separate"
+            ),
+        }
+    if name != "Darwin":
+        return {
+            "status": "blocked",
+            "supported": False,
+            "system": name,
+            "reason": (
+                f"{name} has no externally attributable clone staging checkpoint in "
+                "this harness; the dedupe-kill cell is blocked"
+            ),
+        }
+    return {
+        "status": "supported",
+        "supported": True,
+        "system": name,
+        "reason": "APFS owner records can expose a post-clone, pre-commit checkpoint",
+    }
+
+
+def fault_landed(invoked: Dict[str, Any]) -> bool:
+    """True only for a verified checkpoint followed by forced termination."""
+    return bool(
+        confirmed_interruption(invoked)
+        and not invoked.get("cancelled")
+        and invoked.get("kill_trigger") == "activity"
+        and invoked.get("progress_evidence")
+    )
+
+
+def maintenance_costs(
+    invocations: Sequence[dict],
+    concurrent_invocations: Sequence[dict] = (),
+) -> Dict[str, Any]:
+    """Split maintenance time by command without any audit/local paths."""
+    by_command: Dict[str, dict] = {}
+    concurrent_by_command: Dict[str, dict] = {}
+    errors = 0
+    concurrent_errors = 0
+
+    def add(target: Dict[str, dict], invocation: dict) -> None:
+        command = str(invocation.get("command") or "unknown")
+        entry = target.setdefault(
+            command, {"invocations": 0, "duration_ms": 0.0, "errors": 0}
+        )
+        entry["invocations"] += 1
+        try:
+            entry["duration_ms"] += float(invocation.get("duration_ms") or 0.0)
+        except (TypeError, ValueError):
+            pass
+        if invocation.get("error") or invocation.get("cancelled"):
+            entry["errors"] += 1
+
+    for invocation in invocations:
+        if invocation.get("cancelled"):
+            continue
+        add(by_command, invocation)
+        if invocation.get("error"):
+            errors += 1
+    for invocation in concurrent_invocations:
+        if invocation.get("cancelled"):
+            continue
+        add(concurrent_by_command, invocation)
+        if invocation.get("error"):
+            concurrent_errors += 1
+    total_ms = sum(float(entry["duration_ms"]) for entry in by_command.values())
+    concurrent_total_ms = sum(
+        float(entry["duration_ms"]) for entry in concurrent_by_command.values()
+    )
+    return {
+        "by_command": by_command,
+        "concurrent_by_command": concurrent_by_command,
+        "total_ms": total_ms,
+        "concurrent_total_ms": concurrent_total_ms,
+        "errors": errors,
+        "concurrent_errors": concurrent_errors,
+    }
+
+
+def dedupe_only_verdict(
+    baseline: Sequence[dict],
+    dedupe: Dict[str, Any],
+    after: Sequence[dict],
+) -> Dict[str, Any]:
+    """Validate dedupe-only zero-rebuild evidence without accepting a no-op."""
+    baseline_warm = bool(baseline) and all(
+        item.get("exit_code") == 0
+        and (item.get("zero_rebuild") or {}).get("ok") is True
+        and int((item.get("zero_rebuild") or {}).get("compiled_artifacts") or 0) == 0
+        and int((item.get("zero_rebuild") or {}).get("artifacts") or 0) > 0
+        for item in baseline
+    )
+    zero_after = bool(after) and all(
+        item.get("exit_code") == 0
+        and (item.get("zero_rebuild") or {}).get("ok") is True
+        and int((item.get("zero_rebuild") or {}).get("compiled_artifacts") or 0) == 0
+        and int((item.get("zero_rebuild") or {}).get("artifacts") or 0) > 0
+        for item in after
+    )
+    audit = dedupe.get("audit") or {}
+    audited_clones = int(audit.get("clones") or 0)
+    audit_ok = audit.get("ok") is True
+    reasons: List[str] = []
+    if not baseline_warm:
+        reasons.append("baseline was not a warm zero-rebuild state")
+    if not zero_after:
+        reasons.append("post-dedupe build reported a compiled artifact or failed")
+    if not audit_ok:
+        reasons.append("dedupe audit was uncertain or incomplete")
+    if audited_clones < 1:
+        reasons.append("dedupe performed no attributed clone; zero rebuild is not evidence")
+    ok = baseline_warm and zero_after and audit_ok and audited_clones >= 1
+    return {
+        "ok": ok,
+        "baseline_warm": baseline_warm,
+        "zero_after": zero_after,
+        "audit_ok": audit_ok,
+        "audited_clones": audited_clones,
+        "reasons": reasons,
+    }
+
+
+class DiskSampler(threading.Thread):
+    def __init__(self, path: Path, interval_s: float = 0.2) -> None:
+        super().__init__(name="ferun-disk-sampler", daemon=True)
+        self.path = path
+        self.interval_s = interval_s
+        self.samples: List[dict] = []
+        self._halt = threading.Event()
+        self.error: Optional[str] = None
+
+    def sample_once(self) -> None:
+        try:
+            usage = disk_usage(self.path)
+            usage["ts_unix_ms"] = now_unix_ms()
+            self.samples.append(usage)
+        except Exception as err:  # pragma: no cover - volume disappeared
+            self.error = str(err)
+
+    def run(self) -> None:
+        while not self._halt.is_set():
+            self.sample_once()
+            self._halt.wait(self.interval_s)
+
+    def stop(self) -> None:
+        self._halt.set()
+        self.join(timeout=10)
+
+    def summary(self) -> dict:
+        if not self.samples:
+            return {
+                "samples": 0,
+                "raw": [],
+                "error": self.error,
+            }
+        used = [s["used_bytes"] for s in self.samples]
+        free = [s["free_bytes"] for s in self.samples]
+        raw = [
+            {
+                "ts_unix_ms": int(sample["ts_unix_ms"]),
+                "total_bytes": int(sample["total_bytes"]),
+                "used_bytes": int(sample["used_bytes"]),
+                "free_bytes": int(sample["free_bytes"]),
+            }
+            for sample in self.samples
+        ]
+        return {
+            "samples": len(self.samples),
+            "raw": raw,
+            "initial_used_bytes": self.samples[0]["used_bytes"],
+            "initial_free_bytes": self.samples[0]["free_bytes"],
+            "peak_used_bytes": max(used),
+            "minimum_free_bytes": min(free),
+            "final_used_bytes": self.samples[-1]["used_bytes"],
+            "final_free_bytes": self.samples[-1]["free_bytes"],
+            "error": self.error,
+        }
+
+
+class BackgroundMaintenance(threading.Thread):
+    """Runs gc/dedupe concurrently with the Arm B cargo steps."""
+
+    def __init__(
+        self,
+        runner: FerunRunner,
+        roots: Sequence[Path],
+        results_dir: Path,
+        config_path: Path,
+        *,
+        interval_s: float = 5.0,
+    ) -> None:
+        super().__init__(name="ferun-concurrent-maintenance", daemon=True)
+        self.runner = runner
+        self.roots = list(roots)
+        self.results_dir = results_dir
+        self.config_path = config_path
+        self.interval_s = interval_s
+        self._halt = threading.Event()
+        self._lock = threading.Lock()
+        self.counter = 0
+        self.results: List[dict] = []
+        self.stop_status: Dict[str, Any] = {
+            "stopped": False,
+            "joined": False,
+            "cancelled": 0,
+        }
+
+    def _invoke(self, command: str) -> dict:
+        with self._lock:
+            self.counter += 1
+            counter = self.counter
+        audit = self.results_dir / "audit" / f"concurrent-{counter:04d}-{now_unix_ms()}-{command}.jsonl"
+        try:
+            invoked = self.runner.mutate(
+                command,
+                self.roots,
+                audit,
+                step_index=9000 + counter,
+                arm="b",
+                apply=True,
+                label=f"concurrent-{counter}-{command}",
+            )
+            records = read_audit_slice(audit, 0)
+            invoked["audit"] = validate_audit(
+                records,
+                invoked,
+                expected_complete=not invoked.get("cancelled"),
+            )
+            return invoked
+        except Exception as err:
+            cancelled = self._halt.is_set() or bool(
+                getattr(self.runner, "last_cancelled", False)
+            )
+            return {
+                "command": command,
+                "error": str(err),
+                "audit_uncertain": not cancelled,
+                "cancelled": cancelled,
+            }
+
+    def run(self) -> None:
+        index = 0
+        commands = ("gc", "dedupe")
+        while not self._halt.is_set():
+            invoked = self._invoke(commands[index % 2])
+            index += 1
+            with self._lock:
+                self.results.append(invoked)
+            if invoked.get("cancelled") or self._halt.is_set():
+                break
+            self._halt.wait(self.interval_s)
+
+    def stop(self) -> Dict[str, Any]:
+        """Stop and reap the loop and any in-flight maintenance before returning.
+
+        Cancels the active Ferun process tree, then waits for the loop thread
+        to observe the halt and exit.  A later arm restore must never race a
+        maintenance invocation that still holds target paths.
+        """
+        self._halt.set()
+        cancelled = 0
+        deadline = time.monotonic() + 120.0
+        while self.is_alive() and time.monotonic() < deadline:
+            cancelled += int(self.runner.cancel_active())
+            self.join(timeout=1.0)
+        joined = not self.is_alive()
+        if joined:
+            cancelled += int(self.runner.cancel_active())
+        self.stop_status = {
+            "stopped": joined,
+            "joined": joined,
+            "cancelled": cancelled,
+        }
+        return self.stop_status
+
+
+def _config_toml(path: Path) -> None:
+    path.write_text(
+        'idle_days = 0\n'
+        'stale_days = 30\n'
+        'min_file_size = "16KiB"\n',
+        encoding="utf-8",
+    )
+
+
+def _target_roots(run: Path, pins: PinSet) -> List[Path]:
+    return [run / "worktrees" / f"wt-{i:02d}" / "target" for i in range(pins.worktrees)]
+
+
+def _worktree_path(run: Path, index: int) -> Path:
+    return run / "worktrees" / f"wt-{index:02d}"
+
+
+def _git_restore(worktree: Path, path: str) -> dict:
+    return git(["restore", "--", path], worktree)
+
+
+def _git_head(worktree: Path) -> str:
+    result = git(["rev-parse", "HEAD"], worktree)
+    if result["exit_code"] != 0:
+        raise ExperimentError(f"git rev-parse HEAD failed in {worktree}: {result['stderr']}")
+    return result["stdout"].strip()
+
+
+def _switch_commit(worktree: Path, sha: str) -> dict:
+    result = git(["checkout", "--detach", sha], worktree)
+    if result["exit_code"] != 0:
+        raise ExperimentError(f"git checkout {sha} failed in {worktree}: {result['stderr']}")
+    head = _git_head(worktree)
+    if head != sha:
+        raise ExperimentError(f"git checkout {sha} in {worktree} produced HEAD {head}")
+    return {"target": sha, "head": head}
+
+
+def prepare_experiment(
+    root: Path,
+    pins_path: Path,
+    *,
+    seed: int,
+    iterations: int,
+    repeats: int,
+    cargo_bin: str = "cargo",
+    jobs: int = 4,
+    require_updates: bool = True,
+    mode: str = "local",
+    profile: str = "formal",
+) -> Dict[str, Any]:
+    """Create the canonical initial state and its CoW snapshot.
+
+    The seed is built at the exact path that both arms will use, then copied to
+    ``snapshot-initial``.  This is what makes Cargo fingerprints portable
+    across the A/B reset: the absolute worktree and CARGO_HOME paths never
+    change.
+
+    ``profile="smoke"`` prepares the separate, non-formal 10-step subset used
+    by the hosted xcode-27 smoke; it is never part of the formal matrix.
+    """
+    if profile not in ("formal", "smoke"):
+        raise ExperimentError(f"unknown experiment profile {profile!r}")
+    root = root.resolve()
+    if root.exists() and any(root.iterdir()):
+        raise ExperimentError(f"experiment root is not empty: {root}")
+    root.mkdir(parents=True, exist_ok=True)
+    pins = load_pins(pins_path)
+    run = root / "run"
+    snapshot = root / "snapshot-initial"
+    results = root / "results"
+    logs = root / "logs"
+    for path in (run, snapshot, results, logs):
+        path.mkdir(parents=True, exist_ok=True)
+
+    log(f"capturing runner specification under {run}")
+    spec = capture_spec(run)
+    write_json(root / "specs" / "prepare-runner-spec.json", spec)
+    write_json(root / "pins.json", pins.as_dict())
+
+    log(f"cloning {pins.url} and creating {pins.worktrees} pinned worktrees")
+    clone_info = clone_and_worktrees(pins, run, logs / "prepare")
+    write_json(results / "prepare" / "clone.json", clone_info)
+
+    cargo_home = run / "cargo-home"
+    cargo_home.mkdir(parents=True, exist_ok=True)
+    config_path = run / "ferun-config.toml"
+    _config_toml(config_path)
+    (cargo_home / "config.toml").write_text(
+        "[net]\nretry = 2\noffline = false\n", encoding="utf-8"
+    )
+    worktrees = [_worktree_path(run, i) for i in range(pins.worktrees)]
+    for index, worktree in enumerate(worktrees):
+        for rel in pins.edit_files:
+            if not (worktree / rel).exists():
+                raise ExperimentError(f"{pins.commits[index].tag}: edit file {rel} is missing")
+
+    cargo = CargoRunner(
+        pins,
+        cargo_bin,
+        cargo_home,
+        logs,
+        offline=False,
+        jobs=jobs,
+    )
+    log("fetching locked registry inputs in the isolated CARGO_HOME")
+    for index, worktree in enumerate(worktrees):
+        fetched = cargo.fetch(worktree, logs / "prepare" / f"fetch-{index:02d}.log")
+        if fetched.exit_code != 0:
+            raise ExperimentError(
+                f"cargo fetch failed for wt-{index:02d}: "
+                f"{tail_text(fetched.stderr_path, 2000)}"
+            )
+
+    log("initial warm build/test --no-run/clippy on all five worktrees")
+    warm_results = cargo.warm(worktrees, results / "prepare" / "warm")
+    write_json(results / "prepare" / "warm-summary.json", warm_results)
+
+    update_plans: Dict[int, dict] = {}
+    update_failures: List[dict] = []
+    if profile == "smoke":
+        # The 10-step smoke subset never contains the dependency-update
+        # operation, so do not spend hosted-runner time resolving a plan that
+        # cannot be replayed.
+        write_json(results / "prepare" / "update-plans.json", {})
+    else:
+        for index, worktree in enumerate(worktrees):
+            plan = resolve_update_plan(
+                pins,
+                worktree,
+                cargo_bin,
+                cargo.env,
+                logs / "prepare" / f"update-{index:02d}",
+            )
+            plan["worktree_index"] = index
+            plan["worktree"] = str(worktree)
+            update_plans[index] = plan
+            if not plan.get("available"):
+                update_failures.append({"worktree": index, "plan": plan})
+        write_json(results / "prepare" / "update-plans.json", update_plans)
+        if require_updates and update_failures:
+            raise ExperimentError(
+                "no deterministic cargo update plan for: "
+                + ", ".join(str(x["worktree"]) for x in update_failures)
+            )
+    # Warm the exact updated crate sources without leaving the lock changed.
+    for index, worktree in enumerate(worktrees):
+        status = git(["status", "--porcelain", "--untracked-files=no"], worktree)
+        if status["exit_code"] != 0 or status["stdout"].strip():
+            raise ExperimentError(
+                f"worktree wt-{index:02d} is dirty after preparation: {status['stdout']}"
+            )
+
+    if profile == "smoke":
+        if iterations != SMOKE_ITERATIONS:
+            raise ExperimentError(
+                f"smoke profile requires exactly {SMOKE_ITERATIONS} iterations"
+            )
+        if repeats != 1:
+            raise ExperimentError("smoke profile supports exactly one repeat")
+        schedule = generate_smoke_schedule(
+            pins, seed=seed, update_plans=update_plans
+        )
+    else:
+        schedule = generate_schedule(
+            pins,
+            seed=seed,
+            iterations=iterations,
+            repeats=repeats,
+            update_plans=update_plans,
+        )
+    save_schedule(schedule, root / "schedule.json")
+
+    log("snapshotting the canonical initial state with CoW when available")
+    snapshot_manifest = snapshot_tree(run, snapshot, method="auto")
+    write_json(results / "prepare" / "snapshot-manifest.json", snapshot_manifest)
+    snapshot_structural = structural_manifest(snapshot)
+    run_structural = structural_manifest(run)
+    snapshot_check = compare_structural(run_structural, snapshot_structural)
+    write_json(results / "prepare" / "snapshot-structural-check.json", snapshot_check)
+    if not snapshot_check["equal"]:
+        raise ExperimentError("initial snapshot does not match its source tree")
+
+    context = {
+        "schema": EXPERIMENT_SCHEMA,
+        "created_at": utc_now_iso(),
+        "mode": mode,
+        "profile": profile,
+        "root": str(root),
+        "run": str(run),
+        "snapshot": str(snapshot),
+        "results": str(results),
+        "logs": str(logs),
+        "pins_path": str(pins_path.resolve()),
+        "pins": pins.as_dict(),
+        "seed": seed,
+        "iterations": iterations,
+        "repeats": repeats,
+        "cargo_bin": cargo_bin,
+        "jobs": jobs,
+        "config_path": str(config_path),
+        "cargo_home": str(cargo_home),
+        "schedule_sha256": schedule["schedule_sha256"],
+        "schedule_profile": schedule.get("profile") or "formal",
+        "smoke_subset": schedule.get("smoke_subset"),
+        "faults_certified": bool(schedule.get("faults", {}).get("certified", True)),
+        "faults_not_certified": list(
+            schedule.get("faults", {}).get("not_certified") or []
+        ),
+        "snapshot_method": snapshot_manifest.get("method"),
+        "snapshot_probe": snapshot_manifest.get("probe"),
+        "snapshot_structural_sha256": snapshot_structural.get("entries_sha256"),
+        "snapshot_structural_counts": {
+            "entries": len(snapshot_structural.get("entries", [])),
+            "file_bytes": snapshot_structural.get("file_bytes"),
+        },
+        "update_plans": update_plans,
+        "update_failures": update_failures,
+        "warm_results_path": str(results / "prepare" / "warm-summary.json"),
+        "warm_worktrees": [str(p) for p in worktrees],
+        "prepare_status": "ok",
+    }
+    write_json(root / "experiment.json", context)
+    write_json(root / "prepare.json", context)
+    log(f"prepared {pins.name} at {run} (snapshot {snapshot_manifest.get('method')})")
+    return context
+
+
+def load_context(root: os.PathLike) -> Dict[str, Any]:
+    from .util import read_json
+
+    value = read_json(Path(root) / "experiment.json")
+    if not value:
+        raise ExperimentError(f"no prepared experiment under {root}")
+    return value
+
+
+def reset_run(context: Dict[str, Any]) -> Dict[str, Any]:
+    run = Path(context["run"])
+    snapshot = Path(context["snapshot"])
+    expected = context.get("snapshot_structural_sha256")
+    remove_tree(run)
+    manifest = snapshot_tree(snapshot, run, method="auto")
+    actual = structural_manifest(run)
+    equal = actual.get("entries_sha256") == expected
+    detail = {"equal": equal, "expected_sha256": expected, "actual_sha256": actual.get("entries_sha256")}
+    if not equal:
+        expected_manifest = structural_manifest(snapshot)
+        detail["diff"] = compare_structural(expected_manifest, actual)
+    return {
+        "method": manifest.get("method"),
+        "probe": manifest.get("probe"),
+        "snapshot_manifest": {
+            "method": manifest.get("method"),
+            "counts": manifest.get("counts"),
+            "elapsed_ms": manifest.get("elapsed_ms"),
+        },
+        "structural_equal": equal,
+        "structural": detail,
+    }
+
+
+def _maintenance(
+    runner: FerunRunner,
+    roots: Sequence[Path],
+    results_dir: Path,
+    step_index: int,
+    audit_counter: List[int],
+    *,
+    phase: str,
+) -> List[dict]:
+    out: List[dict] = []
+    for command in ("gc", "dedupe"):
+        audit_counter[0] += 1
+        audit = (
+            results_dir
+            / "audit"
+            / f"between-{step_index:03d}-{audit_counter[0]:04d}-{now_unix_ms()}-{command}.jsonl"
+        )
+        try:
+            invoked = runner.mutate(
+                command,
+                roots,
+                audit,
+                step_index=step_index,
+                arm="b",
+                apply=True,
+                label=f"{phase}-{command}",
+            )
+            records = read_audit_slice(audit, 0)
+            invoked["audit"] = validate_audit(records, invoked)
+            out.append(invoked)
+        except Exception as err:
+            out.append(
+                {
+                    "command": command,
+                    "phase": phase,
+                    "error": str(err),
+                    "audit_uncertain": True,
+                }
+            )
+    return out
+
+
+def _step_worktree(step: dict, run: Path) -> Path:
+    return _worktree_path(run, int(step["worktree"]))
+
+
+def _step_result(
+    step: dict,
+    *,
+    started_unix_ms: int,
+    ended_unix_ms: int,
+    result: Any,
+    error: Optional[str] = None,
+) -> dict:
+    value = {
+        "index": step["index"],
+        "kind": step["kind"],
+        "worktree": step.get("worktree"),
+        "description": step.get("description"),
+        "started_unix_ms": started_unix_ms,
+        "ended_unix_ms": ended_unix_ms,
+        "duration_ms": max(0, ended_unix_ms - started_unix_ms),
+        "result": result,
+        "error": error,
+    }
+    if step.get("kind") == "clean_parallel":
+        value["subcommands"] = step["subcommands"]
+    return value
+
+
+def execute_step(
+    context: Dict[str, Any],
+    step: dict,
+    cargo: CargoRunner,
+    run: Path,
+    results_dir: Path,
+    *,
+    arm: str,
+    kill_build: Optional[dict] = None,
+) -> dict:
+    pins = load_pins(Path(context["pins_path"]))
+    kind = step["kind"]
+    worktree = _step_worktree(step, run)
+    started = now_unix_ms()
+    try:
+        if kind == "edit":
+            rel = step["file"]
+            path = worktree / rel
+            if not path.exists():
+                raise ExperimentError(f"edit target missing: {path}")
+            marker = edit_marker(context["seed"], step["index"])
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(marker)
+            result = {
+                "file": str(path),
+                "marker_sha256": sha256_file(path),
+                "bytes": path.stat().st_size,
+            }
+        elif kind == "revert":
+            rel = step["file"]
+            restored = _git_restore(worktree, rel)
+            status = git(["status", "--porcelain", "--", rel], worktree)
+            if restored["exit_code"] != 0 or status["stdout"].strip():
+                raise ExperimentError(
+                    f"revert failed for {rel}: {restored['stderr']} {status['stdout']}"
+                )
+            result = {"file": rel, "restored": True}
+        elif kind == "history":
+            target = int(step["history_commit"])
+            base = pins.commits[int(step["worktree"])].sha
+            switched = _switch_commit(worktree, pins.commits[target].sha)
+            result = {
+                "base": base,
+                "history_target_index": target,
+                "git": switched,
+            }
+        elif kind == "revert_history":
+            base = pins.commits[int(step["history_commit"])].sha
+            switched = _switch_commit(worktree, base)
+            result = {"base": base, "git": switched}
+        elif kind == "update":
+            plan = step.get("update") or {}
+            if not plan.get("available"):
+                result = {
+                    "skipped": True,
+                    "reason": plan.get("reason") or "no eligible update",
+                    "plan": plan,
+                }
+            else:
+                args = [
+                    cargo.cargo_bin,
+                    "update",
+                    "-p",
+                    plan["spec"],
+                    "--precise",
+                    plan["precise"],
+                    "--offline",
+                ]
+                result = cargo.run_argv(
+                    step["index"],
+                    arm,
+                    int(step["worktree"]),
+                    args,
+                    worktree,
+                    timeout_s=900.0,
+                    log_label="update",
+                    command_name="update",
+                )
+                result["plan"] = plan
+        elif kind == "revert_update":
+            restored = _git_restore(worktree, "Cargo.lock")
+            if restored["exit_code"] != 0:
+                raise ExperimentError(f"Cargo.lock restore failed: {restored['stderr']}")
+            result = {"restored": "Cargo.lock"}
+        elif kind == "clean_parallel":
+            clean = cargo.run_argv(
+                step["index"],
+                arm,
+                int(step["worktree"]),
+                cargo.command("clean_p"),
+                worktree,
+                timeout_s=900.0,
+                log_label="clean-p",
+                command_name="clean_p",
+            )
+            parallel = cargo.run_parallel(
+                step["index"],
+                arm,
+                [int(w) for w in step["subcommands"][1]["worktrees"]],
+                [_worktree_path(run, int(w)) for w in step["subcommands"][1]["worktrees"]],
+                "check",
+                message_format="json-render-diagnostics",
+            )
+            result = {"clean": clean, "parallel": parallel}
+        elif kind in ("build", "check", "test", "release"):
+            kwargs: Dict[str, Any] = {
+                "message_format": "json-render-diagnostics",
+                "log_label": kind,
+            }
+            if kind in ("build", "release") and kill_build is not None:
+                profile = "release" if kind == "release" else "debug"
+                profile_dir = worktree / "target" / profile
+                # Kill only after this invocation's rustc writes the crate's
+                # dep-info file.  The .d contents embed this worktree's
+                # absolute paths, so it is uniquely attributable: neither a
+                # concurrent dedupe clone nor another worktree's build can
+                # produce it.  Stdout or a live PID is not accepted.  Older
+                # Cargo writes deps/*.d; current Cargo stages the same
+                # dep-info at build/<package>/<hash>/out/*.d and only uplifts
+                # it to the profile root after the unit exits.  Scan the
+                # profile tree deep enough for both, because the uplifted
+                # copy alone is visible too late to interrupt a live build.
+                kwargs.update(
+                    {
+                        "kill_after_activity_ms": kill_build["delay_ms"],
+                        "activity_paths": [profile_dir],
+                        "activity_suffixes": (".d",),
+                        "activity_max_depth": 4,
+                        "kill_activity_timeout_s": kill_build.get(
+                            "activity_timeout_s", 30
+                        ),
+                    }
+                )
+            result = cargo.run(
+                step["index"],
+                arm,
+                int(step["worktree"]),
+                kind,
+                worktree,
+                **kwargs,
+            )
+            result["expected_kill"] = kill_build is not None
+            result["kill_candidate"] = (
+                {
+                    "step": kill_build.get("step"),
+                    "kind": kind,
+                    "delay_ms": kill_build.get("delay_ms"),
+                }
+                if kill_build is not None
+                else None
+            )
+        else:
+            raise ExperimentError(f"unknown schedule operation {kind!r}")
+        ended = now_unix_ms()
+        return _step_result(step, started_unix_ms=started, ended_unix_ms=ended, result=result)
+    except Exception as err:
+        ended = now_unix_ms()
+        return _step_result(
+            step,
+            started_unix_ms=started,
+            ended_unix_ms=ended,
+            result=None,
+            error=str(err),
+        )
+
+
+def _fault_summary(
+    attempts: Sequence[dict],
+    required: int,
+    *,
+    label: str,
+) -> dict:
+    landed = [a for a in attempts if a.get("landed")]
+    return {
+        "label": label,
+        "required": required,
+        "landed": len(landed),
+        "attempts": list(attempts),
+        "ok": len(landed) >= required,
+        "landed_steps": [a.get("step") for a in landed],
+    }
+
+
+def run_arm(
+    context: Dict[str, Any],
+    arm: str,
+    *,
+    repeat_index: int,
+    ferun_bin: Optional[str],
+    allow_apply: bool,
+    order: str = "a-then-b",
+) -> Dict[str, Any]:
+    if arm not in ("a", "b"):
+        raise ExperimentError(f"unknown arm {arm!r}")
+    root = Path(context["root"])
+    run = Path(context["run"])
+    repeat_logs_dir = Path(context["logs"]) / f"repeat-{repeat_index:03d}"
+    results_dir = Path(context["results"]) / f"repeat-{repeat_index:03d}" / arm
+    logs_dir = repeat_logs_dir / arm
+    remove_tree(results_dir)
+    remove_tree(logs_dir)
+    results_dir.mkdir(parents=True, exist_ok=True)
+    (results_dir / "audit").mkdir(parents=True, exist_ok=True)
+    mode = str(context.get("mode") or "local")
+    capability = apply_capability()
+    if arm == "b":
+        blocked_reason = None
+        if not allow_apply:
+            blocked_reason = (
+                "Arm B mutation core requires explicit --allow-apply; refusing to "
+                "produce a no-op success"
+            )
+        elif not capability["supported"]:
+            blocked_reason = capability["reason"]
+        if blocked_reason:
+            arm_result = {
+                "schema": "ferun.experiment.arm/v1",
+                "arm": arm,
+                "repeat": repeat_index,
+                "order": order,
+                "status": "blocked",
+                "baseline_status": "not-run",
+                "apply_capability": capability,
+                "blocked_reason": blocked_reason,
+                "blocked_cells": [
+                    {"cell": "arm-b", "status": "blocked", "reason": blocked_reason}
+                ],
+                "steps": [],
+                "failures": [],
+                "uncertainties": [],
+                "dedupe_faults": {
+                    "label": "dedupe-kill",
+                    "applicable": True,
+                    "status": "blocked",
+                    "required": 0,
+                    "landed": 0,
+                    "attempts": [],
+                    "landed_steps": [],
+                    "ok": False,
+                    "blocked_reason": blocked_reason,
+                },
+                "build_faults": {
+                    "label": "build-kill",
+                    "applicable": True,
+                    "status": "blocked",
+                    "required": 0,
+                    "landed": 0,
+                    "attempts": [],
+                    "landed_steps": [],
+                    "ok": False,
+                    "blocked_reason": blocked_reason,
+                },
+                "df": {"samples": 0, "raw": []},
+            }
+            write_json(results_dir / "arm.json", arm_result)
+            log(f"arm B repeat {repeat_index} blocked: {blocked_reason}")
+            return arm_result
+    pins = load_pins(Path(context["pins_path"]))
+    schedule = load_schedule(root / "schedule.json")
+    log(f"reset repeat {repeat_index} arm {arm.upper()} from the canonical snapshot")
+    reset = reset_run(context)
+    if not reset.get("structural_equal"):
+        raise ExperimentError(
+            f"initial state verification failed: {reset.get('structural')}"
+        )
+    write_json(results_dir / "reset.json", reset)
+    for path in (results_dir / "audit", Path(context["logs"]) / f"repeat-{repeat_index:03d}" / arm):
+        path.mkdir(parents=True, exist_ok=True)
+    registry = ProcessRegistry()
+    cargo = CargoRunner(
+        pins,
+        context["cargo_bin"],
+        Path(context["cargo_home"]),
+        repeat_logs_dir,
+        offline=True,
+        jobs=int(context.get("jobs") or 4),
+        registry=registry,
+    )
+    arm_started_unix_ms = now_unix_ms()
+    sampler = DiskSampler(run)
+    sampler.start()
+    roots = _target_roots(run, pins)
+    config_path = Path(context["config_path"])
+    ferun: Optional[FerunRunner] = None
+    ferun_probe: Optional[dict] = None
+    if arm == "b":
+        if not ferun_bin:
+            raise ExperimentError("Arm B requires a Ferun binary")
+        ferun = FerunRunner(
+            ferun_bin,
+            config_path,
+            logs_dir=repeat_logs_dir,
+            allow_apply=allow_apply,
+            allowed_target_parent=Path(context["run"]) / "worktrees",
+            registry=registry,
+        )
+        ferun_probe = ferun.probe()
+        write_json(results_dir / "ferun-probe.json", ferun_probe)
+        if ferun_probe.get("help_exit") != 0:
+            raise ExperimentError(
+                "Ferun CLI --help failed; formal A/B requires the Task 1 command surface"
+            )
+        help_text = (ferun_probe.get("help_stdout") or "") + "\n" + (
+            ferun_probe.get("help_stderr") or ""
+        )
+        missing = [
+            command
+            for command in ("du", "gc", "dedupe")
+            if not re.search(rf"\b{re.escape(command)}\b", help_text)
+        ]
+        if missing:
+            raise ExperimentError(
+                "Ferun CLI does not expose the provisional command surface; missing: "
+                + ", ".join(missing)
+            )
+
+    killed_faults_certified = bool(schedule.get("faults", {}).get("certified", True))
+    dedupe_candidates = schedule["faults"]["dedupe_kills"]["candidates"]
+    build_candidates = schedule["faults"]["build_kills"]["candidates"]
+    dedupe_required = (
+        schedule["faults"]["dedupe_kills"]["required"]
+        if killed_faults_certified
+        else 0
+    )
+    build_required = (
+        schedule["faults"]["build_kills"]["required"]
+        if killed_faults_certified
+        else 0
+    )
+    # A kill delay that expires after the build has already exited can never
+    # land.  Give the arm a bounded retry budget across the ordered candidates
+    # and record each attempt against its exact candidate.
+    build_kill_budget = int(schedule["faults"]["build_kills"].get("attempts", 3))
+    dedupe_attempts: List[dict] = []
+    build_attempts: List[dict] = []
+    build_landed = 0
+    dedupe_landed = 0
+    maintenance_counter = [0]
+    steps_out: List[dict] = []
+    between_maintenance: List[dict] = []
+    audit_totals = {"records": 0, "bytes": 0, "actions": {}, "by_status": {}}
+    reclaim_totals = {
+        "gc": {"logical_bytes": 0, "reclaimable_bytes": 0},
+        "dedupe": {"logical_bytes": 0, "reclaimable_bytes": 0},
+    }
+
+    def add_audit(audit: dict) -> None:
+        if not audit:
+            return
+        audit_totals["records"] += int(audit.get("records") or 0)
+        audit_totals["bytes"] += int(audit.get("bytes") or 0)
+        for action, count in (audit.get("actions") or {}).items():
+            audit_totals["actions"][action] = audit_totals["actions"].get(action, 0) + int(count)
+        for status, count in (audit.get("counts") or {}).items():
+            audit_totals["by_status"][status] = audit_totals["by_status"].get(status, 0) + int(count)
+        command = str(audit.get("command") or "")
+        if command in reclaim_totals:
+            reclaim_totals[command]["logical_bytes"] += int(audit.get("bytes") or 0)
+            reclaim_totals[command]["reclaimable_bytes"] += int(
+                audit.get("reclaimable_bytes") or 0
+            )
+    kill_capability = dedupe_fault_capability(mode=mode)
+    concurrent_thread: Optional[BackgroundMaintenance] = None
+    concurrent_thread_handle: Optional[threading.Thread] = None
+    concurrent_stop: Dict[str, Any] = {}
+    if arm == "b" and ferun is not None:
+        concurrent_thread = BackgroundMaintenance(
+            ferun, roots, results_dir, config_path, interval_s=5.0
+        )
+        concurrent_thread.start()
+
+    try:
+        for step in schedule["steps"]:
+            index = int(step["index"])
+            concurrent: Optional[dict] = None
+            concurrent_thread_handle = None
+            step_kill = None
+            if (
+                arm == "b"
+                and ferun is not None
+                and step.get("concurrent_dedupe")
+                and index in {c["step"] for c in dedupe_candidates}
+            ):
+                candidate = next(c for c in dedupe_candidates if c["step"] == index)
+                should_kill = (
+                    killed_faults_certified
+                    and kill_capability["supported"]
+                    and dedupe_landed < dedupe_required
+                )
+                audit = results_dir / "audit" / f"kill-dedupe-{index:03d}-{now_unix_ms()}.jsonl"
+                # macOS stages each clone next to its destination; deps/ is
+                # where the overwhelming majority of candidates live.  The
+                # scan stays shallow and name-filtered so polling is cheap.
+                staging_dirs = [
+                    root / profile / "deps"
+                    for root in roots
+                    for profile in ("debug", "release")
+                ]
+                local_mode = mode == "local"
+                audit_progress = should_kill and local_mode
+                staging_scan = should_kill and not local_mode
+
+                def run_concurrent(
+                    should_kill: bool = should_kill,
+                    audit: Path = audit,
+                    candidate: dict = candidate,
+                ) -> None:
+                    nonlocal dedupe_landed, concurrent
+                    try:
+                        # An intent marker alone is written before clonefile.
+                        invoked = ferun.mutate(
+                            "dedupe",
+                            roots,
+                            audit,
+                            step_index=index,
+                            arm="b",
+                            apply=True,
+                            label=f"kill-dedupe-{index}",
+                            kill_after_activity_ms=candidate["delay_ms"]
+                            if should_kill
+                            else None,
+                            activity_paths=staging_dirs if staging_scan else (),
+                            kill_activity_timeout_s=candidate.get(
+                                "activity_timeout_s", 30
+                            ),
+                            audit_progress=audit_progress,
+                            staged_progress=staging_scan,
+                        )
+                        records = read_audit_slice(audit, 0)
+                        invoked["audit"] = validate_audit(
+                            records, invoked, expected_complete=not should_kill
+                        )
+                        if should_kill:
+                            landed = fault_landed(invoked)
+                            if landed:
+                                dedupe_landed += 1
+                            dedupe_attempts.append(
+                                {
+                                    "step": index,
+                                    "landed": landed,
+                                    "alive_at_kill": invoked.get("alive_at_kill"),
+                                    "killed": invoked.get("killed"),
+                                    "activity_observed": invoked.get("activity_observed"),
+                                    "kill_trigger": invoked.get("kill_trigger"),
+                                    "progress_evidence": invoked.get("progress_evidence"),
+                                    "termination": invoked.get("termination"),
+                                    "argv": invoked.get("argv"),
+                                    "candidate": candidate,
+                                    "exit_code": invoked.get("exit_code"),
+                                    "audit_uncertain": not invoked["audit"].get("ok", False),
+                                }
+                            )
+                        concurrent = invoked
+                    except Exception as err:
+                        concurrent = {"error": str(err), "audit_uncertain": True}
+                        if should_kill:
+                            dedupe_attempts.append(
+                                {"step": index, "landed": False, "error": str(err)}
+                            )
+
+                concurrent_thread_handle = threading.Thread(
+                    target=run_concurrent, name=f"dedupe-kill-{index}", daemon=True
+                )
+                concurrent_thread_handle.start()
+            if (
+                killed_faults_certified
+                and arm in ("a", "b")
+                and step["kind"] in ("build", "release")
+                and index in {c["step"] for c in build_candidates}
+                and build_landed < build_required
+                and len(build_attempts) < build_kill_budget
+            ):
+                candidate = next(c for c in build_candidates if c["step"] == index)
+                step_kill = candidate
+            result = execute_step(
+                context,
+                step,
+                cargo,
+                run,
+                results_dir,
+                arm=arm,
+                kill_build=step_kill,
+            )
+            if concurrent_thread_handle is not None:
+                concurrent_thread_handle.join(timeout=1800)
+                if concurrent_thread_handle.is_alive():
+                    raise ExperimentError("concurrent dedupe did not stop; refusing another restore")
+                if concurrent is None:
+                    concurrent = {"error": "concurrent dedupe did not report"}
+            if step_kill is not None:
+                inner = (result.get("result") or {}) if isinstance(result.get("result"), dict) else {}
+                landed = fault_landed(inner)
+                if landed:
+                    build_landed += 1
+                build_attempts.append(
+                    {
+                        "step": index,
+                        "kind": step["kind"],
+                        "landed": landed,
+                        "alive_at_kill": inner.get("alive_at_kill"),
+                        "killed": inner.get("killed"),
+                        "activity_observed": inner.get("activity_observed"),
+                        "kill_trigger": inner.get("kill_trigger"),
+                        "progress_evidence": inner.get("progress_evidence"),
+                        "termination": inner.get("termination"),
+                        "argv": inner.get("argv"),
+                        "candidate": step_kill,
+                        "exit_code": inner.get("exit_code"),
+                    }
+                )
+            if concurrent is not None:
+                result["concurrent_dedupe"] = concurrent
+                add_audit(concurrent.get("audit") or {})
+            if arm == "b" and ferun is not None:
+                result["maintenance"] = _maintenance(
+                    ferun,
+                    roots,
+                    results_dir,
+                    index,
+                    maintenance_counter,
+                    phase="between",
+                )
+                for maintenance in result["maintenance"]:
+                    between_maintenance.append(maintenance)
+                    add_audit(maintenance.get("audit") or {})
+            steps_out.append(result)
+            append_jsonl(results_dir / "steps.jsonl", result)
+    finally:
+        try:
+            if concurrent_thread is not None:
+                concurrent_stop = concurrent_thread.stop()
+            registry.cancel_all()
+            if (
+                registry.active()
+                or (concurrent_thread_handle is not None and concurrent_thread_handle.is_alive())
+                or (concurrent_thread is not None and not concurrent_stop.get("stopped"))
+            ):
+                raise ExperimentError("arm process shutdown unproven; refusing another restore")
+        finally:
+            sampler.stop()
+
+    if concurrent_thread is not None:
+        write_json(results_dir / "concurrent-maintenance.json", concurrent_thread.results)
+        for invocation in concurrent_thread.results:
+            if invocation.get("cancelled") or concurrent_stop.get("cancelled"):
+                # A shutdown-cancelled maintenance invocation is not a
+                # measurement; it is excluded from attribution and cost.
+                continue
+            add_audit(invocation.get("audit") or {})
+    maintenance_costs_value = maintenance_costs(
+        between_maintenance,
+        concurrent_thread.results if concurrent_thread is not None else (),
+    )
+
+    # Make the post-arm state explicit; dirty tracked files are a failure, but
+    # never use `git clean` because target/ is intentionally untracked.
+    final_git: List[dict] = []
+    for index, worktree in enumerate([_worktree_path(run, i) for i in range(pins.worktrees)]):
+        status = git(["status", "--porcelain", "--untracked-files=no"], worktree)
+        head = git(["rev-parse", "HEAD"], worktree)
+        final_git.append(
+            {
+                "worktree": index,
+                "head": head["stdout"].strip(),
+                "dirty": bool(status["stdout"].strip()),
+                "status": status["stdout"],
+            }
+        )
+    failures: List[str] = []
+    uncertainties: List[str] = []
+    for step in steps_out:
+        result = step.get("result") or {}
+        if step.get("error"):
+            failures.append(f"step {step['index']} {step['kind']}: {step['error']}")
+        for command, worktree, invocation in cargo_step_invocations(step):
+            problem = cargo_evidence_problem(command, invocation)
+            if problem:
+                failures.append(f"step {step['index']} {command} worktree {worktree}: {problem}")
+        if step.get("kind") == "update" and isinstance(result, dict) and result.get("skipped"):
+            if (context.get("mode") or "local") == "formal":
+                failures.append(
+                    f"step {step['index']} formal update was skipped: {result.get('reason')}"
+                )
+        tests = result.get("tests") if isinstance(result, dict) else None
+        if tests and tests.get("failed"):
+            failures.append(f"step {step['index']} test failures: {tests['failed']}")
+        for maintenance in step.get("maintenance", []):
+            audit = maintenance.get("audit") or {}
+            if maintenance.get("error") or not audit.get("ok", True):
+                uncertainties.append(
+                    f"step {step['index']} maintenance {maintenance.get('command')}: "
+                    f"{maintenance.get('error') or audit.get('uncertain')}"
+                )
+        concurrent = step.get("concurrent_dedupe")
+        if concurrent:
+            audit = concurrent.get("audit") or {}
+            if concurrent.get("error") or not audit.get("ok", True):
+                uncertainties.append(
+                    f"step {step['index']} concurrent dedupe: "
+                    f"{concurrent.get('error') or audit.get('uncertain')}"
+                )
+    if any(item["dirty"] for item in final_git):
+        failures.append("tracked files remain dirty after the arm")
+    if concurrent_thread is not None:
+        for invocation in concurrent_thread.results:
+            if invocation.get("cancelled"):
+                continue
+            audit = invocation.get("audit") or {}
+            if invocation.get("error") or not audit.get("ok", True):
+                uncertainties.append(
+                    f"concurrent maintenance: {invocation.get('command')}: "
+                    f"{invocation.get('error') or audit.get('uncertain')}"
+                )
+    if killed_faults_certified:
+        for attempt in dedupe_attempts:
+            if attempt.get("audit_uncertain"):
+                uncertainties.append(
+                    f"dedupe kill at step {attempt.get('step')} produced uncertain audit evidence"
+                )
+    build_faults: dict
+    if not killed_faults_certified:
+        dedupe_faults = {
+            "label": "dedupe-kill",
+            "applicable": False,
+            "status": "not-certified",
+            "certified": False,
+            "capability": kill_capability,
+            "required": 0,
+            "landed": 0,
+            "attempts": [],
+            "landed_steps": [],
+            "ok": None,
+            "reason": schedule["faults"].get("reason"),
+            "not_certified": list(schedule["faults"].get("not_certified") or []),
+        }
+        build_faults = {
+            "label": "build-kill",
+            "applicable": False,
+            "status": "not-certified",
+            "certified": False,
+            "required": 0,
+            "landed": 0,
+            "attempts": [],
+            "landed_steps": [],
+            "ok": None,
+            "reason": schedule["faults"].get("reason"),
+            "not_certified": list(schedule["faults"].get("not_certified") or []),
+        }
+        blocked_cells: List[dict] = []
+    elif arm == "a":
+        dedupe_faults = {
+            "label": "dedupe-kill",
+            "applicable": False,
+            "status": "not-applicable",
+            "capability": kill_capability,
+            "required": 0,
+            "landed": 0,
+            "attempts": [],
+            "landed_steps": [],
+            "ok": True,
+        }
+        blocked_cells: List[dict] = []
+    elif not kill_capability["supported"]:
+        dedupe_faults = {
+            "label": "dedupe-kill",
+            "applicable": True,
+            "status": "blocked",
+            "capability": kill_capability,
+            "required": dedupe_required,
+            "landed": 0,
+            "attempts": list(dedupe_attempts),
+            "landed_steps": [],
+            "ok": False,
+            "blocked_reason": kill_capability["reason"],
+        }
+        blocked_cells = [
+            {
+                "cell": "dedupe-kill",
+                "status": "blocked",
+                "reason": kill_capability["reason"],
+                "baseline_steps": len(steps_out),
+            }
+        ]
+    else:
+        dedupe_faults = _fault_summary(
+            dedupe_attempts or [], dedupe_required, label="dedupe-kill"
+        )
+        dedupe_faults["applicable"] = True
+        dedupe_faults["status"] = "ok" if dedupe_faults["ok"] else "unverified"
+        dedupe_faults["capability"] = kill_capability
+        blocked_cells = []
+    if killed_faults_certified:
+        build_faults = _fault_summary(
+            build_attempts or [], build_required, label="build-kill"
+        )
+        build_faults["status"] = "ok" if build_faults["ok"] else "failed"
+        if arm == "b" and not dedupe_faults["ok"] and dedupe_faults["status"] != "blocked":
+            uncertainties.append("fewer than two verified dedupe checkpoint kills landed")
+        if not build_faults["ok"]:
+            uncertainties.append("no build process was verified checkpointed and killed")
+    matched_build = [
+        a["step"] for a in build_attempts if a.get("landed")
+    ]
+    if arm == "a":
+        order_detail = order
+    else:
+        order_detail = order
+    status = "ok"
+    if failures:
+        status = "failed"
+    if uncertainties:
+        status = "uncertain" if status == "ok" else "failed"
+    if status == "ok" and blocked_cells:
+        status = "blocked"
+    baseline_status = "ok"
+    if failures:
+        baseline_status = "failed"
+    elif uncertainties:
+        baseline_status = "uncertain"
+    arm_ended_unix_ms = now_unix_ms()
+    arm_result = {
+        "schema": "ferun.experiment.arm/v1",
+        "arm": arm,
+        "repeat": repeat_index,
+        "order": order_detail,
+        "started_at": utc_now_iso(),
+        "started_unix_ms": arm_started_unix_ms,
+        "ended_unix_ms": arm_ended_unix_ms,
+        "wall_ms": arm_ended_unix_ms - arm_started_unix_ms,
+        "maintenance_total_ms": (
+            maintenance_costs_value["total_ms"]
+            + maintenance_costs_value["concurrent_total_ms"]
+        ),
+        "maintenance_ms_by_command": maintenance_costs_value["by_command"],
+        "concurrent_maintenance_ms_by_command": maintenance_costs_value[
+            "concurrent_by_command"
+        ],
+        "concurrent_maintenance_total_ms": maintenance_costs_value[
+            "concurrent_total_ms"
+        ],
+        "maintenance_errors": maintenance_costs_value["errors"],
+        "concurrent_maintenance_stop": concurrent_stop,
+        "apply_capability": apply_capability(),
+        "audit_totals": audit_totals,
+        "reclaim_totals": reclaim_totals,
+        "status": status,
+        "baseline_status": baseline_status,
+        "blocked_cells": blocked_cells,
+        "reset": reset,
+        "ferun_probe": ferun_probe,
+        "steps": steps_out,
+        "dedupe_faults": dedupe_faults,
+        "build_faults": build_faults,
+        "faults_certified": killed_faults_certified,
+        "build_landed_steps": matched_build,
+        "df": sampler.summary(),
+        "final_git": final_git,
+        "final_tree": tree_usage(run),
+        "failures": failures,
+        "uncertainties": uncertainties,
+        "maintenance_invocations": maintenance_counter[0],
+        "concurrent_maintenance": len(concurrent_thread.results) if concurrent_thread else 0,
+    }
+    if not killed_faults_certified:
+        arm_result["faults_not_certified"] = list(
+            schedule["faults"].get("not_certified") or []
+        )
+    write_json(results_dir / "arm.json", arm_result)
+    log(
+        f"arm {arm.upper()} repeat {repeat_index} finished: {status} "
+        f"({len(steps_out)} steps, df peak {arm_result['df'].get('peak_used_bytes')})"
+    )
+    return arm_result
+
+
+def run_dedupe_only(
+    context: Dict[str, Any],
+    *,
+    ferun_bin: str,
+    allow_apply: bool,
+) -> Dict[str, Any]:
+    """Separate evidence that an apply-only dedupe pass causes zero rebuilds."""
+    run = Path(context["run"])
+    results_dir = Path(context["results"]) / "dedupe-only"
+    logs_dir = Path(context["logs"]) / "dedupe-only"
+    remove_tree(results_dir)
+    remove_tree(logs_dir)
+    results_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    capability = apply_capability()
+    blocked_reason = None
+    if not allow_apply:
+        blocked_reason = "dedupe-only requires explicit --allow-apply"
+    elif not capability["supported"]:
+        blocked_reason = capability["reason"]
+    if blocked_reason:
+        result = {
+            "schema": "ferun.experiment.dedupe-only/v1",
+            "status": "blocked",
+            "apply_capability": capability,
+            "blocked_reason": blocked_reason,
+            "baseline": [],
+            "dedupe": None,
+            "after": [],
+            "all_zero_rebuild": False,
+            "verdict": {
+                "ok": False,
+                "reasons": [blocked_reason],
+                "audited_clones": 0,
+                "baseline_warm": False,
+                "zero_after": False,
+                "audit_ok": False,
+            },
+        }
+        write_json(results_dir / "result.json", result)
+        return result
+    pins = load_pins(Path(context["pins_path"]))
+    reset = reset_run(context)
+    if not reset.get("structural_equal"):
+        raise ExperimentError(f"dedupe-only reset failed: {reset.get('structural')}")
+    registry = ProcessRegistry()
+    cargo = CargoRunner(
+        pins,
+        context["cargo_bin"],
+        Path(context["cargo_home"]),
+        logs_dir,
+        offline=True,
+        jobs=int(context.get("jobs") or 4),
+        registry=registry,
+    )
+    ferun = FerunRunner(
+        ferun_bin,
+        Path(context["config_path"]),
+        logs_dir=logs_dir,
+        allow_apply=allow_apply,
+        allowed_target_parent=Path(context["run"]) / "worktrees",
+        registry=registry,
+    )
+    roots = _target_roots(run, pins)
+    baseline = []
+    for index in range(pins.worktrees):
+        baseline.append(cargo.build_json(9001, "dedupe-only", index, _worktree_path(run, index)))
+    # A baseline that still compiles is not a warm state; the zero-rebuild
+    # claim after dedupe would be meaningless.
+    audit_parent = results_dir / "audit"
+    audit_parent.mkdir(parents=True, exist_ok=True)
+    audit = audit_parent / f"audit-{now_unix_ms()}.jsonl"
+    dedupe = ferun.mutate(
+        "dedupe",
+        roots,
+        audit,
+        step_index=9002,
+        arm="dedupe-only",
+        apply=True,
+        label="dedupe-only",
+    )
+    dedupe["audit"] = validate_audit(
+        read_audit_slice(audit, 0), dedupe, require_clone=True
+    )
+    after = []
+    for index in range(pins.worktrees):
+        build = cargo.build_json(9003, "dedupe-only", index, _worktree_path(run, index))
+        after.append(
+            {
+                "worktree": index,
+                "zero_rebuild": build.get("zero_rebuild"),
+                "exit_code": build.get("exit_code"),
+            }
+        )
+    verdict = dedupe_only_verdict(baseline, dedupe, after)
+    registry.cancel_all()
+    if registry.active():
+        raise ExperimentError("dedupe-only process shutdown unproven; refusing another restore")
+    result = {
+        "schema": "ferun.experiment.dedupe-only/v1",
+        "status": "ok" if verdict["ok"] else "failed",
+        "reset": reset,
+        "baseline": baseline,
+        "dedupe": dedupe,
+        "after": after,
+        "all_zero_rebuild": verdict["zero_after"],
+        "verdict": verdict,
+    }
+    write_json(results_dir / "result.json", result)
+    return result
+
+
+def run_all(
+    root: os.PathLike,
+    *,
+    ferun_bin: Optional[str],
+    allow_apply: bool,
+    repeats_override: Optional[int] = None,
+    iterations_override: Optional[int] = None,
+    include_dedupe_only: bool = True,
+) -> Dict[str, Any]:
+    context = load_context(root)
+    repeats = int(repeats_override or context["repeats"])
+    if iterations_override and int(iterations_override) != int(context["iterations"]):
+        raise ExperimentError(
+            "iterations are baked into the prepared schedule and cannot be changed after prepare"
+        )
+    arm_results: List[dict] = []
+    for repeat in range(repeats):
+        order = arm_order_for(int(context["seed"]), repeat)
+        order_label = "-then-".join(order)
+        for arm in order:
+            result = run_arm(
+                context,
+                arm,
+                repeat_index=repeat,
+                ferun_bin=ferun_bin,
+                allow_apply=allow_apply,
+                order=order_label,
+            )
+            arm_results.append(result)
+    dedupe_only = None
+    if ferun_bin and include_dedupe_only:
+        dedupe_only = run_dedupe_only(context, ferun_bin=ferun_bin, allow_apply=allow_apply)
+    return {
+        "context": context,
+        "arms": arm_results,
+        "dedupe_only": dedupe_only,
+    }
