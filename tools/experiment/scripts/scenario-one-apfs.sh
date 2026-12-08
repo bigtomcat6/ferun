@@ -9933,17 +9933,11 @@ create_worktree() {
   local index="$1" measure="$2"
   local wt="$GIT_ROOT/wt-$index" before after
   local hook_mode="basic"
-  if [ "$ferun_arm" -eq 1 ]; then
-    if [ "$INSTALL_MEMBER_REUSE" = "1" ]; then
-      hook_mode="members"
-    fi
-    if [ "$ARM" = "ferun-members" ] && [ "$hook_mode" != "members" ]; then
-      fail_arm "ferun-members requires the explicit --reuse-members install/hook flag before wt-$index is added"
-    fi
-    if [ "$ARM" = "ferun" ] && [ "$hook_mode" != "basic" ]; then
-      fail_arm "ferun basic arm must stay cold; the installed hook unexpectedly enables member reuse before wt-$index"
-    fi
-  fi
+  # wt-0 is the donor, added before the product install so its target can be
+  # named in the owner-controlled inputs document.  That add cannot carry
+  # installed-hook evidence; ferun_install validates the actual
+  # --reuse-members/--no-local-reuse hook flag before any recipient is added.
+  # Only the post-install recipient adds are gated on that captured evidence.
   local hook_stderr="$RAW_DIR/logs/worktree-add-$index.stderr"
   local hook_stdout="$RAW_DIR/logs/worktree-add-$index.stdout"
   local hook_evidence_out="$REPORT_DIR/seed/hook-evidence-$index.json"
@@ -9955,6 +9949,15 @@ create_worktree() {
   if [ "$measure" = "post-fetch" ] && [ "$ferun_arm" -eq 1 ]; then
     [ "$INSTALL_ACTIVE" = "1" ] ||
       fail_arm "linked worktree wt-$index would be added before the product install was verified"
+    if [ "$INSTALL_MEMBER_REUSE" = "1" ]; then
+      hook_mode="members"
+    fi
+    if [ "$ARM" = "ferun-members" ] && [ "$hook_mode" != "members" ]; then
+      fail_arm "ferun-members requires the explicit --reuse-members install/hook flag before wt-$index is added"
+    fi
+    if [ "$ARM" = "ferun" ] && [ "$hook_mode" != "basic" ]; then
+      fail_arm "ferun basic arm must stay cold; the installed hook unexpectedly enables member reuse before wt-$index"
+    fi
     # Expose exactly the last completed wt-0 donor tuple, atomically, so the
     # hook runner can prove a same-repository donor with a CACHEDIR.TAG.
     write_maintenance_inputs "$GIT_ROOT/wt-0" "$GIT_ROOT/wt-0/target" \
