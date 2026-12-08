@@ -1,0 +1,4 @@
+# Hosted parser samples are compared as exact bytes. Disable Git's text/EOL
+# conversion for every fixture so a Windows checkout cannot turn CRLF into a
+# different Blake3 digest.
+tests/fixtures/hosted-output/** -text

@@ -1,0 +1,71 @@
+# Read-only hosted capture of Linux systemd user-manager output for PR #4.
+#
+# The only commands are queries against the already-running user manager; the
+# script never installs Ferun, seeds, maintains, applies, creates a unit,
+# starts a timer, or runs a scheduler. The artifact contains exact stdout,
+# stderr, status, systemd version, and a manifest with hashes and run identity.
+#
+# Push is branch-scoped to the PR #4 head because workflow_dispatch is not
+# available until the file exists on the default branch. Actions are pinned to
+# full commit SHAs; there are no secrets, pull_request_target, self-hosted
+# runners, or repository-write permissions.
+
+name: hosted-output-capture
+
+on:
+  push:
+    branches:
+      - feat/v0.1-compression-parity
+    paths:
+      - ".github/workflows/hosted-output-capture.yml"
+      - ".github/scripts/capture-hosted-output-linux.sh"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hosted-output-capture-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  capture-linux-systemd:
+    name: capture-linux-systemd
+    if: >-
+      github.repository == 'bigtomcat6/ferun' &&
+      github.ref == 'refs/heads/feat/v0.1-compression-parity'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Runner info
+        shell: bash
+        run: |
+          echo "runner=${RUNNER_NAME:-unknown} os=${RUNNER_OS:-unknown} arch=${RUNNER_ARCH:-unknown} image=${ImageOS:-unknown} version=${ImageVersion:-unknown}"
+          uname -a
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Capture exact user-manager output
+        shell: bash
+        run: |
+          out="$RUNNER_TEMP/ferun-hosted-output-capture"
+          bash .github/scripts/capture-hosted-output-linux.sh "$out"
+      - name: Show capture manifest
+        if: always()
+        shell: bash
+        run: |
+          manifest="$RUNNER_TEMP/ferun-hosted-output-capture/manifest.json"
+          if [[ -f "$manifest" ]]; then
+            cat "$manifest"
+          else
+            printf '%s\n' '{"status":"missing","reason":"capture manifest was not written"}'
+          fi
+      - name: Upload exact samples
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ferun-hosted-output-capture-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ferun-hosted-output-capture
+          if-no-files-found: error
+          retention-days: 14

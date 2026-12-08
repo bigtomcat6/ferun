@@ -63,11 +63,22 @@ impl fmt::Display for ApplyRootError {
 
 impl std::error::Error for ApplyRootError {}
 
-/// Resolve all roots without following symbolic links.
+/// Resolve explicit preview roots without following symbolic links.
 ///
 /// This is the read-only preview resolver. It may discover a project's
-/// `target/`, honor Cargo configuration, and add inherited Cargo directory
-/// overrides. Mutation must not use it; see [`resolve_for_apply`].
+/// `target/`, honor Cargo configuration, add inherited Cargo directory
+/// overrides, and recursively expose Cargo-tagged targets below an explicitly
+/// supplied ancestor directory (a workspace root, a tree containing several
+/// projects, or a configured root). Mutation must not use it; see
+/// [`resolve_for_apply`].
+///
+/// Root selection is delegated to [`crate::inventory::discover_roots`], so the
+/// same guarantees apply here: symlinks/reparse points, Git metadata, foreign
+/// cache tags, tagless caches, and caches nested inside a discovered target are
+/// not promoted to roots. That seam stops at candidate roots; the command's
+/// single later [`crate::inventory::discover`] pass owns target classification
+/// and incomplete/exclusion evidence. A directly supplied target or profile
+/// path remains authoritative and is never expanded into its own nested caches.
 ///
 /// This function deliberately does **not** collapse a target root nested inside
 /// another root. Inventory now inspects actual coverage and may need to keep an
@@ -75,10 +86,26 @@ impl std::error::Error for ApplyRootError {}
 /// here would hide that evidence from the CLI and from lock-aware disposal.
 #[must_use]
 pub fn resolve(roots: &[PathBuf]) -> ResolvedRoots {
+    resolve_with_discovery(roots, true)
+}
+
+/// Resolve the implicit/default preview scope without recursive discovery.
+///
+/// The documented `roots = ["."]` default is a read-only convenience that keeps
+/// its historical top-level contract: it maps `./target` and Cargo-configured
+/// directories, but a no-argument invocation must not silently turn into a deep
+/// walk of the current working directory. Callers that know the roots were
+/// supplied explicitly use [`resolve`] instead.
+#[must_use]
+pub fn resolve_default(roots: &[PathBuf]) -> ResolvedRoots {
+    resolve_with_discovery(roots, false)
+}
+
+fn resolve_with_discovery(roots: &[PathBuf], discover_ancestors: bool) -> ResolvedRoots {
     let mut result = ResolvedRoots::default();
     for root in roots {
         let root = absolute_lexical(root);
-        resolve_one(&root, &mut result);
+        resolve_one(&root, discover_ancestors, &mut result);
     }
     result.targets.sort();
     result.targets.dedup();
@@ -304,7 +331,7 @@ fn is_reparse(metadata: &fs::Metadata) -> bool {
     }
 }
 
-fn resolve_one(root: &Path, result: &mut ResolvedRoots) {
+fn resolve_one(root: &Path, discover_ancestors: bool, result: &mut ResolvedRoots) {
     if let Some(target) = target_root_of(root) {
         push_target(target, result);
         return;
@@ -341,6 +368,14 @@ fn resolve_one(root: &Path, result: &mut ResolvedRoots) {
         }
     }
 
+    // Direct target roots are boundaries: their own nested caches stay part of
+    // the target, exactly as inventory classifies them. Only a plain upper
+    // directory is searched, and only when the caller knows the path was
+    // explicit rather than the implicit `.` convenience.
+    if discover_ancestors && is_dir_no_symlink(root) {
+        discover_targets_below(root, result);
+    }
+
     if result
         .targets
         .iter()
@@ -349,7 +384,11 @@ fn resolve_one(root: &Path, result: &mut ResolvedRoots) {
         return;
     }
     let reason = if is_dir_no_symlink(root) {
-        "no Cargo target directory found for this root"
+        if discover_ancestors {
+            "no Cargo target directory found for this root or below it"
+        } else {
+            "no Cargo target directory found for this root"
+        }
     } else if fs::symlink_metadata(root).is_ok() {
         "root is not a directory or is a symlink"
     } else {
@@ -359,6 +398,35 @@ fn resolve_one(root: &Path, result: &mut ResolvedRoots) {
         path: root.to_path_buf(),
         reason: reason.to_owned(),
     });
+}
+
+/// Expose Cargo-tagged targets below one explicit upper directory through the
+/// inventory root-only candidate seam.
+///
+/// The seam scans ancestor names and cache markers only; it does not enumerate
+/// target artifacts. The caller's command still runs one authoritative
+/// inventory over these candidates, so classification and incomplete evidence
+/// stay with that single consumer. `inventory::discover_roots` returns the
+/// supplied upper directory unchanged when it finds no tagged target, so that
+/// retained spelling is filtered out here; the caller's existing unresolved
+/// note explains it.
+fn discover_targets_below(root: &Path, result: &mut ResolvedRoots) {
+    let roots = [root.to_path_buf()];
+    match crate::inventory::discover_roots(&roots, &[]) {
+        Ok(candidates) => {
+            for candidate in candidates {
+                if candidate != root {
+                    push_target(candidate, result);
+                }
+            }
+        }
+        Err(source) => {
+            result.unresolved.push(RootNote {
+                path: root.to_path_buf(),
+                reason: format!("recursive target discovery failed: {source}"),
+            });
+        }
+    }
 }
 
 fn push_target(target: PathBuf, result: &mut ResolvedRoots) {
@@ -1181,6 +1249,174 @@ mod tests {
         fs::write(target.join("CACHEDIR.TAG"), TAG).unwrap();
         fs::write(profile.join(".cargo-lock"), b"").unwrap();
         target
+    }
+
+    fn workspace_project(workspace: &Path, name: &str) -> PathBuf {
+        let project = workspace.join(name);
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(project.join("src/lib.rs"), "").unwrap();
+        project
+    }
+
+    #[test]
+    fn explicit_ancestor_discovers_nested_targets_beyond_the_top_level_guess() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let top = tagged_target(&workspace, "target");
+        let nested_project = workspace_project(&workspace, "crates/app");
+        let nested = tagged_target(&nested_project, "target");
+        let deep_project = workspace_project(&workspace, "tools/bench");
+        let deep = tagged_target(&deep_project, "target");
+
+        let resolved = resolve(std::slice::from_ref(&workspace));
+        assert_eq!(
+            resolved.targets,
+            vec![nested.clone(), top.clone(), deep.clone()],
+            "an explicit ancestor must expose every tagged target below it, not just the \
+             guessed top-level target/: {resolved:#?}"
+        );
+        assert!(resolved.unresolved.is_empty(), "{resolved:#?}");
+
+        // Every explicitly supplied root stays authoritative, and the
+        // ancestor-discovered copy deduplicates against the direct spelling.
+        let resolved = resolve(&[workspace, deep.clone(), nested.clone(), top.clone()]);
+        assert_eq!(
+            resolved.targets,
+            vec![nested, top, deep],
+            "explicit and discovered spellings must deduplicate: {resolved:#?}"
+        );
+        assert!(resolved.unresolved.is_empty(), "{resolved:#?}");
+    }
+
+    #[test]
+    fn ancestor_resolution_stops_at_candidates_for_the_command_inventory() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let target = tagged_target(&workspace_project(&workspace, "app"), "target");
+        fs::create_dir_all(target.join("debug/deps")).unwrap();
+        fs::write(target.join("debug/deps/libapp.rlib"), b"app").unwrap();
+
+        let before = crate::inventory::inspected_artifact_count();
+        let resolved = resolve(std::slice::from_ref(&workspace));
+        assert_eq!(resolved.targets, vec![target.clone()], "{resolved:#?}");
+        assert_eq!(
+            crate::inventory::inspected_artifact_count(),
+            before,
+            "preview resolution must stop at root candidates instead of statting every artifact"
+        );
+
+        // The single authoritative consumer still gets the exact target
+        // inventory after resolution.
+        let inventory =
+            crate::inventory::discover(std::slice::from_ref(&target), &[]).expect("inventory");
+        assert_eq!(inventory.targets.len(), 1, "{inventory:#?}");
+        assert_eq!(
+            crate::inventory::inspected_artifact_count(),
+            before + 1,
+            "the command must inspect the fixture artifact exactly once, after root resolution"
+        );
+    }
+
+    #[test]
+    fn implicit_default_scope_keeps_the_top_level_only_contract() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let top = tagged_target(&workspace, "target");
+        let nested = tagged_target(&workspace_project(&workspace, "crates/app"), "target");
+
+        // The config default `roots = ["."]` stays the documented top-level
+        // convenience; it must not turn a no-argument run into a deep scan.
+        let resolved = resolve_default(std::slice::from_ref(&workspace));
+        assert_eq!(resolved.targets, vec![top.clone()], "{resolved:#?}");
+        assert!(resolved.unresolved.is_empty(), "{resolved:#?}");
+        assert!(
+            !resolved.targets.contains(&nested),
+            "implicit default scope must not recursively discover {nested:?}"
+        );
+
+        let resolved = resolve(std::slice::from_ref(&workspace));
+        assert_eq!(
+            resolved.targets,
+            vec![nested, top],
+            "explicit ancestor scope must discover both targets"
+        );
+    }
+
+    #[test]
+    fn ancestor_discovery_excludes_foreign_tagless_symlinked_and_nested_caches() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let valid = tagged_target(&workspace_project(&workspace, "app"), "target");
+
+        // A foreign cache tag is a boundary, not a discovered Cargo root.
+        let foreign = workspace.join("vendor/foreign-cache");
+        fs::create_dir_all(foreign.join("debug")).unwrap();
+        fs::write(
+            foreign.join("CACHEDIR.TAG"),
+            b"Signature: 00000000000000000000000000000000",
+        )
+        .unwrap();
+        fs::write(foreign.join("debug/.cargo-lock"), b"").unwrap();
+
+        // A tagless profile-shaped cache is unrecognized and stays out.
+        let tagless = workspace.join("legacy/output");
+        fs::create_dir_all(tagless.join("debug/deps")).unwrap();
+        fs::write(tagless.join("debug/.cargo-lock"), b"").unwrap();
+        fs::write(tagless.join("debug/deps/tagless.rlib"), b"tagless").unwrap();
+
+        // A cache nested inside a discovered target must not become a root.
+        let nested_cache = valid.join("private-cache");
+        fs::create_dir_all(nested_cache.join("debug")).unwrap();
+        fs::write(nested_cache.join("CACHEDIR.TAG"), TAG).unwrap();
+        fs::write(nested_cache.join("debug/.cargo-lock"), b"").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_parent = workspace.join("linked");
+            fs::create_dir_all(&link_parent).unwrap();
+            symlink(&valid, link_parent.join("target")).unwrap();
+        }
+
+        let resolved = resolve(std::slice::from_ref(&workspace));
+        assert_eq!(
+            resolved.targets,
+            vec![valid],
+            "foreign, tagless, symlinked, or nested caches must not be exposed: {resolved:#?}"
+        );
+        assert!(resolved.unresolved.is_empty(), "{resolved:#?}");
+    }
+
+    #[test]
+    fn ancestor_discovery_reports_a_root_with_no_cargo_target() {
+        let dir = TempDir::new().unwrap();
+        let empty = dir.path().join("empty-workspace");
+        fs::create_dir_all(empty.join("crates/app/src")).unwrap();
+        fs::write(
+            empty.join("crates/app/Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let resolved = resolve(std::slice::from_ref(&empty));
+        assert!(resolved.targets.is_empty(), "{resolved:#?}");
+        assert_eq!(resolved.unresolved.len(), 1, "{resolved:#?}");
+        assert_eq!(resolved.unresolved[0].path, empty);
+        assert!(
+            resolved.unresolved[0]
+                .reason
+                .contains("no Cargo target directory found"),
+            "{resolved:#?}"
+        );
+        assert!(
+            !empty.join("target").exists(),
+            "resolution must never create a target"
+        );
     }
 
     #[test]

@@ -1,0 +1,879 @@
+//! Whole-target whole-directory clone seed semantics.
+//!
+//! The hosted trial clones the donor's entire `target` with one native APFS
+//! directory clone, then prunes only proven local path-package units and their
+//! uplift aliases/incremental side state. Registry and git units are never
+//! named in the plan, so they are preserved verbatim: bytes, extended
+//! attributes, ACLs, symlinks and timestamps survive the clone.
+
+use super::member_trial::{self, MemberPlan, UnitFacts};
+use super::native_unix::{CheckedParent, ChildKind};
+use super::staging::{self, PruneEntry, WholeTargetPlan};
+use blake3::Hasher;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+
+/// Relative path of the cache tag every Cargo target carries.
+pub const CACHEDIR_TAG: &str = "CACHEDIR.TAG";
+/// Maximum accepted cache tag size. Real Cargo tags are tiny.
+const MAX_CACHEDIR_TAG_BYTES: u64 = 64 * 1024;
+/// Stable exclusion label for the basic arm, which drops every local unit.
+pub const REASON_LOCAL_PATH: &str = "local-path";
+
+/// Whether the whole-target arm preserves all local units (none pruned) or
+/// only the planner-approved ones (the rest pruned).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WholeTargetMode {
+    /// Clone the donor target and drop every local path-package whole unit,
+    /// including nonmembers.
+    Basic,
+    /// Clone the donor target and drop only local units the member rules
+    /// reject; approved local units and every registry/git unit remain.
+    Members,
+}
+
+/// The planned whole-target seed, ready for staging.
+#[derive(Clone, Debug)]
+pub struct WholeTargetPlanOut {
+    pub plan: WholeTargetPlan,
+    pub donor_worktree: PathBuf,
+    pub destination_worktree: PathBuf,
+    pub mode: WholeTargetMode,
+    pub admitted: usize,
+    pub excluded: usize,
+    /// Known registry/git whole units preserved verbatim by the clone.
+    pub external_units: usize,
+    pub reasons: BTreeMap<String, usize>,
+    pub tag: PreservedTag,
+}
+
+/// Preserved `CACHEDIR.TAG` evidence consumed alongside `whole_target_clone`.
+#[derive(Clone, Debug, Serialize)]
+pub struct PreservedTag {
+    pub relative: &'static str,
+    pub bytes: u64,
+    pub blake3: String,
+}
+
+/// Plan the basic arm: inspect locked metadata, prove every package origin,
+/// prune every local path-package whole unit, and capture tag evidence.
+pub fn plan_basic(
+    donor_worktree: &Path,
+    recipient_worktree: &Path,
+    metadata: &member_trial::CargoMetadata,
+    destination_parent_identity: staging::DirIdentity,
+) -> Result<WholeTargetPlanOut, member_trial::PlanError> {
+    let (donor_worktree, recipient_worktree) = validate_roots(donor_worktree, recipient_worktree)?;
+    let donor_target = validate_metadata(
+        &metadata.workspace_root,
+        &metadata.target_directory,
+        &donor_worktree,
+    )?;
+    let destination_target = validate_recipient(&recipient_worktree)?;
+    let origins = member_trial::package_origins(metadata);
+    let units =
+        member_trial::scan_unit_facts(&donor_worktree, &recipient_worktree, "debug", metadata)?;
+    build_plan(
+        &donor_worktree,
+        &recipient_worktree,
+        &donor_target,
+        destination_target,
+        destination_parent_identity,
+        &origins,
+        metadata,
+        WholeTargetMode::Basic,
+        units,
+        None,
+        BTreeMap::new(),
+        Vec::new(),
+    )
+}
+
+/// Plan the members arm from an already-reviewed member plan. The caller must
+/// have refused `member_plan` when `plan` is `None`.
+pub fn plan_members(
+    donor_worktree: &Path,
+    recipient_worktree: &Path,
+    metadata: &member_trial::CargoMetadata,
+    member_plan: &MemberPlan,
+    destination_parent_identity: staging::DirIdentity,
+) -> Result<WholeTargetPlanOut, member_trial::PlanError> {
+    let (donor_worktree, recipient_worktree) = validate_roots(donor_worktree, recipient_worktree)?;
+    let donor_target = validate_metadata(
+        &metadata.workspace_root,
+        &metadata.target_directory,
+        &donor_worktree,
+    )?;
+    let destination_target = validate_recipient(&recipient_worktree)?;
+    let admitted: BTreeSet<(String, String)> = member_plan
+        .admitted
+        .iter()
+        .map(|member| (member.package.clone(), member.unit_hash.clone()))
+        .collect();
+    let origins = member_trial::package_origins(metadata);
+    let mut units = member_plan.units.clone();
+    for unit in &mut units {
+        match origins.get(&unit.package) {
+            Some(Some(origin)) => unit.origin = *origin,
+            _ => {
+                return Err(member_trial::PlanError::new(
+                    "metadata",
+                    format!(
+                        "modern unit package {:?} is absent or has ambiguous local/external ownership; \
+                         refusing to guess",
+                        unit.package
+                    ),
+                ));
+            }
+        }
+    }
+    let excluded_reasons: BTreeMap<(String, String), String> = member_plan
+        .excluded
+        .iter()
+        .map(|member| {
+            (
+                (member.package.clone(), member.unit_hash.clone()),
+                member.reason.to_owned(),
+            )
+        })
+        .collect();
+    // Only local approved units may receive the existing uniform timestamp
+    // offset. Registry and git units stay byte-and-timestamp verbatim.
+    let mut local_approved_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    for unit in &units {
+        if unit.origin != member_trial::PackageOrigin::LocalPath
+            || !admitted.contains(&(unit.package.clone(), unit.hash.clone()))
+        {
+            continue;
+        }
+        local_approved_paths.insert(unit.directory.clone());
+        local_approved_paths.extend(unit.uplift.iter().cloned());
+    }
+    let timestamp_files: Vec<PathBuf> = member_plan
+        .plan
+        .as_ref()
+        .map(|seed_plan| {
+            seed_plan
+                .artifacts()
+                .iter()
+                .map(|artifact| artifact.relative().to_path_buf())
+                .filter(|relative| {
+                    local_approved_paths
+                        .iter()
+                        .any(|path| relative == path || relative.starts_with(path))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    build_plan(
+        &donor_worktree,
+        &recipient_worktree,
+        &donor_target,
+        destination_target,
+        destination_parent_identity,
+        &origins,
+        metadata,
+        WholeTargetMode::Members,
+        units,
+        Some(admitted),
+        excluded_reasons,
+        timestamp_files,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_plan(
+    donor_worktree: &Path,
+    destination_worktree: &Path,
+    donor_target: &Path,
+    destination_target: PathBuf,
+    destination_parent_identity: staging::DirIdentity,
+    origins: &BTreeMap<String, Option<member_trial::PackageOrigin>>,
+    metadata: &member_trial::CargoMetadata,
+    mode: WholeTargetMode,
+    units: Vec<UnitFacts>,
+    admitted: Option<BTreeSet<(String, String)>>,
+    excluded_reasons: BTreeMap<(String, String), String>,
+    timestamp_files: Vec<PathBuf>,
+) -> Result<WholeTargetPlanOut, member_trial::PlanError> {
+    let mut prune = Vec::new();
+    let mut local_admitted = 0_usize;
+    let mut local_excluded = 0_usize;
+    let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+    let mut pruned_aliases: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut kept_aliases: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut pruned_units: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut kept_units: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut all_units: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut all_aliases: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for unit in &units {
+        all_units.insert(unit.directory.clone());
+        all_aliases.extend(unit.uplift.iter().cloned());
+        if unit.origin != member_trial::PackageOrigin::LocalPath {
+            continue;
+        }
+        let key = (unit.package.clone(), unit.hash.clone());
+        let keep = mode == WholeTargetMode::Members
+            && admitted
+                .as_ref()
+                .is_some_and(|admitted| admitted.contains(&key));
+        if keep {
+            local_admitted += 1;
+            kept_units.insert(unit.directory.clone());
+            kept_aliases.extend(unit.uplift.iter().cloned());
+            continue;
+        }
+        local_excluded += 1;
+        let reason = excluded_reasons
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| REASON_LOCAL_PATH.to_owned());
+        *reasons.entry(reason).or_insert(0) += 1;
+        prune.push(PruneEntry::directory(unit.directory.clone()));
+        pruned_units.insert(unit.directory.clone());
+        pruned_aliases.extend(unit.uplift.iter().cloned());
+    }
+
+    // Decode every top-level dep-info alias when any local unit is being
+    // pruned. Cargo escapes spaces and other make-special bytes with a
+    // backslash; a local alias we cannot decode or attribute is refused
+    // instead of being left behind accidentally. Unrelated/external aliases
+    // are left untouched.
+    let profile_root = donor_target.join("debug");
+    let local_names = local_target_names(origins, metadata);
+    if !pruned_units.is_empty() || !pruned_aliases.is_empty() {
+        let canonical_pruned_units = canonical_relative_set(donor_target, &pruned_units)?;
+        let canonical_pruned_aliases = canonical_relative_set(donor_target, &pruned_aliases)?;
+        let canonical_kept_units = canonical_relative_set(donor_target, &kept_units)?;
+        let canonical_kept_aliases = canonical_relative_set(donor_target, &kept_aliases)?;
+        let canonical_all_units = canonical_relative_set(donor_target, &all_units)?;
+        let canonical_all_aliases = canonical_relative_set(donor_target, &all_aliases)?;
+        for path in read_dir_sorted(&profile_root)? {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(".d") else {
+                continue;
+            };
+            let local_alias = local_names.contains(stem)
+                || stem
+                    .strip_prefix("lib")
+                    .is_some_and(|stem| local_names.contains(stem));
+            let metadata = fs::symlink_metadata(&path).map_err(|error| io_error(&path, error))?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                if local_alias {
+                    return Err(member_trial::PlanError::new(
+                        "path",
+                        format!(
+                            "local dep-info alias {} is not a regular non-symlink file",
+                            path.display()
+                        ),
+                    ));
+                }
+                continue;
+            }
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if local_alias => return Err(io_error(&path, error)),
+                Err(_) => continue,
+            };
+            let target = match parse_dep_info_target(&bytes) {
+                Ok(target) => target,
+                Err(detail) if local_alias => {
+                    return Err(member_trial::PlanError::new(
+                        "path",
+                        format!(
+                            "cannot decode local dep-info alias {}: {detail}",
+                            path.display()
+                        ),
+                    ));
+                }
+                Err(_) => continue,
+            };
+            if !target.is_absolute() {
+                if local_alias {
+                    return Err(member_trial::PlanError::new(
+                        "path",
+                        format!(
+                            "local dep-info alias {} names a non-absolute target {}",
+                            path.display(),
+                            target.display()
+                        ),
+                    ));
+                }
+                continue;
+            }
+            let canonical_target = match fs::canonicalize(&target) {
+                Ok(target) => target,
+                Err(error) if local_alias => {
+                    return Err(member_trial::PlanError::new(
+                        "path",
+                        format!(
+                            "local dep-info alias {} target {} cannot be resolved: {error}",
+                            path.display(),
+                            target.display()
+                        ),
+                    ));
+                }
+                Err(_) => continue,
+            };
+            let pruned = canonical_pruned_aliases.contains(&canonical_target)
+                || path_is_under_any(&canonical_target, &canonical_pruned_units);
+            let kept = if local_alias {
+                canonical_kept_aliases.contains(&canonical_target)
+                    || path_is_under_any(&canonical_target, &canonical_kept_units)
+            } else {
+                canonical_kept_aliases.contains(&canonical_target)
+                    || path_is_under_any(&canonical_target, &canonical_kept_units)
+                    || canonical_all_aliases.contains(&canonical_target)
+                    || path_is_under_any(&canonical_target, &canonical_all_units)
+            };
+            if pruned {
+                prune.push(PruneEntry::file(
+                    path.strip_prefix(donor_target)
+                        .map_err(|_| {
+                            member_trial::PlanError::new("path", "alias escapes donor target")
+                        })?
+                        .to_path_buf(),
+                ));
+            } else if !kept && local_alias {
+                return Err(member_trial::PlanError::new(
+                    "path",
+                    format!(
+                        "local dep-info alias {} target {} belongs to no observed unit",
+                        path.display(),
+                        target.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    // Every incremental session belongs to a local path package. Attribute
+    // each one to exactly one local target or refuse instead of guessing.
+    let incremental = profile_root.join("incremental");
+    match fs::read_dir(&incremental) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|error| io_error(&incremental, error))?;
+                let name = entry.file_name().to_string_lossy().to_string();
+                let matches: Vec<&String> = local_names
+                    .iter()
+                    .filter(|target| incremental_matches(&name, target))
+                    .collect();
+                match matches.len() {
+                    0 => {
+                        return Err(member_trial::PlanError::new(
+                            "metadata",
+                            format!("incremental side state {name} cannot be proven local"),
+                        ));
+                    }
+                    1 => prune.push(PruneEntry::directory(
+                        entry
+                            .path()
+                            .strip_prefix(donor_target)
+                            .map_err(|_| {
+                                member_trial::PlanError::new(
+                                    "path",
+                                    "incremental path escapes donor target",
+                                )
+                            })?
+                            .to_path_buf(),
+                    )),
+                    _ => {
+                        return Err(member_trial::PlanError::new(
+                            "metadata",
+                            format!("incremental side state {name} maps to multiple packages"),
+                        ));
+                    }
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error(&incremental, error)),
+    }
+
+    for uplift in &pruned_aliases {
+        prune.push(PruneEntry::file(uplift.clone()));
+    }
+
+    let tag = preserved_tag(donor_target)?;
+    let source_scope = staging::SourceScope::attest(donor_target.to_path_buf())
+        .map_err(|error| member_trial::PlanError::new("plan", error.to_string()))?;
+    let plan = WholeTargetPlan::new_with_parent_identity(
+        source_scope,
+        destination_target,
+        prune,
+        timestamp_files,
+        Some(destination_parent_identity),
+    )
+    .map_err(|error| member_trial::PlanError::new("plan", error.to_string()))?;
+
+    Ok(WholeTargetPlanOut {
+        plan,
+        donor_worktree: donor_worktree.to_path_buf(),
+        destination_worktree: destination_worktree.to_path_buf(),
+        mode,
+        admitted: match mode {
+            WholeTargetMode::Basic => 0,
+            WholeTargetMode::Members => local_admitted,
+        },
+        excluded: local_excluded,
+        external_units: units
+            .iter()
+            .filter(|unit| unit.origin != member_trial::PackageOrigin::LocalPath)
+            .count(),
+        reasons,
+        tag,
+    })
+}
+
+fn canonical_relative_set(
+    donor_target: &Path,
+    paths: &BTreeSet<PathBuf>,
+) -> Result<BTreeSet<PathBuf>, member_trial::PlanError> {
+    paths
+        .iter()
+        .map(|relative| {
+            fs::canonicalize(donor_target.join(relative)).map_err(|error| {
+                member_trial::PlanError::new(
+                    "path",
+                    format!(
+                        "cannot canonicalize donor path {}: {error}",
+                        donor_target.join(relative).display()
+                    ),
+                )
+            })
+        })
+        .collect()
+}
+
+fn path_is_under_any(path: &Path, roots: &BTreeSet<PathBuf>) -> bool {
+    roots
+        .iter()
+        .any(|root| path == root || path.starts_with(root))
+}
+
+/// Decode the target path of the first dep-info rule.
+///
+/// Cargo/rustc emit make-style escapes for spaces, `#`, `:`, and backslashes.
+/// The rule separator is an unescaped `: ` sequence.
+fn parse_dep_info_target(bytes: &[u8]) -> Result<PathBuf, &'static str> {
+    let line = bytes
+        .split(|byte| *byte == b'\n')
+        .next()
+        .ok_or("empty dep-info")?;
+    let mut output = Vec::new();
+    let mut index = 0;
+    while index < line.len() {
+        match line[index] {
+            b'\\' => {
+                let Some(next) = line.get(index + 1) else {
+                    return Err("trailing escape");
+                };
+                output.push(*next);
+                index += 2;
+            }
+            b':' if line.get(index + 1) == Some(&b' ') => {
+                if output.is_empty() {
+                    return Err("empty target");
+                }
+                return Ok(PathBuf::from(std::ffi::OsString::from_vec(output)));
+            }
+            byte => {
+                output.push(byte);
+                index += 1;
+            }
+        }
+    }
+    Err("missing rule separator")
+}
+
+fn validate_roots(
+    donor_worktree: &Path,
+    recipient_worktree: &Path,
+) -> Result<(PathBuf, PathBuf), member_trial::PlanError> {
+    let donor_worktree = member_trial::canonical_real_dir("donor worktree", donor_worktree)?;
+    let recipient_worktree =
+        member_trial::canonical_real_dir("recipient worktree", recipient_worktree)?;
+    if donor_worktree == recipient_worktree {
+        return Err(member_trial::PlanError::new(
+            "usage",
+            "donor and recipient worktrees must be distinct",
+        ));
+    }
+    if donor_worktree.starts_with(&recipient_worktree)
+        || recipient_worktree.starts_with(&donor_worktree)
+    {
+        return Err(member_trial::PlanError::new(
+            "usage",
+            "donor and recipient worktrees must not contain one another",
+        ));
+    }
+    Ok((donor_worktree, recipient_worktree))
+}
+
+fn validate_metadata(
+    workspace_root: &Path,
+    target_directory: &Path,
+    donor_worktree: &Path,
+) -> Result<PathBuf, member_trial::PlanError> {
+    let donor_target =
+        member_trial::canonical_real_dir("donor target", &donor_worktree.join("target"))?;
+    let workspace_root =
+        member_trial::canonical_real_dir("metadata workspace root", workspace_root)?;
+    if workspace_root != donor_worktree {
+        return Err(member_trial::PlanError::new(
+            "metadata",
+            format!(
+                "cargo metadata workspace root {} is not the donor worktree",
+                workspace_root.display()
+            ),
+        ));
+    }
+    let metadata_target =
+        member_trial::canonical_real_dir("metadata target directory", target_directory)?;
+    if metadata_target != donor_target {
+        return Err(member_trial::PlanError::new(
+            "metadata",
+            format!(
+                "cargo metadata target directory {} is not the donor target",
+                metadata_target.display()
+            ),
+        ));
+    }
+    member_trial::reject_legacy_layout(&donor_target.join("debug"))?;
+    reject_populated_unsupported_profiles(&donor_target)?;
+    Ok(donor_target)
+}
+
+/// Refuse a donor target that contains populated profile state outside the
+/// single supported `debug` profile. Cloning such a profile would silently
+/// leave local units/aliases that this trial cannot safely prune.
+fn reject_populated_unsupported_profiles(
+    donor_target: &Path,
+) -> Result<(), member_trial::PlanError> {
+    let identity = staging::directory_identity_of(donor_target)
+        .map_err(|error| member_trial::PlanError::new("path", error.to_string()))?;
+    let root = CheckedParent::open_path(donor_target, identity)
+        .map_err(|error| io_error(donor_target, error))?;
+    for name in root
+        .list_names()
+        .map_err(|error| io_error(donor_target, error))?
+    {
+        if name != "debug" {
+            check_unsupported_profile(&root, &name, true)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_unsupported_profile(
+    parent: &CheckedParent,
+    name: &OsStr,
+    check_nested: bool,
+) -> Result<(), member_trial::PlanError> {
+    let path = parent.path().join(name);
+    let snapshot = parent
+        .child_snapshot(name)
+        .map_err(|error| io_error(&path, error))?;
+    if snapshot.kind != ChildKind::Directory {
+        return Ok(());
+    }
+    let directory = parent
+        .open_child(
+            name,
+            Some(staging::DirIdentity {
+                volume: snapshot.volume,
+                file_id: snapshot.file_id,
+            }),
+        )
+        .map_err(|error| io_error(&path, error))?;
+    let names = directory
+        .list_names()
+        .map_err(|error| io_error(&path, error))?;
+    let has_marker = names.iter().any(|entry| {
+        matches!(
+            entry.to_str(),
+            Some(
+                "build"
+                    | "incremental"
+                    | ".fingerprint"
+                    | "deps"
+                    | ".cargo-lock"
+                    | ".cargo-build-lock"
+                    | ".cargo-artifact-lock"
+            )
+        )
+    });
+    if has_marker || (!names.is_empty() && (name == "debug" || name == "release")) {
+        return Err(member_trial::PlanError::new(
+            "layout",
+            format!(
+                "donor target contains populated unsupported profile {}; only the root debug profile is in scope",
+                path.display()
+            ),
+        ));
+    }
+    // Cargo also writes target/<triple>/<profile>; never scan beneath that level.
+    if check_nested {
+        for name in names {
+            check_unsupported_profile(&directory, &name, false)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_recipient(recipient_worktree: &Path) -> Result<PathBuf, member_trial::PlanError> {
+    let recipient_worktree =
+        member_trial::canonical_real_dir("recipient worktree", recipient_worktree)?;
+    let destination_target = recipient_worktree.join("target");
+    match fs::symlink_metadata(&destination_target) {
+        Ok(_) => {
+            return Err(member_trial::PlanError::new(
+                "usage",
+                format!(
+                    "destination target {} already exists",
+                    destination_target.display()
+                ),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error(&destination_target, error)),
+    }
+    Ok(destination_target)
+}
+
+fn read_dir_sorted(path: &Path) -> Result<Vec<PathBuf>, member_trial::PlanError> {
+    let mut entries = fs::read_dir(path)
+        .map_err(|error| io_error(path, error))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| io_error(path, error))?;
+    entries.sort();
+    Ok(entries)
+}
+
+fn io_error(path: &Path, error: std::io::Error) -> member_trial::PlanError {
+    member_trial::PlanError::new("io", format!("{}: {error}", path.display()))
+}
+
+fn incremental_matches(name: &str, target: &str) -> bool {
+    let Some(rest) = name.strip_prefix(target) else {
+        return false;
+    };
+    let Some(hash) = rest.strip_prefix('-') else {
+        return false;
+    };
+    !hash.is_empty() && !hash.contains('-')
+}
+
+fn local_target_names(
+    origins: &BTreeMap<String, Option<member_trial::PackageOrigin>>,
+    metadata: &member_trial::CargoMetadata,
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for (package, origin) in origins {
+        let Some(origin) = origin else { continue };
+        if *origin != member_trial::PackageOrigin::LocalPath {
+            continue;
+        }
+        names.insert(package.clone());
+        names.insert(package.replace('-', "_"));
+        if let Some(pkg) = metadata.packages.iter().find(|p| p.name == *package) {
+            for target in &pkg.targets {
+                if !target.name.is_empty() {
+                    names.insert(target.name.clone());
+                    names.insert(target.name.replace('-', "_"));
+                }
+            }
+        }
+    }
+    names
+}
+
+fn preserved_tag(donor_target: &Path) -> Result<PreservedTag, member_trial::PlanError> {
+    let path = donor_target.join(CACHEDIR_TAG);
+    let metadata = fs::symlink_metadata(&path).map_err(|error| io_error(&path, error))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(member_trial::PlanError::new(
+            "path",
+            format!("{} is not a regular non-symlink file", path.display()),
+        ));
+    }
+    if metadata.len() == 0 || metadata.len() > MAX_CACHEDIR_TAG_BYTES {
+        return Err(member_trial::PlanError::new(
+            "path",
+            format!("{} has unsupported size {}", path.display(), metadata.len()),
+        ));
+    }
+    let mut hasher = Hasher::new();
+    let mut file = fs::File::open(&path).map_err(|error| io_error(&path, error))?;
+    std::io::copy(&mut file, &mut hasher).map_err(|error| io_error(&path, error))?;
+    Ok(PreservedTag {
+        relative: CACHEDIR_TAG,
+        bytes: metadata.len(),
+        blake3: hasher.finalize().to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn incremental_name_matches_only_the_exact_target_prefix() {
+        assert!(incremental_matches("env_probe-abc123", "env_probe"));
+        assert!(!incremental_matches("env_probe_extra-abc123", "env_probe"));
+        assert!(!incremental_matches("env_probe", "env_probe"));
+        assert!(!incremental_matches("leaf-abc-def", "leaf"));
+    }
+
+    #[test]
+    fn dep_info_target_decodes_cargo_escapes_and_stops_at_rule_separator() {
+        assert_eq!(
+            parse_dep_info_target(b"/tmp/target/debug/libx.rlib: /tmp/src/lib.rs\n").unwrap(),
+            PathBuf::from("/tmp/target/debug/libx.rlib")
+        );
+        assert_eq!(
+            parse_dep_info_target(b"/tmp/target/debug/libmy\\ app.rlib: /tmp/src/lib.rs\n")
+                .unwrap(),
+            PathBuf::from("/tmp/target/debug/libmy app.rlib")
+        );
+        assert_eq!(
+            parse_dep_info_target(b"/tmp/target/debug/liba\\:b.rlib: /tmp/src/lib.rs\n").unwrap(),
+            PathBuf::from("/tmp/target/debug/liba:b.rlib")
+        );
+        assert!(parse_dep_info_target(b"").is_err());
+    }
+
+    #[test]
+    fn basic_prunes_every_local_unit_and_never_names_a_registry_unit() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let donor = temp.path().join("donor");
+        let destination = temp.path().join("dst");
+        fs::create_dir_all(donor.join("src")).unwrap();
+        fs::create_dir_all(donor.join("localpkg")).unwrap();
+        fs::create_dir_all(donor.join("regpkg")).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+        let target = donor.join("target");
+        fs::create_dir_all(target.join("debug/build/localpkg/aaaaaaaaaaaaaaaa")).unwrap();
+        fs::create_dir_all(target.join("debug/build/regpkg/bbbbbbbbbbbbbbbb")).unwrap();
+        fs::create_dir_all(target.join("debug/incremental/localpkg-abc123/session")).unwrap();
+        fs::write(target.join("debug/libmy app.rlib"), b"rlib").unwrap();
+        let alias_target = target.join("debug/libmy app.rlib");
+        let alias = format!(
+            "{}: {}\n",
+            alias_target.display().to_string().replace(' ', "\\ "),
+            donor.join("src/lib.rs").display()
+        );
+        fs::write(target.join("debug/libmy app.d"), alias).unwrap();
+        fs::write(target.join("CACHEDIR.TAG"), b"Signature: fixture\n").unwrap();
+
+        let metadata = member_trial::CargoMetadata {
+            workspace_root: donor.clone(),
+            target_directory: target.clone(),
+            workspace_members: Vec::new(),
+            packages: Vec::new(),
+        };
+        let units = vec![
+            UnitFacts {
+                package: "localpkg".to_owned(),
+                hash: "aaaaaaaaaaaaaaaa".to_owned(),
+                origin: member_trial::PackageOrigin::LocalPath,
+                directory: PathBuf::from("debug/build/localpkg/aaaaaaaaaaaaaaaa"),
+                uplift: vec![PathBuf::from("debug/libmy app.rlib")],
+            },
+            UnitFacts {
+                package: "regpkg".to_owned(),
+                hash: "bbbbbbbbbbbbbbbb".to_owned(),
+                origin: member_trial::PackageOrigin::Registry,
+                directory: PathBuf::from("debug/build/regpkg/bbbbbbbbbbbbbbbb"),
+                uplift: Vec::new(),
+            },
+        ];
+        let outcome = build_plan(
+            &donor,
+            &destination,
+            &target,
+            destination.join("target"),
+            staging::directory_identity_of(&destination).unwrap(),
+            &BTreeMap::from([
+                (
+                    "localpkg".to_owned(),
+                    Some(member_trial::PackageOrigin::LocalPath),
+                ),
+                (
+                    "regpkg".to_owned(),
+                    Some(member_trial::PackageOrigin::Registry),
+                ),
+            ]),
+            &metadata,
+            WholeTargetMode::Basic,
+            units,
+            None,
+            BTreeMap::new(),
+            Vec::new(),
+        )
+        .expect("basic whole-target plan");
+
+        assert_eq!(outcome.admitted, 0);
+        assert_eq!(outcome.excluded, 1);
+        assert_eq!(outcome.reasons.get(REASON_LOCAL_PATH), Some(&1));
+        let pruned: Vec<&Path> = outcome
+            .plan
+            .prune()
+            .iter()
+            .map(PruneEntry::relative)
+            .collect();
+        assert!(pruned.contains(&Path::new("debug/build/localpkg/aaaaaaaaaaaaaaaa")));
+        assert!(pruned.contains(&Path::new("debug/incremental/localpkg-abc123")));
+        assert!(pruned.contains(&Path::new("debug/libmy app.rlib")));
+        assert!(pruned.contains(&Path::new("debug/libmy app.d")));
+        assert!(
+            !pruned
+                .iter()
+                .any(|path| path.starts_with("debug/build/regpkg")),
+            "registry units must never be pruned"
+        );
+        assert_eq!(outcome.tag.relative, CACHEDIR_TAG);
+    }
+
+    #[test]
+    fn populated_unsupported_profile_is_refused() {
+        for (profile, entry) in [
+            ("aarch64-apple-darwin/debug", "liblocal.rlib"),
+            ("release", "liblocal.rlib"),
+            (
+                "aarch64-apple-darwin/custom",
+                "build/localpkg/aaaaaaaaaaaaaaaa/artifact",
+            ),
+        ] {
+            let temp = tempfile::TempDir::new().unwrap();
+            let target = temp.path().join("target");
+            let artifact = target.join(profile).join(entry);
+            fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+            fs::write(artifact, b"local unit").unwrap();
+            let error = reject_populated_unsupported_profiles(&target).unwrap_err();
+            assert_eq!(error.kind(), "layout", "{error}");
+            assert!(error.to_string().contains(profile), "{error}");
+        }
+    }
+
+    #[test]
+    fn unsupported_profile_guard_skips_root_debug_and_directory_symlinks() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let target = temp.path().join("target");
+        fs::create_dir_all(target.join("debug/build/opaque/deps")).unwrap();
+        fs::create_dir_all(target.join("aarch64-apple-darwin/release")).unwrap();
+        fs::create_dir_all(temp.path().join("outside/debug/build")).unwrap();
+        std::os::unix::fs::symlink(temp.path().join("outside"), target.join("linked")).unwrap();
+        reject_populated_unsupported_profiles(&target).unwrap();
+    }
+}

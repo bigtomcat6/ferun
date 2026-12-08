@@ -236,9 +236,11 @@ pub fn assert_success(output: &Output, args: &[&str]) {
     );
 }
 
-/// The v0.1 CLI requires an explicit `--audit` before any mutation. The test
-/// helper enforces the same contract locally so a test cannot accidentally rely
-/// on a product-side default log path.
+/// Integration tests must never exercise the product's account-derived default
+/// audit destination: that path is outside any disposable fixture and would
+/// write into the real user's home. Every test apply therefore passes an
+/// explicit `--audit` outside the target roots; default insertion is covered by
+/// unit tests with an injected state root instead.
 pub fn require_apply_audit(apply: bool, audit: Option<&Path>) {
     if apply && audit.is_none() {
         panic!(

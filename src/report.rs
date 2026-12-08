@@ -4,7 +4,7 @@
 //! Counters are deliberately named so a caller can never mistake planned work
 //! for completed deletion or logical bytes for physically reclaimed blocks.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -12,7 +12,7 @@ use std::path::PathBuf;
 pub const REPORT_SCHEMA: &str = "ferun.report/v1";
 
 /// Command that produced this report.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Command {
     Du,
@@ -49,6 +49,54 @@ pub enum RunStatus {
     Refused,
     /// Apply attempted work but some operations failed or were skipped.
     Incomplete,
+}
+
+/// Closed, machine-readable cause for a pre-mutation refusal.
+///
+/// A refusal is never inferred from human prose or a bare non-zero exit. Both
+/// the operation and target are echoed here so a caller (notably
+/// `ferun maintain`) can prove the refusal belongs to the request it made before
+/// treating it as benign. Callers must ignore unknown reasons rather than
+/// guessing that they are safe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RefusalReason {
+    /// The positively recognized modern/complete-lock layout is report-only in
+    /// v0.1. Planning completed without a mutation candidate.
+    ReportOnlyModernLayout,
+    /// The explicit target is a positive legacy layout, so the lock-first modern
+    /// scope path withheld it. A target-only ordinary run may still proceed.
+    LegacyLayout,
+    /// A supplied Cargo scope proof did not bind the requested target root.
+    ScopeMismatch,
+    /// The complete-lock or Cargo-scope proof could not be established.
+    ScopeProofUnavailable,
+    /// A profile lock could not be acquired or changed before the write.
+    LockUnavailable,
+    /// The append-only audit destination could not be opened or written.
+    AuditUnavailable,
+    /// Carried planning evidence was missing or no longer matched.
+    EvidenceMismatch,
+    /// Any other refusal cause. Never treated as a known-benign branch.
+    Unknown,
+}
+
+impl RefusalReason {
+    /// Whether this is a pre-mutation, policy-only branch that a maintenance
+    /// caller may prove unchanged. Operational failures are never benign.
+    #[must_use]
+    pub fn is_known_benign_pre_mutation(self) -> bool {
+        matches!(self, Self::ReportOnlyModernLayout)
+    }
+}
+
+/// Structured refusal echoed in the ordinary command report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusalReport {
+    pub operation: Command,
+    pub target: PathBuf,
+    pub reason: RefusalReason,
+    pub detail: String,
 }
 
 /// Two-field counter used throughout the schema.
@@ -123,6 +171,32 @@ pub struct UnresolvedReport {
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
+}
+
+/// One observed loose `.rcgu.o` decision from GC planning.
+///
+/// This is evidence only, never mutation permission: only a positive `planned`
+/// or `evicted` status accompanied by the existing operation plan/audit means
+/// Ferun changed anything. `path` is lexical and target-relative as scanned;
+/// `dev`, `ino`, and `nlink` are emitted only when that exact identity had
+/// already been observed by a selection gate. Missing identity is explicit via
+/// an `unresolved` status, not a fabricated default. Numeric fields are JSON
+/// integers so Rust, Python, and JavaScript decoders see the same integral
+/// value rather than a formatted float.
+#[derive(Debug, Clone, Serialize)]
+pub struct LooseObjectDecision {
+    pub target_root: PathBuf,
+    pub path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dev: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ino: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nlink: Option<u64>,
+    pub layout: String,
+    pub status: String,
+    pub reason_code: String,
+    pub reason: String,
 }
 
 /// Duplicate-content counters, deliberately separate from storage totals.
@@ -247,10 +321,20 @@ pub struct CommandReport {
     pub files: Vec<FileReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<ItemReport>,
+    /// Additive GC-only evidence for every loose `.rcgu.o` object the existing
+    /// legacy/modern selection scans observed. It never changes plans, totals,
+    /// audit records, or deletion authority. Maintenance embeds this same GC
+    /// JSON value unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loose_object_decisions: Vec<LooseObjectDecision>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_path: Option<PathBuf>,
+    /// Typed refusal cause, present only when the command refused before any
+    /// mutation. Additive to the v1 schema; existing consumers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<RefusalReport>,
 }
 
 impl CommandReport {
@@ -284,9 +368,30 @@ impl CommandReport {
             recoverable: None,
             files: Vec::new(),
             items: Vec::new(),
+            loose_object_decisions: Vec::new(),
             errors: Vec::new(),
             audit_path: None,
+            refusal: None,
         }
+    }
+
+    /// Record a typed pre-mutation refusal. Unknown causes remain typed but are
+    /// never interpreted as benign by shape alone.
+    pub fn refuse(
+        &mut self,
+        operation: Command,
+        target: impl Into<PathBuf>,
+        reason: RefusalReason,
+        detail: impl Into<String>,
+    ) {
+        self.status = RunStatus::Refused;
+        self.complete = false;
+        self.refusal = Some(RefusalReport {
+            operation,
+            target: target.into(),
+            reason,
+            detail: detail.into(),
+        });
     }
 
     /// Mark the run incomplete and keep the strongest failure status.
@@ -338,6 +443,14 @@ pub fn render_human(report: &CommandReport) -> String {
         "status: {:?}; complete: {}\n",
         report.status, report.complete
     ));
+    if let Some(refusal) = &report.refusal {
+        out.push_str(&format!(
+            "refused: {:?} {:?} for {}\n",
+            refusal.operation,
+            refusal.reason,
+            refusal.target.display()
+        ));
+    }
     out.push_str(&format!(
         "known: {} in {} files; unresolved: {} in {} paths\n",
         human_bytes(report.totals.known.bytes),
@@ -477,6 +590,36 @@ mod tests {
         assert_eq!(human_bytes(0), "0 B");
         assert_eq!(human_bytes(1024), "1.0 KiB");
         assert_eq!(human_bytes(1536), "1.5 KiB");
+    }
+
+    #[test]
+    fn refusal_serializes_typed_reason_and_is_additive() {
+        let mut report = CommandReport::new(
+            Command::Dedupe,
+            Mode::Apply,
+            vec![PathBuf::from("/t")],
+            Vec::new(),
+            ConfigSummary {
+                idle_days: 7,
+                stale_days: 30,
+                min_file_size: 16384,
+                audit: None,
+            },
+        );
+        report.refuse(
+            Command::Dedupe,
+            PathBuf::from("/t"),
+            RefusalReason::ReportOnlyModernLayout,
+            "complete locks are report-only",
+        );
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["status"], "refused");
+        assert_eq!(value["refusal"]["operation"], "dedupe");
+        assert_eq!(value["refusal"]["reason"], "report-only-modern-layout");
+        assert_eq!(value["refusal"]["target"], "/t");
+        assert!(RefusalReason::ReportOnlyModernLayout.is_known_benign_pre_mutation());
+        assert!(!RefusalReason::AuditUnavailable.is_known_benign_pre_mutation());
+        assert!(!RefusalReason::Unknown.is_known_benign_pre_mutation());
     }
 
     #[test]

@@ -7,6 +7,8 @@
 //! integrated.
 
 pub mod audit;
+pub mod audit_state;
+pub mod cargo_scope;
 pub mod cli;
 pub mod clone_backend;
 pub mod config;
@@ -14,10 +16,15 @@ pub mod dedupe;
 pub mod du;
 pub mod gc;
 pub mod hash;
+pub mod install;
 pub(crate) mod inventory;
 pub mod lock;
+mod loose_archiver;
+mod loose_macho;
 pub mod report;
 pub mod roots;
+#[cfg(target_os = "macos")]
+pub mod seed;
 pub mod util;
 
 /// Returns the crate version reported by Cargo at build time.

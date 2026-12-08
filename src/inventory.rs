@@ -34,6 +34,11 @@ const CACHEDIR_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55"
 /// account for the tree and must stop descending.
 const MAX_SCAN_DEPTH: usize = 64;
 
+/// Bounded walk from a caller-supplied ancestor directory to its Cargo target
+/// directories. Targets normally sit at the workspace root or one directory
+/// below a repository root; this only stops a pathological directory tree.
+const MAX_ANCESTOR_SCAN_DEPTH: usize = 16;
+
 /// `.git` pointer files and `commondir` files are tiny. Refuse to read more so a
 /// malformed or hostile file cannot exhaust memory during project discovery.
 const MAX_GIT_POINTER_BYTES: u64 = 64 * 1024;
@@ -367,45 +372,44 @@ fn root_contains(outer: &RootSpec, inner: &RootSpec) -> bool {
     }
 }
 
-/// Discover Cargo target directories without reading physical file identities.
-///
-/// * `roots` are target roots. Relative paths are resolved against the current
-///   working directory and lexically normalized; symbolic links are never
-///   followed.
-/// * `excludes` are absolute or cwd-relative paths. A root or subtree equal to
-///   or below an exclusion is omitted. Exclusions take precedence over roots.
-/// * A root nested inside another root is collapsed into the outer root.
-/// * Per-root I/O failures do not abort the scan; they are represented by
-///   evidence and/or an unscanned target. Only failure to obtain the current
-///   working directory is fatal.
-pub(crate) fn discover(roots: &[PathBuf], excludes: &[PathBuf]) -> io::Result<Inventory> {
-    discover_with_identity(roots, excludes, |_| None)
+#[cfg(test)]
+thread_local! {
+    static INSPECTED_ARTIFACTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Same as [`discover`], but invokes `identity` for every regular file.
+#[cfg(test)]
+fn record_artifact_inspection() {
+    INSPECTED_ARTIFACTS.with(|count| count.set(count.get() + 1));
+}
+
+/// Count per-artifact inspections in the current test thread.
+#[cfg(test)]
+pub(crate) fn inspected_artifact_count() -> usize {
+    INSPECTED_ARTIFACTS.with(std::cell::Cell::get)
+}
+
+/// Normalize scan inputs and stop at candidate roots.
 ///
-/// The callback is called after metadata has already been read, so callers can
-/// use their platform APIs without this module taking a Windows dependency.
-pub(crate) fn discover_with_identity<F>(
+/// Shared by full discovery and the root-only preflight so ancestor expansion,
+/// rejection ordering, exclusions, and duplicate collapsing cannot drift.
+fn scan_inputs(
     roots: &[PathBuf],
     excludes: &[PathBuf],
-    mut identity: F,
-) -> io::Result<Inventory>
-where
-    F: FnMut(&Path) -> Option<Identity>,
-{
-    let cwd = std::env::current_dir()?;
-
+    cwd: &Path,
+) -> (Vec<RootSpec>, Vec<ExcludeSpec>) {
     let excludes: Vec<ExcludeSpec> = excludes
         .iter()
-        .map(|path| ExcludeSpec::new(&absolutize(path, &cwd)))
+        .map(|path| ExcludeSpec::new(&absolutize(path, cwd)))
         .collect();
 
-    let mut roots: Vec<RootSpec> = roots
+    let roots: Vec<RootSpec> = roots
         .iter()
-        .map(|path| RootSpec::new(&absolutize(path, &cwd)))
+        .map(|path| RootSpec::new(&absolutize(path, cwd)))
         .filter(|root| !root_is_excluded(root, &excludes))
         .collect();
+    // Upper directories are expanded before deduplication so an ancestor and
+    // an explicit target spelling resolve to one target, not two.
+    let mut roots = expand_ancestor_roots(roots, &excludes);
     // A rejected spelling must not consume the canonical key of a safe one.
     roots.sort_by_cached_key(|root| (root_rejection(root).is_some(), root.display.clone()));
 
@@ -422,6 +426,61 @@ where
         }
         unique_roots.push(root);
     }
+    (unique_roots, excludes)
+}
+
+/// Discover Cargo target directories without reading physical file identities.
+///
+/// * `roots` are target roots or upper directories. Relative paths are resolved
+///   against the current working directory and lexically normalized; symbolic
+///   links are never followed.
+/// * An upper directory is searched recursively for directories carrying
+///   Cargo's exact `CACHEDIR.TAG` signature. Untagged profile-shaped caches,
+///   foreign cache tags, and caches nested inside a discovered target are not
+///   promoted to roots.
+/// * `excludes` are absolute or cwd-relative paths. A root or subtree equal to
+///   or below an exclusion is omitted. Exclusions take precedence over roots.
+/// * An explicit root nested inside another root is collapsed after its files
+///   are proven fully covered by the outer target; a split or unresolved nested
+///   root is kept separate and made report-only/ambiguous.
+/// * Per-root I/O failures do not abort the scan; they are represented by
+///   evidence and/or an unscanned target. Only failure to obtain the current
+///   working directory is fatal.
+pub(crate) fn discover(roots: &[PathBuf], excludes: &[PathBuf]) -> io::Result<Inventory> {
+    discover_with_identity(roots, excludes, |_| None)
+}
+
+/// Resolve the candidate target roots a full [`discover`] would inspect,
+/// without reading or classifying any target artifact.
+///
+/// This is the root-only preflight seam for preview resolution. It applies the
+/// same normalization, exclusions, ancestor expansion, and duplicate handling
+/// as [`discover`], then stops before target inspection. It never stats an
+/// artifact, walks a profile, or invokes an identity callback. The returned
+/// paths are candidates only: the single authoritative consumer must still run
+/// [`discover`] on them so classification, incomplete/exclusion evidence, and
+/// nested-root coverage stay in one place. In particular this seam must not be
+/// used to authorize mutation.
+pub(crate) fn discover_roots(roots: &[PathBuf], excludes: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+    let cwd = std::env::current_dir()?;
+    let (roots, _) = scan_inputs(roots, excludes, &cwd);
+    Ok(roots.into_iter().map(|root| root.display).collect())
+}
+
+/// Same as [`discover`], but invokes `identity` for every regular file.
+///
+/// The callback is called after metadata has already been read, so callers can
+/// use their platform APIs without this module taking a Windows dependency.
+pub(crate) fn discover_with_identity<F>(
+    roots: &[PathBuf],
+    excludes: &[PathBuf],
+    mut identity: F,
+) -> io::Result<Inventory>
+where
+    F: FnMut(&Path) -> Option<Identity>,
+{
+    let cwd = std::env::current_dir()?;
+    let (unique_roots, excludes) = scan_inputs(roots, excludes, &cwd);
 
     let mut inspected = Vec::with_capacity(unique_roots.len());
     for root in &unique_roots {
@@ -437,6 +496,119 @@ where
     targets.sort_by(|left, right| left.root.cmp(&right.root));
 
     Ok(Inventory { targets })
+}
+
+/// Whether a supplied root is already a target-like boundary and must not be
+/// searched for nested targets. Rejected roots keep their existing diagnostic
+/// result; any cache marker (even a foreign or unreadable one) is also a
+/// boundary because descending into another cache is never authoritative.
+fn is_cargo_target_root(root: &RootSpec) -> bool {
+    root_rejection(root).is_some()
+        || has_cache_tag(&root.display)
+        || looks_like_profile(&root.display, false)
+}
+
+/// Replace each plain upper directory with the Cargo-tagged targets below it.
+/// A root that is already target-like, or that contains no tagged target, is
+/// retained unchanged so its existing diagnostic behavior is preserved.
+fn expand_ancestor_roots(roots: Vec<RootSpec>, excludes: &[ExcludeSpec]) -> Vec<RootSpec> {
+    let mut expanded = Vec::new();
+    for root in roots {
+        if is_cargo_target_root(&root) {
+            expanded.push(root);
+            continue;
+        }
+
+        let effective = effective_excludes(&root, excludes);
+        let mut found = Vec::new();
+        scan_ancestor_children(&root.display, &effective, &mut found, 0);
+        if found.is_empty() {
+            expanded.push(root);
+        } else {
+            expanded.extend(found);
+        }
+    }
+    expanded
+}
+
+/// A profile-shaped child that is not itself a tagged target root. This marks a
+/// tagless target-like boundary without mistaking a workspace parent for a
+/// profile merely because it holds a tagged `target` directory.
+fn contains_non_target_profile_child(path: &Path) -> bool {
+    let (children, _) = read_dir_sorted(path);
+    children.into_iter().any(|child| {
+        if has_cache_tag(&child) || file_name_eq(&child, "target") {
+            return false;
+        }
+        fs::symlink_metadata(&child)
+            .map(|metadata| {
+                metadata.is_dir()
+                    && !metadata.file_type().is_symlink()
+                    && !is_reparse(&metadata)
+                    && looks_like_profile(&child, false)
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// Find tagged target roots under an upper directory. A tagged directory is a
+/// hard boundary: nested caches are never promoted to independent roots here,
+/// and symlinks, reparse points, `.git`, and excludes are never followed.
+fn scan_ancestor_children(
+    directory: &Path,
+    excludes: &[PathBuf],
+    found: &mut Vec<RootSpec>,
+    depth: usize,
+) {
+    if depth > MAX_ANCESTOR_SCAN_DEPTH {
+        return;
+    }
+
+    let (children, read_error) = read_dir_sorted(directory);
+    if read_error.is_some() {
+        return;
+    }
+
+    for child in children {
+        if is_excluded(&child, excludes) {
+            continue;
+        }
+
+        let metadata = match fs::symlink_metadata(&child) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => continue,
+        };
+        if metadata.file_type().is_symlink() || is_reparse(&metadata) {
+            continue;
+        }
+        if !metadata.is_dir() || file_name_eq(&child, ".git") {
+            continue;
+        }
+
+        // A Cargo-tagged directory is an independent target root. A tagged
+        // foreign cache, an unreadable marker, a tagless profile-shaped cache,
+        // or a copied `target` directory remains a boundary but is not
+        // promoted: only Cargo's exact signature authorizes a discovered root.
+        if has_cache_tag(&child) {
+            if has_cargo_cache_tag(&child) {
+                found.push(RootSpec::new(&child));
+            }
+            continue;
+        }
+        // A profile-shaped directory, a tagless target root, or a tagless
+        // target-like parent is a cache boundary. Other parents are searched
+        // through: a workspace directory may itself sit directly above a
+        // locked target root.
+        if looks_like_profile(&child, false)
+            || (file_name_eq(&child, "target") && contains_profile_child(&child))
+            || contains_non_target_profile_child(&child)
+        {
+            continue;
+        }
+
+        scan_ancestor_children(&child, excludes, found, depth + 1);
+    }
 }
 
 fn entry_identity(root: &RootSpec, entry: &Entry) -> PathBuf {
@@ -1248,6 +1420,9 @@ fn make_entry<F>(
 where
     F: FnMut(&Path) -> Option<Identity>,
 {
+    #[cfg(test)]
+    record_artifact_inspection();
+
     let relative_path = path.strip_prefix(target_root).unwrap_or(path).to_path_buf();
 
     Entry {
@@ -2989,5 +3164,290 @@ mod tests {
                 worktree_root: directory.path().to_path_buf(),
             }
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // Ancestor (upper-directory) discovery.
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn root_candidates_stop_before_target_and_artifact_inspection() {
+        let directory = TempDir::new("root-candidates");
+        let workspace = directory.path().join("workspace");
+        let target = workspace.join("app/target");
+        write_cargo_tag(&target);
+        write_profile(&target, "debug");
+        write_file(&target.join("debug/deps/libapp.rlib"), "app");
+
+        let before = inspected_artifact_count();
+        let candidates =
+            discover_roots(std::slice::from_ref(&workspace), &[]).expect("root candidates");
+        assert_eq!(candidates, vec![target.clone()], "{candidates:?}");
+        assert_eq!(
+            inspected_artifact_count(),
+            before,
+            "root-only candidate discovery must not execute the per-artifact stat path"
+        );
+
+        // The same fixture still needs exactly the one authoritative pass the
+        // command performs after resolution.
+        let inventory = discover(std::slice::from_ref(&target), &[]).expect("inventory");
+        assert_eq!(inventory.targets.len(), 1);
+        assert_eq!(
+            inspected_artifact_count(),
+            before + 1,
+            "the authoritative inventory must inspect the fixture artifact exactly once"
+        );
+    }
+
+    #[test]
+    fn root_candidates_match_the_roots_full_discovery_inspects() {
+        let directory = TempDir::new("root-candidates-parity");
+        let workspace = directory.path().join("workspace");
+        for name in ["app/target", "tools/bench/target"] {
+            let target = workspace.join(name);
+            write_cargo_tag(&target);
+            write_profile(&target, "debug");
+            write_file(&target.join("debug/deps/libfixture.rlib"), "fixture");
+        }
+        let foreign = workspace.join("vendor/foreign-cache");
+        write_tag(&foreign, "Signature: 00000000000000000000000000000000");
+        let tagless = workspace.join("legacy/output");
+        write_profile(&tagless, "debug");
+
+        let candidates =
+            discover_roots(std::slice::from_ref(&workspace), &[]).expect("root candidates");
+        let inventory = discover(std::slice::from_ref(&workspace), &[]).expect("inventory");
+        let inspected: Vec<PathBuf> = inventory
+            .targets
+            .iter()
+            .map(|target| target.root.clone())
+            .collect();
+        assert_eq!(
+            candidates, inspected,
+            "the preflight seam must expose exactly the roots the authoritative inventory inspects"
+        );
+        assert_eq!(candidates.len(), 2, "{candidates:?}");
+    }
+
+    #[test]
+    fn ancestor_roots_discover_tagged_targets_and_deduplicate_overlaps() {
+        let directory = TempDir::new("ancestor-discovery");
+        let workspace = directory.path().join("workspace");
+        write_file(&workspace.join("Cargo.toml"), "[workspace]");
+        let target = workspace.join("crates/app/target");
+        write_cargo_tag(&target);
+        // Cargo 1.96+ writes root locks here; they must not make the workspace
+        // look like a profile and hide the tagged target.
+        write_file(&target.join(".cargo-lock"), "");
+        write_profile(&target, "debug");
+        write_file(&target.join("debug/deps/libapp.rlib"), "app");
+
+        let second = workspace.join("tools/bench/target");
+        write_cargo_tag(&second);
+        write_file(&second.join(".cargo-build-lock"), "");
+        write_profile(&second, "release");
+        write_file(&second.join("release/deps/libbench.rlib"), "bench");
+
+        let inventory = discover(std::slice::from_ref(&workspace), &[]).expect("inventory");
+        assert_eq!(inventory.targets.len(), 2, "{inventory:#?}");
+        assert_eq!(inventory.targets[0].root, target);
+        assert_eq!(inventory.targets[1].root, second);
+        assert!(inventory.targets[0].known_layout);
+        assert!(inventory.targets[1].known_layout);
+        assert_eq!(inventory.targets[0].layout, LayoutKind::Legacy);
+        assert_eq!(
+            entry(&inventory.targets[0], "debug/deps/libapp.rlib").size,
+            3
+        );
+
+        let inventory = discover(&[workspace.clone(), target.clone()], &[]).expect("inventory");
+        assert_eq!(
+            inventory.targets.len(),
+            2,
+            "ancestor and explicit roots must deduplicate: {inventory:#?}"
+        );
+        assert_eq!(inventory.targets[0].root, target);
+        assert!(inventory.targets[0].known_layout);
+
+        let inventory = discover(&[workspace.clone(), workspace, target], &[]).expect("inventory");
+        assert_eq!(
+            inventory.targets.len(),
+            2,
+            "duplicate ancestor spellings must deduplicate: {inventory:#?}"
+        );
+    }
+
+    #[test]
+    fn ancestor_scan_skips_foreign_and_tagless_caches_and_honors_exclusions() {
+        let directory = TempDir::new("ancestor-caches");
+        let workspace = directory.path().join("workspace");
+        let valid = workspace.join("app/target");
+        write_cargo_tag(&valid);
+        write_profile(&valid, "debug");
+        write_file(&valid.join("debug/deps/libapp.rlib"), "app");
+
+        let foreign = workspace.join("vendor/foreign-cache");
+        write_tag(&foreign, "Signature: 00000000000000000000000000000000");
+        write_profile(&foreign, "debug");
+        write_file(&foreign.join("debug/deps/foreign.rlib"), "foreign");
+
+        let tagless = workspace.join("legacy/output");
+        write_profile(&tagless, "debug");
+        write_file(&tagless.join("debug/deps/tagless.rlib"), "tagless");
+        let tagless_inner = tagless.join("nested");
+        write_cargo_tag(&tagless_inner);
+        write_profile(&tagless_inner, "debug");
+        write_file(&tagless_inner.join("debug/deps/libnested.rlib"), "nested");
+
+        let git_cache = workspace.join(".git/objects/target");
+        write_cargo_tag(&git_cache);
+        write_profile(&git_cache, "debug");
+        write_file(&git_cache.join("debug/deps/libgit.rlib"), "git");
+
+        let inventory = discover(std::slice::from_ref(&workspace), &[]).expect("inventory");
+        assert_eq!(inventory.targets.len(), 1, "{inventory:#?}");
+        assert_eq!(inventory.targets[0].root, valid);
+        assert!(inventory.targets[0].known_layout);
+        assert!(
+            inventory.targets.iter().all(|target| {
+                target.root != foreign
+                    && target.root != tagless
+                    && target.root != tagless_inner
+                    && target.root != git_cache
+            }),
+            "foreign, untagged, or Git-internal caches were discovered as Cargo targets: \
+             {inventory:#?}"
+        );
+
+        let inventory = discover(std::slice::from_ref(&workspace), &[workspace.join("app")])
+            .expect("inventory");
+        assert_eq!(inventory.targets.len(), 1, "{inventory:#?}");
+        assert_eq!(inventory.targets[0].root, workspace);
+        assert!(!inventory.targets[0].known_layout);
+        assert!(
+            inventory.targets.iter().all(|target| target.root != valid),
+            "an excluded target was returned by the ancestor scan: {inventory:#?}"
+        );
+    }
+
+    #[test]
+    fn ancestor_scan_keeps_nested_targets_inside_a_target_out_of_scope() {
+        let directory = TempDir::new("ancestor-nested-target");
+        let workspace = directory.path().join("workspace");
+        let outer = workspace.join("app/target");
+        write_cargo_tag(&outer);
+        write_profile(&outer, "debug");
+        write_file(&outer.join("debug/deps/libouter.rlib"), "outer");
+
+        let inner = outer.join("private-cache");
+        write_cargo_tag(&inner);
+        write_profile(&inner, "debug");
+        write_file(&inner.join("debug/deps/libinner.rlib"), "inner");
+
+        let inventory = discover(std::slice::from_ref(&workspace), &[]).expect("inventory");
+        assert_eq!(
+            inventory.targets.len(),
+            1,
+            "a cache nested inside a discovered target must not become a root: {inventory:#?}"
+        );
+        let target = &inventory.targets[0];
+        assert_eq!(target.root, outer);
+        assert!(!target.known_layout);
+        assert!(target.evidence.contains(&Evidence::AmbiguousLayout));
+        assert!(
+            target
+                .profiles
+                .iter()
+                .all(|profile| profile.target_triple.is_none()),
+            "nested cache was exposed as a profile: {target:#?}"
+        );
+        assert!(
+            !target
+                .profiles
+                .iter()
+                .any(|profile| profile.name == "private-cache"),
+            "nested cache was exposed as a profile: {target:#?}"
+        );
+        assert!(
+            target.entries().any(|entry| {
+                entry.relative_path == Path::new("private-cache/debug/deps/libinner.rlib")
+            }),
+            "nested cache bytes disappeared from the read-only census: {target:#?}"
+        );
+    }
+
+    #[test]
+    fn ancestor_scan_preserves_triple_layouts() {
+        let directory = TempDir::new("ancestor-triples");
+        let workspace = directory.path().join("workspace");
+        let target = workspace.join("app/target");
+        write_cargo_tag(&target);
+        write_profile(&target, "debug");
+        write_file(&target.join("debug/deps/libhost.rlib"), "host");
+
+        let triple = target.join("aarch64-apple-darwin");
+        write_cargo_tag(&triple);
+        write_profile(&triple, "release");
+        write_file(&triple.join("release/deps/libguest.rlib"), "guest");
+
+        let inventory = discover(std::slice::from_ref(&workspace), &[]).expect("inventory");
+        assert_eq!(
+            inventory.targets.len(),
+            1,
+            "a target triple container must stay part of its host: {inventory:#?}"
+        );
+        let target_entry = &inventory.targets[0];
+        assert_eq!(target_entry.root, target);
+        assert!(target_entry.known_layout);
+        assert_eq!(target_entry.layout, LayoutKind::Legacy);
+        assert_eq!(target_entry.profiles.len(), 2);
+        assert_eq!(
+            profile(target_entry, None, "debug").layout,
+            LayoutKind::Legacy
+        );
+        assert_eq!(
+            profile(target_entry, Some("aarch64-apple-darwin"), "release").layout,
+            LayoutKind::Unknown
+        );
+        assert!(
+            target_entry
+                .evidence
+                .contains(&Evidence::TargetTriple(triple.clone()))
+        );
+        assert!(target_entry.entries().any(|entry| {
+            entry.relative_path == Path::new("aarch64-apple-darwin/release/deps/libguest.rlib")
+        }));
+
+        let direct = discover_one(&target);
+        assert_eq!(direct.layout, target_entry.layout);
+        assert_eq!(direct.known_layout, target_entry.known_layout);
+        assert_eq!(direct.profiles, target_entry.profiles);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ancestor_scan_does_not_follow_symlinked_caches() {
+        use std::os::unix::fs::symlink;
+
+        let directory = TempDir::new("ancestor-symlink");
+        let workspace = directory.path().join("workspace");
+        let real = workspace.join("real/target");
+        write_cargo_tag(&real);
+        write_profile(&real, "debug");
+        write_file(&real.join("debug/deps/libreal.rlib"), "real");
+
+        let linked = workspace.join("linked/target");
+        fs::create_dir_all(linked.parent().unwrap()).expect("create link parent");
+        symlink(&real, &linked).expect("create target symlink");
+
+        let inventory = discover(std::slice::from_ref(&workspace), &[]).expect("inventory");
+        assert_eq!(
+            inventory.targets.len(),
+            1,
+            "a symlinked cache must not add a scan root: {inventory:#?}"
+        );
+        assert_eq!(inventory.targets[0].root, real);
+        assert!(inventory.targets[0].known_layout);
     }
 }

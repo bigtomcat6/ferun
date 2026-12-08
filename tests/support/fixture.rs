@@ -704,13 +704,16 @@ fn cargo_version(cargo: &Path) -> Result<(u64, u64, u64), String> {
         .map_err(|error| format!("run {} --version: {error}", cargo.display()))?;
     if !output.status.success() {
         return Err(format!(
-            "{} --version exited with {}",
+            "{} --version exited with {}\nstdout:\n{}\nstderr:\n{}",
             cargo.display(),
-            output.status
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         ));
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    cargo_version_text(&text).ok_or_else(|| format!("unexpected cargo version output: {text}"))
+    cargo_version_text(&text)
+        .ok_or_else(|| format!("unexpected cargo version output (observed {text:?})"))
 }
 
 /// Find a locally installed Cargo that writes the requested Cargo lock
@@ -768,7 +771,10 @@ pub fn installed_cargo(kind: CargoLockEra) -> Result<Option<PathBuf>, String> {
 }
 
 /// Parse `cargo 1.99.0 (...)` into `(major, minor, patch)`.
-fn cargo_version_text(text: &str) -> Option<(u64, u64, u64)> {
+///
+/// Shared by the fixture helpers and by the hosted-output parser regression, so
+/// the exact version spelling accepted here is test-visible.
+pub fn cargo_version_text(text: &str) -> Option<(u64, u64, u64)> {
     let version = text.split_whitespace().nth(1)?;
     let mut parts = version.split('.');
     let major = parts.next()?.parse().ok()?;
