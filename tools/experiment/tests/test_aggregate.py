@@ -24,6 +24,7 @@ from experiment.cli import (
     EXPECTED_PROFILES,
     SHARD_SCHEMA,
     cmd_matrix,
+    cmd_merge_artifacts,
     expected_shards,
     merge_artifact_shards,
 )
@@ -541,6 +542,32 @@ class AggregateTests(unittest.TestCase):
                 merged["blocked"][0]["reason"],
                 WINDOWS_BLOCKED_REASON,
             )
+
+    def test_merge_artifacts_cli_accepts_only_regression_expected_refusal(self):
+        import argparse
+        import contextlib
+        import io
+
+        for profile, expected_code in (("regression", 0), ("formal", 2)):
+            with self.subTest(profile=profile):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = self._make_root(Path(tmp), EXPECTED_PROFILES[profile])
+                    out = Path(tmp) / "merged.json"
+                    stats = io.StringIO()
+                    with contextlib.redirect_stdout(stats):
+                        code = cmd_merge_artifacts(
+                            argparse.Namespace(
+                                dir=str(root),
+                                out=str(out),
+                                expect=profile,
+                                seeds="20261203",
+                                iterations="20" if profile == "regression" else "60",
+                            )
+                        )
+                    self.assertEqual(code, expected_code, stats.getvalue())
+                    merged = json.loads(out.read_text(encoding="utf-8"))
+                    self.assertEqual(merged["status"], "blocked")
+                    self.assertTrue(out.with_suffix(".md").is_file())
 
     def test_blocker_without_successful_build_is_rejected(self):
         specs = EXPECTED_PROFILES["formal"]
