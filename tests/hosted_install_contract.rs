@@ -9,6 +9,8 @@
 //! widening or push broadening, an unpinned action consumer, a
 //! secret/pull_request_target surface, or a direct `maintain` substitute.
 
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 #[cfg(unix)]
@@ -552,7 +554,7 @@ verify_restoration
     ] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let cleaned = Command::new("bash")
+        let cleaned = common::command("bash")
             .args([
                 "-c",
                 &script,
@@ -600,7 +602,7 @@ verify_live_exec_start"#
         (first.to_owned(), true),
         (format!("{first}\n{second}"), false),
     ] {
-        let output = Command::new("bash")
+        let output = common::command("bash")
             .args(["-c", &script])
             .env("EXEC_START_TEST", &input)
             .env_remove("BASH_ENV")
