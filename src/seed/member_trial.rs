@@ -16,7 +16,17 @@
 //! ```
 //!
 //! A unit is the complete `build/<package>/<hash>` directory plus the uplifted
-//! rlib or binary that Cargo checked and that is not itself a unit directory.
+//! rlib that Cargo checked and that is not itself a unit directory. Only two
+//! exact Cargo target shapes are admitted for local reuse: a default `[lib]`
+//! (`kind=["lib"]`, `crate_types=["lib"]`) or an explicit
+//! `crate-type=["rlib"]` (`kind=["rlib"]`, `crate_types=["rlib"]`), each with
+//! exactly one `.rlib` and one `.rmeta` and no other linkable output. A target
+//! with exact `proc-macro` kind/crate types is the only exception: it is kept
+//! as a compilation-time input and must contain one platform proc-macro dylib,
+//! not an rlib or static archive. Binaries, test/bench/example harnesses,
+//! cdylibs, dylibs, staticlibs, mixed crate types and unknown output shapes are
+//! never admitted.
+//!
 //! The plan includes every regular file of an admitted **local path** unit,
 //! including `fingerprint/invoked.timestamp`, `fingerprint/dep-*`,
 //! `fingerprint/output-*`, object files, rmeta/rlib and the uplifted output.
@@ -126,10 +136,12 @@
 //! Local packages with build scripts, packages with native `links`,
 //! `RerunIfChanged`/`RerunIfEnvChanged` fingerprints and generated source
 //! inputs remain rejected; every transitive consumer of a rejected unit is
-//! rejected with `unresolved-dependency`. Local proc-macro packages are no
-//! longer vetoed: the whole-package byte comparison covers their unrecorded
-//! package-file reads, and dependency proc-macro dylibs are admitted without an
-//! uplift when Cargo does not uplift them.
+//! rejected with `unresolved-dependency`. An exact local proc-macro target is
+//! retained only as a compilation-time exception: its whole-package byte
+//! comparison covers unrecorded package-file reads, and a dependency proc-macro
+//! may be admitted without an uplift when Cargo does not uplift it. That
+//! exception never widens to a generic dylib, cdylib, staticlib, binary, test
+//! harness, bench, example, or mixed crate type.
 //!
 //! # Dependency closure
 //!
@@ -224,7 +236,8 @@ pub const REASON_STALE_SOURCE: &str = "stale-source";
 pub const REASON_CHANGED_SOURCE: &str = "changed-source";
 /// A dependency edge could not be observed, mapped, or its unit was rejected.
 pub const REASON_UNRESOLVED_DEPENDENCY: &str = "unresolved-dependency";
-/// A target class this bounded trial does not plan (test/bench/example/check).
+/// A target class or output shape this bounded trial does not plan:
+/// bin/test/bench/example, cdylib/dylib/staticlib/mixed, or an unknown layout.
 pub const REASON_UNSUPPORTED_TARGET: &str = "unsupported-target";
 /// Parsing, path, identity or inventory evidence was incomplete.
 pub const REASON_UNVERIFIED: &str = "unverified";
@@ -306,6 +319,8 @@ pub struct MetadataTarget {
     pub name: String,
     #[serde(default)]
     pub kind: Vec<String>,
+    #[serde(default)]
+    pub crate_types: Vec<String>,
 }
 
 /// Parse a `cargo metadata` JSON document.
@@ -2630,6 +2645,184 @@ pub(crate) struct PackageFacts {
     pub(crate) build_script: bool,
     pub(crate) native_links: bool,
     pub(crate) env: PackageEnv,
+    pub(crate) targets: Vec<MetadataTarget>,
+}
+
+/// The only two Cargo target shapes this bounded trial can reuse locally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetFlavor {
+    /// Default `[lib]` (`kind=["lib"]`) or explicit `crate-type=["rlib"]`
+    /// (`kind=["rlib"]`), both of which emit one rlib and one rmeta.
+    Rlib,
+    /// An exact `proc-macro = true` target. It is reused only as a
+    /// compilation-time input; it is never a linked application artifact.
+    ProcMacro,
+}
+
+impl TargetFlavor {
+    fn from_metadata(target: &MetadataTarget) -> Result<Self, (&'static str, String)> {
+        let kind = exact_single(&target.kind);
+        let crate_types = exact_single(&target.crate_types);
+        match (kind, crate_types) {
+            (Some("lib"), Some("lib")) | (Some("rlib"), Some("rlib")) => Ok(Self::Rlib),
+            (Some("proc-macro"), Some("proc-macro")) => Ok(Self::ProcMacro),
+            _ => Err((
+                REASON_UNSUPPORTED_TARGET,
+                format!(
+                    "Cargo target {:?} has kind {:?} and crate_types {:?}; only \
+                     default-lib/explicit-rlib and an exact proc-macro target are reusable",
+                    target.name, target.kind, target.crate_types
+                ),
+            )),
+        }
+    }
+}
+
+fn exact_single(values: &[String]) -> Option<&str> {
+    match values {
+        [value] => Some(value.as_str()),
+        _ => None,
+    }
+}
+
+fn is_library_metadata_target(target: &MetadataTarget) -> bool {
+    target.kind.iter().chain(&target.crate_types).any(|value| {
+        matches!(
+            value.as_str(),
+            "lib" | "rlib" | "proc-macro" | "cdylib" | "dylib" | "staticlib"
+        )
+    })
+}
+
+/// Resolve the exact Cargo metadata target that owns a `lib-<name>` unit.
+///
+/// A package can legitimately contain a lib and a bin (or test/example) with
+/// the same target name. Only targets that describe a library are candidates;
+/// the class prefix already says this unit is a library. Anything missing,
+/// duplicated, mixed, or outside the two admitted shapes fails closed.
+fn library_target_flavor(
+    facts: &PackageFacts,
+    class_name: &str,
+) -> Result<TargetFlavor, (&'static str, String)> {
+    let named: Vec<&MetadataTarget> = facts
+        .targets
+        .iter()
+        .filter(|target| target.name == class_name)
+        .collect();
+    if named.is_empty() {
+        return Err((
+            REASON_UNVERIFIED,
+            format!(
+                "Cargo metadata has no target named {class_name:?} for package {:?}",
+                facts.env.name
+            ),
+        ));
+    }
+    let mut candidates = named
+        .into_iter()
+        .filter(|target| is_library_metadata_target(target));
+    let Some(target) = candidates.next() else {
+        return Err((
+            REASON_UNSUPPORTED_TARGET,
+            format!(
+                "Cargo target {class_name:?} of package {:?} is not a library target",
+                facts.env.name
+            ),
+        ));
+    };
+    if candidates.next().is_some() {
+        return Err((
+            REASON_UNVERIFIED,
+            format!(
+                "Cargo metadata has more than one library target named {class_name:?} for \
+                 package {:?}; refusing to guess",
+                facts.env.name
+            ),
+        ));
+    }
+    TargetFlavor::from_metadata(target)
+}
+
+/// Require the exact linkable-output shape of an admitted library unit.
+///
+/// An ordinary lib/rlib unit must contain one `.rlib` and one `.rmeta`, and no
+/// shared/static library or executable. Cargo's exact proc-macro exception is
+/// the only shared-library unit this trial admits; it must contain one
+/// platform proc-macro dylib/so and no rlib/rmeta/static archive. `.d` and
+/// codegen `.o` files are compilation bookkeeping, not linkable outputs.
+fn validate_reusable_outputs(
+    flavor: TargetFlavor,
+    out: &Path,
+    files: &[PathBuf],
+    raw_targets: &[PathBuf],
+) -> Option<(&'static str, String)> {
+    let mut rlib = 0_usize;
+    let mut rmeta = 0_usize;
+    let mut shared = 0_usize;
+    let mut unexpected = Vec::new();
+    for target in raw_targets {
+        match target.extension().and_then(|extension| extension.to_str()) {
+            Some("d") => {}
+            Some("rlib") => rlib += 1,
+            Some("rmeta") => rmeta += 1,
+            Some("dylib" | "so") => shared += 1,
+            _ => unexpected.push(target.display().to_string()),
+        }
+    }
+    let mut unexpected_files = Vec::new();
+    let mut file_rlib = 0_usize;
+    let mut file_rmeta = 0_usize;
+    let mut file_shared = 0_usize;
+    for file in files {
+        if !file.starts_with(out) {
+            continue;
+        }
+        match file.extension().and_then(|extension| extension.to_str()) {
+            Some("d") | Some("o") => {}
+            Some("rlib") => file_rlib += 1,
+            Some("rmeta") => file_rmeta += 1,
+            Some("dylib" | "so") => file_shared += 1,
+            _ => unexpected_files.push(file.display().to_string()),
+        }
+    }
+    let shape = match flavor {
+        TargetFlavor::Rlib => {
+            if rlib == 1
+                && rmeta == 1
+                && shared == 0
+                && file_rlib == 1
+                && file_rmeta == 1
+                && file_shared == 0
+                && unexpected.is_empty()
+                && unexpected_files.is_empty()
+            {
+                return None;
+            }
+            "one .rlib and one .rmeta"
+        }
+        TargetFlavor::ProcMacro => {
+            if rlib == 0
+                && rmeta == 0
+                && shared == 1
+                && file_rlib == 0
+                && file_rmeta == 0
+                && file_shared == 1
+                && unexpected.is_empty()
+                && unexpected_files.is_empty()
+            {
+                return None;
+            }
+            "one platform proc-macro dylib and no rlib/rmeta/static archive"
+        }
+    };
+    Some((
+        REASON_UNSUPPORTED_TARGET,
+        format!(
+            "unit output shape is not the admitted library shape ({shape}); raw targets \
+             {:?}, unit files {:?}",
+            unexpected, unexpected_files
+        ),
+    ))
 }
 
 pub(crate) fn package_table(
@@ -2670,6 +2863,7 @@ pub(crate) fn package_table(
                 readme: package.readme.clone(),
                 rust_version: package.rust_version.clone(),
             },
+            targets: package.targets.clone(),
         };
         match table.get_mut(&package.name) {
             None => {
@@ -3180,7 +3374,19 @@ fn scan_unit(
             });
             return Ok(unit);
         }
-        Some((ClassKind::Lib, crate_name.to_owned()))
+        let flavor = match context.packages.get(package).and_then(Option::as_ref) {
+            Some(facts) => match library_target_flavor(facts, crate_name) {
+                Ok(flavor) => Some(flavor),
+                Err((reason, detail)) => {
+                    unit.failure.get_or_insert((reason, detail));
+                    None
+                }
+            },
+            // A missing/ambiguous package is reported by classification_failure;
+            // do not invent a target shape before that check runs.
+            None => None,
+        };
+        Some((ClassKind::Lib, crate_name.to_owned(), flavor))
     } else if let Some(name) = class.strip_prefix("bin-") {
         if name.is_empty() {
             unit.failure.get_or_insert_with(|| {
@@ -3191,15 +3397,26 @@ fn scan_unit(
             });
             return Ok(unit);
         }
-        Some((ClassKind::Bin, name.to_owned()))
-    } else {
-        None
-    };
-    let Some((class_kind, class_name)) = class_kind else {
         unit.failure.get_or_insert_with(|| {
             (
                 REASON_UNSUPPORTED_TARGET,
-                format!("fingerprint class {class:?} is not a build lib/bin unit this trial plans"),
+                format!(
+                    "fingerprint class {class:?} is a linked binary, test harness, bench, or \
+                     example target; only ordinary library rlib units are reusable"
+                ),
+            )
+        });
+        Some((ClassKind::Bin, name.to_owned(), None))
+    } else {
+        None
+    };
+    let Some((class_kind, class_name, target_flavor)) = class_kind else {
+        unit.failure.get_or_insert_with(|| {
+            (
+                REASON_UNSUPPORTED_TARGET,
+                format!(
+                    "fingerprint class {class:?} is not an ordinary library unit this trial plans"
+                ),
             )
         });
         parse_dependency_hashes(&json_documents, &mut unit)?;
@@ -3494,6 +3711,12 @@ fn scan_unit(
                 "raw dep-info names no output target".to_owned(),
             )
         });
+    }
+    if let Some(flavor) = target_flavor
+        && let Some((reason, detail)) =
+            validate_reusable_outputs(flavor, &out, &unit.files, &raw_targets)
+    {
+        unit.failure.get_or_insert((reason, detail));
     }
 
     // Resolve Cargo's encoded paths in their own coordinate spaces. Package-
@@ -5616,6 +5839,7 @@ crate/src/lib.rs:
                 readme: None,
                 rust_version: Some("1.91.0".to_owned()),
             },
+            targets: Vec::new(),
         }
     }
 
@@ -5873,6 +6097,202 @@ crate/src/lib.rs:
         );
     }
 
+    fn metadata_target(name: &str, kind: &[&str], crate_types: &[&str]) -> MetadataTarget {
+        MetadataTarget {
+            name: name.to_owned(),
+            kind: kind.iter().map(|value| (*value).to_owned()).collect(),
+            crate_types: crate_types
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect(),
+        }
+    }
+
+    fn target_facts(name: &str, targets: Vec<MetadataTarget>) -> PackageFacts {
+        PackageFacts {
+            root: PathBuf::from(format!("/fixture/{name}")),
+            origin: PackageOrigin::LocalPath,
+            build_script: false,
+            native_links: false,
+            env: PackageEnv {
+                name: name.to_owned(),
+                ..PackageEnv::default()
+            },
+            targets,
+        }
+    }
+
+    #[test]
+    fn library_target_flavor_accepts_default_lib_explicit_rlib_and_exact_proc_macro() {
+        for (kind, crate_types) in [(&["lib"][..], &["lib"][..]), (&["rlib"][..], &["rlib"][..])] {
+            let facts = target_facts(
+                "ordinary",
+                vec![metadata_target("ordinary", kind, crate_types)],
+            );
+            assert_eq!(
+                library_target_flavor(&facts, "ordinary"),
+                Ok(TargetFlavor::Rlib),
+                "Cargo kind={kind:?} crate_types={crate_types:?}"
+            );
+        }
+        let facts = target_facts(
+            "macros",
+            vec![metadata_target("macros", &["proc-macro"], &["proc-macro"])],
+        );
+        assert_eq!(
+            library_target_flavor(&facts, "macros"),
+            Ok(TargetFlavor::ProcMacro)
+        );
+    }
+
+    #[test]
+    fn library_target_flavor_rejects_linked_mixed_unknown_and_ambiguous_targets() {
+        for (kind, crate_types) in [
+            (&["bin"][..], &["bin"][..]),
+            (&["test"][..], &["bin"][..]),
+            (&["bench"][..], &["bin"][..]),
+            (&["example"][..], &["bin"][..]),
+            (&["cdylib"][..], &["cdylib"][..]),
+            (&["dylib"][..], &["dylib"][..]),
+            (&["staticlib"][..], &["staticlib"][..]),
+            (&["rlib", "cdylib"][..], &["rlib", "cdylib"][..]),
+            (&["lib"][..], &["cdylib"][..]),
+            (&["lib", "rlib"][..], &["lib", "rlib"][..]),
+        ] {
+            let facts = target_facts("pkg", vec![metadata_target("pkg", kind, crate_types)]);
+            let error = library_target_flavor(&facts, "pkg")
+                .expect_err("only ordinary lib/rlib and exact proc-macro pass");
+            assert_eq!(
+                error.0, REASON_UNSUPPORTED_TARGET,
+                "kind={kind:?} crate_types={crate_types:?}: {error:?}"
+            );
+        }
+
+        let facts = target_facts("pkg", vec![metadata_target("other", &["lib"], &["lib"])]);
+        assert_eq!(
+            library_target_flavor(&facts, "pkg")
+                .expect_err("no matching library target must fail closed")
+                .0,
+            REASON_UNVERIFIED
+        );
+
+        let facts = target_facts(
+            "pkg",
+            vec![
+                metadata_target("pkg", &["lib"], &["lib"]),
+                metadata_target("pkg", &["rlib"], &["rlib"]),
+            ],
+        );
+        assert_eq!(
+            library_target_flavor(&facts, "pkg")
+                .expect_err("ambiguous library targets must fail closed")
+                .0,
+            REASON_UNVERIFIED
+        );
+    }
+
+    #[test]
+    fn reusable_outputs_require_the_exact_rlib_shape() {
+        let out = PathBuf::from("/fixture/debug/build/pkg/hash/out");
+        let paths =
+            |names: &[&str]| -> Vec<PathBuf> { names.iter().map(|name| out.join(name)).collect() };
+
+        assert_eq!(
+            validate_reusable_outputs(
+                TargetFlavor::Rlib,
+                &out,
+                &paths(&["pkg.d", "libpkg.rlib", "libpkg.rmeta", "pkg.o"]),
+                &paths(&["pkg.d", "libpkg.rlib", "libpkg.rmeta"]),
+            ),
+            None
+        );
+        for (unit_files, targets) in [
+            (vec!["pkg.d", "libpkg.rlib"], vec!["pkg.d", "libpkg.rlib"]),
+            (
+                vec!["pkg.d", "libpkg.rlib", "libpkg.rmeta", "libpkg.dylib"],
+                vec!["pkg.d", "libpkg.rlib", "libpkg.rmeta", "libpkg.dylib"],
+            ),
+            (
+                vec!["pkg.d", "libpkg.rlib", "libpkg.rmeta", "libpkg.a"],
+                vec!["pkg.d", "libpkg.rlib", "libpkg.rmeta", "libpkg.a"],
+            ),
+            (
+                vec!["pkg.d", "libpkg.rlib", "libpkg.rmeta"],
+                vec!["pkg.d", "libpkg.rlib", "libpkg.rmeta", "pkg"],
+            ),
+        ] {
+            assert_eq!(
+                validate_reusable_outputs(
+                    TargetFlavor::Rlib,
+                    &out,
+                    &paths(&unit_files),
+                    &paths(&targets),
+                )
+                .expect("a non-rlib shape must be rejected")
+                .0,
+                REASON_UNSUPPORTED_TARGET,
+                "files={unit_files:?} targets={targets:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reusable_outputs_allow_only_one_exact_proc_macro_shared_library() {
+        let out = PathBuf::from("/fixture/debug/build/pkg/hash/out");
+        let paths =
+            |names: &[&str]| -> Vec<PathBuf> { names.iter().map(|name| out.join(name)).collect() };
+
+        assert_eq!(
+            validate_reusable_outputs(
+                TargetFlavor::ProcMacro,
+                &out,
+                &paths(&["pkg.d", "libpkg.dylib", "pkg.o"]),
+                &paths(&["pkg.d", "libpkg.dylib"]),
+            ),
+            None
+        );
+        assert_eq!(
+            validate_reusable_outputs(
+                TargetFlavor::ProcMacro,
+                &out,
+                &paths(&["pkg.d", "libpkg.so", "pkg.o"]),
+                &paths(&["pkg.d", "libpkg.so"]),
+            ),
+            None
+        );
+        for (unit_files, targets) in [
+            (
+                vec!["pkg.d", "libpkg.dylib", "libpkg.rlib"],
+                vec!["pkg.d", "libpkg.dylib", "libpkg.rlib"],
+            ),
+            (
+                vec!["pkg.d", "libpkg.dylib", "libpkg.dylib"],
+                vec!["pkg.d", "libpkg.dylib", "libpkg.dylib"],
+            ),
+            (
+                vec!["pkg.d", "libpkg.dylib", "libpkg.a"],
+                vec!["pkg.d", "libpkg.dylib", "libpkg.a"],
+            ),
+            (
+                vec!["pkg.d", "libpkg.so", "libpkg.dylib"],
+                vec!["pkg.d", "libpkg.so", "libpkg.dylib"],
+            ),
+        ] {
+            assert_eq!(
+                validate_reusable_outputs(
+                    TargetFlavor::ProcMacro,
+                    &out,
+                    &paths(&unit_files),
+                    &paths(&targets),
+                )
+                .expect("a non-exact proc-macro shape must be rejected")
+                .0,
+                REASON_UNSUPPORTED_TARGET,
+                "files={unit_files:?} targets={targets:?}"
+            );
+        }
+    }
+
     #[test]
     fn local_proc_macro_dependency_without_uplift_is_admitted() {
         let packages = BTreeMap::from([(
@@ -5883,6 +6303,7 @@ crate/src/lib.rs:
                 build_script: false,
                 native_links: false,
                 env: PackageEnv::default(),
+                targets: Vec::new(),
             }),
         )]);
         let mut unit = UnitDraft {
@@ -5932,6 +6353,7 @@ crate/src/lib.rs:
             build_script: false,
             native_links: false,
             env: PackageEnv::default(),
+            targets: Vec::new(),
         };
         let files = BTreeSet::from([PathBuf::from("README.md")]);
         let mut inventory = PackageInventory::new();
@@ -6057,6 +6479,7 @@ crate/src/lib.rs:
             build_script: false,
             native_links: false,
             env: PackageEnv::default(),
+            targets: Vec::new(),
         };
         let files = BTreeSet::from([PathBuf::from("README.md"), PathBuf::from("src/lib.rs")]);
         let mut inventory = PackageInventory::new();
@@ -6214,6 +6637,7 @@ crate/src/lib.rs:
             build_script,
             native_links,
             env: PackageEnv::default(),
+            targets: Vec::new(),
         };
         let mut packages = BTreeMap::new();
         packages.insert("pkg".to_owned(), Some(facts(true, false)));
@@ -6273,6 +6697,7 @@ crate/src/lib.rs:
                 build_script: false,
                 native_links: false,
                 env: PackageEnv::default(),
+                targets: Vec::new(),
             }),
         )]);
         assert!(
@@ -6666,18 +7091,13 @@ crate/src/lib.rs:
                 "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
                  [dependencies]\nor_poisoned = { path = \"../vendor/or_poisoned\" }\n",
             )?;
-            let main = match mode {
-                FixtureMode::Pure => {
-                    "fn main() { println!(\"{}\", or_poisoned::poison()); }\n".to_owned()
-                }
-                FixtureMode::EnvPath => {
-                    "fn main() { println!(\"{}\", or_poisoned::poison()); }\n".to_owned()
-                }
-                FixtureMode::BuildScript => {
-                    "fn main() { println!(\"{}\", or_poisoned::poison()); }\n".to_owned()
-                }
-            };
-            fs::write(root.join("app/src/main.rs"), main)?;
+            // The root package is an ordinary library. The linked binary,
+            // test/bench/example, and non-rlib target shapes are covered by the
+            // dedicated target-shape fixture below.
+            fs::write(
+                root.join("app/src/lib.rs"),
+                "pub fn app_value() -> u32 { 1 }\n",
+            )?;
             let (manifest, source, build) = match mode {
                 FixtureMode::Pure => (
                     "[package]\nname = \"or_poisoned\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"
@@ -7425,7 +7845,12 @@ crate/src/lib.rs:
             set_tree_mtime(&recipient, minimum);
 
             let (_, plan) = plan_for(&cargo, &donor, &recipient);
-            assert_eq!(plan.admitted.len(), 2, "{:?}", plan.excluded);
+            assert_eq!(
+                plan.admitted.len(),
+                2,
+                "the ordinary app and leaf rlibs may be reused: {:?}",
+                plan.excluded
+            );
             assert!(plan.excluded.is_empty(), "{:?}", plan.excluded);
             let timestamp = plan.timestamp_ns;
             assert_eq!(
@@ -7523,7 +7948,7 @@ crate/src/lib.rs:
             assert_eq!(
                 app_fresh,
                 Some(true),
-                "the same-commit app must remain Fresh"
+                "the same-commit ordinary app rlib must remain Fresh"
             );
 
             // Negative: a donor source newer than its dep-info anchor must be
@@ -7650,6 +8075,230 @@ crate/src/lib.rs:
         /// 1.100.1 does not uplift a dependency's rlib in this shape, so the
         /// planner must admit the internal whole unit without inventing an
         /// uplift alias.
+        fn write_target_shape_fixture(root: &Path) -> io::Result<()> {
+            for relative in [
+                "libpkg/src",
+                "libpkg/tests",
+                "libpkg/benches",
+                "libpkg/examples",
+                "rlibpkg/src",
+                "procpkg/src",
+                "binpkg/src",
+                "cdylibpkg/src",
+                "dylibpkg/src",
+                "staticlibpkg/src",
+                "mixedpkg/src",
+            ] {
+                fs::create_dir_all(root.join(relative))?;
+            }
+            fs::write(
+                root.join("Cargo.toml"),
+                "[workspace]\nmembers = [\"libpkg\", \"binpkg\", \"cdylibpkg\", \
+                 \"dylibpkg\", \"staticlibpkg\", \"mixedpkg\"]\n\
+                 exclude = [\"rlibpkg\", \"procpkg\"]\nresolver = \"2\"\n\n\
+                 [profile.dev]\ndebug = 2\nincremental = false\n",
+            )?;
+            fs::write(
+                root.join("libpkg/Cargo.toml"),
+                "[package]\nname = \"libpkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [dependencies]\nrlibpkg = { path = \"../rlibpkg\" }\n\
+                 procpkg = { path = \"../procpkg\" }\n",
+            )?;
+            fs::write(
+                root.join("libpkg/src/lib.rs"),
+                "pub fn value() -> u32 { rlibpkg::value() }\n\
+                 pub fn expand() { let _ = procpkg::noop!(1); }\n\
+                 #[cfg(test)]\nmod tests { #[test] fn unit() { \
+                 assert_eq!(super::value(), 7); } }\n",
+            )?;
+            fs::write(
+                root.join("libpkg/src/main.rs"),
+                "fn main() { println!(\"{}\", libpkg::value()); }\n",
+            )?;
+            fs::write(
+                root.join("libpkg/tests/integration.rs"),
+                "#[test]\nfn integration() { assert_eq!(libpkg::value(), 7); }\n",
+            )?;
+            fs::write(
+                root.join("libpkg/benches/benchish.rs"),
+                "#[test]\nfn benchish() { assert_eq!(libpkg::value(), 7); }\n",
+            )?;
+            fs::write(
+                root.join("libpkg/examples/demo.rs"),
+                "fn main() { println!(\"{}\", libpkg::value()); }\n",
+            )?;
+            fs::write(
+                root.join("rlibpkg/Cargo.toml"),
+                "[package]\nname = \"rlibpkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [lib]\ncrate-type = [\"rlib\"]\n",
+            )?;
+            fs::write(
+                root.join("rlibpkg/src/lib.rs"),
+                "pub fn value() -> u32 { 7 }\n",
+            )?;
+            fs::write(
+                root.join("procpkg/Cargo.toml"),
+                "[package]\nname = \"procpkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [lib]\nproc-macro = true\n",
+            )?;
+            fs::write(
+                root.join("procpkg/src/lib.rs"),
+                "extern crate proc_macro;\nuse proc_macro::TokenStream;\n\
+                 #[proc_macro]\npub fn noop(input: TokenStream) -> TokenStream { input }\n",
+            )?;
+            fs::write(
+                root.join("binpkg/Cargo.toml"),
+                "[package]\nname = \"binpkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [dependencies]\nlibpkg = { path = \"../libpkg\" }\n",
+            )?;
+            fs::write(
+                root.join("binpkg/src/main.rs"),
+                "fn main() { println!(\"{}\", libpkg::value()); }\n",
+            )?;
+            for (name, manifest) in [
+                (
+                    "cdylibpkg",
+                    "[package]\nname = \"cdylibpkg\"\nversion = \"0.1.0\"\n\
+                     edition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n",
+                ),
+                (
+                    "dylibpkg",
+                    "[package]\nname = \"dylibpkg\"\nversion = \"0.1.0\"\n\
+                     edition = \"2021\"\n\n[lib]\ncrate-type = [\"dylib\"]\n",
+                ),
+                (
+                    "staticlibpkg",
+                    "[package]\nname = \"staticlibpkg\"\nversion = \"0.1.0\"\n\
+                     edition = \"2021\"\n\n[lib]\ncrate-type = [\"staticlib\"]\n",
+                ),
+                (
+                    "mixedpkg",
+                    "[package]\nname = \"mixedpkg\"\nversion = \"0.1.0\"\n\
+                     edition = \"2021\"\n\n[lib]\ncrate-type = [\"rlib\", \"cdylib\"]\n",
+                ),
+            ] {
+                fs::write(root.join(name).join("Cargo.toml"), manifest)?;
+                fs::write(
+                    root.join(name).join("src/lib.rs"),
+                    "#[no_mangle]\npub extern \"C\" fn value() -> u32 { 7 }\n",
+                )?;
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn target_shape_fixture_reuses_only_ordinary_rlibs_and_exact_proc_macro() {
+            let Some(cargo) = cargo_1_100_1() else {
+                eprintln!("skipping: no Cargo 1.100.1 available");
+                return;
+            };
+            let temp = TempDir::new().unwrap();
+            let donor = temp.path().join("donor");
+            let recipient = temp.path().join("recipient");
+            fs::create_dir_all(&donor).unwrap();
+            fs::create_dir_all(&recipient).unwrap();
+            write_target_shape_fixture(&donor).unwrap();
+            let output = command(&cargo, &donor)
+                .args(["build", "--workspace", "--all-targets", "--offline"])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "target-shape donor build failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                fs::symlink_metadata(donor.join("target/debug/libprocpkg.dylib")).is_err(),
+                "this fixture must keep the proc macro as an un-uplifted dependency"
+            );
+            copy_without_target(&donor, &recipient).unwrap();
+            set_tree_mtime(&recipient, min_unit_mtime(&donor.join("target")));
+
+            let (metadata, plan) = plan_for(&cargo, &donor, &recipient);
+            let admitted: BTreeSet<&str> = plan
+                .admitted
+                .iter()
+                .map(|member| member.package.as_str())
+                .collect();
+            assert_eq!(
+                admitted,
+                BTreeSet::from(["libpkg", "procpkg", "rlibpkg"]),
+                "only the two ordinary rlib layouts and the exact proc macro may be reused; \
+                 excluded={:?}",
+                plan.excluded
+            );
+            assert!(
+                plan.plan.is_some(),
+                "the admitted rlib/proc-macro units must produce a seed plan"
+            );
+            for member in &plan.excluded {
+                assert_eq!(
+                    member.reason, REASON_UNSUPPORTED_TARGET,
+                    "every ineligible target shape must fail closed as unsupported: {member:?}"
+                );
+            }
+            for package in [
+                "binpkg",
+                "cdylibpkg",
+                "dylibpkg",
+                "staticlibpkg",
+                "mixedpkg",
+            ] {
+                assert!(
+                    plan.excluded.iter().any(|member| member.package == package),
+                    "expected {package} to be excluded; excluded={:?}",
+                    plan.excluded
+                );
+                assert!(
+                    !plan.admitted.iter().any(|member| member.package == package),
+                    "{package} must not be admitted"
+                );
+            }
+            assert!(
+                plan.excluded
+                    .iter()
+                    .filter(|member| member.package == "libpkg")
+                    .count()
+                    >= 1,
+                "the libpkg bin/test/bench/example units must be excluded: {:?}",
+                plan.excluded
+            );
+
+            // The whole-target members arm must prune every rejected local
+            // unit and every uplift alias it owns, not just the unit directory.
+            let whole = crate::seed::whole_target::plan_members(
+                &donor,
+                &recipient,
+                &metadata,
+                &plan,
+                crate::seed::staging::directory_identity_of(&recipient).unwrap(),
+            )
+            .expect("whole-target members plan");
+            let pruned: BTreeSet<PathBuf> = whole
+                .plan
+                .prune()
+                .iter()
+                .map(|entry| entry.relative().to_path_buf())
+                .collect();
+            for path in [
+                "debug/build/binpkg",
+                "debug/binpkg",
+                "debug/libcdylibpkg.dylib",
+                "debug/libdylibpkg.dylib",
+                "debug/libstaticlibpkg.a",
+                "debug/libmixedpkg.rlib",
+                "debug/libmixedpkg.dylib",
+            ] {
+                let path = Path::new(path);
+                assert!(
+                    pruned
+                        .iter()
+                        .any(|entry| entry == path || entry.starts_with(path)),
+                    "rejected shape {path:?} must be pruned; pruned={pruned:?}"
+                );
+            }
+        }
+
         #[test]
         fn dependency_whole_unit_without_uplift_is_fresh() {
             let Some(cargo) = cargo_1_100_1() else {
