@@ -461,6 +461,73 @@ class VolumeVerificationRefusalTests(unittest.TestCase):
                 helper["statvfs_fsid"](str(root))
             self.assertIn("statvfs f_fsid is missing", str(caught.exception))
 
+    def test_collection_refuses_identity_and_membership_before_later_probes(self):
+        helper = {"__name__": "helper"}
+        exec(_embedded("VOLUME_VERIFY_PY"), helper)
+        mount = "/fixture/mnt"
+        image = "/fixture/image.sparseimage"
+        device = "/dev/disk9s1"
+        args = SimpleNamespace(mount=mount, image=image, image_id="1:1", parent_id="1:2")
+        saved = {"dev": 9, "ino": 9}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            calls: list[str] = []
+            helper["private_parent"] = lambda _args: os.open(tmp, os.O_RDONLY)
+            helper["mount_source"] = (
+                lambda _mount: calls.append("mount_source") or (None, None)
+            )
+            helper["diskutil"] = (
+                lambda _path: calls.append("diskutil") or (None, {})
+            )
+            helper["statvfs_fsid"] = (
+                lambda _path, fd=None: calls.append("statvfs_fsid") or 9
+            )
+
+            # A changed saved backing image fails before image_rows and every
+            # later inventory/mount/disk probe.
+            helper["backing_identity"] = lambda _args, _parent_fd: "2:2"
+            helper["image_rows"] = lambda: calls.append("image_rows") or []
+            with self.assertRaises(ValueError) as caught:
+                helper["collect_volume_authority"](args, device, 9, saved)
+            self.assertIn("saved backing image identity changed", str(caught.exception))
+            self.assertEqual(calls, [])
+
+            # A foreign image mount fails immediately after image_rows, before
+            # mount_source and the disk probes.
+            helper["backing_identity"] = lambda _args, _parent_fd: "1:1"
+            calls.clear()
+
+            def foreign_rows():
+                calls.append("image_rows")
+                return []
+
+            helper["image_rows"] = foreign_rows
+            with self.assertRaises(ValueError) as caught:
+                helper["collect_volume_authority"](args, device, 9, saved)
+            self.assertIn("does not belong uniquely", str(caught.exception))
+            self.assertEqual(calls, ["image_rows"])
+
+            # An extra mounted volume in the saved image fails at the same point.
+            calls.clear()
+
+            def extra_mount_rows():
+                calls.append("image_rows")
+                return [{
+                    "image-path": image,
+                    "system-entities": [
+                        {"dev-entry": device, "mount-point": mount},
+                        {"dev-entry": "/dev/disk8s2", "mount-point": "/elsewhere"},
+                    ],
+                }]
+
+            helper["image_rows"] = extra_mount_rows
+            with self.assertRaises(ValueError) as caught:
+                helper["collect_volume_authority"](args, device, 9, saved)
+            self.assertIn(
+                "unexpected additional mounted volume", str(caught.exception)
+            )
+            self.assertEqual(calls, ["image_rows"])
+
 
 class FixtureWritePathTests(unittest.TestCase):
     def test_cargo_and_a3_write_paths_check_before_creation_and_require_same_device(self):

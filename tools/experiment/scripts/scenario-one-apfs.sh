@@ -5145,21 +5145,66 @@ def statvfs_fsid(path, fd=None):
             os.close(fd)
 
 
+def require_backing_identity(actual_image_id, expected_image_id, message):
+    """Pure fail-fast guard for the saved backing image identity."""
+    if actual_image_id != expected_image_id:
+        raise ValueError(
+            f"{message}: expected_image_id={expected_image_id!r} "
+            f"actual_image_id={actual_image_id!r}"
+        )
+
+
+def require_image_membership(device, mount, images, claims):
+    """Pure fail-fast guard for the saved image/mount relationship.
+
+    The same helper runs in the staged live collection (before mount/disk
+    probes) and in the replayed decision over collected observations.
+    """
+    image_matches = len(images)
+    claim_matches = len(claims)
+    if (len(images) != 1 or claims != images or mounted_entity(
+            images[0].get("system-entities"), mount) != device):
+        raise ValueError(
+            "live mounted entity does not belong uniquely to the saved backing image: "
+            f"device={device!r} mount={mount!r} "
+            f"image_matches={image_matches} claim_matches={claim_matches} "
+            f"images={images!r} claims={claims!r}"
+        )
+    unexpected_mounts = [
+        (row.get("dev-entry"), row.get("mount-point"))
+        for row in images[0]["system-entities"]
+        if row.get("mount-point") not in (None, mount)
+    ]
+    if unexpected_mounts:
+        raise ValueError(
+            "private image has an unexpected additional mounted volume: "
+            f"observed {unexpected_mounts!r}"
+        )
+
+
 def collect_volume_authority(args, device, mount_fd, saved):
     """Collect the live volume observations for the pure decision seam.
 
     Every filesystem, process and FD read lives here.  The returned mapping is
     plain data: the decision below performs no I/O and can be replayed from
-    captured evidence without mounting anything.
+    captured evidence without mounting anything.  The initial backing identity
+    and the image membership are validated with the same pure helpers the
+    decision uses, before any inventory, mount or disk probe runs, so a changed
+    image or a foreign mount fails fast with the original ordering.
     """
     parent_fd = private_parent(args)
     try:
         actual_image_id = backing_identity(args, parent_fd)
+        require_backing_identity(
+            actual_image_id, args.image_id,
+            "saved backing image identity changed",
+        )
         rows = image_rows()
         images = [row for row in rows if row.get("image-path") == args.image]
         claims = [row for row in rows if any(
             item.get("dev-entry") == device or item.get("mount-point") == args.mount
             for item in row.get("system-entities", []))]
+        require_image_membership(device, args.mount, images, claims)
         source, mount_line = mount_source(args.mount)
         info, info_raw = diskutil(args.mount)
         root, root_raw = diskutil("/")
@@ -5253,34 +5298,13 @@ def volume_authority_decision(observations):
     """
     mount = observations["mount"]
     device = observations["device"]
-    if observations["actual_image_id"] != observations["image_id"]:
-        raise ValueError(
-            "saved backing image identity changed: "
-            f"expected_image_id={observations['image_id']!r} "
-            f"actual_image_id={observations['actual_image_id']!r}"
-        )
-    images = observations["images"]
-    claims = observations["claims"]
-    image_matches = len(images)
-    claim_matches = len(claims)
-    if (len(images) != 1 or claims != images or mounted_entity(
-            images[0].get("system-entities"), mount) != device):
-        raise ValueError(
-            "live mounted entity does not belong uniquely to the saved backing image: "
-            f"device={device!r} mount={mount!r} "
-            f"image_matches={image_matches} claim_matches={claim_matches} "
-            f"images={images!r} claims={claims!r}"
-        )
-    unexpected_mounts = [
-        (row.get("dev-entry"), row.get("mount-point"))
-        for row in images[0]["system-entities"]
-        if row.get("mount-point") not in (None, mount)
-    ]
-    if unexpected_mounts:
-        raise ValueError(
-            "private image has an unexpected additional mounted volume: "
-            f"observed {unexpected_mounts!r}"
-        )
+    require_backing_identity(
+        observations["actual_image_id"], observations["image_id"],
+        "saved backing image identity changed",
+    )
+    require_image_membership(
+        device, mount, observations["images"], observations["claims"]
+    )
     source = observations["source"]
     mount_line = observations["mount_line"]
     nodes = []
@@ -5336,12 +5360,10 @@ def volume_authority_decision(observations):
             f"mount_source={source!r} device={device!r} "
             f"nodes={nodes!r} fsids={fsids!r} whole_disks={wholes!r}"
         )
-    if observations["actual_image_id_after"] != observations["image_id"]:
-        raise ValueError(
-            "mount path does not match the saved writable nofollow directory: "
-            f"expected_image_id={observations['image_id']!r} "
-            f"actual_image_id={observations['actual_image_id_after']!r}"
-        )
+    require_backing_identity(
+        observations["actual_image_id_after"], observations["image_id"],
+        "mount path does not match the saved writable nofollow directory",
+    )
     if not observations["mount_fd_matches"]:
         raise ValueError(
             "mount path does not match the saved writable nofollow directory: "
