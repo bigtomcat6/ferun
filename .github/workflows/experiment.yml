@@ -502,6 +502,12 @@ jobs:
       - name: Run prepared A/B experiment
         if: matrix.provision != 'windows'
         shell: python
+        env:
+          # Build the bundle directly on the runner-temp host volume.  The
+          # harness refuses an explicit bundle inside the measured tree or on
+          # the measured device, so packaging cannot inflate the measured APFS
+          # or loop volume.
+          FERUN_EXPERIMENT_ARTIFACT_ROOT: ${{ runner.temp }}/ferun-evidence/artifact
         run: |
           import os, subprocess, sys
           root = os.path.join(os.environ["FERUN_EXPERIMENT_ROOT"], "experiment")
@@ -574,12 +580,9 @@ jobs:
                   candidate = source / name
                   if candidate.is_file():
                       shutil.copy2(candidate, staging / name)
-              artifact = source / "artifact"
-              if artifact.is_dir():
-                  target = staging / "artifact"
-                  if target.exists():
-                      shutil.rmtree(target)
-                  shutil.copytree(artifact, target, symlinks=True)
+              # The bundle is produced directly under
+              # $RUNNER_TEMP/ferun-evidence/artifact, not on the measured
+              # volume; never re-copy a legacy in-root artifact here.
       - name: Upload experiment artifact
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -592,6 +595,7 @@ jobs:
             ${{ runner.temp }}/ferun-evidence/summary.md
             ${{ runner.temp }}/ferun-evidence/regression-repro.md
             ${{ runner.temp }}/ferun-evidence/artifact
+            ${{ runner.temp }}/ferun-evidence/native-refusal
             ${{ runner.temp }}/ferun-evidence/shard.json
           if-no-files-found: warn
           retention-days: 30
@@ -1347,6 +1351,7 @@ jobs:
           # measured APFS/XFS fixture. The harness verifies containment and
           # device separation before writing a record.
           FERUN_INVOCATION_EVIDENCE_ROOT: ${{ runner.temp }}/ferun-invocation-evidence
+          FERUN_EXPERIMENT_ARTIFACT_ROOT: ${{ runner.temp }}/ferun-evidence/artifact
         run: |
           import os, subprocess, sys
           root = os.path.join(os.environ["FERUN_EXPERIMENT_ROOT"], "experiment")
@@ -1414,12 +1419,9 @@ jobs:
                   candidate = source / name
                   if candidate.is_file():
                       shutil.copy2(candidate, staging / name)
-              artifact = source / "artifact"
-              if artifact.is_dir():
-                  target = staging / "artifact"
-                  if target.exists():
-                      shutil.rmtree(target)
-                  shutil.copytree(artifact, target, symlinks=True)
+              # The bundle is produced directly under
+              # $RUNNER_TEMP/ferun-evidence/artifact, not on the measured
+              # volume; never re-copy a legacy in-root artifact here.
       - name: Upload regression artifact
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -1431,6 +1433,8 @@ jobs:
             ${{ runner.temp }}/ferun-evidence/summary.json
             ${{ runner.temp }}/ferun-evidence/summary.md
             ${{ runner.temp }}/ferun-evidence/regression-repro.md
+            ${{ runner.temp }}/ferun-evidence/artifact
+            ${{ runner.temp }}/ferun-evidence/native-refusal
             ${{ runner.temp }}/ferun-evidence/shard.json
           if-no-files-found: warn
           retention-days: 14

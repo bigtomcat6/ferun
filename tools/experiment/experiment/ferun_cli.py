@@ -29,7 +29,7 @@ import stat
 import subprocess
 import tomllib
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from . import REPORT_SCHEMA
 from .invocation_evidence import InvocationEvidence, audit_file_state
@@ -352,6 +352,7 @@ class FerunRunner:
         arm: str,
         label: str,
         timeout_s: float = 1800.0,
+        reservation: Optional[Mapping[str, Any]] = None,
         kill_after_ms: Optional[float] = None,
         kill_after_activity_ms: Optional[float] = None,
         activity_paths: Iterable[Path] = (),
@@ -362,8 +363,18 @@ class FerunRunner:
         activity_recheck: bool = False,
         activity_poll_s: float = 0.01,
     ) -> Dict[str, Any]:
-        prefix = self.logs_dir / arm / f"step-{step_index:03d}-ferun-{label}"
-        prefix.parent.mkdir(parents=True, exist_ok=True)
+        if reservation is not None and reservation.get("status") == "reserved":
+            # The evidence session already proved this destination is outside
+            # the measured tree and on an independent device.  Spool the
+            # original bytes there directly instead of writing them on the
+            # measured APFS and copying them afterwards.
+            stdout_path = Path(str(reservation["stdout_path"]))
+            stderr_path = Path(str(reservation["stderr_path"]))
+        else:
+            prefix = self.logs_dir / arm / f"step-{step_index:03d}-ferun-{label}"
+            prefix.parent.mkdir(parents=True, exist_ok=True)
+            stdout_path = prefix.with_suffix(".stdout")
+            stderr_path = prefix.with_suffix(".stderr")
         env = os.environ.copy()
         for key in SCRUB_ENV:
             env.pop(key, None)
@@ -371,8 +382,8 @@ class FerunRunner:
             argv,
             Path.cwd(),
             env,
-            prefix.with_suffix(".stdout"),
-            prefix.with_suffix(".stderr"),
+            stdout_path,
+            stderr_path,
             timeout_s=timeout_s,
             kill_after_ms=kill_after_ms,
             kill_after_activity_ms=kill_after_activity_ms,
@@ -406,6 +417,16 @@ class FerunRunner:
             "stderr_path": result.stderr_path,
             "stdout_tail": tail_text(result.stdout_path, 2000),
             "stderr_tail": tail_text(result.stderr_path, 2000),
+            "stream_errors": dict(result.stream_errors),
+            "stream_capture": (
+                "direct-evidence"
+                if reservation is not None and reservation.get("status") == "reserved"
+                else (
+                    "skipped-low-space"
+                    if reservation is not None
+                    else "logs"
+                )
+            ),
             "report_error": None,
             "report_fresh": None,
         }
@@ -444,6 +465,7 @@ class FerunRunner:
         *,
         apply: bool,
         label: str = "mutation",
+        timeout_s: float = 1800.0,
         kill_after_ms: Optional[float] = None,
         kill_after_activity_ms: Optional[float] = None,
         activity_paths: Optional[Iterable[Path]] = None,
@@ -510,11 +532,16 @@ class FerunRunner:
         else:
             probe = _audit_probe if audit_progress else None
 
+        reservation = (
+            self.evidence.reserve() if self.evidence is not None else None
+        )
         result = self._run(
             argv,
             step_index,
             arm,
             label,
+            timeout_s=timeout_s,
+            reservation=reservation,
             kill_after_ms=kill_after_ms,
             kill_after_activity_ms=kill_after_activity_ms,
             activity_paths=() if staged_progress else scan_paths,
@@ -553,6 +580,7 @@ class FerunRunner:
                 arm=arm,
                 label=label,
                 call_site=call_site,
+                reservation=reservation,
             )
         return result
 
@@ -595,15 +623,36 @@ class FerunRunner:
             result["report_uncertain"] = f"ferun exited {result.get('exit_code')}"
 
 
-def read_audit_slice(audit_path: os.PathLike, offset: int) -> List[dict]:
+class AuditRecords(list):
+    """Parsed audit records that retain the exact bytes the reader consumed.
+
+    The invocation-evidence writer can reuse these bytes for its retained
+    audit slice instead of opening and reading the audit file a second time.
+    """
+
+    def __init__(
+        self,
+        records: Iterable[dict],
+        *,
+        raw_bytes: bytes,
+        path: str,
+        offset: int,
+    ) -> None:
+        super().__init__(records)
+        self.raw_bytes = raw_bytes
+        self.path = path
+        self.offset = offset
+
+
+def read_audit_slice(audit_path: os.PathLike, offset: int) -> AuditRecords:
     p = Path(audit_path)
     if not p.exists():
-        return []
+        return AuditRecords([], raw_bytes=b"", path=str(p), offset=offset)
     with p.open("rb") as handle:
         handle.seek(offset)
-        data = handle.read().decode("utf-8", "replace")
+        raw = handle.read()
     records: List[dict] = []
-    for line in data.splitlines():
+    for line in raw.decode("utf-8", "replace").splitlines():
         line = line.strip()
         if not line:
             continue
@@ -613,7 +662,7 @@ def read_audit_slice(audit_path: os.PathLike, offset: int) -> List[dict]:
             records.append({"_json_error": line[:1000]})
             continue
         records.append(value)
-    return records
+    return AuditRecords(records, raw_bytes=raw, path=str(p), offset=offset)
 
 
 def audit_summary(records: Sequence[dict]) -> Dict[str, Any]:

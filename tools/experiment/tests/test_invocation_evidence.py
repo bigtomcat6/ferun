@@ -688,7 +688,10 @@ class FerunRunnerEvidenceTests(unittest.TestCase):
                 self.assertEqual(record["exit_code"], -9)
                 self.assertTrue(record["termination"]["confirmed"])
                 self.assertEqual(record["call_site"], "concurrent-dedupe")
-                self.assertTrue(record["stdout"]["status"] in ("copied", "skipped-low-space"))
+                self.assertTrue(
+                    record["stdout"]["status"]
+                    in ("spooled", "copied", "skipped-low-space")
+                )
             finally:
                 evidence.finish()
 

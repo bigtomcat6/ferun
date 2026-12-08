@@ -21,7 +21,7 @@ from .arms import (
     run_dedupe_only,
 )
 from .ferun_cli import FerunError
-from .report import load_results, write_reports
+from .report import load_results, publish_failed_bundle, write_reports
 from .seed_cases import CASE_NAMES, DEFAULT_TIMEOUT_S as DEFAULT_SEED_TIMEOUT_S
 from .seed_cases import run_seed_cases
 from .spec import capture_spec
@@ -35,6 +35,10 @@ from .windows_refusal import (
 HERE = Path(__file__).resolve().parent
 DEFAULT_PINS = HERE.parent / "pins.json"
 APPLY_ENV = "FERUN_EXPERIMENT_APPLY"
+# Hosted jobs point this at runner temp so the bundle is written directly off
+# the measured APFS/loop volume.  When unset, the legacy in-root artifact path
+# is preserved for uninstrumented callers.
+ARTIFACT_ROOT_ENV = "FERUN_EXPERIMENT_ARTIFACT_ROOT"
 
 
 def _print_json(value: Any) -> None:
@@ -138,44 +142,69 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
 
 def cmd_all(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
-    if not (root / "experiment.json").exists():
-        mode = args.mode
-        prepare_experiment(
+    raw_artifact_root = os.environ.get(ARTIFACT_ROOT_ENV)
+    artifact_root = Path(raw_artifact_root) if raw_artifact_root else None
+    context: Dict[str, Any] = {"root": str(root)}
+    try:
+        if not (root / "experiment.json").exists():
+            mode = args.mode
+            prepare_experiment(
+                root,
+                Path(args.pins or DEFAULT_PINS),
+                seed=args.seed,
+                iterations=args.iterations,
+                repeats=args.repeats,
+                cargo_bin=args.cargo_bin,
+                jobs=args.jobs,
+                require_updates=(mode == "formal" and not args.allow_missing_updates),
+                mode=mode,
+                require_cargo_version=args.require_cargo_version,
+                require_legacy_initial_locks=args.require_legacy_initial_locks,
+            )
+        context = load_context(root)
+        mode = context.get("mode") or "local"
+        if mode == "formal" and not args.ferun_bin:
+            raise ExperimentError("formal mode requires --ferun-bin")
+        if mode == "formal" and not args.allow_apply:
+            raise ExperimentError(
+                "formal mode requires --allow-apply (and FERUN_EXPERIMENT_APPLY=1)"
+            )
+        allow = _apply_allowed(args.allow_apply, mode)
+        result = run_all(
             root,
-            Path(args.pins or DEFAULT_PINS),
-            seed=args.seed,
-            iterations=args.iterations,
-            repeats=args.repeats,
-            cargo_bin=args.cargo_bin,
-            jobs=args.jobs,
-            require_updates=(mode == "formal" and not args.allow_missing_updates),
-            mode=mode,
-            require_cargo_version=args.require_cargo_version,
-            require_legacy_initial_locks=args.require_legacy_initial_locks,
+            ferun_bin=args.ferun_bin,
+            allow_apply=allow,
+            repeats_override=args.repeats_override,
+            iterations_override=args.iterations_override,
         )
-    context = load_context(root)
-    mode = context.get("mode") or "local"
-    if mode == "formal" and not args.ferun_bin:
-        raise ExperimentError("formal mode requires --ferun-bin")
-    if mode == "formal" and not args.allow_apply:
-        raise ExperimentError(
-            "formal mode requires --allow-apply (and FERUN_EXPERIMENT_APPLY=1)"
+        summary = write_reports(
+            context,
+            result["arms"],
+            result["dedupe_only"],
+            artifact=True,
+            artifact_root=artifact_root,
         )
-    allow = _apply_allowed(args.allow_apply, mode)
-    result = run_all(
-        root,
-        ferun_bin=args.ferun_bin,
-        allow_apply=allow,
-        repeats_override=args.repeats_override,
-        iterations_override=args.iterations_override,
-    )
-    summary = write_reports(context, result["arms"], result["dedupe_only"], artifact=True)
+    except BaseException as err:
+        if artifact_root is not None:
+            try:
+                # Publish whatever exists even when the run fails before it can
+                # write a summary.  This bundle is diagnostic only.
+                publish_failed_bundle(context, err, artifact_root)
+            except Exception as bundle_err:  # never mask the experiment failure
+                print(
+                    f"warning: failed to publish available bundle: {bundle_err}",
+                    file=sys.stderr,
+                )
+        raise
     _print_json(
         {
             "status": summary.get("status"),
             "root": context["root"],
             "summary": str(root / "summary.json"),
-            "artifact": str(root / "artifact"),
+            "artifact": (
+                (summary.get("artifact") or {}).get("root")
+                or str(root / "artifact")
+            ),
         }
     )
     if summary.get("status") == "ok":
@@ -185,8 +214,14 @@ def cmd_all(args: argparse.Namespace) -> int:
 
 def cmd_summarize(args: argparse.Namespace) -> int:
     context, arms, dedupe = load_results(args.root)
+    raw_artifact_root = os.environ.get(ARTIFACT_ROOT_ENV)
+    artifact_root = Path(raw_artifact_root) if raw_artifact_root else None
     summary = write_reports(
-        context, arms, dedupe, artifact=not args.no_artifact
+        context,
+        arms,
+        dedupe,
+        artifact=not args.no_artifact,
+        artifact_root=artifact_root,
     )
     _print_json(
         {

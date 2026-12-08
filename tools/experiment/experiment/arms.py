@@ -15,7 +15,7 @@ from .audit import validate_audit
 from .cargo import CargoRunner, cargo_evidence_problem, cargo_step_invocations
 from .ferun_cli import FerunRunner, apply_capability, read_audit_slice
 from .fixture_protocol import capture_fixture_toolchain, verify_legacy_initial_locks
-from .invocation_evidence import InvocationEvidence
+from .invocation_evidence import InvocationEvidence, InvocationEvidenceError
 from .process import ProcessRegistry, confirmed_interruption
 from .materialize import (
     compare_structural,
@@ -319,7 +319,9 @@ class BackgroundMaintenance(threading.Thread):
                 expected_complete=not invoked.get("cancelled"),
             )
             if getattr(self.runner, "evidence", None) is not None:
-                self.runner.evidence.attach_audit(invoked, invoked["audit"])
+                self.runner.evidence.attach_audit(
+                    invoked, invoked["audit"], audit_records=records
+                )
             return invoked
         except Exception as err:
             cancelled = self._halt.is_set() or bool(
@@ -684,7 +686,9 @@ def _maintenance(
             records = read_audit_slice(audit, 0)
             invoked["audit"] = validate_audit(records, invoked)
             if getattr(runner, "evidence", None) is not None:
-                runner.evidence.attach_audit(invoked, invoked["audit"])
+                runner.evidence.attach_audit(
+                    invoked, invoked["audit"], audit_records=records
+                )
             out.append(invoked)
         except Exception as err:
             out.append(
@@ -1011,12 +1015,20 @@ def run_arm(
     config_path = Path(context["config_path"])
     ferun: Optional[FerunRunner] = None
     ferun_probe: Optional[dict] = None
+    evidence_setup_error: Optional[str] = None
     if arm == "b":
         if not ferun_bin:
             raise ExperimentError("Arm B requires a Ferun binary")
-        evidence = InvocationEvidence.from_context(
-            context, scope={"arm": arm, "repeat": repeat_index}
-        )
+        try:
+            evidence = InvocationEvidence.from_context(
+                context, scope={"arm": arm, "repeat": repeat_index}
+            )
+        except InvocationEvidenceError as err:
+            # Evidence setup failure is reported separately from the
+            # experiment verdict; it never silently becomes a pass or a
+            # product failure.
+            evidence = None
+            evidence_setup_error = str(err)
         ferun = FerunRunner(
             ferun_bin,
             config_path,
@@ -1164,7 +1176,9 @@ def run_arm(
                             records, invoked, expected_complete=not should_kill
                         )
                         if ferun.evidence is not None:
-                            ferun.evidence.attach_audit(invoked, invoked["audit"])
+                            ferun.evidence.attach_audit(
+                                invoked, invoked["audit"], audit_records=records
+                            )
                         if should_kill:
                             landed = fault_landed(invoked)
                             if landed:
@@ -1500,8 +1514,17 @@ def run_arm(
         arm_result["faults_not_certified"] = list(
             schedule["faults"].get("not_certified") or []
         )
-    if arm == "b" and ferun is not None and ferun.evidence is not None:
-        ferun.evidence.finish()
+    if arm == "b":
+        if ferun is not None and ferun.evidence is not None:
+            arm_result["invocation_evidence"] = ferun.evidence.finish()
+        elif evidence_setup_error is not None:
+            arm_result["invocation_evidence"] = {
+                "enabled": True,
+                "complete": False,
+                "setup_error": evidence_setup_error,
+            }
+        else:
+            arm_result["invocation_evidence"] = {"enabled": False}
     write_json(results_dir / "arm.json", arm_result)
     log(
         f"arm {arm.upper()} repeat {repeat_index} finished: {status} "
@@ -1565,9 +1588,14 @@ def run_dedupe_only(
         jobs=int(context.get("jobs") or 4),
         registry=registry,
     )
-    dedupe_evidence = InvocationEvidence.from_context(
-        context, scope={"arm": "dedupe-only", "repeat": None}
-    )
+    dedupe_evidence_setup_error: Optional[str] = None
+    try:
+        dedupe_evidence = InvocationEvidence.from_context(
+            context, scope={"arm": "dedupe-only", "repeat": None}
+        )
+    except InvocationEvidenceError as err:
+        dedupe_evidence = None
+        dedupe_evidence_setup_error = str(err)
     ferun = FerunRunner(
         ferun_bin,
         Path(context["config_path"]),
@@ -1596,11 +1624,16 @@ def run_dedupe_only(
         label="dedupe-only",
         call_site="dedupe-only",
     )
+    dedupe_audit_records = read_audit_slice(audit, 0)
     dedupe["audit"] = validate_audit(
-        read_audit_slice(audit, 0), dedupe, require_clone=True
+        dedupe_audit_records, dedupe, require_clone=True
     )
     if ferun.evidence is not None:
-        ferun.evidence.attach_audit(dedupe, dedupe["audit"])
+        ferun.evidence.attach_audit(
+            dedupe,
+            dedupe["audit"],
+            audit_records=dedupe_audit_records,
+        )
     after = []
     for index in range(pins.worktrees):
         build = cargo.build_json(9003, "dedupe-only", index, _worktree_path(run, index))
@@ -1616,7 +1649,15 @@ def run_dedupe_only(
     if registry.active():
         raise ExperimentError("dedupe-only process shutdown unproven; refusing another restore")
     if dedupe_evidence is not None:
-        dedupe_evidence.finish()
+        invocation_evidence = dedupe_evidence.finish()
+    elif dedupe_evidence_setup_error is not None:
+        invocation_evidence = {
+            "enabled": True,
+            "complete": False,
+            "setup_error": dedupe_evidence_setup_error,
+        }
+    else:
+        invocation_evidence = {"enabled": False}
     result = {
         "schema": "ferun.experiment.dedupe-only/v1",
         "status": "ok" if verdict["ok"] else "failed",
@@ -1626,6 +1667,7 @@ def run_dedupe_only(
         "after": after,
         "all_zero_rebuild": verdict["zero_after"],
         "verdict": verdict,
+        "invocation_evidence": invocation_evidence,
     }
     write_json(results_dir / "result.json", result)
     return result

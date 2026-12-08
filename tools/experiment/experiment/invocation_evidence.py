@@ -1,16 +1,18 @@
 """Per-invocation evidence for real Ferun ``gc``/``dedupe`` processes.
 
 Every invocation gets one immutable-in-practice JSON record plus byte-exact
-stdout/stderr copies.  Records are written under an explicit evidence root
-that must be outside the measured fixture tree and on a different device, so
-the writer cannot inflate the measured volume.  Each invocation owns a unique
-record path (no shared append file), which keeps concurrent maintenance,
-kill-candidate, and dedupe-only writers from racing one another.
+stdout/stderr files.  The process stderr/stdout are spooled directly into
+unique files below an explicit evidence root that must be outside the measured
+fixture tree and on a different device, so the writer cannot inflate the
+measured volume.  Each invocation owns a unique record path (no shared append
+file), which keeps concurrent maintenance, kill-candidate, and dedupe-only
+writers from racing one another.
 
 The record is evidence only.  It never feeds back into the experiment's pass
 conditions, audit validation, or product semantics.  Ferun's own structured
 refusal object is copied verbatim when the report contains one; a missing
 refusal stays ``None`` and is never inferred from an exit code or stderr.
+Evidence completeness is reported separately from the experiment verdict.
 """
 
 from __future__ import annotations
@@ -32,9 +34,10 @@ INVOCATION_EVIDENCE_ENV = "FERUN_INVOCATION_EVIDENCE_ROOT"
 INVOCATION_PLATFORM_ENV = "FERUN_EXPERIMENT_PLATFORM"
 INVOCATION_EVIDENCE_SCHEMA = "ferun.experiment.invocation/v1"
 INVOCATION_SESSION_SCHEMA = "ferun.experiment.invocation-session/v1"
-# Keep this reserve untouched by raw-stream copies.  Metadata records are tiny
-# and are written even after the stream guard starts skipping large files, so a
-# filled evidence volume can lose a stream copy but not the record trail.
+# Keep this reserve untouched by raw streams and retained audit slices.  It is
+# checked before a process is allowed to write into the evidence root and again
+# when the stream is adopted, so a full evidence volume cannot silently claim a
+# complete capture.
 DEFAULT_MIN_FREE_BYTES = 64 * 1024 * 1024
 
 
@@ -95,18 +98,6 @@ def _same_file(before: Mapping[str, Any], after: Mapping[str, Any]) -> bool:
     )
 
 
-def _read_slice(path: Path, offset: int, length: int) -> Tuple[Optional[bytes], Optional[str]]:
-    try:
-        with path.open("rb") as handle:
-            handle.seek(offset)
-            data = handle.read(length)
-    except OSError as err:
-        return None, str(err)
-    if len(data) != length:
-        return None, f"short audit slice read: {len(data)} of {length} bytes"
-    return data, None
-
-
 def _slice_bounds(
     before: Mapping[str, Any], after: Mapping[str, Any]
 ) -> Tuple[Optional[int], Optional[int], Optional[str]]:
@@ -127,59 +118,49 @@ def _slice_bounds(
     return None, None, "audit file identity or size changed during the invocation"
 
 
-def _slice_metadata(
-    path: Optional[str],
-    before: Optional[Mapping[str, Any]],
-    after: Optional[Mapping[str, Any]],
-) -> Dict[str, Any]:
-    before = before if isinstance(before, Mapping) else {}
-    after = after if isinstance(after, Mapping) else {}
-    result: Dict[str, Any] = {
-        "bounds_valid": False,
-        "file_present": after.get("exists") is True,
-        "offset": None,
-        "length": None,
-        "sha256": None,
-        "records": 0,
-        "json_errors": 0,
-        "error": None,
-    }
-    if not path:
-        result["error"] = "invocation has no audit path"
-        return result
-    offset, length, error = _slice_bounds(before, after)
-    if error is not None or offset is None or length is None:
-        result["error"] = error
-        return result
-    data, read_error = _read_slice(Path(path), offset, length)
-    result.update(
-        {
-            "bounds_valid": True,
-            "offset": offset,
-            "length": length,
-            "error": read_error,
-        }
-    )
-    if data is None:
-        return result
-    result["sha256"] = sha256_bytes(data)
-    for line in data.decode("utf-8", "replace").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            json.loads(line)
-        except json.JSONDecodeError:
-            result["json_errors"] += 1
-            continue
-        result["records"] += 1
-    return result
-
-
 def _structured_refusal(report: Any) -> Optional[dict]:
     if isinstance(report, dict) and isinstance(report.get("refusal"), dict):
         return report["refusal"]
     return None
+
+
+def _open_ancestor(path: Path) -> Tuple[Path, os.stat_result]:
+    """Return the nearest existing ancestor without creating anything."""
+    current = path
+    while True:
+        try:
+            return current, current.lstat()
+        except FileNotFoundError:
+            parent = current.parent
+            if parent == current:
+                raise
+            current = parent
+        except OSError:
+            raise
+
+
+def _resolved_intended(
+    raw: Path, ancestor: Path, resolved_ancestor: Path
+) -> Path:
+    if raw == ancestor:
+        return resolved_ancestor
+    return resolved_ancestor / raw.relative_to(ancestor)
+
+
+def _expected_identities(
+    before: Mapping[str, Any], after: Mapping[str, Any]
+) -> List[Dict[str, Any]]:
+    expected: List[Dict[str, Any]] = []
+    for label, state in (("before", before), ("after", after)):
+        if state.get("exists") is True and state.get("dev") is not None:
+            expected.append(
+                {
+                    "state": label,
+                    "dev": state.get("dev"),
+                    "ino": state.get("ino"),
+                }
+            )
+    return expected
 
 
 class InvocationEvidence:
@@ -220,8 +201,68 @@ class InvocationEvidence:
             raise InvocationEvidenceError(
                 "invocation evidence needs the experiment root to prove separation"
             )
-        self.measured_root = Path(measured).resolve(strict=True)
-        raw_root = Path(root)
+        try:
+            self.measured_root = Path(measured).resolve(strict=True)
+        except OSError as err:
+            raise InvocationEvidenceError(
+                f"cannot resolve the measured experiment root {measured}: {err}"
+            ) from err
+        try:
+            measured_device = int(self._device(self.measured_root))
+        except OSError as err:
+            raise InvocationEvidenceError(
+                f"cannot inspect the measured filesystem: {err}"
+            ) from err
+
+        raw_root = Path(root).absolute()
+        if any(part == ".." for part in raw_root.parts):
+            raise InvocationEvidenceError(
+                f"invocation evidence root contains a '..' component: {raw_root}"
+            )
+        try:
+            ancestor, _ = _open_ancestor(raw_root)
+            resolved_ancestor = ancestor.resolve(strict=True)
+        except OSError as err:
+            raise InvocationEvidenceError(
+                f"cannot resolve the invocation evidence destination {raw_root}: {err}"
+            ) from err
+        if not resolved_ancestor.is_dir():
+            raise InvocationEvidenceError(
+                f"invocation evidence ancestor is not a directory: {resolved_ancestor}"
+            )
+        intended = _resolved_intended(raw_root, ancestor, resolved_ancestor)
+        # Validate the intended destination before creating any directory.  A
+        # symlinked ancestor is resolved above, so containment is judged on the
+        # path the writer would actually use.
+        if intended == self.measured_root or intended.is_relative_to(
+            self.measured_root
+        ):
+            raise InvocationEvidenceError(
+                "invocation evidence root must be outside the measured experiment "
+                f"tree ({intended} vs {self.measured_root})"
+            )
+        if self.measured_root.is_relative_to(intended):
+            raise InvocationEvidenceError(
+                "invocation evidence root must not contain the measured experiment "
+                f"tree ({intended} vs {self.measured_root})"
+            )
+        try:
+            ancestor_device = int(self._device(resolved_ancestor))
+            free_bytes = int(self._free(resolved_ancestor))
+        except OSError as err:
+            raise InvocationEvidenceError(
+                f"cannot inspect the invocation evidence volume: {err}"
+            ) from err
+        if ancestor_device == measured_device:
+            raise InvocationEvidenceError(
+                "invocation evidence root is on the measured device; refusing to "
+                "inflate the measured volume"
+            )
+        if free_bytes < self.min_free_bytes:
+            raise InvocationEvidenceError(
+                "invocation evidence root has fewer than "
+                f"{self.min_free_bytes} free bytes ({free_bytes})"
+            )
         try:
             raw_root.mkdir(parents=True, exist_ok=True)
             self.evidence_root = raw_root.resolve(strict=True)
@@ -229,6 +270,13 @@ class InvocationEvidence:
             raise InvocationEvidenceError(
                 f"cannot create the invocation evidence root {raw_root}: {err}"
             ) from err
+        # Re-check after creation; this catches a changed mount or a symlink
+        # introduced between the preflight and mkdir without guessing.
+        if not self.evidence_root.is_dir() or self.evidence_root != intended:
+            raise InvocationEvidenceError(
+                "invocation evidence destination changed while it was created: "
+                f"{intended} -> {self.evidence_root}"
+            )
         self.containment = {
             "evidence_inside_measured": self.evidence_root.is_relative_to(
                 self.measured_root
@@ -324,7 +372,27 @@ class InvocationEvidence:
                 f"cannot write invocation evidence {path}: {err}"
             ) from err
 
-    def _save_record(self, invocation_id: str, record: dict) -> None:
+    def _write_bytes(self, path: Path, data: bytes) -> None:
+        tmp = path.with_name(
+            f"{path.name}.tmp-{os.getpid()}-{threading.get_ident()}-{uuid.uuid4().hex[:8]}"
+        )
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tmp.open("wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, path)
+        except OSError as err:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise InvocationEvidenceError(
+                f"cannot write invocation evidence {path}: {err}"
+            ) from err
+
+    def _save_record(self, invocation_id: str, record: dict) -> bool:
         path = self._record_paths[invocation_id]
         try:
             self._write_json(path, record)
@@ -332,6 +400,124 @@ class InvocationEvidence:
             with self._lock:
                 self._pending[invocation_id] = path
             self.errors.append(str(err))
+            return False
+        return True
+
+    def reserve(self) -> Dict[str, Any]:
+        """Reserve one unique direct-spool destination before a process starts.
+
+        The evidence root was verified outside the measured tree and on an
+        independent device when the session was created.  Re-check free space
+        here; if the volume is already below the reserve, tell the caller to
+        fall back instead of letting a full evidence volume perturb the
+        measured subprocess with write errors.
+        """
+        with self._lock:
+            self._seq += 1
+            sequence = self._seq
+            invocation_id = f"{sequence:05d}-{uuid.uuid4().hex[:12]}"
+            record_path = (
+                self.session_root
+                / "invocations"
+                / f"{sequence:05d}-{invocation_id.split('-', 1)[1]}.json"
+            )
+            self._record_paths[invocation_id] = record_path
+        reservation: Dict[str, Any] = {
+            "invocation_id": invocation_id,
+            "sequence": sequence,
+            "record_path": str(record_path),
+            "stdout_path": None,
+            "stderr_path": None,
+            "status": "reserved",
+            "reason": None,
+            "free_bytes": None,
+        }
+        raw_dir = self.session_root / "raw"
+        try:
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            free_bytes = int(self._free(self.evidence_root))
+        except OSError as err:
+            reason = f"cannot prepare the evidence stream destination: {err}"
+            with self._lock:
+                self.errors.append(reason)
+            reservation.update(status="skipped-low-space", reason=reason)
+            return reservation
+        reservation["free_bytes"] = free_bytes
+        if free_bytes < self.min_free_bytes:
+            reason = (
+                f"evidence volume free {free_bytes} < reserve {self.min_free_bytes}; "
+                "raw stream spooling skipped"
+            )
+            with self._lock:
+                self.errors.append(reason)
+            reservation.update(status="skipped-low-space", reason=reason)
+            return reservation
+        reservation["stdout_path"] = str(raw_dir / f"{invocation_id}.stdout")
+        reservation["stderr_path"] = str(raw_dir / f"{invocation_id}.stderr")
+        return reservation
+
+    def _adopt_stream(self, reservation: Mapping[str, Any], key: str, source: Optional[str]) -> Dict[str, Any]:
+        """Adopt a stream written directly by the process into the evidence root."""
+        result: Dict[str, Any] = {
+            "status": "absent",
+            "source_path": source,
+            "path": None,
+            "bytes": None,
+            "sha256": None,
+            "error": None,
+            "direct": True,
+            "free_bytes": None,
+        }
+        raw = reservation.get(f"{key}_path")
+        if not raw:
+            result.update(
+                status="skipped-low-space",
+                error=reservation.get("reason") or "no stream destination",
+            )
+            return result
+        path = Path(str(raw))
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            result.update(status="missing", error="spooled stream file is missing")
+            return result
+        except OSError as err:
+            result.update(status="read-failed", error=str(err))
+            return result
+        if not stat.S_ISREG(info.st_mode):
+            result.update(status="not-a-file", bytes=info.st_size)
+            return result
+        try:
+            digest = sha256_file(path)
+        except OSError as err:
+            result.update(status="read-failed", bytes=info.st_size, error=str(err))
+            return result
+        try:
+            relative = str(path.relative_to(self.evidence_root))
+        except ValueError:
+            relative = str(path)
+        result.update(
+            {
+                "status": "spooled",
+                "path": relative,
+                "bytes": info.st_size,
+                "sha256": digest,
+            }
+        )
+        try:
+            free_bytes = int(self._free(self.evidence_root))
+            result["free_bytes"] = free_bytes
+            if free_bytes < self.min_free_bytes:
+                result.update(
+                    status="spool-low-space",
+                    error=(
+                        f"evidence volume free {free_bytes} fell below reserve "
+                        f"{self.min_free_bytes} while spooling"
+                    ),
+                )
+        except OSError as err:
+            result.update(status="spool-error", error=str(err))
+        return result
 
     def _copy_stream(self, source: Optional[str], destination: Path) -> Dict[str, Any]:
         result: Dict[str, Any] = {
@@ -341,6 +527,8 @@ class InvocationEvidence:
             "bytes": None,
             "sha256": None,
             "error": None,
+            "direct": False,
+            "free_bytes": None,
         }
         if not source:
             return result
@@ -361,6 +549,7 @@ class InvocationEvidence:
         result.update({"bytes": info.st_size, "sha256": digest})
         try:
             free = int(self._free(self.evidence_root))
+            result["free_bytes"] = free
         except OSError as err:
             result.update({"status": "guarded", "error": str(err)})
             return result
@@ -399,6 +588,67 @@ class InvocationEvidence:
         result.update({"status": "copied", "path": relative})
         return result
 
+    def _read_audit_slice(
+        self,
+        path: Path,
+        offset: int,
+        length: int,
+        before: Mapping[str, Any],
+        after: Mapping[str, Any],
+    ) -> Tuple[Optional[bytes], Dict[str, Any], Optional[str]]:
+        """Read a slice only when its open fd matches the recorded identity."""
+        expected = _expected_identities(before, after)
+        identity: Dict[str, Any] = {
+            "method": "open-fstat",
+            "fd_dev": None,
+            "fd_ino": None,
+            "fd_size": None,
+            "expected": expected,
+            "matched": False,
+        }
+        try:
+            with path.open("rb") as handle:
+                info = os.fstat(handle.fileno())
+                identity.update(
+                    {
+                        "fd_dev": info.st_dev,
+                        "fd_ino": info.st_ino,
+                        "fd_size": info.st_size,
+                        "matched": bool(expected)
+                        and all(
+                            info.st_dev == item["dev"] and info.st_ino == item["ino"]
+                            for item in expected
+                        ),
+                    }
+                )
+                if not identity["matched"]:
+                    return (
+                        None,
+                        identity,
+                        "open fd identity does not match the recorded audit identity",
+                    )
+                if info.st_size < offset + length:
+                    return (
+                        None,
+                        identity,
+                        f"audit file shrank before its slice could be read: "
+                        f"{info.st_size} < {offset + length}",
+                    )
+                handle.seek(offset)
+                data = handle.read(length)
+                after_read = os.fstat(handle.fileno())
+        except OSError as err:
+            return None, identity, str(err)
+        if (after_read.st_dev, after_read.st_ino) != (info.st_dev, info.st_ino):
+            return None, identity, "audit file identity changed while its slice was read"
+        if len(data) != length:
+            return (
+                None,
+                identity,
+                f"short audit slice read: {len(data)} of {length} bytes",
+            )
+        return data, identity, None
+
     def _audit_metadata(
         self,
         invocation: Mapping[str, Any],
@@ -407,39 +657,136 @@ class InvocationEvidence:
         path = invocation.get("audit_path")
         before = invocation.get("audit_file_before")
         after = invocation.get("audit_file_after")
-        slice_meta = _slice_metadata(str(path) if path else None, before, after)
-        path_key = str(path) if path else ""
+        before = before if isinstance(before, Mapping) else {}
+        after = after if isinstance(after, Mapping) else {}
+        slice_meta: Dict[str, Any] = {
+            "bounds_valid": False,
+            "file_present": after.get("exists") is True,
+            "offset": None,
+            "length": None,
+            "sha256": None,
+            "records": 0,
+            "json_errors": 0,
+            "error": None,
+            "evidence_path": None,
+            "attributable": False,
+            "uncertain": None,
+            "fd_identity": None,
+            "validation_sha256": None,
+        }
         ownership: Dict[str, Any] = {
             "state": "unknown",
             "preexisting_prefix_bytes": 0,
             "overlap_with": [],
-            "slice_empty": slice_meta["length"] == 0
-            if isinstance(slice_meta.get("length"), int)
-            else None,
-            "no_op_observed": slice_meta["length"] == 0
-            if isinstance(slice_meta.get("length"), int)
-            else None,
+            "overlap_uncertain": False,
+            "slice_empty": None,
+            "no_op_observed": None,
         }
-        if path_key and isinstance(before, Mapping):
-            size = before.get("size")
-            if isinstance(size, int) and size > 0:
-                ownership["preexisting_prefix_bytes"] = size
-        if path_key and slice_meta["bounds_valid"]:
-            start = int(slice_meta["offset"])
-            end = start + int(slice_meta["length"])
+        path_key = str(path) if path else ""
+        if not path_key:
+            slice_meta["error"] = "invocation has no audit path"
+            return {
+                "path": None,
+                "before": before or None,
+                "after": after or None,
+                "slice": slice_meta,
+                "ownership": ownership,
+            }
+        offset, length, bounds_error = _slice_bounds(before, after)
+        if bounds_error is not None or offset is None or length is None:
+            slice_meta["error"] = bounds_error
+            ownership["state"] = "uncertain"
+            return {
+                "path": path_key,
+                "before": before or None,
+                "after": after or None,
+                "slice": slice_meta,
+                "ownership": ownership,
+            }
+        slice_meta.update(
+            {
+                "bounds_valid": True,
+                "offset": offset,
+                "length": length,
+            }
+        )
+        size = before.get("size")
+        if isinstance(size, int) and size > 0:
+            ownership["preexisting_prefix_bytes"] = size
+        ownership["slice_empty"] = length == 0
+        ownership["no_op_observed"] = length == 0
+        data: Optional[bytes] = None
+        identity_error: Optional[str] = None
+        if before.get("exists") is False and after.get("exists") is False:
+            slice_meta["attributable"] = True
+        else:
+            data, identity, identity_error = self._read_audit_slice(
+                Path(path_key), offset, length, before, after
+            )
+            slice_meta["fd_identity"] = identity
+            if identity_error is not None:
+                slice_meta["error"] = identity_error
+                slice_meta["uncertain"] = identity_error
+                ownership["state"] = "uncertain"
+                return {
+                    "path": path_key,
+                    "before": before or None,
+                    "after": after or None,
+                    "slice": slice_meta,
+                    "ownership": ownership,
+                }
+            slice_meta["attributable"] = True
+        if data is not None:
+            slice_meta["sha256"] = sha256_bytes(data)
+            for line in data.decode("utf-8", "replace").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    json.loads(line)
+                except json.JSONDecodeError:
+                    slice_meta["json_errors"] += 1
+                    continue
+                slice_meta["records"] += 1
+            if length:
+                destination = self.session_root / "audit" / f"{invocation_id}.jsonl"
+                try:
+                    self._write_bytes(destination, data)
+                except InvocationEvidenceError as err:
+                    slice_meta["error"] = str(err)
+                    slice_meta["uncertain"] = str(err)
+                    with self._lock:
+                        self.errors.append(str(err))
+                else:
+                    try:
+                        slice_meta["evidence_path"] = str(
+                            destination.relative_to(self.evidence_root)
+                        )
+                    except ValueError:
+                        slice_meta["evidence_path"] = str(destination)
+        if slice_meta["attributable"] and not slice_meta["uncertain"]:
+            start = offset
+            end = offset + length
             with self._lock:
                 prior = self._audit_intervals.setdefault(path_key, [])
-                ownership["state"] = "exclusive-path" if not prior else "shared-path"
-                ownership["overlap_with"] = [
+                overlaps = [
                     other_id
                     for other_start, other_end, other_id in prior
                     if start < other_end and other_start < end
                 ]
+                ownership["state"] = "exclusive-path" if not prior else "shared-path"
+                ownership["overlap_with"] = overlaps
+                ownership["overlap_uncertain"] = bool(overlaps)
+                if overlaps:
+                    slice_meta["uncertain"] = (
+                        "audit slice overlaps another invocation's recorded slice: "
+                        + ", ".join(overlaps)
+                    )
                 prior.append((start, end, invocation_id))
         return {
-            "path": str(path) if path else None,
-            "before": before,
-            "after": after,
+            "path": path_key,
+            "before": before or None,
+            "after": after or None,
             "slice": slice_meta,
             "ownership": ownership,
         }
@@ -452,18 +799,29 @@ class InvocationEvidence:
         arm: str,
         label: str,
         call_site: str,
+        reservation: Optional[Mapping[str, Any]] = None,
     ) -> Optional[dict]:
         """Persist one invocation without raising into the experiment path."""
         with self._lock:
-            self._seq += 1
-            sequence = self._seq
-            invocation_id = f"{sequence:05d}-{uuid.uuid4().hex[:12]}"
-            record_path = (
-                self.session_root
-                / "invocations"
-                / f"{sequence:05d}-{invocation_id.split('-', 1)[1]}.json"
-            )
-            self._record_paths[invocation_id] = record_path
+            if reservation and reservation.get("invocation_id"):
+                invocation_id = str(reservation["invocation_id"])
+                sequence = int(reservation.get("sequence") or 0)
+                record_path = Path(
+                    str(reservation.get("record_path"))
+                    if reservation.get("record_path")
+                    else self._record_paths[invocation_id]
+                )
+                self._record_paths[invocation_id] = record_path
+            else:
+                self._seq += 1
+                sequence = self._seq
+                invocation_id = f"{sequence:05d}-{uuid.uuid4().hex[:12]}"
+                record_path = (
+                    self.session_root
+                    / "invocations"
+                    / f"{sequence:05d}-{invocation_id.split('-', 1)[1]}.json"
+                )
+                self._record_paths[invocation_id] = record_path
         invocation["invocation_id"] = invocation_id  # type: ignore[index]
         try:
             record = {
@@ -494,6 +852,7 @@ class InvocationEvidence:
                 "kill_trigger": invocation.get("kill_trigger"),
                 "termination": invocation.get("termination"),
                 "progress_evidence": invocation.get("progress_evidence"),
+                "stream_errors": invocation.get("stream_errors"),
                 "report": invocation.get("report"),
                 "report_parse": invocation.get("report_parse"),
                 "report_refusal": _structured_refusal(invocation.get("report")),
@@ -503,25 +862,76 @@ class InvocationEvidence:
                 "stderr": {},
                 "audit": {},
                 "audit_validation": None,
+                "evidence_complete": False,
             }
-            raw_dir = self.session_root / "raw"
-            record["stdout"] = self._copy_stream(
-                invocation.get("stdout_path"), raw_dir / f"{invocation_id}.stdout"
-            )
-            record["stderr"] = self._copy_stream(
-                invocation.get("stderr_path"), raw_dir / f"{invocation_id}.stderr"
-            )
+            if reservation is not None and reservation.get("status") == "reserved":
+                record["stdout"] = self._adopt_stream(
+                    reservation, "stdout", invocation.get("stdout_path")
+                )
+                record["stderr"] = self._adopt_stream(
+                    reservation, "stderr", invocation.get("stderr_path")
+                )
+            elif reservation is not None:
+                reason = reservation.get("reason") or "evidence stream reservation unavailable"
+                record["stdout"] = {
+                    "status": "skipped-low-space",
+                    "source_path": invocation.get("stdout_path"),
+                    "path": None,
+                    "bytes": None,
+                    "sha256": None,
+                    "error": reason,
+                    "direct": False,
+                    "free_bytes": reservation.get("free_bytes"),
+                }
+                record["stderr"] = dict(record["stdout"])
+                record["stderr"]["source_path"] = invocation.get("stderr_path")
+            else:
+                raw_dir = self.session_root / "raw"
+                record["stdout"] = self._copy_stream(
+                    invocation.get("stdout_path"), raw_dir / f"{invocation_id}.stdout"
+                )
+                record["stderr"] = self._copy_stream(
+                    invocation.get("stderr_path"), raw_dir / f"{invocation_id}.stderr"
+                )
+            stream_errors = invocation.get("stream_errors")
+            if isinstance(stream_errors, Mapping):
+                for key in ("stdout", "stderr"):
+                    error = stream_errors.get(key)
+                    if error and isinstance(record[key], dict):
+                        record[key]["status"] = "spool-error"
+                        record[key]["error"] = str(error)
             record["audit"] = self._audit_metadata(invocation, invocation_id)
+            stream_ok = all(
+                record[key].get("status") in ("spooled", "copied")
+                for key in ("stdout", "stderr")
+            )
+            audit = record["audit"].get("slice") or {}
+            audit_ok = (
+                audit.get("attributable") is True
+                and not audit.get("uncertain")
+                and not audit.get("error")
+            )
+            record["evidence_complete"] = bool(stream_ok and audit_ok)
             with self._lock:
                 self._records[invocation_id] = record
-            self._save_record(invocation_id, record)
+            if not self._save_record(invocation_id, record):
+                record["evidence_complete"] = False
+                record["record_write_error"] = (
+                    "the invocation record could not be persisted"
+                )
             invocation["evidence_record"] = str(record_path)  # type: ignore[index]
             return record
         except Exception as err:  # evidence must never change experiment semantics
             self.errors.append(f"capture {invocation_id}: {err}")
             return None
 
-    def attach_audit(self, invocation: Mapping[str, Any], validation: Mapping[str, Any]) -> None:
+    def attach_audit(
+        self,
+        invocation: Mapping[str, Any],
+        validation: Mapping[str, Any],
+        *,
+        audit_records: Optional[Sequence[Any]] = None,
+    ) -> None:
         invocation_id = str(invocation.get("invocation_id") or "")
         if not invocation_id:
             return
@@ -530,6 +940,23 @@ class InvocationEvidence:
         if record is None:
             return
         record["audit_validation"] = dict(validation)
+        audit = record.setdefault("audit", {}).setdefault("slice", {})
+        raw = getattr(audit_records, "raw_bytes", None) if audit_records is not None else None
+        if isinstance(raw, (bytes, bytearray)):
+            offset = audit.get("offset")
+            length = audit.get("length")
+            if isinstance(offset, int) and isinstance(length, int):
+                slice_bytes = bytes(raw)[offset : offset + length]
+            else:
+                slice_bytes = bytes(raw)
+            digest = sha256_bytes(slice_bytes)
+            audit["validation_sha256"] = digest
+            stored = audit.get("sha256")
+            if stored is not None and stored != digest:
+                audit["uncertain"] = (
+                    "live audit validation read different bytes than the retained slice"
+                )
+                record["evidence_complete"] = False
         self._save_record(invocation_id, record)
 
     def finish(self) -> dict:
@@ -548,13 +975,38 @@ class InvocationEvidence:
             free_at_finish = int(self._free(self.evidence_root))
         except OSError:
             free_at_finish = None
+        with self._lock:
+            records = list(self._records.values())
+            pending = len(self._pending)
+            errors = list(self.errors)
+        incomplete = [
+            str(record.get("invocation_id"))
+            for record in records
+            if record.get("evidence_complete") is not True
+        ]
+        streams: Dict[str, int] = {}
+        audit_valid = 0
+        audit_uncertain = 0
+        for record in records:
+            for key in ("stdout", "stderr"):
+                status = str((record.get(key) or {}).get("status"))
+                streams[status] = streams.get(status, 0) + 1
+            slice_meta = (record.get("audit") or {}).get("slice") or {}
+            if slice_meta.get("attributable") is True and not slice_meta.get("uncertain"):
+                audit_valid += 1
+            else:
+                audit_uncertain += 1
         summary = {
             "schema": "ferun.experiment.invocation-session-summary/v1",
             "session_id": self.session_id,
             "finished_at": _utc_iso(),
-            "records": len(self._records),
-            "pending_records": len(self._pending),
-            "errors": list(self.errors),
+            "complete": not errors and pending == 0 and not incomplete,
+            "records": len(records),
+            "incomplete_records": incomplete,
+            "pending_records": pending,
+            "errors": errors,
+            "streams": streams,
+            "audit": {"valid": audit_valid, "uncertain": audit_uncertain},
             "volume": {
                 "free_bytes_at_finish": free_at_finish,
                 "minimum_free_bytes": self.min_free_bytes,
@@ -566,4 +1018,6 @@ class InvocationEvidence:
             self._write_json(self.session_root / "summary.json", summary)
         except InvocationEvidenceError as err:
             self.errors.append(str(err))
+            summary["errors"] = list(self.errors)
+            summary["complete"] = False
         return summary

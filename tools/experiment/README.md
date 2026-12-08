@@ -199,14 +199,35 @@ step, call-site (`maintenance-between`, `maintenance-background`,
 `concurrent-dedupe`, or `dedupe-only`), command, full argv, process exit/kill
 and termination evidence, the parsed `ferun.report/v1` object (or `null` for a
 malformed report), Ferun's own structured `refusal` object when present
-(never inferred), byte-exact stdout/stderr copies, and the observed audit
-file identity plus `[offset, length)` slice hash and path-reuse/overlap/no-op
-flags. The audit validation verdict is attached separately after the existing
-strict validator runs. These records are diagnostic only and do not change
+(never inferred), byte-exact stdout/stderr, and the observed audit file
+identity plus the actual retained `[offset, length)` JSONL slice
+(`audit/<invocation>.jsonl`) with its SHA-256 and path-reuse/overlap/no-op
+flags. When the evidence session is usable, the process stdout/stderr are
+spooled directly into unique files under the evidence root; the measured
+APFS/loop volume is not used as a temporary stream location. An audit slice is
+attributed only when the open fd's
+device/inode matches both recorded snapshots. Overlapping slices, replacements,
+short reads, and live-validation/retained-byte mismatches are marked
+`uncertain` rather than guessed.
+
+The audit validation verdict is attached separately after the existing strict
+validator runs, and the bytes read by that live validator are used to check
+the retained slice. These records are diagnostic only and do not change
 summary status, audit validation, refusal semantics, or any experiment gate.
-Raw-stream copies are skipped with an explicit status when the evidence volume
-would fall below its 64 MiB reserve; the metadata records are separate files
-so an earlier record is never truncated by a later writer or a full volume.
+If the evidence volume falls below its 64 MiB reserve before a process starts,
+that process falls back to the ordinary log directory and the record is
+explicitly incomplete; the session summary reports `complete: false` and the
+incomplete invocation IDs separately from the experiment verdict. The metadata
+records are separate files so an earlier record is never truncated by a later
+writer or a full volume.
+
+The hosted `all` command also writes the artifact bundle directly to
+`FERUN_EXPERIMENT_ARTIFACT_ROOT` (the workflow sets
+`$RUNNER_TEMP/ferun-evidence/artifact`). The harness rejects an explicit bundle
+inside the measured tree or on the measured device before creating it, and
+publishes a `bundle-status.json` plus any already-written results/logs when the
+run fails before a summary exists. Leaving the variable unset preserves the
+legacy in-root `artifact/` location for uninstrumented callers.
 
 The report schema is not final. The audit contract is pinned to
 `ferun.audit/v1`; the report reader only insists on the fields the experiment

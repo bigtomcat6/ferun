@@ -821,12 +821,165 @@ def render_repro_markdown(summary: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+ARTIFACT_SCHEMA = "ferun.experiment.artifact/v1"
+ARTIFACT_BUNDLE_STATUS_SCHEMA = "ferun.experiment.bundle-status/v1"
+
+
+def _device(path: Path) -> int:
+    return path.stat().st_dev
+
+
+def _open_ancestor(path: Path) -> Path:
+    current = path
+    while True:
+        try:
+            current.lstat()
+            return current
+        except FileNotFoundError:
+            parent = current.parent
+            if parent == current:
+                raise
+            current = parent
+
+
+def validate_artifact_destination(
+    destination: os.PathLike,
+    measured_root: os.PathLike,
+) -> Path:
+    """Validate an explicit off-run artifact bundle before creating it.
+
+    The bundle must not be inside the measured experiment tree, must not
+    contain it, and must be created on an independent device so packaging
+    cannot inflate the measured APFS/loop volume.
+    """
+    raw = Path(destination).absolute()
+    if any(part == ".." for part in raw.parts):
+        raise RuntimeError(f"artifact bundle path contains a '..' component: {raw}")
+    measured = Path(measured_root).resolve(strict=True)
+    try:
+        ancestor = _open_ancestor(raw)
+        resolved_ancestor = ancestor.resolve(strict=True)
+    except OSError as err:
+        raise RuntimeError(
+            f"cannot resolve the artifact bundle destination {raw}: {err}"
+        ) from err
+    if raw == ancestor:
+        intended = resolved_ancestor
+    else:
+        intended = resolved_ancestor / raw.relative_to(ancestor)
+    if intended == measured or intended.is_relative_to(measured):
+        raise RuntimeError(
+            "artifact bundle must be outside the measured experiment tree: "
+            f"{intended} is inside {measured}"
+        )
+    if measured.is_relative_to(intended):
+        raise RuntimeError(
+            "artifact bundle must not contain the measured experiment tree: "
+            f"{intended} contains {measured}"
+        )
+    try:
+        if _device(resolved_ancestor) == _device(measured):
+            raise RuntimeError(
+                "artifact bundle is on the measured device; refusing to create "
+                f"packaging copies there ({intended})"
+            )
+    except OSError as err:
+        raise RuntimeError(
+            f"cannot inspect the artifact bundle filesystem: {err}"
+        ) from err
+    if intended.is_symlink():
+        raise RuntimeError(f"artifact bundle destination is a symlink: {intended}")
+    if intended.exists() and not intended.is_dir():
+        raise RuntimeError(
+            f"artifact bundle destination is not a directory: {intended}"
+        )
+    return intended
+
+
+def _prepare_artifact_dir(artifact_dir: Path) -> None:
+    if artifact_dir.is_symlink():
+        raise RuntimeError(f"artifact directory is a symlink: {artifact_dir}")
+    if artifact_dir.exists() and not artifact_dir.is_dir():
+        raise RuntimeError(f"artifact path is not a directory: {artifact_dir}")
+    if artifact_dir.exists():
+        shutil.rmtree(artifact_dir)
+    artifact_dir.mkdir(parents=True)
+
+
+def _populate_artifact(artifact_dir: Path, root: Path) -> None:
+    for rel in (
+        "summary.json",
+        "summary.md",
+        "repro.md",
+        "regression-repro.md",
+        "experiment.json",
+        "prepare.json",
+        "schedule.json",
+        "pins.json",
+    ):
+        src = root / rel
+        if src.exists():
+            shutil.copy2(src, artifact_dir / rel)
+    for sub in ("specs", "results"):
+        src = root / sub
+        if src.exists():
+            dst = artifact_dir / sub
+            shutil.copytree(src, dst, symlinks=True)
+    # Raw logs can be large; keep only a bounded tail per file and the
+    # complete audit JSONL files.
+    logs_src = root / "logs"
+    logs_dst = artifact_dir / "logs"
+    if logs_src.exists():
+        for path in logs_src.rglob("*"):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(logs_src)
+            dest = logs_dst / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if path.suffix.lower() in (".jsonl", ".log") or path.name.endswith(
+                (".stdout", ".stderr")
+            ):
+                # Keep the artifact bounded; complete audit JSONL lives
+                # under results/ and is copied in full there.
+                if path.stat().st_size > 512 * 1024:
+                    with path.open("rb") as handle:
+                        handle.seek(-256 * 1024, 2)
+                        data = b"[truncated tail]\n" + handle.read()
+                    dest.write_bytes(data)
+                else:
+                    shutil.copy2(path, dest)
+
+
+def _write_artifact_manifest(artifact_dir: Path) -> List[dict]:
+    manifest_entries = []
+    for path in sorted(artifact_dir.rglob("*")):
+        if path.is_file():
+            manifest_entries.append(
+                {
+                    "path": str(path.relative_to(artifact_dir)),
+                    "size": path.stat().st_size,
+                    "sha256": sha256_file(path),
+                }
+            )
+    write_json(
+        artifact_dir / "artifact-manifest.json",
+        {
+            "schema": ARTIFACT_SCHEMA,
+            "generated_at": utc_now_iso(),
+            "root": str(artifact_dir),
+            "files": manifest_entries,
+        },
+    )
+    return manifest_entries
+
+
 def write_reports(
     context: Dict[str, Any],
     arms: Sequence[dict],
     dedupe_only: Optional[dict],
     *,
     artifact: bool = True,
+    artifact_root: Optional[os.PathLike] = None,
 ) -> dict:
     root = Path(context["root"])
     summary = build_summary(context, arms, dedupe_only)
@@ -835,77 +988,64 @@ def write_reports(
     (root / "regression-repro.md").write_text(render_repro_markdown(summary), encoding="utf-8")
     (root / "repro.md").write_text(render_repro_markdown(summary), encoding="utf-8")
     if artifact:
-        artifact_dir = root / "artifact"
-        if artifact_dir.exists():
-            shutil.rmtree(artifact_dir)
-        artifact_dir.mkdir(parents=True)
-        for rel in (
-            "summary.json",
-            "summary.md",
-            "repro.md",
-            "regression-repro.md",
-            "experiment.json",
-            "prepare.json",
-            "schedule.json",
-            "pins.json",
-        ):
-            src = root / rel
-            if src.exists():
-                shutil.copy2(src, artifact_dir / rel)
-        for sub in ("specs", "results"):
-            src = root / sub
-            if src.exists():
-                dst = artifact_dir / sub
-                shutil.copytree(src, dst, symlinks=True)
-        # Raw logs can be large; keep only a bounded tail per file and the
-        # complete audit JSONL files.
-        logs_src = root / "logs"
-        logs_dst = artifact_dir / "logs"
-        if logs_src.exists():
-            for path in logs_src.rglob("*"):
-                if not path.is_file():
-                    continue
-                rel = path.relative_to(logs_src)
-                dest = logs_dst / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                if path.suffix.lower() in (".jsonl", ".log") or path.name.endswith(
-                    (".stdout", ".stderr")
-                ):
-                    # Keep the artifact bounded; complete audit JSONL lives
-                    # under results/ and is copied in full there.
-                    if path.stat().st_size > 512 * 1024:
-                        with path.open("rb") as handle:
-                            handle.seek(-256 * 1024, 2)
-                            data = b"[truncated tail]\n" + handle.read()
-                        dest.write_bytes(data)
-                    else:
-                        shutil.copy2(path, dest)
-        manifest_entries = []
-        for path in sorted(artifact_dir.rglob("*")):
-            if path.is_file():
-                manifest_entries.append(
-                    {
-                        "path": str(path.relative_to(artifact_dir)),
-                        "size": path.stat().st_size,
-                        "sha256": sha256_file(path),
-                    }
-                )
-        write_json(
-            artifact_dir / "artifact-manifest.json",
-            {
-                "schema": "ferun.experiment.artifact/v1",
-                "generated_at": utc_now_iso(),
-                "root": str(artifact_dir),
-                "files": manifest_entries,
-            },
-        )
+        if artifact_root is None:
+            artifact_dir = root / "artifact"
+        else:
+            artifact_dir = validate_artifact_destination(artifact_root, root)
+        _prepare_artifact_dir(artifact_dir)
+        _populate_artifact(artifact_dir, root)
         summary["artifact"] = {
             "root": str(artifact_dir),
             "manifest": str(artifact_dir / "artifact-manifest.json"),
-            "files": len(manifest_entries),
+            "files": 0,
         }
         write_json(root / "summary.json", summary)
+        if (artifact_dir / "summary.json").exists():
+            write_json(artifact_dir / "summary.json", summary)
+        manifest_entries = _write_artifact_manifest(artifact_dir)
+        summary["artifact"]["files"] = len(manifest_entries)
+        write_json(root / "summary.json", summary)
+        if (artifact_dir / "summary.json").exists():
+            write_json(artifact_dir / "summary.json", summary)
+            # Keep the manifest consistent with the rewritten summary.
+            _write_artifact_manifest(artifact_dir)
     return summary
+
+
+def publish_failed_bundle(
+    context: Dict[str, Any],
+    error: BaseException,
+    artifact_root: os.PathLike,
+) -> Dict[str, Any]:
+    """Publish whatever evidence exists even when ``all`` fails early.
+
+    The bundle is created directly on the caller-supplied off-volume
+    destination.  No summary is fabricated: a bundle-status record states the
+    failure, and any already-written results/logs/specs are copied for
+    inspection.
+    """
+    root = Path(context["root"])
+    artifact_dir = validate_artifact_destination(artifact_root, root)
+    _prepare_artifact_dir(artifact_dir)
+    status = {
+        "schema": ARTIFACT_BUNDLE_STATUS_SCHEMA,
+        "status": "failed",
+        "generated_at": utc_now_iso(),
+        "error": str(error),
+        "root": str(artifact_dir),
+        "measured_root": str(root),
+    }
+    write_json(artifact_dir / "bundle-status.json", status)
+    _populate_artifact(artifact_dir, root)
+    manifest_entries = _write_artifact_manifest(artifact_dir)
+    return {
+        "schema": ARTIFACT_BUNDLE_STATUS_SCHEMA,
+        "status": "failed",
+        "error": str(error),
+        "root": str(artifact_dir),
+        "manifest": str(artifact_dir / "artifact-manifest.json"),
+        "files": len(manifest_entries),
+    }
 
 
 def load_results(root: os.PathLike) -> tuple[dict, List[dict], Optional[dict]]:

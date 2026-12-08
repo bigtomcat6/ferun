@@ -18,6 +18,7 @@ import os
 import re
 import stat
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
@@ -377,6 +378,57 @@ def _normalize_stderr(value: str) -> str:
     return value.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    with tmp.open("wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+
+
+def _write_json(path: Path, value: Any) -> None:
+    _write_bytes(
+        path,
+        (json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode(
+            "utf-8"
+        ),
+    )
+
+
+def _structured_reason(stdout: bytes) -> Optional[str]:
+    """Return a structured reason only when stdout actually contains one."""
+    try:
+        value = json.loads(stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if isinstance(value, dict) and isinstance(value.get("reason"), str):
+        return value["reason"]
+    return None
+
+
+def _persist_native_streams(
+    evidence_dir: Path,
+    command: str,
+    stdout: bytes,
+    stderr: bytes,
+    record: Dict[str, Any],
+) -> None:
+    """Persist raw bytes independently of shard acceptance."""
+    stdout_path = evidence_dir / f"{command}.stdout.bin"
+    stderr_path = evidence_dir / f"{command}.stderr.bin"
+    _write_bytes(stdout_path, stdout)
+    _write_bytes(stderr_path, stderr)
+    record["stdout_path"] = str(stdout_path)
+    record["stderr_path"] = str(stderr_path)
+    record["stdout_sha256"] = hashlib.sha256(stdout).hexdigest()
+    record["stderr_sha256"] = hashlib.sha256(stderr).hexdigest()
+    record["stdout_bytes_sha256"] = record["stdout_sha256"]
+    record["stderr_bytes_sha256"] = record["stderr_sha256"]
+    _write_json(evidence_dir / f"{command}.json", record)
+
+
 def verify_expected_refusal(
     binary: os.PathLike,
     fixture_root: os.PathLike,
@@ -386,6 +438,7 @@ def verify_expected_refusal(
     audit_state_probe: Optional[Callable[[], os.PathLike]] = None,
     environment: Optional[Mapping[str, str]] = None,
     timeout_s: float = 60.0,
+    evidence_dir: Optional[os.PathLike] = None,
 ) -> Dict[str, Any]:
     """Run the real CLI on an inert ReFS fixture and require exact refusal.
 
@@ -403,6 +456,16 @@ def verify_expected_refusal(
     fixture = Path(fixture_root)
     if not (fixture / "target" / "CACHEDIR.TAG").is_file():
         raise WindowsRefusalError(f"inert tagged target is missing below {fixture}")
+    if evidence_dir is None:
+        raw_evidence = Path(tempfile.mkdtemp(prefix="ferun-windows-refusal-"))
+    else:
+        raw_evidence = Path(evidence_dir).absolute()
+        if _path_is_within(str(raw_evidence), str(fixture.absolute())):
+            raise WindowsRefusalError(
+                f"native refusal evidence directory is inside the fixture: {raw_evidence}"
+            )
+    raw_evidence.mkdir(parents=True, exist_ok=True)
+    diagnostics = raw_evidence.resolve(strict=True)
     filesystem = volume_filesystem(fixture, probe=filesystem_probe)
     if filesystem.lower() != "refs":
         raise WindowsRefusalError(
@@ -437,55 +500,90 @@ def verify_expected_refusal(
             str(audit),
             str(target),
         ]
+        stdout_bytes = b""
+        stderr_bytes = b""
+        returncode: Optional[int] = None
+        timed_out = False
+        run_error: Optional[str] = None
+        completed: Optional[subprocess.CompletedProcess] = None
         try:
             completed = subprocess.run(
                 argv,
                 cwd=str(fixture),
                 env=env,
                 capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=timeout_s,
                 check=False,
             )
-        except (OSError, subprocess.TimeoutExpired) as err:
-            raise WindowsRefusalError(f"{command} invocation failed: {err}") from err
+            stdout_bytes = completed.stdout or b""
+            stderr_bytes = completed.stderr or b""
+            returncode = completed.returncode
+        except subprocess.TimeoutExpired as err:
+            timed_out = True
+            run_error = f"timed out after {timeout_s}s"
+            stdout_bytes = err.stdout or b""
+            stderr_bytes = err.stderr or b""
+            if isinstance(stdout_bytes, str):
+                stdout_bytes = stdout_bytes.encode("utf-8", "replace")
+            if isinstance(stderr_bytes, str):
+                stderr_bytes = stderr_bytes.encode("utf-8", "replace")
+        except OSError as err:
+            run_error = f"invocation failed: {err}"
 
-        stderr = _normalize_stderr(completed.stderr)
+        # Decode only for the preserved human-readable evidence fields.  The
+        # acceptance gate below compares the exact captured bytes first.
+        stdout_text = stdout_bytes.decode("utf-8", "replace")
+        stderr = _normalize_stderr(stderr_bytes.decode("utf-8", "replace"))
         expected = expected_apply_refusal(command) + "\n"
+        expected_bytes = expected.encode("utf-8")
         after = snapshot_fixture(fixture)
         unchanged = after["entries_sha256"] == before["entries_sha256"]
         audit_created = audit.exists() or audit.is_symlink()
         actual_state_after = snapshot_actual_audit_state(actual_state_path)
         state_unchanged = actual_state_after == actual_state_before
-        command_evidence.append(
-            {
-                "command": command,
-                "argv": argv,
-                "exit_code": completed.returncode,
-                "stdout": completed.stdout,
-                "stderr": stderr,
-                "stderr_sha256": hashlib.sha256(stderr.encode("utf-8")).hexdigest(),
-                "expected_exit_code": WINDOWS_REFUSAL_EXIT_CODE,
-                "expected_stderr": expected,
-                "audit_path": str(audit),
-                "audit_created": audit_created,
-                "fixture_sha256_before": before["entries_sha256"],
-                "fixture_sha256_after": after["entries_sha256"],
-                "fixture_unchanged": unchanged,
-                "no_side_effects": unchanged and not audit_created,
-            }
+        record = {
+            "command": command,
+            "argv": argv,
+            "exit_code": returncode,
+            "stdout": stdout_text,
+            "stderr": stderr,
+            "stdout_sha256": hashlib.sha256(stdout_bytes).hexdigest(),
+            "stderr_sha256": hashlib.sha256(stderr_bytes).hexdigest(),
+            "stdout_bytes_sha256": hashlib.sha256(stdout_bytes).hexdigest(),
+            "stderr_bytes_sha256": hashlib.sha256(stderr_bytes).hexdigest(),
+            "expected_exit_code": WINDOWS_REFUSAL_EXIT_CODE,
+            "expected_stderr": expected,
+            "expected_stderr_sha256": hashlib.sha256(expected_bytes).hexdigest(),
+            "timed_out": timed_out,
+            "run_error": run_error,
+            "structured_reason": _structured_reason(stdout_bytes),
+            "audit_path": str(audit),
+            "audit_created": audit_created,
+            "fixture_sha256_before": before["entries_sha256"],
+            "fixture_sha256_after": after["entries_sha256"],
+            "fixture_unchanged": unchanged,
+            "no_side_effects": unchanged and not audit_created,
+        }
+        _persist_native_streams(
+            diagnostics, command, stdout_bytes, stderr_bytes, record
         )
-        if completed.returncode != WINDOWS_REFUSAL_EXIT_CODE:
+        command_evidence.append(record)
+        if run_error is not None:
+            problems.append(f"{command}: {run_error}")
+        if returncode != WINDOWS_REFUSAL_EXIT_CODE:
             problems.append(
-                f"{command}: exit {completed.returncode} != {WINDOWS_REFUSAL_EXIT_CODE}"
+                f"{command}: exit {returncode!r} != {WINDOWS_REFUSAL_EXIT_CODE}"
             )
-        if completed.stdout != "":
-            problems.append(f"{command}: unexpected stdout {completed.stdout!r}")
-        if stderr != expected:
+        if stdout_bytes != b"":
             problems.append(
-                f"{command}: stderr mismatch\nexpected: {expected!r}\nobserved: {stderr!r}"
+                f"{command}: unexpected stdout bytes {stdout_bytes!r}"
+            )
+        if stderr_bytes != expected_bytes:
+            problems.append(
+                f"{command}: stderr mismatch (byte-exact check failed)\n"
+                f"expected bytes: {expected_bytes!r}\n"
+                f"observed bytes: {stderr_bytes!r}\n"
+                f"observed text: {stderr!r}"
             )
         if audit_created:
             problems.append(f"{command}: audit path was created: {audit}")
@@ -522,8 +620,35 @@ def verify_expected_refusal(
         "no_side_effects": all(item["no_side_effects"] for item in command_evidence)
         and state_unchanged
         and not problems,
+        "diagnostics": {
+            "dir": str(diagnostics),
+            "commands": [
+                {
+                    "command": item.get("command"),
+                    "stdout_path": item.get("stdout_path"),
+                    "stderr_path": item.get("stderr_path"),
+                    "stdout_bytes_sha256": item.get("stdout_bytes_sha256"),
+                    "stderr_bytes_sha256": item.get("stderr_bytes_sha256"),
+                }
+                for item in command_evidence
+            ],
+        },
     }
     if problems:
+        failure = {
+            "schema": WINDOWS_REFUSAL_SCHEMA,
+            "status": "failed",
+            "platform": "windows",
+            "fixture_filesystem": filesystem,
+            "fixture_root": str(fixture),
+            "fixture_sha256": before["entries_sha256"],
+            "commands": command_evidence,
+            "audit_state": evidence["audit_state"],
+            "issues": problems,
+            "no_side_effects": False,
+            "diagnostics": evidence["diagnostics"],
+        }
+        _write_json(diagnostics / "failure.json", failure)
         raise WindowsRefusalError("; ".join(problems))
     return evidence
 
@@ -732,9 +857,36 @@ def validate_native_refusal_evidence(
             )
         if item.get("stderr") != expected_stderr:
             issues.append(f"windows-refs: {command} stderr is not the exact native reason")
-        digest = hashlib.sha256(expected_stderr.encode("utf-8")).hexdigest()
+        expected_bytes = expected_stderr.encode("utf-8")
+        digest = hashlib.sha256(expected_bytes).hexdigest()
         if item.get("stderr_sha256") != digest:
             issues.append(f"windows-refs: {command} stderr_sha256 does not match")
+        if item.get("expected_stderr_sha256") != digest:
+            issues.append(
+                f"windows-refs: {command} expected_stderr_sha256 does not match "
+                "the exact native reason"
+            )
+        if item.get("stderr_bytes_sha256") != digest:
+            issues.append(
+                f"windows-refs: {command} stderr byte digest does not match the "
+                "exact native reason"
+            )
+        if item.get("stdout_bytes_sha256") != hashlib.sha256(b"").hexdigest():
+            issues.append(
+                f"windows-refs: {command} stdout byte digest is not the empty stream"
+            )
+        if item.get("timed_out") is not False:
+            issues.append(
+                f"windows-refs: {command} timed_out {item.get('timed_out')!r} is not False"
+            )
+        if item.get("run_error") is not None:
+            issues.append(
+                f"windows-refs: {command} run_error {item.get('run_error')!r} is not null"
+            )
+        if item.get("structured_reason") is not None:
+            issues.append(
+                f"windows-refs: {command} unexpectedly carries a structured reason"
+            )
         for field in (
             "audit_created",
             "fixture_unchanged",
@@ -910,21 +1062,54 @@ def run_hosted_refusal(
     filesystem_probe: Optional[Callable[[Path], str]] = None,
     audit_state_probe: Optional[Callable[[], os.PathLike]] = None,
     environment: Optional[Mapping[str, str]] = None,
+    timeout_s: float = 60.0,
 ) -> Dict[str, Any]:
     """Create the fixture, verify the native refusal, and write ``shard.json``."""
 
     root_path = Path(root).resolve()
     fixture = root_path / "native-refusal-fixture"
-    if fixture.exists():
-        raise WindowsRefusalError(f"refusal fixture already exists: {fixture}")
-    prepare_inert_fixture(fixture)
-    refusal = verify_expected_refusal(
-        Path(binary),
-        fixture,
-        filesystem_probe=filesystem_probe,
-        audit_state_probe=audit_state_probe,
-        environment=environment,
-    )
+    output = Path(out)
+    diagnostics = output.absolute().parent / "native-refusal"
+    try:
+        if fixture.exists():
+            raise WindowsRefusalError(f"refusal fixture already exists: {fixture}")
+        prepare_inert_fixture(fixture)
+        refusal = verify_expected_refusal(
+            Path(binary),
+            fixture,
+            filesystem_probe=filesystem_probe,
+            audit_state_probe=audit_state_probe,
+            environment=environment,
+            timeout_s=timeout_s,
+            evidence_dir=diagnostics,
+        )
+    except (WindowsRefusalError, OSError) as err:
+        # Publish a failed record even though no strict blocker can be
+        # produced.  This never relaxes the gate: the aggregate rejects a
+        # non-blocked status, and no Windows pass/metric is fabricated.
+        failure = {
+            "schema": SHARD_SCHEMA,
+            "kind": kind,
+            "platform": platform,
+            "fs": fs,
+            "iterations": int(iterations),
+            "repeats": int(repeats),
+            "seed": int(seed),
+            "status": "failed",
+            "reason": f"Windows native refusal failed: {err}",
+            "build_outcome": "unknown",
+            "native_refusal": None,
+            "paired_space_experiment": dict(WINDOWS_PAIRED_SPACE_EXPERIMENT),
+            "diagnostics": str(diagnostics),
+        }
+        output.parent.mkdir(parents=True, exist_ok=True)
+        _write_json(output, failure)
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a", encoding="utf-8") as stream:
+                stream.write("## Windows shard: FAILED native refusal evidence\n\n")
+                stream.write(f"{err}\n")
+        raise
 
     def _read_spec(path: Optional[os.PathLike]) -> Optional[Any]:
         if not path:
@@ -948,12 +1133,9 @@ def run_hosted_refusal(
         runner_spec_base=_read_spec(runner_spec_base),
         runner_spec_volume=_read_spec(runner_spec_volume),
     )
-    output = Path(out)
+    shard["diagnostics"] = str(diagnostics)
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(
-        json.dumps(shard, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    _write_json(output, shard)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as stream:

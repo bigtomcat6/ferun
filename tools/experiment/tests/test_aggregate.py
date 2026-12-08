@@ -146,6 +146,16 @@ def _native_refusal():
                 "stdout": "",
                 "stderr": stderr,
                 "stderr_sha256": hashlib.sha256(stderr.encode("utf-8")).hexdigest(),
+                "stdout_bytes_sha256": hashlib.sha256(b"").hexdigest(),
+                "stderr_bytes_sha256": hashlib.sha256(
+                    stderr.encode("utf-8")
+                ).hexdigest(),
+                "expected_stderr_sha256": hashlib.sha256(
+                    stderr.encode("utf-8")
+                ).hexdigest(),
+                "timed_out": False,
+                "run_error": None,
+                "structured_reason": None,
                 "expected_exit_code": 2,
                 "expected_stderr": stderr,
                 "audit_path": audit_path,

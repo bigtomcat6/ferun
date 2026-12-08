@@ -182,6 +182,7 @@ class ProcessResult:
     kill_trigger: Optional[str] = None
     progress_evidence: List[dict] = field(default_factory=list)
     termination: Dict[str, object] = field(default_factory=dict)
+    stream_errors: Dict[str, Optional[str]] = field(default_factory=dict)
     error: Optional[str] = None
     extra: Dict[str, object] = field(default_factory=dict)
 
@@ -204,6 +205,7 @@ class ProcessResult:
             "kill_trigger": self.kill_trigger,
             "progress_evidence": self.progress_evidence,
             "termination": self.termination,
+            "stream_errors": self.stream_errors,
             "error": self.error,
             "extra": self.extra,
         }
@@ -289,6 +291,10 @@ class RunningProcess:
         self.kill_trigger: Optional[str] = None
         self.progress_evidence: List[dict] = []
         self.termination: Dict[str, object] = {}
+        self.stream_errors: Dict[str, Optional[str]] = {
+            "stdout": None,
+            "stderr": None,
+        }
         self.error: Optional[str] = None
 
     def exited(self) -> bool:
@@ -532,10 +538,22 @@ class RunningProcess:
         if not self.stopped:
             self.kill()
             code = self.popen.returncode
-        self._stdout.flush()
-        self._stderr.flush()
-        self._stdout.close()
-        self._stderr.close()
+        for key, handle in (("stdout", self._stdout), ("stderr", self._stderr)):
+            try:
+                handle.flush()
+            except OSError as err:
+                self.stream_errors[key] = f"{key} flush failed: {err}"
+            try:
+                handle.close()
+            except OSError as err:
+                self.stream_errors[key] = (
+                    self.stream_errors[key]
+                    or f"{key} close failed: {err}"
+                )
+        if any(self.stream_errors.values()) and self.error is None:
+            self.error = "; ".join(
+                value for value in self.stream_errors.values() if value
+            )
         termination = dict(self.termination)
         if not self.killed:
             # Never retain a stale kill termination on a natural exit.
@@ -564,6 +582,7 @@ class RunningProcess:
             kill_trigger=self.kill_trigger,
             progress_evidence=list(self.progress_evidence),
             termination=termination,
+            stream_errors=dict(self.stream_errors),
             error=self.error,
             extra=dict(extra or {}),
         )
