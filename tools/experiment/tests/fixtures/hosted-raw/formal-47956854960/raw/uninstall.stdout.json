@@ -1,0 +1,27 @@
+{
+  "schema": "ferun.uninstall/v1",
+  "action": "uninstall",
+  "removed": true,
+  "recovered_pending": false,
+  "receipt": "/Users/runner/work/_temp/scenario-one/ferun-members/measured-home/Library/Application Support/ferun/install-receipt.json",
+  "argv": [
+    "/Users/runner/work/_temp/scenario-one-hosted/ferun",
+    "maintain",
+    "--inputs",
+    "/Users/runner/work/_temp/scenario-one/ferun-members/maintenance/inputs.json"
+  ],
+  "hook_path": "/Users/runner/work/_temp/scenario-one/ferun-members/private-volume-gr_nq9td/apfs/leptos/post-checkout",
+  "hook_sha256": "6a372b1a8da496a62d7170850b8dfe929c4303b3e2febd51105d9fafc8109e30",
+  "scheduler": {
+    "platform": "launchd",
+    "definition_dir": "/Users/runner/work/_temp/scenario-one/ferun-members/measured-home/Library/LaunchAgents",
+    "files": [
+      "/Users/runner/work/_temp/scenario-one/ferun-members/measured-home/Library/LaunchAgents/io.github.ferun.maintenance.plist"
+    ],
+    "registered": false,
+    "service_target": "gui/501/io.github.ferun.maintenance.590ff9c6b9dc40ced3c5c3e31aa60c17",
+    "stdout_path": "/Users/runner/work/_temp/scenario-one/ferun-members/measured-home/Library/Application Support/ferun/io.github.ferun.maintenance.590ff9c6b9dc40ced3c5c3e31aa60c17.stdout.log",
+    "stderr_path": "/Users/runner/work/_temp/scenario-one/ferun-members/measured-home/Library/Application Support/ferun/io.github.ferun.maintenance.590ff9c6b9dc40ced3c5c3e31aa60c17.stderr.log"
+  },
+  "profile_path": "/Users/runner/work/_temp/scenario-one/ferun-members/private-volume-gr_nq9td/apfs/home/.cargo/config.toml"
+}

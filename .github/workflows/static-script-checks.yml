@@ -120,6 +120,14 @@ jobs:
           mkdir -p "$out"
           python3 -m unittest discover -s tools/experiment/tests \
             -p 'test_scenario_one_hosted_replay.py' -v 2>&1 | tee "$out/replay.txt"
+      - name: Replay formal artifact full-stream samples
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/hosted-replay"
+          mkdir -p "$out"
+          python3 -m unittest discover -s tools/experiment/tests \
+            -p 'test_scenario_one_formal_replay.py' -v 2>&1 | tee "$out/formal-replay.txt"
       - name: Replay APFS identity collector parsers
         shell: bash
         run: |
