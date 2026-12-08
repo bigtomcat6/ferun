@@ -14,6 +14,7 @@ from . import EXPERIMENT_SCHEMA
 from .audit import validate_audit
 from .cargo import CargoRunner, cargo_evidence_problem, cargo_step_invocations
 from .ferun_cli import FerunRunner, apply_capability, read_audit_slice
+from .fixture_protocol import capture_fixture_toolchain, verify_legacy_initial_locks
 from .process import ProcessRegistry, confirmed_interruption
 from .materialize import (
     compare_structural,
@@ -413,6 +414,8 @@ def prepare_experiment(
     require_updates: bool = True,
     mode: str = "local",
     profile: str = "formal",
+    require_cargo_version: Optional[str] = None,
+    require_legacy_initial_locks: bool = False,
 ) -> Dict[str, Any]:
     """Create the canonical initial state and its CoW snapshot.
 
@@ -516,6 +519,23 @@ def prepare_experiment(
                 f"worktree wt-{index:02d} is dirty after preparation: {status['stdout']}"
             )
 
+    fixture_toolchain: Optional[Dict[str, Any]] = None
+    initial_lock_protocol: Optional[Dict[str, Any]] = None
+    if require_cargo_version or require_legacy_initial_locks:
+        fixture_toolchain = capture_fixture_toolchain(
+            cargo_bin,
+            cwd=worktrees[0],
+            env=cargo.env,
+            expected_cargo_version=require_cargo_version,
+        )
+        write_json(results / "prepare" / "fixture-toolchain.json", fixture_toolchain)
+        if require_legacy_initial_locks:
+            initial_lock_protocol = verify_legacy_initial_locks(worktrees)
+            write_json(
+                results / "prepare" / "initial-lock-protocol.json",
+                initial_lock_protocol,
+            )
+
     if profile == "smoke":
         if iterations != SMOKE_ITERATIONS:
             raise ExperimentError(
@@ -585,6 +605,10 @@ def prepare_experiment(
         "warm_worktrees": [str(p) for p in worktrees],
         "prepare_status": "ok",
     }
+    if fixture_toolchain is not None:
+        context["fixture_toolchain"] = fixture_toolchain
+    if initial_lock_protocol is not None:
+        context["initial_lock_protocol"] = initial_lock_protocol
     write_json(root / "experiment.json", context)
     write_json(root / "prepare.json", context)
     log(f"prepared {pins.name} at {run} (snapshot {snapshot_manifest.get('method')})")

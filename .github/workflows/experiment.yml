@@ -30,7 +30,10 @@
 #                                      never part of the formal aggregate
 # PR changes to gc/dedupe/native backends run the same three mini platforms
 # (macos-26-intel, ubuntu-latest XFS, windows-latest ReFS) for 20 steps x 1
-# repeat and nothing else.
+# repeat and nothing else. The runnable Unix short cells build the product
+# binary with the host Cargo, then pin only their fixture Cargo/rustc/clippy to
+# 1.91.1 so real gc/dedupe observe the legacy .cargo-lock protocol; the
+# Windows cell keeps its exact native refusal / NOT RUN path.
 #
 # Workflow dispatch can override the full-tier step count (20 or 60) and the
 # seed budget (a base seed, expanded to base/base+1/base+2 for the full cells,
@@ -1277,19 +1280,90 @@ jobs:
               sys.exit("built ferun binary not found")
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
               env.write(f"FERUN_BIN={binary}\n")
+      - name: Install pinned legacy Cargo 1.91.1 for the short regression fixture
+        if: matrix.provision != 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The short regression runs real Ferun gc/dedupe between Cargo
+          # steps. Ambient Cargo 1.98+ writes the complete three-lock protocol,
+          # which v0.1 correctly refuses as report-only; that would turn this
+          # cell into an unsupported three-lock mutation test. Pin only the
+          # fixture subprocesses to the same positive legacy era as the native
+          # fixture tests. The Ferun product binary above is already built
+          # with the host Cargo.
+          rustup toolchain install 1.91.1 --profile minimal --component clippy
+          toolchain_bin="$(dirname "$(rustup which --toolchain 1.91.1 cargo)")"
+          fixture_cargo="$toolchain_bin/cargo"
+          fixture_rustc="$toolchain_bin/rustc"
+          fixture_clippy="$toolchain_bin/cargo-clippy"
+          for binary in "$fixture_cargo" "$fixture_rustc" "$fixture_clippy"; do
+            if [[ ! -x "$binary" ]]; then
+              printf 'error: missing executable %s\n' "$binary" >&2
+              false
+            fi
+          done
+          cargo_version="$("$fixture_cargo" --version)"
+          rustc_version="$("$fixture_rustc" --version)"
+          clippy_version="$("$fixture_clippy" --version)"
+          case "$cargo_version" in
+            "cargo 1.91.1 "*) ;;
+            *)
+              printf 'error: expected cargo 1.91.1, got %s\n' "$cargo_version" >&2
+              false
+              ;;
+          esac
+          case "$rustc_version" in
+            "rustc 1.91.1 "*) ;;
+            *)
+              printf 'error: expected rustc 1.91.1, got %s\n' "$rustc_version" >&2
+              false
+              ;;
+          esac
+          case "$clippy_version" in
+            "clippy 0.1.91 "*) ;;
+            *)
+              printf 'error: expected clippy 0.1.91, got %s\n' "$clippy_version" >&2
+              false
+              ;;
+          esac
+          {
+            printf 'FERUN_EXPERIMENT_FIXTURE_CARGO=%s\n' "$fixture_cargo"
+            printf 'FERUN_EXPERIMENT_FIXTURE_RUSTC=%s\n' "$fixture_rustc"
+            printf 'FERUN_EXPERIMENT_FIXTURE_CLIPPY=%s\n' "$fixture_clippy"
+            printf 'FERUN_EXPERIMENT_FIXTURE_CARGO_VERSION=%s\n' "$cargo_version"
+            printf 'FERUN_EXPERIMENT_FIXTURE_RUSTC_VERSION=%s\n' "$rustc_version"
+            printf 'FERUN_EXPERIMENT_FIXTURE_CLIPPY_VERSION=%s\n' "$clippy_version"
+          } >> "$GITHUB_ENV"
+          printf 'fixture_cargo=%s\n' "$cargo_version"
+          printf 'fixture_rustc=%s\n' "$rustc_version"
+          printf 'fixture_clippy=%s\n' "$clippy_version"
       - name: Run short regression pair
         if: matrix.provision != 'windows'
         shell: python
         run: |
           import os, subprocess, sys
           root = os.path.join(os.environ["FERUN_EXPERIMENT_ROOT"], "experiment")
+          fixture_cargo = os.environ["FERUN_EXPERIMENT_FIXTURE_CARGO"]
+          fixture_rustc = os.environ["FERUN_EXPERIMENT_FIXTURE_RUSTC"]
+          fixture_env = os.environ.copy()
+          fixture_env["RUSTC"] = fixture_rustc
+          toolchain_bin = os.path.dirname(fixture_cargo)
+          fixture_env["PATH"] = toolchain_bin + os.pathsep + fixture_env.get("PATH", "")
           common = [sys.executable, "tools/experiment/run.py"]
           subprocess.run(common + ["prepare", "--root", root, "--seed",
                                    os.environ["FERUN_EXPERIMENT_SEED"], "--iterations", "20",
-                                   "--repeats", "1", "--mode", "formal"], check=True)
+                                   "--repeats", "1", "--mode", "formal",
+                                   "--cargo-bin", fixture_cargo,
+                                   "--require-cargo-version", "1.91.1",
+                                   "--require-legacy-initial-locks"],
+                         check=True, env=fixture_env)
           subprocess.run(common + ["all", "--root", root, "--ferun-bin",
                                    os.environ["FERUN_BIN"], "--mode", "formal",
-                                   "--allow-apply"], check=True)
+                                   "--allow-apply", "--cargo-bin", fixture_cargo,
+                                   "--require-cargo-version", "1.91.1",
+                                   "--require-legacy-initial-locks"],
+                         check=True, env=fixture_env)
       - name: Verify native Windows --apply refusal on inert ReFS fixture
         id: windows-refusal
         if: matrix.provision == 'windows' && steps.build-ferun.outcome == 'success'

@@ -93,6 +93,28 @@ to inspect without the TBD Ferun report schema.
 
 `ferun.experiment.artifact/v1` lists every packaged file with size and SHA-256.
 
+## Short-regression fixture toolchain
+
+The runnable Unix short-regression cells only mutate legacy-lock fixture
+targets. They pass an explicit absolute Cargo with a matching `RUSTC` and
+`cargo-clippy` to both `prepare` and `all`, and prepare with
+`--require-cargo-version 1.91.1 --require-legacy-initial-locks`.
+
+`ferun.experiment.fixture-toolchain/v1` records the effective absolute Cargo
+path and SHA-256, the explicit rustc path/source, the resolved cargo-clippy
+path, and the actual `cargo --version`, `rustc --version --verbose`, and
+`cargo clippy --version` output. The harness fails unless Cargo and rustc are
+exactly `1.91.1`, cargo-clippy is exactly `0.1.91`, all three are in the same
+explicit toolchain directory, and rustc came from `RUSTC`.
+
+`ferun.experiment.initial-lock-protocol/v1` records every initial worktree
+target profile and its Cargo locks. The harness fails unless each recorded
+profile has the legacy `.cargo-lock` and no transitional companion lock
+(`.cargo-build-lock`, `.cargo-target-lock`, or `.cargo-artifact-lock`). This
+is a fixture precondition only; it does not relax the product's report-only
+three-lock refusal or any filesystem/APFS gate. Both evidence objects are
+embedded in `ferun.experiment/v1` and copied into the regression artifact.
+
 ## Hosted Windows expected refusal (`ferun.experiment.windows-refusal/v1`)
 
 The Windows short regression and Windows formal cell never claim a paired

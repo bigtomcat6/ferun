@@ -530,6 +530,8 @@ def build_summary(context: Dict[str, Any], arms: Sequence[dict], dedupe_only: Op
                 )
             )
         ]
+    fixture_toolchain = context.get("fixture_toolchain")
+    initial_lock_protocol = context.get("initial_lock_protocol")
     mode = context.get("mode") or "unspecified"
     if mode in ("formal", "smoke"):
         blockers = [
@@ -589,6 +591,10 @@ def build_summary(context: Dict[str, Any], arms: Sequence[dict], dedupe_only: Op
             "logs": str(Path(context["root"]) / "logs"),
         },
     }
+    if fixture_toolchain:
+        summary["fixture_toolchain"] = fixture_toolchain
+    if initial_lock_protocol:
+        summary["initial_lock_protocol"] = initial_lock_protocol
     return summary
 
 
@@ -603,6 +609,21 @@ def render_summary_markdown(summary: dict) -> str:
     lines.append(f"- Schedule SHA-256: `{summary.get('schedule_sha256')}`")
     snap = summary.get("snapshot") or {}
     lines.append(f"- Initial snapshot: `{snap.get('method')}` ({snap.get('counts')})")
+    fixture = summary.get("fixture_toolchain") or {}
+    if fixture:
+        cargo_line = str((fixture.get("cargo") or {}).get("stdout") or "missing")
+        rustc_line = str((fixture.get("rustc") or {}).get("stdout") or "missing")
+        clippy_line = str((fixture.get("clippy") or {}).get("stdout") or "missing")
+        lines.append(f"- Fixture Cargo: `{cargo_line.splitlines()[0]}` (`{fixture.get('cargo_bin')}`)")
+        lines.append(f"- Fixture rustc: `{rustc_line.splitlines()[0]}` (`{fixture.get('rustc_bin')}`)")
+        lines.append(f"- Fixture clippy: `{clippy_line.splitlines()[0]}` (`{fixture.get('clippy_bin')}`)")
+    protocol = summary.get("initial_lock_protocol") or {}
+    if protocol:
+        lines.append(
+            f"- Initial fixture lock protocol: `{protocol.get('kind')}` across "
+            f"{protocol.get('profile_count')} profile(s); "
+            f"no transitional companion locks"
+        )
     lines.append("")
     lines.append("## Arms\n")
     lines.append("| Repeat | Arm | Status | Steps | Step wall (s) | Maint. (s) | Tests pass/fail | Fresh/compiled artifacts | DF peak / final |")
@@ -732,6 +753,28 @@ def render_repro_markdown(summary: dict) -> str:
         f"- Schedule SHA-256: `{summary.get('schedule_sha256')}`",
         f"- Schedule file: `{ctx.get('schedule')}`",
         "",
+    ]
+    fixture = summary.get("fixture_toolchain") or {}
+    protocol = summary.get("initial_lock_protocol") or {}
+    if fixture or protocol:
+        lines += ["## Fixture toolchain and initial lock protocol", ""]
+        if fixture:
+            cargo_line = str((fixture.get("cargo") or {}).get("stdout") or "missing")
+            rustc_line = str((fixture.get("rustc") or {}).get("stdout") or "missing")
+            clippy_line = str((fixture.get("clippy") or {}).get("stdout") or "missing")
+            lines += [
+                f"- Cargo: `{cargo_line.splitlines()[0]}` (`{fixture.get('cargo_bin')}`)",
+                f"- rustc: `{rustc_line.splitlines()[0]}` (`{fixture.get('rustc_bin')}`)",
+                f"- clippy: `{clippy_line.splitlines()[0]}` (`{fixture.get('clippy_bin')}`)",
+            ]
+        if protocol:
+            lines += [
+                f"- Initial lock protocol: `{protocol.get('kind')}` across "
+                f"{protocol.get('profile_count')} profile(s); every recorded profile "
+                "carries only `.cargo-lock`",
+            ]
+        lines.append("")
+    lines += [
         "## Local smoke (generated temporary directory only)",
         "",
         "```bash",

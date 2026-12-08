@@ -1446,6 +1446,68 @@ class WorkflowSafetyTests(unittest.TestCase):
         self.assertNotIn("Fail closed on Windows apply blocker", self.code)
         self.assertNotIn("Windows short regression is BLOCKED", self.code)
 
+    def test_short_regression_pins_fixture_cargo_without_changing_product_build(self):
+        start = self.code.index("  regression:")
+        end = self.code.index("\n  xcode-27-smoke:", start)
+        regression = self.code[start:end]
+        build = regression.index('"cargo", "build", "--release", "--bin", "ferun"')
+        install = regression.index("Install pinned legacy Cargo 1.91.1")
+        self.assertLess(
+            build,
+            install,
+            "the product binary must be built with the host Cargo before the fixture pin",
+        )
+        pin = regression[install:regression.index("Run short regression pair", install)]
+        self.assertIn("if: matrix.provision != 'windows'", pin)
+        self.assertIn(
+            "rustup toolchain install 1.91.1 --profile minimal --component clippy",
+            pin,
+        )
+        for expected in (
+            '"cargo 1.91.1 "*)',
+            '"rustc 1.91.1 "*)',
+            '"clippy 0.1.91 "*)',
+        ):
+            self.assertIn(expected, pin)
+        self.assertIn("FERUN_EXPERIMENT_FIXTURE_CARGO", pin)
+        self.assertIn("FERUN_EXPERIMENT_FIXTURE_RUSTC", pin)
+        self.assertIn("FERUN_EXPERIMENT_FIXTURE_CLIPPY", pin)
+
+        run = regression[regression.index("Run short regression pair"):]
+        self.assertIn('os.environ["FERUN_EXPERIMENT_FIXTURE_CARGO"]', run)
+        self.assertIn('os.environ["FERUN_EXPERIMENT_FIXTURE_RUSTC"]', run)
+        self.assertIn('fixture_env["RUSTC"] = fixture_rustc', run)
+        self.assertIn(
+            'fixture_env["PATH"] = toolchain_bin + os.pathsep', run
+        )
+        self.assertIn('"--cargo-bin", fixture_cargo', run)
+        self.assertEqual(run.count('"--cargo-bin", fixture_cargo'), 2)
+        self.assertEqual(run.count('"--require-cargo-version", "1.91.1"'), 2)
+        self.assertEqual(run.count('"--require-legacy-initial-locks"'), 2)
+        self.assertNotIn("RUSTC_BOOTSTRAP", regression)
+        self.assertNotIn("trim-paths", regression)
+        self.assertNotRegex(regression, r"(?<!-)-Z\s")
+
+    def test_fixture_cargo_pin_is_limited_to_short_regression(self):
+        marker = "FERUN_EXPERIMENT_FIXTURE_CARGO"
+        start = self.code.index("  regression:")
+        end = self.code.index("\n  xcode-27-smoke:", start)
+        self.assertIn(marker, self.code[start:end])
+        for start_marker, end_marker in (
+            ("  experiment:", "\n  scenario_compile:"),
+            ("  scenario_compile:", "\n  scenario_preflight:"),
+            ("  scenario_preflight:", "\n  scenario_formal:"),
+            ("  scenario_formal:", "\n  regression:"),
+            ("  xcode-27-smoke:", "\n  aggregate:"),
+        ):
+            start = self.code.index(start_marker)
+            end = self.code.index(end_marker, start)
+            with self.subTest(job=start_marker.strip(": ")):
+                self.assertNotIn(marker, self.code[start:end])
+                self.assertNotIn(
+                    "--require-legacy-initial-locks", self.code[start:end]
+                )
+
     def test_formal_windows_shard_fails_after_evidence_upload_only(self):
         formal_start = self.code.index("  experiment:")
         formal_end = self.code.index("\n  scenario_compile:", formal_start)

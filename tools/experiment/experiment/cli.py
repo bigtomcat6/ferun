@@ -105,6 +105,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         jobs=args.jobs,
         require_updates=(mode == "formal" and not args.allow_missing_updates),
         mode=mode,
+        require_cargo_version=args.require_cargo_version,
+        require_legacy_initial_locks=args.require_legacy_initial_locks,
     )
     _print_json(
         {
@@ -112,6 +114,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             "root": context["root"],
             "schedule_sha256": context["schedule_sha256"],
             "snapshot_method": context["snapshot_method"],
+            "fixture_toolchain": context.get("fixture_toolchain"),
+            "initial_lock_protocol": context.get("initial_lock_protocol"),
         }
     )
     return 0
@@ -146,6 +150,8 @@ def cmd_all(args: argparse.Namespace) -> int:
             jobs=args.jobs,
             require_updates=(mode == "formal" and not args.allow_missing_updates),
             mode=mode,
+            require_cargo_version=args.require_cargo_version,
+            require_legacy_initial_locks=args.require_legacy_initial_locks,
         )
     context = load_context(root)
     mode = context.get("mode") or "local"
@@ -1858,6 +1864,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--jobs", type=int, default=4)
     p.add_argument("--mode", choices=("formal", "local"), default="local")
     p.add_argument("--allow-missing-updates", action="store_true")
+    p.add_argument(
+        "--require-cargo-version",
+        default=None,
+        help="fail unless the effective fixture Cargo and rustc report exactly this version",
+    )
+    p.add_argument(
+        "--require-legacy-initial-locks",
+        action="store_true",
+        help="fail unless every initial target profile carries only .cargo-lock",
+    )
     p.set_defaults(func=cmd_prepare)
 
     p = sub.add_parser("run-arm", help="run one arm/repeat from a prepared snapshot")
@@ -1883,6 +1899,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ferun-bin")
     p.add_argument("--allow-apply", action="store_true")
     p.add_argument("--allow-missing-updates", action="store_true")
+    p.add_argument(
+        "--require-cargo-version",
+        default=None,
+        help="when preparing, fail unless the effective fixture Cargo/rustc is exactly this version",
+    )
+    p.add_argument(
+        "--require-legacy-initial-locks",
+        action="store_true",
+        help="when preparing, fail unless every initial target profile carries only .cargo-lock",
+    )
     p.set_defaults(func=cmd_all)
 
     p = sub.add_parser("summarize", help="write summary/artifact/regression reports")

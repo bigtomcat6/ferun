@@ -244,6 +244,24 @@ uploads its evidence and artifact and then fails closed after that upload,
 while formal dispatch stays strictly blocked because the paired experiment
 was not run.
 
+The runnable Unix short cells also install an ephemeral Rust 1.91.1 toolchain
+(`minimal` plus `clippy`) and pass its absolute `cargo`, matching `rustc`, and
+`cargo-clippy` only to the fixture `prepare`/`all` subprocesses. The product
+`ferun` binary is still built by the runner's ambient Cargo first; the pin
+does not touch the product build, the repository toolchain, or Cargo config.
+The fixture runs with `--require-cargo-version 1.91.1` and
+`--require-legacy-initial-locks`: the harness re-reads the effective toolchain
+versions and proves every initial `target/debug` profile carries only the
+legacy `.cargo-lock`, with no `.cargo-build-lock`, `.cargo-target-lock`, or
+`.cargo-artifact-lock`. That keeps the short regression on the same positive
+legacy era as the native fixture tests instead of asking v0.1 to mutate an
+unsupported three-lock layout. The effective versions and per-worktree lock
+inventory are published in `summary.json`, `summary.md`, and the regression
+artifact. The Windows cell keeps its exact native refusal / `NOT RUN` path and
+does not install or use this pin. Rust 1.91.1 compatibility with the pinned
+Leptos sample is pending a hosted run; this change does not switch the product
+toolchain.
+
 ## Local smoke
 
 ```bash
@@ -339,6 +357,12 @@ absolute paths under the generated experiment root; no user project,
   more than one repeat exists, but the host page cache cannot be purged
   without elevated host control. The summary reports order and timing; it
   does not claim a cache-purged cold measurement.
+- **Short-regression fixture pin is pending hosted verification.** The
+  runnable Unix short cells are wired to Rust 1.91.1 (Cargo/rustc/clippy) and
+  require a legacy-only initial `.cargo-lock` inventory. The exact version is
+  asserted before the fixture runs, but the end-to-end 1.91.1 build of the
+  pinned Leptos sample has not been observed on a hosted runner yet. The
+  product binary continues to use the runner's ambient Cargo.
 - **No real `--apply` locally.** The local generated smoke uses a stub and
   temporary directories. Real mutations are only performed inside the
   ephemeral experiment worktrees on a hosted runner (formal or the separate
@@ -356,6 +380,7 @@ tools/experiment/
     materialize.py           CoW snapshots, mtime/link preservation
     schedule.py              deterministic operation/fault schedule
     cargo.py                 Cargo commands, JSON freshness, test counts
+    fixture_protocol.py      fixture toolchain + initial legacy-lock evidence
     ferun_cli.py             provisional Ferun CLI/report wrapper
     audit.py                 strict ferun.audit/v1 attribution
     arms.py                  prepare, A/B execution, maintenance, faults
