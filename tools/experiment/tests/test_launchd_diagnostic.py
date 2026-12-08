@@ -45,6 +45,19 @@ def evidence_embedded(name: str) -> str:
     return text[start:end]
 
 
+def shell_function_body(name: str) -> str:
+    """Extract one exact shell function body from the diagnostic script."""
+    lines = SCRIPT.read_text(encoding="utf-8").splitlines()
+    start = next(
+        index for index, line in enumerate(lines)
+        if line.startswith(f"{name}() {{")
+    )
+    end = start
+    while not lines[end].rstrip().endswith("}"):
+        end += 1
+    return "\n".join(lines[start:end + 1])
+
+
 def write_plist(path: Path, document: dict) -> None:
     with path.open("wb") as stream:
         plistlib.dump(document, stream, fmt=plistlib.FMT_XML, sort_keys=True)
@@ -197,6 +210,22 @@ if [ "$MODE_FIXTURE" = present ] || [ "$MODE_FIXTURE" = unknown ]; then
         >"$OUT_FIXTURE/cleanup.stdout" 2>"$OUT_FIXTURE/cleanup.stderr" \
         || echo $? >"$OUT_FIXTURE/cleanup.rc"
 fi
+if [ "$MODE_FIXTURE" = present ]; then
+    set_run_paths "$OUT_FIXTURE"
+    before="$(cat "$WORK/active.json")"
+    if write_active_state "io.github.ferun.launchd-diagnostic.overwrite" \
+        "$WORK/other.plist" "02-control-real" "$(printf 'a%.0s' {1..64})"; then
+        printf 'accepted\n' >"$OUT_FIXTURE/active-overwrite.txt"
+    else
+        printf 'refused\n' >"$OUT_FIXTURE/active-overwrite.txt"
+    fi
+    after="$(cat "$WORK/active.json")"
+    if [ "$before" = "$after" ]; then
+        printf 'unchanged\n' >>"$OUT_FIXTURE/active-overwrite.txt"
+    else
+        printf 'changed\n' >>"$OUT_FIXTURE/active-overwrite.txt"
+    fi
+fi
 exit "$run_rc"
 '''
         fixture = self.root / "diagnostic-fixture.sh"
@@ -237,11 +266,12 @@ exit "$run_rc"
         self.assertEqual(result.returncode, 3, result.stderr)
         summary = json.loads((out / "result.json").read_text())
         self.assertFalse(summary["evidence_complete"])
-        # Only the first cell bootstraps; the remaining cells correctly refuse
-        # because the first cell's label is (ambiguously) still present.
+        # Pending stops the sequence: no later cell runs or bootstraps.
         self.assertEqual(summary["recorded_bootstraps"], 1)
+        self.assertEqual(len(summary["cells"]), 1)
         self.assertEqual(summary["cells"][0]["status"], "cleanup-pending")
-        self.assertTrue(all(cell["status"] == "blocked" for cell in summary["cells"][1:]))
+        self.assertEqual(sorted(path.name for path in (out / "cells").iterdir()),
+                         ["01-actual-real"])
         self.assertEqual(int((out / "cleanup.rc").read_text().strip()), 3)
         self.assertIn("pending", (out / "cleanup.stderr").read_text())
         # Ambiguous live identity: no bootout, no unlink, no detach.
@@ -250,9 +280,15 @@ exit "$run_rc"
         self.assertTrue(list((self.root / "launchd-diagnostic-work").glob("*/active.json")))
         self.assertTrue(list((self.root / "runner-home").rglob("*.plist")))
         self.assertTrue(list((out / "cells").glob("*/probe.json")))
+        return out
 
     def test_inert_present_recovery_performs_no_mutation(self) -> None:
-        self._assert_pending_recovery_performs_no_mutation("present")
+        out = self._assert_pending_recovery_performs_no_mutation("present")
+        # active.json is exclusive: a second write refuses and leaves it intact.
+        self.assertEqual(
+            (out / "active-overwrite.txt").read_text().splitlines(),
+            ["refused", "unchanged"],
+        )
 
     def test_inert_unknown_status_recovery_performs_no_mutation(self) -> None:
         self._assert_pending_recovery_performs_no_mutation("unknown")
@@ -296,6 +332,63 @@ exit "$run_rc"
         self.assertEqual(failed_domain["label"]["status"], "unknown")
         unrecognized = probe(0, 5)
         self.assertEqual(unrecognized["label"]["status"], "unknown")
+
+    def test_product_cleanup_requires_receipt_definition_and_absent_label(self) -> None:
+        home = self.root / "iso"
+        state = home / "Library" / "Application Support" / "ferun"
+        agents = home / "Library" / "LaunchAgents"
+        state.mkdir(parents=True)
+        agents.mkdir(parents=True)
+        uid = os.getuid()
+        nonce = "a" * 32
+        label = f"io.github.ferun.maintenance.{nonce}"
+        target = f"gui/{uid}/{label}"
+        out = self.root / "evidence"
+        out.mkdir()
+        receipt = state / "install-receipt.json"
+        definition = agents / "io.github.ferun.maintenance.plist"
+        stdout = state / f"{label}.stdout.log"
+        stderr = state / f"{label}.stderr.log"
+        report = self.root / "install.json"
+        report.write_text(json.dumps({
+            "schema": "ferun.install/v1",
+            "scheduler": {
+                "service_target": target,
+                "stdout_path": str(stdout),
+                "stderr_path": str(stderr),
+                "files": [str(definition)],
+            },
+            "receipt": str(receipt),
+        }), encoding="utf-8")
+        body = shell_function_body("verify_product_cleanup")
+
+        def run(status: str) -> str:
+            script = (
+                "set -euo pipefail\n"
+                f"ISO_HOME={shlex.quote(str(home))}\n"
+                f"OUT={shlex.quote(str(out))}\n"
+                f"DOMAIN=gui/{uid}\n"
+                f"probe_status() {{ PROBE_STATUS={shlex.quote(status)}; }}\n"
+                f"{body}\n"
+                f"if verify_product_cleanup {shlex.quote(str(report))}; "
+                "then echo ok; else echo fail; fi\n"
+            )
+            completed = subprocess.run(
+                [BASH, "-c", script], text=True, capture_output=True, check=False,
+            )
+            return completed.stdout.strip()
+
+        self.assertEqual(run("absent"), "ok")
+        self.assertEqual(run("present"), "fail")
+        self.assertEqual(run("unknown"), "fail")
+        receipt.write_text("{}", encoding="utf-8")
+        self.assertEqual(run("absent"), "fail")
+        receipt.unlink()
+        definition.write_text("x", encoding="utf-8")
+        self.assertEqual(run("absent"), "fail")
+        definition.unlink()
+        report.unlink()
+        self.assertEqual(run("absent"), "fail")
 
     def test_plist_check_accepts_timer_only(self) -> None:
         path = self.root / "safe.plist"
@@ -553,6 +646,34 @@ class ScenarioHarnessWiringTests(unittest.TestCase):
             self.harness.index("capture_install_prestate"),
             self.harness.index("FERUN_LAUNCHD_DIAGNOSTICS_DIR=\"$INSTALL_DIAGNOSTICS_DIR\""),
         )
+
+    def test_uninstall_absence_is_domain_plus_exact_113_and_retains_volume(self) -> None:
+        # Confirmed domain rc0 + exact target rc113 is the only absence proof.
+        self.assertIn('domain = f"gui/{match.group(1)}"', self.harness)
+        self.assertIn("target_rc == 113", self.harness)
+        self.assertIn('launchd_absence["status"] = "absent"', self.harness)
+        self.assertIn('launchd_absence["status"] != "absent"', self.harness)
+        # EXIT retains the measured volume when cleanup is unknown.
+        self.assertIn("MEASURED_CLEANUP_UNKNOWN=1", self.harness)
+        self.assertIn('if [ "${MEASURED_CLEANUP_UNKNOWN:-0}" = "1" ]', self.harness)
+        self.assertLess(
+            self.harness.index("if ! ferun_uninstall; then"),
+            self.harness.index("cleanup_image || true"),
+        )
+
+    def test_exclusive_kickstart_window_is_anchored_before_install(self) -> None:
+        anchor = self.harness.index(
+            "JOB_INSTALL_MONOTONIC_NS=\"$(\"$PYTHON\" -c 'import time; print(time.monotonic_ns())')\""
+        )
+        self.assertLess(
+            anchor,
+            self.harness.index(
+                "FERUN_LAUNCHD_DIAGNOSTICS_DIR=\"$INSTALL_DIAGNOSTICS_DIR\""
+            ),
+        )
+        self.assertIn("exclusive_kickstart_window_ok", self.harness)
+        self.assertIn("kickstart_window_limit_ns", self.harness)
+        self.assertIn("final measured observation", self.harness)
 
     def test_measured_home_is_owner_private_on_the_system_volume(self) -> None:
         self.assertIn('MEASURED_HOME="$BASE/measured-home"', self.harness)

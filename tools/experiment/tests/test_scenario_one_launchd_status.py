@@ -4,22 +4,32 @@ No Ferun install, seed, maintain, ``--apply``, mount, network, or launchctl
 mutation is performed.  The production ``LAUNCHD_RUN_PY`` is extracted from
 the scenario script and its ``launch_status`` boundary is replaced with an
 in-process stub, so only the receipt/ownership/status/envelope logic runs.
+
+The receipt fixture follows the actual PR4 ``e1106f8``
+``ferun.install.receipt/v1`` schema: ``scheduler.files[0].contents/sha256``,
+``launchd_argv`` and ``launchd_evidence.stdout_log/stderr_log``.
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
 import plistlib
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / "tools" / "experiment" / "scripts" / "scenario-one-apfs.sh"
 MARKER = 'LAUNCHD_RUN_PY="$(cat <<\'PY\'\n'
+PRODUCT = ROOT / "tools" / "experiment" / "tests" / "fixtures" / "hosted-raw" / "product"
+RUNNER_PREFIX = "/Users/runner/work/_temp/scenario-one/ferun-members"
 
 
 def _module() -> dict:
@@ -32,6 +42,10 @@ def _module() -> dict:
     module = {"__name__": "launchd-status-only"}
     exec(compile(body, "LAUNCHD_RUN_PY", "exec"), module)
     return module
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 class LaunchdStatusOnlyProofTests(unittest.TestCase):
@@ -55,24 +69,17 @@ class LaunchdStatusOnlyProofTests(unittest.TestCase):
         self.stderr = self.state / f"{self.label}.stderr.log"
         self.definition = self.root / "io.github.ferun.maintenance.plist"
         self.receipt = self.state / "install-receipt.json"
+        self.ferun = self.root / "bin" / "ferun"
         self.inputs = self.root / "inputs.json"
         self.inputs.write_text("{}", encoding="utf-8")
+        self.argv = [str(self.ferun), "maintain", "--inputs", str(self.inputs)]
         self.prefix = b'{"schema":"prior"}\n'
-        with self.definition.open("wb") as stream:
-            plistlib.dump(
-                {"Label": self.label, "ProgramArguments": ["/bin/true"]}, stream
-            )
-        self.receipt.write_text(json.dumps({
-            "schema": "ferun.install.receipt/v1",
-            "pending": False,
-            "inputs": str(self.inputs),
-            "argv": ["/bin/ferun", "install"],
-            "scheduler": {"files": [{"launchd_evidence": {
-                "service_target": self.service,
-                "stdout_path": str(self.stdout),
-                "stderr_path": str(self.stderr),
-            }}]},
-        }), encoding="utf-8")
+        self.stdout.write_bytes(self.prefix)
+        self.stderr.write_bytes(b"")
+        os.chmod(self.stdout, 0o600)
+        os.chmod(self.stderr, 0o600)
+        self._write_definition(self._plist_document())
+        self._write_receipt()
         self.envelope = {
             "schema": "ferun.maintenance/v1",
             "targets": [{
@@ -101,9 +108,75 @@ class LaunchdStatusOnlyProofTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp.cleanup()
 
+    def _plist_document(self) -> dict:
+        return {
+            "Label": self.label,
+            "ProgramArguments": self.argv,
+            "EnvironmentVariables": {},
+            "StandardOutPath": str(self.stdout),
+            "StandardErrorPath": str(self.stderr),
+            "StartInterval": 3600,
+        }
+
+    def _write_definition(self, document: dict) -> None:
+        data = plistlib.dumps(document, fmt=plistlib.FMT_XML, sort_keys=True)
+        self.definition.write_bytes(data)
+        os.chmod(self.definition, 0o600)
+        self.definition_bytes = data
+
+    def _write_receipt(self) -> None:
+        stdout_stat = os.lstat(self.stdout)
+        stderr_stat = os.lstat(self.stderr)
+        data = self.definition_bytes
+        document = {
+            "schema": "ferun.install.receipt/v1",
+            "pending": False,
+            "inputs": str(self.inputs),
+            "ferun_executable": str(self.ferun),
+            "cargo": "/bin/true",
+            "no_local_reuse": True,
+            "platform": "launchd",
+            "argv": self.argv,
+            "scheduler": {
+                "platform": "launchd",
+                "definition_dir": str(self.root),
+                "registered": True,
+                "files": [{
+                    "path": str(self.definition),
+                    "sha256": _sha(data),
+                    "contents": list(data),
+                    "launchd_nonce": self.nonce,
+                    "launchd_argv": self.argv,
+                    "launchd_evidence": {
+                        "service_target": self.service,
+                        "environment": [],
+                        "stdout_path": str(self.stdout),
+                        "stderr_path": str(self.stderr),
+                        "stdout_log": {
+                            "path": str(self.stdout),
+                            "device": stdout_stat.st_dev,
+                            "inode": stdout_stat.st_ino,
+                            "mode": stdout_stat.st_mode,
+                        },
+                        "stderr_log": {
+                            "path": str(self.stderr),
+                            "device": stderr_stat.st_dev,
+                            "inode": stderr_stat.st_ino,
+                            "mode": stderr_stat.st_mode,
+                        },
+                    },
+                }],
+            },
+        }
+        self.receipt.write_text(json.dumps(document), encoding="utf-8")
+
     def _reset_logs(self) -> None:
-        self.stdout.write_bytes(self.prefix)
-        self.stderr.write_bytes(b"")
+        # Truncate in place so the receipt-bound inode/mode stay valid.
+        with self.stdout.open("r+b") as stream:
+            stream.truncate(0)
+            stream.write(self.prefix)
+        with self.stderr.open("r+b") as stream:
+            stream.truncate(0)
         for path in (self.audit, self.sidecar):
             if path.exists():
                 path.unlink()
@@ -116,7 +189,7 @@ class LaunchdStatusOnlyProofTests(unittest.TestCase):
             "refusal": "modern-layout", "zero_change": True,
         }, sort_keys=True) + "\n").encode()
 
-    def _run(self, launch, wait: int = 5) -> dict:
+    def _run(self, launch, wait: int = 5, anchor: int | None = None) -> dict:
         self.module["launch_status"] = launch
         with contextlib.redirect_stdout(io.StringIO()):
             self.module["run"](
@@ -124,6 +197,7 @@ class LaunchdStatusOnlyProofTests(unittest.TestCase):
                 str(self.stderr), wait, 0, 0, 0, str(self.receipt),
                 str(self.definition), str(self.inputs), str(self.audit),
                 str(self.sidecar), str(self.worktree), str(self.target),
+                str(anchor if anchor is not None else time.monotonic_ns()),
             )
         return json.loads((self.state / "maintenance-0.appended.json").read_text())
 
@@ -156,12 +230,13 @@ class LaunchdStatusOnlyProofTests(unittest.TestCase):
                     self.prefix
                     + (json.dumps(self.envelope, sort_keys=True) + "\n").encode()
                 )
+                os.chmod(replacement, 0o600)
                 os.replace(replacement, self.stdout)
             return 0
 
         with self.assertRaises(ValueError) as caught:
             self._run(launch)
-        self.assertIn("rotated", str(caught.exception))
+        self.assertIn("differs from the receipt", str(caught.exception))
 
     def test_partial_envelope_is_not_completion(self) -> None:
         self._reset_logs()
@@ -208,11 +283,9 @@ class LaunchdStatusOnlyProofTests(unittest.TestCase):
 
     def test_receipt_requires_exact_gui_uid_and_plist_label(self) -> None:
         self._reset_logs()
-        with self.definition.open("wb") as stream:
-            plistlib.dump(
-                {"Label": "io.github.ferun.maintenance." + "b" * 32,
-                 "ProgramArguments": ["/bin/true"]}, stream
-            )
+        self._write_definition({**self._plist_document(),
+                                "Label": "io.github.ferun.maintenance." + "b" * 32})
+        self._write_receipt()
         with self.assertRaises(ValueError) as caught:
             self.module["receipt_ownership"](
                 str(self.receipt), str(self.definition), str(self.inputs),
@@ -220,10 +293,7 @@ class LaunchdStatusOnlyProofTests(unittest.TestCase):
             )
         self.assertIn("Label differs", str(caught.exception))
 
-        with self.definition.open("wb") as stream:
-            plistlib.dump(
-                {"Label": self.label, "ProgramArguments": ["/bin/true"]}, stream
-            )
+        self._write_definition(self._plist_document())
         wrong = f"gui/{self.uid + 1}/{self.label}"
         document = json.loads(self.receipt.read_text(encoding="utf-8"))
         document["scheduler"]["files"][0]["launchd_evidence"]["service_target"] = wrong
@@ -234,6 +304,179 @@ class LaunchdStatusOnlyProofTests(unittest.TestCase):
                 wrong, str(self.stdout), str(self.stderr),
             )
         self.assertIn("exact GUI UID", str(caught.exception))
+
+    def test_definition_bytes_must_match_receipt_contents(self) -> None:
+        self._reset_logs()
+        self._write_definition(self._plist_document())
+        self.definition.write_bytes(self.definition_bytes + b"\n")
+        os.chmod(self.definition, 0o600)
+        with self.assertRaises(ValueError) as caught:
+            self.module["receipt_ownership"](
+                str(self.receipt), str(self.definition), str(self.inputs),
+                self.service, str(self.stdout), str(self.stderr),
+            )
+        self.assertIn("size differs", str(caught.exception))
+
+    def test_receipt_rejects_non_hourly_or_extra_trigger(self) -> None:
+        self._reset_logs()
+        for document, expected in (
+            ({**self._plist_document(), "StartInterval": 60}, "StartInterval=3600"),
+            ({**self._plist_document(), "RunAtLoad": True}, "extra automatic trigger"),
+        ):
+            with self.subTest(document=document):
+                self._write_definition(document)
+                self._write_receipt()
+                with self.assertRaises(ValueError) as caught:
+                    self.module["receipt_ownership"](
+                        str(self.receipt), str(self.definition), str(self.inputs),
+                        self.service, str(self.stdout), str(self.stderr),
+                    )
+                self.assertIn(expected, str(caught.exception))
+
+    def test_log_identity_must_match_receipt(self) -> None:
+        self._reset_logs()
+        replacement = self.stdout.with_suffix(".replacement")
+        replacement.write_bytes(self.stdout.read_bytes())
+        os.chmod(replacement, 0o600)
+        os.replace(replacement, self.stdout)
+        with self.assertRaises(ValueError) as caught:
+            self.module["receipt_ownership"](
+                str(self.receipt), str(self.definition), str(self.inputs),
+                self.service, str(self.stdout), str(self.stderr),
+            )
+        self.assertIn("differs from the receipt", str(caught.exception))
+
+    def test_exclusive_window_rejects_stale_or_unknown_anchor(self) -> None:
+        self._reset_logs()
+        calls = []
+
+        def launch(args, timeout):
+            calls.append(args)
+            return 0
+
+        stale = time.monotonic_ns() - 3600 * 1_000_000_000 - 1
+        with self.assertRaises(ValueError) as caught:
+            self._run(launch, anchor=stale)
+        self.assertIn("exclusive kickstart window", str(caught.exception))
+        self.assertEqual(calls, [])
+
+        with self.assertRaises(ValueError) as caught:
+            self._run(launch, anchor=0)
+        self.assertIn("anchor is unknown", str(caught.exception))
+        self.assertEqual(calls, [])
+
+    def test_authentic_old_envelope_and_sidecar(self) -> None:
+        runner = Path(os.path.realpath(self.root)) / "runner"
+        worktree = runner / "apfs" / "leptos" / "wt-0"
+        target = worktree / "target"
+        target.mkdir(parents=True)
+        audit = runner / "maintenance" / "audit-0.json"
+        audit.parent.mkdir(parents=True)
+        audit.write_bytes(b"")
+        sidecar = Path(str(audit) + ".maintenance.jsonl")
+        envelope = (PRODUCT / "raw" / "product.maintenance_envelope.stdout").read_bytes()
+        sidecar_bytes = (PRODUCT / "raw" / "product.maintenance_sidecar.stdout").read_bytes()
+        envelope = envelope.replace(RUNNER_PREFIX.encode(), str(runner).encode())
+        sidecar_bytes = sidecar_bytes.replace(RUNNER_PREFIX.encode(), str(runner).encode())
+        sidecar.write_bytes(sidecar_bytes)
+        proof = self.module["validate_envelope"](
+            envelope, str(worktree), str(target), str(audit), str(sidecar)
+        )
+        self.assertIsNotNone(proof)
+        self.assertEqual(proof["envelope_target"], str(target))
+
+
+class FormalUninstallAbsenceTests(unittest.TestCase):
+    """The formal EXIT absence proof is domain rc0 + exact target rc113."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        text = SCRIPT.read_text(encoding="utf-8")
+        start = text.index("ferun_uninstall() {")
+        marker = "<<'PY'\n"
+        start = text.index(marker, start) + len(marker)
+        end = text.index("\nPY\n", start)
+        self.body = text[start:end]
+        self.uid = os.getuid()
+        self.label = "io.github.ferun.maintenance." + "a" * 32
+        self.service = f"gui/{self.uid}/{self.label}"
+        self.stub = self.root / "launchctl-stub.py"
+        self.stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "rc = 127\n"
+            "if len(sys.argv) >= 3 and sys.argv[1] == 'print':\n"
+            "    if sys.argv[2] == os.environ['STUB_DOMAIN']:\n"
+            "        rc = int(os.environ['STUB_DOMAIN_RC'])\n"
+            "    elif sys.argv[2] == os.environ['STUB_TARGET']:\n"
+            "        rc = int(os.environ['STUB_TARGET_RC'])\n"
+            "sys.exit(rc)\n",
+            encoding="utf-8",
+        )
+        os.chmod(self.stub, 0o755)
+        self.home = self.root / "home"
+        (self.home / "Library" / "Application Support" / "ferun").mkdir(parents=True)
+        (self.home / "Library" / "LaunchAgents").mkdir(parents=True)
+        self.cargo_home = self.home / ".cargo"
+        self.cargo_home.mkdir()
+        self.out = self.root / "uninstall.json"
+        self.report = self.root / "uninstall.stdout.json"
+        self.report.write_text(json.dumps({
+            "schema": "ferun.uninstall/v1",
+            "removed": ["hook", "profile", "scheduler"],
+            "recovered_pending": False,
+        }), encoding="utf-8")
+        self.stderr = self.root / "uninstall.stderr.log"
+        self.stderr.write_bytes(b"")
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def _run(self, domain_rc: int, target_rc: int) -> tuple[int, dict]:
+        state = self.home / "Library" / "Application Support" / "ferun"
+        code = self.body.replace('"/bin/launchctl"', repr(str(self.stub)))
+        argv = [
+            sys.executable, "-c", code,
+            str(self.out), str(self.report), str(self.stderr), "0",
+            str(self.root / "hook"), str(self.cargo_home / "config.toml"),
+            str(state / "install-receipt.json"),
+            str(self.home / "Library" / "LaunchAgents" / "io.github.ferun.maintenance.plist"),
+            self.service,
+            str(state / (self.label + ".stdout.log")),
+            str(state / (self.label + ".stderr.log")),
+            str(self.home), str(self.cargo_home),
+        ]
+        env = dict(
+            os.environ,
+            HOME=str(self.home),
+            STUB_DOMAIN=f"gui/{self.uid}",
+            STUB_DOMAIN_RC=str(domain_rc),
+            STUB_TARGET=self.service,
+            STUB_TARGET_RC=str(target_rc),
+        )
+        completed = subprocess.run(argv, text=True, capture_output=True, env=env)
+        payload = json.loads(self.out.read_text()) if self.out.exists() else {}
+        return completed.returncode, payload
+
+    def test_confirmed_domain_and_exact_113_is_absence(self) -> None:
+        rc, payload = self._run(0, 113)
+        self.assertEqual(rc, 0, payload)
+        self.assertEqual(payload["launchd_absence"]["status"], "absent")
+        self.assertTrue(payload["verified_absent"]["launchd_job"])
+
+    def test_present_and_unknown_statuses_are_not_absence(self) -> None:
+        for domain_rc, target_rc, status in (
+            (0, 0, "present"),
+            (0, 5, "unknown"),
+            (2, 113, "unknown"),
+        ):
+            with self.subTest(domain_rc=domain_rc, target_rc=target_rc):
+                rc, payload = self._run(domain_rc, target_rc)
+                self.assertEqual(rc, 3, payload)
+                self.assertEqual(payload["launchd_absence"]["status"], status)
+                self.assertFalse(payload["verified_absent"]["launchd_job"])
+                self.assertTrue(payload["errors"])
 
 
 if __name__ == "__main__":

@@ -48,8 +48,11 @@ Rules enforced by the harness:
   ownership, and never parses `launchctl print` text. A confirmed-absent
   target may remove only an independently owned file; a present or unknown
   target is ambiguous and is left pending with the recovery record retained
-  (no bootout, unlink or detach). No sudo, no `ferun maintain`, no
-  `kickstart`.
+  (no bootout, unlink or detach), and pending stops every later cell.
+  The active recovery record is created exclusively and never overwritten.
+  Focused install/rollback must also prove the product-owned receipt,
+  definition and log paths are gone before replay or detach; otherwise the
+  recovery record is retained. No sudo, no `ferun maintain`, no `kickstart`.
 
 ## Static gate (earliest dependency of both routes)
 

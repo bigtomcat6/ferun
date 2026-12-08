@@ -156,7 +156,7 @@ class ScenarioInstallHookTests(unittest.TestCase):
                 "files": [{
                     "path": str(definition),
                     "sha256": sha256_file(definition),
-                    "contents": [],
+                    "contents": list(definition.read_bytes()),
                     "launchd_nonce": self.nonce,
                     "launchd_argv": [
                         str(self.ferun), "maintain", "--inputs", str(self.inputs)
@@ -169,6 +169,18 @@ class ScenarioInstallHookTests(unittest.TestCase):
                         ],
                         "stdout_path": str(stdout),
                         "stderr_path": str(stderr),
+                        "stdout_log": {
+                            "path": str(stdout),
+                            "device": os.lstat(stdout).st_dev,
+                            "inode": os.lstat(stdout).st_ino,
+                            "mode": os.lstat(stdout).st_mode,
+                        },
+                        "stderr_log": {
+                            "path": str(stderr),
+                            "device": os.lstat(stderr).st_dev,
+                            "inode": os.lstat(stderr).st_ino,
+                            "mode": os.lstat(stderr).st_mode,
+                        },
                     },
                 }],
                 "registered": True,

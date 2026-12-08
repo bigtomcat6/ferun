@@ -377,11 +377,88 @@ PY
         if [ "$uninstall_rc" -ne 0 ]; then
             fail "focused install succeeded but product uninstall exited $uninstall_rc; refusing to replay with a live receipt-owned label" 3
         fi
+        verify_product_cleanup "$WORK/install/install.stdout.json" ||
+            fail "focused uninstall did not prove product-owned receipt/definition/log cleanup and exact label absence; retaining recovery and refusing replay" 3
         rm "$WORK/product-pending"
     elif [ "$install_rc" -ge 126 ]; then
         fail "focused install interrupted or not executed; leaving product state untouched" 3
     fi
     return 0
+}
+
+# Authenticated product-owned cleanup for the focused install.  Label absence
+# alone is insufficient: the product receipt, definition and both owned log
+# paths must be gone, under the same isolated HOME, with an exact GUI label.
+# On any doubt the caller keeps product-pending, so replay and detach stay
+# blocked until the product-owned cleanup is verified.
+verify_product_cleanup() {
+    local report="$1" evidence target receipt definition owned_stdout owned_stderr
+    [ -f "$report" ] || return 1
+    evidence="$(python3 - "$report" "$ISO_HOME" <<'PY'
+import json
+import os
+import re
+import sys
+
+report_path, home = sys.argv[1:3]
+try:
+    with open(report_path, encoding="utf-8") as stream:
+        report = json.load(stream)
+except Exception:
+    raise SystemExit(1)
+if not isinstance(report, dict) or report.get("schema") != "ferun.install/v1":
+    raise SystemExit(1)
+scheduler = report.get("scheduler")
+if not isinstance(scheduler, dict):
+    raise SystemExit(1)
+service_target = scheduler.get("service_target")
+stdout_path = scheduler.get("stdout_path")
+stderr_path = scheduler.get("stderr_path")
+receipt = report.get("receipt")
+files = scheduler.get("files")
+if (not isinstance(service_target, str)
+        or not isinstance(stdout_path, str)
+        or not isinstance(stderr_path, str)
+        or not isinstance(receipt, str)
+        or not isinstance(files, list) or len(files) != 1
+        or not isinstance(files[0], str)):
+    raise SystemExit(1)
+state_dir = os.path.join(home, "Library", "Application Support", "ferun")
+launch_agents = os.path.join(home, "Library", "LaunchAgents")
+checks = (
+    (receipt, state_dir, None),
+    (stdout_path, state_dir, None),
+    (stderr_path, state_dir, None),
+    (files[0], launch_agents, "io.github.ferun.maintenance.plist"),
+)
+for path, parent, name in checks:
+    if not os.path.isabs(path) or os.path.dirname(path) != parent:
+        raise SystemExit(1)
+    if name is not None and os.path.basename(path) != name:
+        raise SystemExit(1)
+    if os.path.islink(path):
+        raise SystemExit(1)
+match = re.fullmatch(
+    r"gui/([0-9]+)/(io\.github\.ferun\.maintenance\.[0-9a-f]{32})",
+    service_target,
+)
+if not match or match.group(1) != str(os.getuid()):
+    raise SystemExit(1)
+print(service_target, receipt, files[0], stdout_path, stderr_path, sep="\n")
+PY
+    )" || return 1
+    target="$(printf '%s\n' "$evidence" | sed -n '1p')"
+    receipt="$(printf '%s\n' "$evidence" | sed -n '2p')"
+    definition="$(printf '%s\n' "$evidence" | sed -n '3p')"
+    owned_stdout="$(printf '%s\n' "$evidence" | sed -n '4p')"
+    owned_stderr="$(printf '%s\n' "$evidence" | sed -n '5p')"
+    for path in "$receipt" "$definition" "$owned_stdout" "$owned_stderr"; do
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            return 1
+        fi
+    done
+    probe_status "${target##*/}" "$OUT/input"
+    [ "$PROBE_STATUS" = "absent" ]
 }
 
 # Recovery intent only: this record names the exact label, destination and
@@ -403,11 +480,19 @@ payload = {
     "cell": cell,
     "plist_sha256": written_sha,
 }
-temporary = path + ".tmp"
-with open(temporary, "w", encoding="utf-8") as stream:
-    json.dump(payload, stream, indent=2, sort_keys=True)
-    stream.write("\n")
-os.replace(temporary, path)
+data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+try:
+    fd = os.open(
+        path,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
+    )
+except FileExistsError:
+    sys.exit("active recovery record already exists; refusing to overwrite")
+with os.fdopen(fd, "wb") as stream:
+    stream.write(data)
+    stream.flush()
+    os.fsync(stream.fileno())
 PY
 }
 
@@ -699,6 +784,9 @@ with open(out, "w", encoding="utf-8") as stream:
     stream.write("\n")
 PY
     [ "$?" -eq 0 ] || return 1
+    if [ "$status" = "cleanup-pending" ]; then
+        return 2
+    fi
     if [ "$status" = "cleanup-failed" ]; then
         return 1
     fi
@@ -767,21 +855,33 @@ mode_run() {
     fi
 
     if [ -e "$WORK/product-pending" ]; then
-        [ -n "$ACTUAL_LABEL" ] ||
-            fail "focused install rollback has no exact intended label; refusing replay" 3
-        probe_status "$ACTUAL_LABEL" "$OUT/input"
-        [ "$PROBE_STATUS" = "absent" ] ||
-            fail "focused install rollback not verified (label status=$PROBE_STATUS); refusing replay" 3
+        verify_product_cleanup "$WORK/install/install.stdout.json" ||
+            fail "focused install rollback did not prove product-owned receipt/definition/log cleanup and exact label absence; retaining recovery and refusing replay" 3
         rm "$WORK/product-pending"
     fi
     CONTROL_PLIST="$WORK/control.plist"
     write_control "$CONTROL_PLIST"
     CONTROL_SHA="$(launchd_evidence_sha256 "$CONTROL_PLIST")"
 
-    run_cell "01-actual-real" actual real || rc=1
-    if [ "$rc" -eq 0 ]; then run_cell "02-control-real" control real || rc=1; fi
-    if [ "$rc" -eq 0 ]; then run_cell "03-actual-isolated" actual isolated || rc=1; fi
-    if [ "$rc" -eq 0 ]; then run_cell "04-control-isolated" control isolated || rc=1; fi
+    local pending=0 cell_id cell_kind cell_class
+    for cell in \
+        "01-actual-real actual real" \
+        "02-control-real control real" \
+        "03-actual-isolated actual isolated" \
+        "04-control-isolated control isolated"
+    do
+        read -r cell_id cell_kind cell_class <<< "$cell"
+        rc=0
+        run_cell "$cell_id" "$cell_kind" "$cell_class" || rc=$?
+        if [ "$rc" -eq 2 ]; then
+            pending=1
+            break
+        fi
+        if [ "$rc" -ne 0 ]; then
+            rc=1
+            break
+        fi
+    done
 
     local recorded
     recorded="$(
@@ -864,6 +964,10 @@ print(recorded_bootstraps)
 PY
     )"
 
+    if [ "$pending" = "1" ]; then
+        echo "Cleanup pending in a cell; stopping later cells and refusing evidence-complete"
+        return 3
+    fi
     if [ "$rc" -ne 0 ]; then
         return 1
     fi
