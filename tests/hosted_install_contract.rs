@@ -2,8 +2,8 @@
 //!
 //! This test reads only the new workflow/scripts. It never runs `ferun
 //! install`, `ferun maintain`, a scheduler command, or an apply operation. The
-//! only child process it may start is the Linux script's `--check` mode, which
-//! is explicitly inert and writes a `check` result.
+//! shell tests run only its explicitly inert `--check` mode or isolated
+//! helper functions with temporary paths and no user-manager access.
 //!
 //! These checks keep the new workflow from becoming an accidental branch
 //! widening or push broadening, an unpinned action consumer, a
@@ -352,22 +352,19 @@ fn scripts_prove_native_contracts_without_direct_maintenance() {
     assert!(linux.contains("-type d -o -type f -o -type l"));
     assert!(linux.contains("HARNESS_CREATED_DIRS"));
     assert!(linux.contains("cleanup_harness_scaffolding"));
-    assert!(linux.contains("rmdir -- \"$path\""));
+    assert!(linux.contains("os.rmdir(path.name, dir_fd=parent)"));
     assert!(linux.contains("retained-nonempty"));
-    assert!(linux.contains("remaining+=(\"$path\")"));
     assert!(linux.contains("prepare_harness_scaffolding"));
 
     // The live manager must run the exact binary and argument vector, and the
     // scheduled child must produce a fresh positive audit record for the real
-    // aged legacy Cargo artifact inside this trigger window.
+    // aged legacy Cargo artifact from the isolated new invocation.
     assert!(linux.contains("-p ExecStart --value"));
     assert!(linux.contains("argv[]="));
     assert!(linux.contains("FERUN_HOSTED_LEGACY_CARGO"));
     assert!(linux.contains("CARGO_INCREMENTAL=1"));
     assert!(linux.contains("expected-artifact-path"));
     assert!(linux.contains("ferun.audit/v1"));
-    assert!(linux.contains("START_MS=\"$(date +%s%3N)\""));
-    assert!(linux.contains("END_MS=\"$(date +%s%3N)\""));
     assert!(linux.contains("timeout --signal=TERM"));
     assert!(linux.contains("--cargo \"$LEGACY_CARGO\""));
     assert!(
@@ -478,6 +475,161 @@ fn linux_script_has_an_inert_check_path() {
             "inert check unexpectedly produced {forbidden}"
         );
     }
+}
+
+#[cfg(unix)]
+fn linux_helper(source: &str, name: &str) -> Option<String> {
+    let signature = format!("{name}() {{\n");
+    let (_, body) = source.split_once(&format!("\n{signature}"))?;
+    let (body, _) = body.split_once("\n}\n")?;
+    Some(format!("{signature}{body}\n}}\n"))
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_scaffold_cleanup_removes_only_the_created_directory_identities() {
+    let source = linux_script();
+    let helpers: String = [
+        "scaffold_dir",
+        "prepare_harness_scaffolding",
+        "cleanup_harness_scaffolding",
+        "verify_restoration",
+    ]
+    .into_iter()
+    .map(|name| linux_helper(&source, name).unwrap())
+    .collect();
+    let script = format!(
+        r#"set -euo pipefail
+HARNESS_CREATED_DIRS=()
+HARNESS_CLEANUP=''
+HARNESS_SCAFFOLD_DRIFT=false
+ACTUAL_UID=$(id -u)
+STATE_DIR="$1/state"
+ACCOUNT_HOME="$1/home"
+SCHEDULER_DIR="$ACCOUNT_HOME/.config/systemd/user"
+SYSTEMD_WANTS_DIR=timers.target.wants
+ARTIFACT_DIR="$1"
+SERVICE_NAME=fixture.service
+TIMER_NAME=fixture.timer
+ENABLE_LINK="$1/absent"
+log() {{ :; }}
+fail() {{ printf '%s\n' "$*" >&2; exit 1; }}
+manifest_now() {{ :; }}
+state_matches_pre() {{ return 0; }}
+query_task_absence() {{ TASK_ABSENT=true; }}
+systemctl() {{ :; }}
+{helpers}
+parent="$ACCOUNT_HOME/.config/systemd"
+leaf="$SCHEDULER_DIR/$SYSTEMD_WANTS_DIR"
+mkdir -p "$parent"
+prepare_harness_scaffolding
+[[ -d "$leaf" ]]
+case "$2" in
+  parent-symlink)
+    mv "$parent" "$1/original"
+    mkdir -p "$1/unrelated/user/$SYSTEMD_WANTS_DIR"
+    ln -s "$1/unrelated" "$parent" ;;
+  leaf-symlink)
+    mv "$leaf" "$1/original"
+    mkdir "$1/unrelated"
+    ln -s "$1/unrelated" "$leaf" ;;
+  leaf-directory)
+    mv "$leaf" "$1/original"
+    mkdir "$leaf" ;;
+esac
+trap 'printf "%s\n" "$HARNESS_CLEANUP"' EXIT
+verify_restoration
+[[ "$RESTORATION" == exact ]]"#
+    );
+    for (drift, retained) in [
+        ("parent-symlink", "unrelated/user/timers.target.wants"),
+        ("leaf-symlink", "unrelated"),
+        (
+            "leaf-directory",
+            "home/.config/systemd/user/timers.target.wants",
+        ),
+        ("none", "home/.config/systemd"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let cleaned = Command::new("bash")
+            .args([
+                "-c",
+                &script,
+                "scaffold-test",
+                root.to_str().unwrap(),
+                drift,
+            ])
+            .env_remove("BASH_ENV")
+            .output()
+            .unwrap();
+        assert!(root.join(retained).is_dir(), "{drift}: {cleaned:?}");
+        if drift == "none" {
+            assert!(cleaned.status.success(), "{cleaned:?}");
+            assert!(!root.join("home/.config/systemd/user").exists());
+        } else {
+            assert!(!cleaned.status.success(), "{drift}: {cleaned:?}");
+            assert!(
+                String::from_utf8_lossy(&cleaned.stdout).contains("drift:"),
+                "{drift}: {cleaned:?}"
+            );
+        }
+        assert!(!root.join("state").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_live_exec_start_rejects_a_second_command_after_the_exact_first_one() {
+    let helper = linux_helper(&linux_script(), "verify_live_exec_start").unwrap();
+    let script = format!(
+        r#"{helper}
+FERUN_HOSTED_BIN=/fixture/ferun
+SERVICE_NAME=fixture.service
+ROOT=/fixture
+systemctl() {{
+  [[ "$*" == '--user show fixture.service -p ExecStart --value' ]] || return 2
+  printf '%s\n' "$EXEC_START_TEST"
+}}
+verify_live_exec_start"#
+    );
+    // Adversarial input for the validator only; not captured scheduler evidence.
+    let first = "{ path=/fixture/ferun ; argv[]=/fixture/ferun maintain --inputs /fixture/inputs.json ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0 }";
+    let second = "{ path=/fixture/other ; argv[]=/fixture/other ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0 }";
+    for (input, accepted) in [
+        (first.to_owned(), true),
+        (format!("{first}\n{second}"), false),
+    ] {
+        let output = Command::new("bash")
+            .args(["-c", &script])
+            .env("EXEC_START_TEST", &input)
+            .env_remove("BASH_ENV")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), accepted, "{input:?}: {output:?}");
+    }
+}
+
+#[test]
+fn linux_audit_baseline_is_taken_with_the_timer_stopped_before_the_only_native_start() {
+    let source = linux_script();
+    let mut remaining = source.as_str();
+    for step in [
+        "if timer_is_registered_and_hourly",
+        "systemctl --user stop \"$TIMER_NAME\"",
+        "[[ \"$TIMER_STATE\" == inactive && \"$SERVICE_STATE\" == inactive && \"$SERVICE_JOB\" == Job= ]]",
+        "[[ ! -e \"$AUDIT_PATH\" && ! -L \"$AUDIT_PATH\" ]]",
+        "BEFORE_INVOCATION=",
+        "systemctl --user start \"$SERVICE_NAME\"",
+        "\"$AFTER_INVOCATION\" != \"$BEFORE_INVOCATION\"",
+        "cp \"$AUDIT_PATH\" \"$ARTIFACT_DIR/audit.jsonl\"",
+    ] {
+        remaining = remaining
+            .split_once(step)
+            .unwrap_or_else(|| panic!("missing or out-of-order isolated trigger step: {step}"))
+            .1;
+    }
+    assert_eq!(source.matches("systemctl --user start").count(), 1);
 }
 
 #[test]

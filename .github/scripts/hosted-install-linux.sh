@@ -15,8 +15,8 @@
 # The lifecycle under test is:
 #   real ferun install -> query the registered user/hourly timer ->
 #   verify the live ExecStart names the exact binary and argv ->
-#   trigger that registered timer exactly once -> verify the scheduler actually
-#   completed the unit and the maintenance child wrote a fresh positive
+#   stop the timer and start its registered service once via systemd -> verify
+#   that invocation completed and its maintenance child wrote a fresh positive
 #   `ferun.audit/v1` record for the real fixture -> ferun uninstall -> verify the
 #   timer disappeared and the pre-install hook, Cargo config, Git config, state
 #   directory, and scheduler definition directory were restored exactly.
@@ -27,12 +27,12 @@
 #
 # Current product behavior on Linux installs the validated user systemd timer by
 # default: install succeeds only when the timer is registered, and this harness
-# then triggers it and verifies a real maintenance invocation. A full lifecycle
+# then isolates it and starts its service through the user manager. A full lifecycle
 # is reported as `pass` only after the native timer is observed loaded and
 # hourly, the live ExecStart is the exact `[ferun, maintain, --inputs, inputs]`
 # vector, one native start completed successfully, the scheduled child wrote a
-# positive audit record linked to the aged legacy Cargo fixture and this
-# trigger window, uninstall removed the timer and owned files, and the
+# positive audit record for the aged legacy Cargo fixture after a verified
+# empty baseline, uninstall removed the timer and owned files, and the
 # pre-install state was restored exactly. If install succeeds without a loaded
 # hourly timer, the harness fails closed rather than converting the missing
 # registration into a pass.
@@ -144,8 +144,6 @@ PRE_SCHED_TREE=''
 PRE_GITCONFIG_HASH=''
 PRE_HOOKS_PATH=''
 RECEIPT_PATH=''
-START_MS=''
-END_MS=''
 TIMED_OUT='false'
 AUDIT_PATH=''
 AUDIT_RECORDS='0'
@@ -153,6 +151,7 @@ AUDIT_ACTION=''
 AUDIT_COMMAND=''
 AUDIT_TS=''
 HARNESS_CREATED_DIRS=()
+HARNESS_SCAFFOLD_DRIFT='false'
 
 log() {
   printf '%s\n' "$*"
@@ -227,7 +226,7 @@ finish() {
     cleanup_product_uninstall
   fi
   if declare -F cleanup_harness_scaffolding >/dev/null 2>&1; then
-    cleanup_harness_scaffolding
+    cleanup_harness_scaffolding || true
   fi
   if declare -F restore_linger >/dev/null 2>&1; then
     restore_linger
@@ -269,7 +268,7 @@ on_exit() {
     cleanup_product_uninstall
   fi
   if declare -F cleanup_harness_scaffolding >/dev/null 2>&1; then
-    cleanup_harness_scaffolding
+    cleanup_harness_scaffolding || true
   fi
   if declare -F restore_linger >/dev/null 2>&1; then
     restore_linger
@@ -439,46 +438,86 @@ PY
   chmod 600 "$inputs"
 }
 
-# Create only the directories the product needs but that did not exist before
-# this run. They are harness scaffolding: if installation leaves them empty they
-# are removed with exact rmdir in cleanup_harness_scaffolding, and that removal
-# is reported separately from the product uninstall. Any content the product
-# leaves behind keeps the directory and is reported as drift.
+# Capture the complete identity chain at creation, then anchor each cleanup
+# lookup and rmdir to no-follow handles instead of resolving the path again.
+scaffold_dir() {
+  python3 - "$ACTUAL_UID" "$@" <<'PY'
+import errno
+import os
+from pathlib import Path
+import stat
+import sys
+
+uid, operation, raw_path, value = sys.argv[1:]
+path = Path(raw_path)
+if not path.is_absolute() or path.anchor != '/' or not path.name or '..' in path.parts:
+    raise SystemExit(f"refusing non-canonical scaffold path: {raw_path}")
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+def identity(info):
+    return f"{info.st_dev}:{info.st_ino}"
+
+try:
+    parent = os.open('/', flags)
+    chain = [identity(os.fstat(parent))]
+    for name in path.parts[1:-1]:
+        child = os.open(name, flags, dir_fd=parent)
+        os.close(parent)
+        parent = child
+        chain.append(identity(os.fstat(parent)))
+
+    created = False
+    if operation == 'create':
+        try:
+            os.mkdir(path.name, int(value, 8), dir_fd=parent)
+            created = True
+        except FileExistsError:
+            pass
+    elif chain != value.split(',')[:-1]:
+        raise RuntimeError('ancestor identity changed')
+
+    leaf = os.open(path.name, flags, dir_fd=parent)
+    info = os.fstat(leaf)
+    if info.st_uid != int(uid):
+        raise RuntimeError(f'expected owner uid {uid}, got {info.st_uid}')
+    chain.append(identity(info))
+    if operation == 'create':
+        if created:
+            print(','.join(chain))
+    else:
+        current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        if ','.join(chain) != value or not stat.S_ISDIR(current.st_mode) or identity(current) != chain[-1]:
+            raise RuntimeError('leaf identity changed')
+        try:
+            os.rmdir(path.name, dir_fd=parent)
+        except OSError as error:
+            if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                raise SystemExit(3)
+            raise
+except (OSError, RuntimeError) as error:
+    raise SystemExit(f"scaffold {operation} refused for {path}: {error}")
+PY
+}
+
 prepare_harness_scaffolding() {
-  local path mode
-  if [[ -L "$STATE_DIR" || (-e "$STATE_DIR" && ! -d "$STATE_DIR") ]]; then
-    fail "isolated state path $STATE_DIR is not a real directory; no install was attempted"
-  fi
-  if [[ ! -e "$STATE_DIR" ]]; then
-    mkdir -m 700 "$STATE_DIR" ||
-      fail "cannot create previously absent isolated state directory $STATE_DIR"
-    HARNESS_CREATED_DIRS+=("$STATE_DIR")
-    log "scaffolding: created previously absent $STATE_DIR"
-  fi
+  local path mode identity
   local chain=(
+    "$STATE_DIR"
     "$ACCOUNT_HOME/.config"
     "$ACCOUNT_HOME/.config/systemd"
     "$SCHEDULER_DIR"
     "$SCHEDULER_DIR/$SYSTEMD_WANTS_DIR"
   )
   for path in "${chain[@]}"; do
-    if [[ -L "$path" ]]; then
-      fail "scheduler scaffold $path is a symlink; no install was attempted"
-    fi
-    if [[ -e "$path" ]]; then
-      if [[ ! -d "$path" || "$(stat -c '%u' "$path")" != "$ACTUAL_UID" ]]; then
-        fail "scheduler scaffold $path must be a real directory owned by uid $ACTUAL_UID; no install was attempted"
-      fi
-      continue
-    fi
     mode=700
     if [[ "$path" == "$SCHEDULER_DIR/$SYSTEMD_WANTS_DIR" ]]; then
       mode=755
     fi
-    mkdir -m "$mode" "$path" ||
-      fail "cannot create previously absent scheduler scaffold $path"
-    HARNESS_CREATED_DIRS+=("$path")
-    log "scaffolding: created previously absent $path"
+    identity="$(scaffold_dir create "$path" "$mode" 2>&1)" || fail "$identity; no install was attempted"
+    if [[ -n "$identity" ]]; then
+      HARNESS_CREATED_DIRS+=("$identity $path")
+      log "scaffolding: created previously absent $path"
+    fi
   done
 }
 
@@ -514,26 +553,25 @@ restore_linger() {
 # never names a product unit, and is reported separately from the product
 # uninstall so no product restoration claim is credited to the harness.
 cleanup_harness_scaffolding() {
-  [[ "${#HARNESS_CREATED_DIRS[@]}" -gt 0 ]] || return 0
-  local index path uid result="$HARNESS_CLEANUP"
+  local index entry path status result="$HARNESS_CLEANUP"
   local remaining=()
   for ((index = ${#HARNESS_CREATED_DIRS[@]} - 1; index >= 0; index--)); do
-    path="${HARNESS_CREATED_DIRS[index]}"
-    if [[ ! -e "$path" && ! -L "$path" ]]; then
-      result+="${result:+, }already-absent:$path"
-      continue
-    fi
-    uid="$(stat -c '%u' "$path" 2>/dev/null || true)"
-    if [[ -L "$path" || ! -d "$path" || "$uid" != "$ACTUAL_UID" ]]; then
-      result+="${result:+, }drift:$path"
-      continue
-    fi
-    if rmdir -- "$path" 2>/dev/null; then
-      result+="${result:+, }removed-empty:$path"
-    else
-      result+="${result:+, }retained-nonempty:$path"
-      remaining+=("$path")
-    fi
+    entry="${HARNESS_CREATED_DIRS[index]}"
+    path="${entry#* }"
+    status=0
+    scaffold_dir remove "$path" "${entry%% *}" || status=$?
+    case "$status" in
+      0) result+="${result:+, }removed-empty:$path" ;;
+      3)
+        result+="${result:+, }retained-nonempty:$path"
+        # Keep the original parent-first order if product cleanup must run first.
+        remaining=("$entry" ${remaining[@]+"${remaining[@]}"})
+        ;;
+      *)
+        result+="${result:+, }drift:$path"
+        HARNESS_SCAFFOLD_DRIFT='true'
+        ;;
+    esac
   done
   if [[ "${#remaining[@]}" -gt 0 ]]; then
     HARNESS_CREATED_DIRS=("${remaining[@]}")
@@ -541,6 +579,7 @@ cleanup_harness_scaffolding() {
     HARNESS_CREATED_DIRS=()
   fi
   HARNESS_CLEANUP="$result"
+  [[ "$HARNESS_SCAFFOLD_DRIFT" == false && "${#HARNESS_CREATED_DIRS[@]}" -eq 0 ]]
 }
 
 # A later failure after the install command must not bypass cleanup. Run the
@@ -762,6 +801,9 @@ import sys
 
 raw, executable, unit, inputs = (value.strip() for value in sys.argv[1:])
 prefix = "{ path="
+# systemctl prints one line per ExecStart command, including with --value.
+if len(raw.splitlines()) != 1 or raw.count(prefix) != 1:
+    raise SystemExit(f"expected one live ExecStart for {unit}, observed {raw!r}")
 if not raw.startswith(prefix) or not raw.endswith(" }"):
     raise SystemExit(f"unexpected live ExecStart for {unit}: {raw!r}")
 body = raw[len(prefix) : -2]
@@ -888,9 +930,10 @@ state_matches_pre() {
 }
 
 verify_restoration() {
-  cleanup_harness_scaffolding
+  local scaffold_ok=true
+  cleanup_harness_scaffolding || scaffold_ok=false
   manifest_now >"$ARTIFACT_DIR/post-uninstall.manifest"
-  if state_matches_pre; then
+  if [[ "$scaffold_ok" == true ]] && state_matches_pre; then
     RESTORATION='exact'
   else
     RESTORATION='drift'
@@ -919,9 +962,10 @@ verify_restoration() {
 }
 
 installation_touched_artifacts() {
-  cleanup_harness_scaffolding
+  local scaffold_ok=true
+  cleanup_harness_scaffolding || scaffold_ok=false
   manifest_now >"$ARTIFACT_DIR/post-failed-install.manifest"
-  ! state_matches_pre
+  [[ "$scaffold_ok" != true ]] || ! state_matches_pre
 }
 
 init_artifacts
@@ -1033,6 +1077,9 @@ set -e
 if [[ "$INSTALL_EXIT" -ne 0 ]]; then
   INSTALL_REASON="$(tr '\n' ' ' <"$ARTIFACT_DIR/install.stderr" | sed 's/[[:space:]]\+/ /g; s/ $//')"
   if installation_touched_artifacts; then
+    if [[ -L "$RECEIPT_PATH" || ! -f "$RECEIPT_PATH" ]]; then
+      fail 'install refused with restoration drift but without a residual product receipt'
+    fi
     HOOK_INSTALLED="$(if [[ "$(snapshot_tree "$HOOK_ROOT")" != "$PRE_HOOK_TREE" ]]; then printf true; else printf false; fi)"
     PROFILE_INSTALLED="$(if [[ -f "$CARGO_HOME_DIR/config.toml" && "$(hash_file "$CARGO_HOME_DIR/config.toml")" != "$PRE_CARGO_HASH" ]]; then printf true; else printf false; fi)"
     log 'install refused after changing owned artifacts; requiring exact uninstall restoration'
@@ -1178,15 +1225,28 @@ else
 fi
 
 PHASE='trigger'
-BEFORE_INVOCATION="$(systemctl --user show "$SERVICE_NAME" -p InvocationID --value 2>/dev/null || true)"
-START_MS="$(date +%s%3N)"
+# Registration was proven above. Stop only this timer so an hourly job cannot
+# race the explicit systemd start, and reject any already-dispatched work.
+systemctl --user stop "$TIMER_NAME" >"$ARTIFACT_DIR/trigger-isolation.log" 2>&1 ||
+  fail 'cannot stop the verified fixture timer before testing its service; see trigger-isolation.log'
+TIMER_STATE="$(systemctl --user show "$TIMER_NAME" -p ActiveState --value)" || fail 'cannot query fixture timer state'
+SERVICE_STATE="$(systemctl --user show "$SERVICE_NAME" -p ActiveState --value)" || fail 'cannot query fixture service state'
+SERVICE_JOB="$(systemctl --user show "$SERVICE_NAME" --all -p Job)" || fail 'cannot query fixture service job'
+if ! [[ "$TIMER_STATE" == inactive && "$SERVICE_STATE" == inactive && "$SERVICE_JOB" == Job= ]]; then
+  fail "fixture service is not isolated (timer=$TIMER_STATE, service=$SERVICE_STATE, observed job=$SERVICE_JOB; expected inactive/inactive/Job=)"
+fi
+AUDIT_PATH="$ROOT/audit.jsonl"
+EXPECTED_ARTIFACT="$(cat "$ROOT/expected-artifact-path")"
+if ! [[ ! -e "$AUDIT_PATH" && ! -L "$AUDIT_PATH" ]] || [[ ! -d "$EXPECTED_ARTIFACT" ]]; then
+  fail 'fixture audit baseline is not fresh (audit already exists or the aged artifact is missing); refusing to credit an earlier invocation'
+fi
+BEFORE_INVOCATION="$(systemctl --user show "$SERVICE_NAME" -p InvocationID --value)" || fail 'cannot query baseline invocation ID'
 set +e
 timeout --signal=TERM --kill-after=30s "${START_TIMEOUT_SECONDS}s" \
   systemctl --user start "$SERVICE_NAME" \
   >"$ARTIFACT_DIR/trigger.stdout" 2>"$ARTIFACT_DIR/trigger.stderr"
 TRIGGER_STATUS=$?
 set -e
-END_MS="$(date +%s%3N)"
 TRIGGER_COUNT=1
 if command -v journalctl >/dev/null 2>&1; then
   journalctl --user -u "$SERVICE_NAME" -n 100 --no-pager -o cat \
@@ -1197,13 +1257,15 @@ systemctl --user status "$SERVICE_NAME" --no-pager \
 AFTER_RESULT="$(systemctl --user show "$SERVICE_NAME" -p Result --value 2>/dev/null || true)"
 AFTER_EXIT="$(systemctl --user show "$SERVICE_NAME" -p ExecMainStatus --value 2>/dev/null || true)"
 AFTER_INVOCATION="$(systemctl --user show "$SERVICE_NAME" -p InvocationID --value 2>/dev/null || true)"
+AFTER_TIMER_STATE="$(systemctl --user show "$TIMER_NAME" -p ActiveState --value 2>/dev/null || true)"
 
 COMPLETION='failed'
 if [[ "$TRIGGER_STATUS" -eq 124 ]]; then
   TIMED_OUT='true'
   COMPLETION='timeout'
 elif [[ "$TRIGGER_STATUS" -eq 0 && "$AFTER_RESULT" == success &&
-  "$AFTER_EXIT" == 0 && -n "$AFTER_INVOCATION" &&
+  "$AFTER_EXIT" == 0 && "$AFTER_TIMER_STATE" == inactive &&
+  "$AFTER_INVOCATION" =~ ^[0-9a-f]{32}$ && "$AFTER_INVOCATION" != 00000000000000000000000000000000 &&
   "$AFTER_INVOCATION" != "$BEFORE_INVOCATION" ]]; then
   COMPLETION='verified'
 fi
@@ -1211,8 +1273,11 @@ fi
   printf 'trigger_status\t%s\n' "$TRIGGER_STATUS"
   printf 'timed_out\t%s\n' "$TIMED_OUT"
   printf 'timeout_seconds\t%s\n' "$START_TIMEOUT_SECONDS"
-  printf 'start_ms\t%s\n' "$START_MS"
-  printf 'end_ms\t%s\n' "$END_MS"
+  printf 'timer_before\t%s\n' "$TIMER_STATE"
+  printf 'timer_after\t%s\n' "$AFTER_TIMER_STATE"
+  printf 'service_before\t%s\n' "$SERVICE_STATE"
+  printf 'service_job_before\t%s\n' "$SERVICE_JOB"
+  printf 'audit_before\tabsent\n'
   printf 'before_invocation\t%s\n' "$BEFORE_INVOCATION"
   printf 'after_invocation\t%s\n' "$AFTER_INVOCATION"
   printf 'result\t%s\n' "$AFTER_RESULT"
@@ -1220,34 +1285,35 @@ fi
   printf 'completion\t%s\n' "$COMPLETION"
 } >"$ARTIFACT_DIR/trigger-verification.txt"
 
+AUDIT_CAPTURED='false'
+if [[ "$COMPLETION" == verified && -f "$AUDIT_PATH" && ! -L "$AUDIT_PATH" ]]; then
+  cp "$AUDIT_PATH" "$ARTIFACT_DIR/audit.jsonl"
+  AUDIT_CAPTURED='true'
+fi
+
 run_uninstall
 if [[ "$UNINSTALL_EXIT" -ne 0 ]]; then
-  fail "uninstall failed after the timer ran: $(tr '\n' ' ' <"$ARTIFACT_DIR/uninstall.stderr")"
+  fail "uninstall failed after the native service start: $(tr '\n' ' ' <"$ARTIFACT_DIR/uninstall.stderr")"
 fi
 require_uninstall_removed 'complete lifecycle'
 verify_restoration
 
 if [[ "$COMPLETION" != verified ]]; then
   if [[ "$TIMED_OUT" == true ]]; then
-    nonpass "the registered hourly timer was triggered once but the native start timed out after ${START_TIMEOUT_SECONDS}s (result=$AFTER_RESULT, exec=$AFTER_EXIT); uninstall removed the timer and restored the pre-install state"
+    nonpass "the registered service was started once but timed out after ${START_TIMEOUT_SECONDS}s (result=$AFTER_RESULT, exec=$AFTER_EXIT); uninstall removed the timer and restored the pre-install state"
   fi
-  nonpass "the registered hourly timer was triggered once but did not complete successfully (result=$AFTER_RESULT, exec=$AFTER_EXIT); uninstall removed the timer and restored the pre-install state"
+  nonpass "the registered service was started once but the isolated invocation could not be verified (result=$AFTER_RESULT, exec=$AFTER_EXIT); uninstall removed the timer and restored the pre-install state"
 fi
 
 PHASE='audit'
-AUDIT_PATH="$ROOT/audit.jsonl"
-if [[ ! -f "$AUDIT_PATH" ]]; then
-  fail 'scheduled maintain completed but did not create the configured ferun.audit/v1 file; no full lifecycle pass is claimed'
+if [[ "$AUDIT_CAPTURED" != true ]]; then
+  fail 'the new systemd invocation completed but did not create the configured ferun.audit/v1 file; no full lifecycle pass is claimed'
 fi
-cp "$AUDIT_PATH" "$ARTIFACT_DIR/audit.jsonl"
-if ! python3 - "$AUDIT_PATH" "$START_MS" "$END_MS" "$ROOT/repo/target" \
-  "$(cat "$ROOT/expected-artifact-path")" >"$ARTIFACT_DIR/audit.fields" <<'PY'
+if ! python3 - "$ARTIFACT_DIR/audit.jsonl" "$EXPECTED_ARTIFACT" >"$ARTIFACT_DIR/audit.fields" <<'PY'
 import json
 import sys
 
-path, start, end, target, expected_artifact = sys.argv[1:]
-start = int(start) - 2_000
-end = int(end) + 2_000
+path, expected_artifact = sys.argv[1:]
 records = []
 with open(path, encoding="utf-8") as handle:
     for line in handle:
@@ -1269,7 +1335,6 @@ for record in records:
     affected = record.get("path")
     if (
         isinstance(ts, int)
-        and start <= ts <= end
         and command in {"gc", "dedupe"}
         and isinstance(action, str)
         and status == "ok"
@@ -1286,7 +1351,7 @@ print("ts\t" + str(chosen.get("ts_unix_ms")))
 print("path\t" + str(chosen.get("path")))
 PY
 then
-  fail 'scheduled maintain produced no fresh positive ferun.audit/v1 record linked to this fixture and trigger window; no full lifecycle pass is claimed'
+  fail 'the isolated systemd invocation produced no positive ferun.audit/v1 record for this fixture; no full lifecycle pass is claimed'
 fi
 AUDIT_RECORDS="$(awk -F '\t' '$1 == "records" { print $2 }' "$ARTIFACT_DIR/audit.fields")"
 AUDIT_ACTION="$(awk -F '\t' '$1 == "action" { print $2 }' "$ARTIFACT_DIR/audit.fields")"
