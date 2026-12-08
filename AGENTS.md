@@ -37,5 +37,12 @@ comparison failure must print the **observed output** (or the observed
 line/value) and the expected value. If a required platform sample is missing,
 add or extend a read-only hosted sample collector; never fabricate output and
 never run `ferun install`, `ferun seed`, `ferun maintain`, `--apply`, or a
-scheduler to obtain a sample. The `static-output-fixtures` verify job and
+scheduler to obtain a sample. Never redistribute a captured stream that
+contains host-inherited environment, credentials, or a live launchd print
+environment; withhold the stream and record its ID and reason in the manifest.
+The `static-output-fixtures` verify job and
 `cargo test --locked --test hosted_output_contract` enforce this contract.
+For the PR #5 experiment harness the equivalent sample root is
+`tools/experiment/tests/fixtures/hosted-raw/` and the replay suite is
+`tools/experiment/tests/test_scenario_one_hosted_replay.py`; its
+`HOSTED-REPLAY.md` is the parser/gap inventory for that slice.

@@ -11,7 +11,7 @@
     {
       "group": "product",
       "id": "product.hook-evidence",
-      "reason": "The hosted scenario report stores parsed hook-evidence JSON, not the raw FERUN_HOOK_SEED_EVIDENCE stderr line; HOOK_EVIDENCE_PY success path remains synthetic-only.",
+      "reason": "The authentic 47786309111 FERUN_HOOK_SEED_EVIDENCE line (artifact raw/logs/worktree-add-1.stderr) carries used_before_kib/used_after_kib and the seed report but no before_df/after_df objects, which the current HOOK_EVIDENCE_PY success contract requires. Feeding it as a success replay would fail closed; the 47764260967 line is a seed-failed diagnostic. A successful raw line with before/after df evidence remains the gap.",
       "required_for_full": false
     },
     {
@@ -78,12 +78,6 @@
       "group": "volume",
       "id": "du.sk",
       "reason": "No authentic `du -sk` output is retained by either hosted capture; the `du_kib` shell helper stays without a raw replay.",
-      "required_for_full": false
-    },
-    {
-      "group": "product",
-      "id": "product.hook-evidence-df-shape",
-      "reason": "The authentic 47786309111 FERUN_HOOK_SEED_EVIDENCE line (artifact raw/logs/worktree-add-1.stderr) carries used_before_kib/used_after_kib and the seed report but no before_df/after_df objects, which the current HOOK_EVIDENCE_PY success contract requires. Feeding it as a success replay would fail closed, so it is recorded as a known-real older-shape gap rather than a pass.",
       "required_for_full": false
     }
   ],
