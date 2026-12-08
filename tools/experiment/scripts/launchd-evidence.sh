@@ -14,6 +14,88 @@
 #   * uploaded artifacts are filtered/bounded and never include the ambient
 #     environment or an unrestricted system log.
 
+# Shared by the formal receipt/recovery checks and the focused rollback check.
+LAUNCHD_TRUST_PY="$(cat <<'PY'
+import contextlib
+import os
+import stat
+import sys
+
+
+def check_launchd_acl(fd):
+    if sys.platform != "darwin":
+        return
+    import ctypes as c
+    import errno
+
+    # Match product path trust: ACL_EXTENDED_DENY, never an access grant.
+    libc = c.CDLL(None, use_errno=True)
+    libc.acl_get_fd_np.restype = c.c_void_p
+    libc.acl_get_entry.argtypes = (c.c_void_p, c.c_int, c.POINTER(c.c_void_p))
+    libc.acl_get_tag_type.argtypes = (c.c_void_p, c.POINTER(c.c_uint))
+    libc.acl_free.argtypes = (c.c_void_p,)
+    acl = libc.acl_get_fd_np(fd, 0x100)  # ACL_TYPE_EXTENDED
+    if not acl:
+        if c.get_errno() != errno.ENOENT:
+            raise OSError(c.get_errno(), "cannot inspect path ACL")
+        return
+    try:
+        entry, tag, index = c.c_void_p(), c.c_uint(), 0
+        while libc.acl_get_entry(acl, index, c.byref(entry)) == 0:
+            if libc.acl_get_tag_type(entry, c.byref(tag)) != 0 or tag.value != 2:
+                raise ValueError("path ACL may grant access")
+            index = -1  # ACL_NEXT_ENTRY
+        if c.get_errno() != errno.EINVAL:
+            raise OSError(c.get_errno(), "cannot inspect path ACL entry")
+    finally:
+        libc.acl_free(acl)
+
+
+@contextlib.contextmanager
+def launchd_trusted_dir(path):
+    if not path.startswith("/") or path.startswith("//") or os.path.normpath(path) != path:
+        raise ValueError(f"not an absolute, normalized directory: {path}")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    fd = os.open("/", flags)
+    try:
+        for name in [*filter(None, path.split("/")), None]:
+            meta = os.fstat(fd)
+            root_sticky = meta.st_uid == 0 and meta.st_mode & stat.S_ISVTX
+            if meta.st_uid not in (0, os.geteuid()) or (meta.st_mode & 0o022 and not root_sticky):
+                raise ValueError(f"untrusted ancestor of {path}")
+            check_launchd_acl(fd)
+            if name is None:
+                break
+            child = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def read_launchd_private_file(path):
+    directory, name = os.path.split(path)
+    if name in ("", ".", ".."):
+        raise ValueError(f"not a normalized file path: {path}")
+    with launchd_trusted_dir(directory) as parent:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "rb") as stream:
+            meta = os.fstat(fd)
+            if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_nlink != 1
+                    or meta.st_mode & 0o077 or not 0 < meta.st_size <= 1048576):
+                raise ValueError(f"not a private, singly linked regular file: {path}")
+            check_launchd_acl(fd)
+            data = stream.read(meta.st_size + 1)
+            live = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            fields = ("st_dev", "st_ino", "st_mode", "st_uid", "st_nlink", "st_size",
+                      "st_mtime_ns", "st_ctime_ns")
+            if len(data) != meta.st_size or any(getattr(meta, k) != getattr(live, k) for k in fields):
+                raise ValueError(f"file changed while reading: {path}")
+            return data
+PY
+)"
+
 launchd_evidence_sha256() {
     shasum -a 256 "$1" | awk '{print $1}'
 }

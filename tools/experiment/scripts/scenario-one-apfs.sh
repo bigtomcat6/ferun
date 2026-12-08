@@ -2464,6 +2464,7 @@ from pathlib import Path
 LABEL_RE = re.compile(
     r"^io\.github\.ferun\.maintenance\.([0-9a-f]{32})\.(stdout|stderr)\.log$"
 )
+WINDOW_NS = 3600 * 1_000_000_000
 
 
 def deadline(now, wait, start, budget, reserve):
@@ -2477,14 +2478,6 @@ def real(value):
     return os.path.realpath(value) if isinstance(value, str) and os.path.isabs(value) else None
 
 
-def load_json(path, what):
-    try:
-        with open(path, encoding="utf-8") as stream:
-            return json.load(stream)
-    except (OSError, ValueError) as error:
-        raise ValueError(f"{what} unreadable: {error}")
-
-
 def launch_status(args, timeout):
     # Status-only: never read or retain launchctl stdout/stderr.  The exact
     # numeric exit status is the only authority here.
@@ -2495,11 +2488,11 @@ def launch_status(args, timeout):
     return completed.returncode
 
 
-def log_snapshot(path, uid, expected=None):
+def log_snapshot(path, uid, expected):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return None, b""
+    except FileNotFoundError as error:
+        raise ValueError(f"receipt-owned scheduler log is missing: {path}") from error
     with os.fdopen(fd, "rb") as stream:
         meta = os.fstat(stream.fileno())
         if not stat.S_ISREG(meta.st_mode):
@@ -2508,18 +2501,17 @@ def log_snapshot(path, uid, expected=None):
             raise ValueError(f"owned scheduler log is not owned by UID {uid}: {path}")
         if meta.st_nlink != 1:
             raise ValueError(f"owned scheduler log is not singly linked: {path}")
-        if expected is not None:
-            if not isinstance(expected, dict):
-                raise ValueError(f"receipt-owned scheduler log identity is not an object: {path}")
-            if expected.get("path") != path:
-                raise ValueError(f"owned scheduler log path differs from the receipt: {path}")
-            for key, observed in (("device", meta.st_dev), ("inode", meta.st_ino),
-                                  ("mode", meta.st_mode)):
-                stored = expected.get(key)
-                if type(stored) is not int or stored != observed:
-                    raise ValueError(
-                        f"owned scheduler log {key} differs from the receipt: {path}"
-                    )
+        if not isinstance(expected, dict):
+            raise ValueError(f"receipt-owned scheduler log identity is not an object: {path}")
+        if expected.get("path") != path:
+            raise ValueError(f"owned scheduler log path differs from the receipt: {path}")
+        for key, observed in (("device", meta.st_dev), ("inode", meta.st_ino),
+                              ("mode", meta.st_mode)):
+            stored = expected.get(key)
+            if type(stored) is not int or stored != observed:
+                raise ValueError(
+                    f"owned scheduler log {key} differs from the receipt: {path}"
+                )
         data = stream.read(meta.st_size)
         if len(data) != meta.st_size:
             raise ValueError(f"owned scheduler log was truncated while reading: {path}")
@@ -2543,7 +2535,10 @@ def receipt_ownership(receipt_path, definition_path, inputs_path, service,
     nothing here trusts a ``launchctl print`` payload.
     """
     uid = os.getuid()
-    receipt = load_json(receipt_path, "install receipt")
+    try:
+        receipt = json.loads(read_launchd_private_file(receipt_path))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"install receipt unreadable or untrusted: {error}") from error
     if not isinstance(receipt, dict):
         raise ValueError("install receipt is not an object")
     if receipt.get("schema") != "ferun.install.receipt/v1":
@@ -2690,7 +2685,7 @@ def exclusive_anchor(value):
 
 def exclusive_window(anchor, where):
     elapsed = time.monotonic_ns() - anchor
-    if elapsed < 0 or elapsed >= 3600 * 1_000_000_000:
+    if elapsed < 0 or elapsed >= WINDOW_NS:
         raise ValueError(
             f"exclusive kickstart window is unknown or not strictly <3600s at {where}; "
             "an automatic hourly run may have fired"
@@ -2778,60 +2773,61 @@ def run(service, index, directory, stdout, stderr, wait, start, budget, reserve,
     if os.path.lexists(audit_path) or os.path.lexists(sidecar_path):
         raise ValueError("maintenance audit or proof sidecar already exists before the run")
     anchor = exclusive_anchor(anchor_ns)
-    window_before = exclusive_window(anchor, "before kickstart")
     now = time.time()
     end = deadline(now, wait, start, budget, reserve)
     monotonic_end = time.monotonic() + (end - now)
 
-    def remaining():
+    def remaining(where):
         left = min(end - time.time(), monotonic_end - time.monotonic())
+        elapsed = exclusive_window(anchor, where)
         if left <= 0:
             raise ValueError("launchd deadline reached without one verified maintenance envelope")
-        return left
+        return min(left, (WINDOW_NS - elapsed) / 1e9)
 
     uid = owned["uid"]
-    identity, prefix = log_snapshot(stdout, uid, owned["stdout_log"])
     domain = f"gui/{uid}"
     proof = None
     data = b""
     domain_rc = target_rc = kickstart_rc = None
     try:
-        domain_rc = launch_status(["print", domain], remaining())
+        domain_rc = launch_status(["print", domain], remaining("before GUI domain probe"))
         if domain_rc != 0:
             raise ValueError(
                 f"GUI domain {domain} is not present (launchctl print exited {domain_rc})"
             )
-        target_rc = launch_status(["print", service], remaining())
+        target_rc = launch_status(["print", service], remaining("before exact target probe"))
         if target_rc != 0:
             raise ValueError(
                 f"receipt-owned service {service} is not present "
                 f"(launchctl print exited {target_rc})"
             )
         # Exactly one receipt-owned kickstart; no direct maintain, no fallback.
-        kickstart_rc = launch_status(["kickstart", service], remaining())
+        identity, prefix = log_snapshot(stdout, uid, owned["stdout_log"])
+        log_snapshot(stderr, uid, owned["stderr_log"])
+        window_before = exclusive_window(anchor, "before kickstart")
+        kickstart_rc = launch_status(["kickstart", service], remaining("before kickstart"))
         if kickstart_rc != 0:
             raise ValueError(f"launchctl kickstart exited {kickstart_rc}")
         while True:
-            exclusive_window(anchor, "awaiting completion")
+            remaining("awaiting completion")
             after_identity, data = log_snapshot(stdout, uid, owned["stdout_log"])
-            if identity is None and after_identity is not None:
-                identity = after_identity
-            if identity is not None and after_identity != identity:
+            if after_identity != identity:
                 raise ValueError("owned launchd stdout rotated (device/inode changed)")
             if not data.startswith(prefix):
                 raise ValueError("owned launchd stdout was truncated or rewritten")
             fresh = data[len(prefix):]
             proof = validate_envelope(fresh, worktree, target, audit_path, sidecar_path)
             if proof is not None:
-                (directory / f"maintenance-{index}.appended.json").write_bytes(fresh)
                 break
-            time.sleep(min(1, remaining()))
-        window_final = exclusive_window(anchor, "final measured observation")
+            time.sleep(min(1, remaining("awaiting completion")))
     finally:
         # Capture the receipt stderr log even when the run proof fails.
         (directory / f"maintenance-{index}.stderr").write_bytes(
             log_snapshot(stderr, uid, owned["stderr_log"])[1]
         )
+    remaining("final measured observation")
+    (directory / f"maintenance-{index}.appended.json").write_bytes(fresh)
+    window_final = exclusive_window(anchor, "final measured observation")
     result = {
         "schema": "ferun.scenario-one.launchd-status-proof/v1",
         "service_target": service,
@@ -2844,8 +2840,8 @@ def run(service, index, directory, stdout, stderr, wait, start, budget, reserve,
         "target_print_exit_code": target_rc,
         "kickstart_exit_code": kickstart_rc,
         "kickstart_count": 1,
-        "log_dev": identity[0] if identity is not None else None,
-        "log_ino": identity[1] if identity is not None else None,
+        "log_dev": identity[0],
+        "log_ino": identity[1],
         "stdout_bytes_before": len(prefix),
         "stdout_bytes_after": len(data),
         "fresh_bytes": len(data) - len(prefix),
@@ -2858,7 +2854,7 @@ def run(service, index, directory, stdout, stderr, wait, start, budget, reserve,
         "kickstart_window_anchor_ns": anchor,
         "kickstart_window_elapsed_before_ns": window_before,
         "kickstart_window_elapsed_final_ns": window_final,
-        "kickstart_window_limit_ns": 3600 * 1_000_000_000,
+        "kickstart_window_limit_ns": WINDOW_NS,
     }
     print(json.dumps(result, sort_keys=True))
 
@@ -6830,12 +6826,31 @@ print(json.dumps({"ts_unix": time.time(), "event": sys.argv[1], **extra}, sort_k
 PY
 }
 
+exclusive_kickstart_window_ok() {
+  local anchor="${JOB_INSTALL_MONOTONIC_NS:-}"
+  case "$anchor" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  "$PYTHON" - "$anchor" <<'PY'
+import sys
+import time
+
+anchor = int(sys.argv[1])
+elapsed = time.monotonic_ns() - anchor
+raise SystemExit(0 if anchor > 0 and 0 <= elapsed < 3600 * 1_000_000_000 else 1)
+PY
+}
+
 # The installed hook runner selects its donor from this single
 # owner-controlled tuple.  Replace the whole document atomically so an hourly
 # scheduler run can never observe a partial manifest.
 write_maintenance_inputs() {
   local worktree="$1" target="$2" audit="$3"
   local tmp="$MAINTENANCE_INPUTS.tmp.$$"
+  if [ "${INSTALL_ACTIVE:-0}" = "1" ]; then
+    exclusive_kickstart_window_ok ||
+      block "exclusive kickstart window is unknown or not strictly <3600s; refusing to change installed maintenance inputs"
+  fi
   mkdir -p "$(dirname "$audit")" "$(dirname "$MAINTENANCE_INPUTS")"
   "$PYTHON" - "$tmp" "$worktree" "$target" "$STOCK_CARGO" "$audit" <<'PY'
 import json, os, sys
@@ -6857,6 +6872,10 @@ with open(out, "w", encoding="utf-8") as stream:
     stream.write("\n")
 PY
   chmod 0600 "$tmp"
+  if [ "${INSTALL_ACTIVE:-0}" = "1" ] && ! exclusive_kickstart_window_ok; then
+    rm -f "$tmp"
+    block "exclusive kickstart window is unknown or not strictly <3600s; refusing to replace installed maintenance inputs"
+  fi
   mv -f "$tmp" "$MAINTENANCE_INPUTS"
 }
 
@@ -7195,33 +7214,52 @@ ferun_uninstall() {
   local stdout="$RAW_DIR/logs/uninstall.stdout.json"
   local stderr="$RAW_DIR/logs/uninstall.stderr.log"
   local verify="$REPORT_DIR/uninstall.json"
-  local rc=0
+  local rc=0 verifier
   local expected_hook="${INSTALL_HOOK_PATH:-$GIT_ROOT/post-checkout}"
   local expected_profile="${INSTALL_PROFILE_PATH:-$MEASURED_CARGO_HOME/config.toml}"
   local expected_receipt="${INSTALL_RECEIPT:-$MEASURED_HOME/Library/Application Support/ferun/install-receipt.json}"
+  local expected_definition="${INSTALL_DEFINITION:-$MEASURED_HOME/Library/LaunchAgents/io.github.ferun.maintenance.plist}"
   set +e
-  ( cd "$MOUNT" && "${measured_env[@]}" "$FERUN_BIN" uninstall --json ) \
-    > "$stdout" 2> "$stderr"
+  # This invocation alone may create the private report used as recovery authority.
+  ( umask 077; set -C; cd "$MOUNT" && "${measured_env[@]}" "$FERUN_BIN" uninstall --json \
+      > "$stdout" 2> "$stderr" )
   rc=$?
-  "$PYTHON" - "$verify" "$stdout" "$stderr" "$rc" \
-    "$expected_hook" "$expected_profile" "$expected_receipt" \
-    "${INSTALL_DEFINITION:-}" "${INSTALL_SERVICE_TARGET:-}" \
-    "${INSTALL_STDOUT_PATH:-}" "${INSTALL_STDERR_PATH:-}" \
-    "$MEASURED_HOME" "$MEASURED_CARGO_HOME" <<'PY'
+  verifier="$(cat <<'PY'
 import json, os, re, subprocess, sys
 (out, stdout_path, stderr_path, rc, hook_path, profile_path, receipt_path,
  definition_path, service_target, owned_stdout, owned_stderr, home,
  cargo_home) = sys.argv[1:14]
 errors = []
 try:
-    report = json.load(open(stdout_path, encoding="utf-8"))
-except Exception as err:
+    report = json.loads(read_launchd_private_file(stdout_path))
+    if not isinstance(report, dict):
+        raise ValueError("not a JSON object")
+except (OSError, ValueError) as err:
     report = {"read_error": str(err)}
     errors.append(f"uninstall report unreadable: {err}")
 if report.get("schema") != "ferun.uninstall/v1":
     errors.append(f"uninstall schema {report.get('schema')!r} != 'ferun.uninstall/v1'")
 if int(rc) != 0:
     errors.append(f"ferun uninstall exited {rc}")
+if not service_target:
+    # A no-op uninstall cannot identify a target, only a receipt-owned removal can.
+    scheduler = report.get("scheduler")
+    candidate = scheduler.get("service_target") if isinstance(scheduler, dict) else None
+    match = re.fullmatch(r"gui/([0-9]+)/(io\.github\.ferun\.maintenance\.[0-9a-f]{32})",
+                         candidate) if isinstance(candidate, str) else None
+    if (not errors and report.get("action") == "uninstall" and report.get("removed") is True
+            and type(report.get("recovered_pending")) is bool and report.get("receipt") == receipt_path
+            and match and match.group(1) == str(os.getuid())
+            and scheduler.get("platform") == "launchd" and scheduler.get("registered") is False
+            and scheduler.get("definition_dir") == os.path.dirname(definition_path)
+            and scheduler.get("files") == [definition_path]):
+        state_dir = os.path.dirname(receipt_path)
+        expected_out = os.path.join(state_dir, match.group(2) + ".stdout.log")
+        expected_err = os.path.join(state_dir, match.group(2) + ".stderr.log")
+        if scheduler.get("stdout_path") == expected_out and scheduler.get("stderr_path") == expected_err:
+            service_target, owned_stdout, owned_stderr = candidate, expected_out, expected_err
+    if not service_target:
+        errors.append("owned launchd target is unknown; successful receipt-owned recovery did not identify it")
 try:
     stderr_text = open(stderr_path, encoding="utf-8", errors="replace").read()
 except OSError:
@@ -7321,10 +7359,9 @@ payload = {
         "task_definition": not (
             definition_path and os.path.lexists(definition_path)
         ),
-        "owned_stdout": not (owned_stdout and os.path.lexists(owned_stdout)),
-        "owned_stderr": not (owned_stderr and os.path.lexists(owned_stderr)),
-        "launchd_job": launchd_absence["status"] == "absent"
-        if service_target else True,
+        "owned_stdout": bool(owned_stdout) and not os.path.lexists(owned_stdout),
+        "owned_stderr": bool(owned_stderr) and not os.path.lexists(owned_stderr),
+        "launchd_job": launchd_absence["status"] == "absent",
     },
 }
 with open(out, "w", encoding="utf-8") as stream:
@@ -7334,6 +7371,12 @@ for error in errors:
     print(error, file=sys.stderr)
 raise SystemExit(0 if not errors else 3)
 PY
+)"
+  "$PYTHON" -c "$LAUNCHD_TRUST_PY"$'\n'"$verifier" "$verify" "$stdout" "$stderr" "$rc" \
+    "$expected_hook" "$expected_profile" "$expected_receipt" \
+    "$expected_definition" "${INSTALL_SERVICE_TARGET:-}" \
+    "${INSTALL_STDOUT_PATH:-}" "${INSTALL_STDERR_PATH:-}" \
+    "$MEASURED_HOME" "$MEASURED_CARGO_HOME"
   local verify_rc=$?
   if [ "$verify_rc" -ne 0 ]; then
     # Cleanup is not proven: retain the measured volume rather than detach it.
@@ -10822,21 +10865,6 @@ PY
 # attributed exclusively to the harness while the monotonic clock since the
 # fresh install is strictly below the job's 3600s StartInterval.  An unknown
 # anchor or an elapsed >= 3600s fails closed.
-exclusive_kickstart_window_ok() {
-  local anchor="${JOB_INSTALL_MONOTONIC_NS:-}"
-  case "$anchor" in
-    ''|*[!0-9]*) return 1 ;;
-  esac
-  "$PYTHON" - "$anchor" <<'PY'
-import sys
-import time
-
-anchor = int(sys.argv[1])
-elapsed = time.monotonic_ns() - anchor
-raise SystemExit(0 if 0 <= elapsed < 3600 * 1_000_000_000 else 1)
-PY
-}
-
 # The only scheduler mutation is the product receipt's own
 # `launchctl kickstart gui/<uid>/<label>`, issued exactly once after the
 # internal install receipt proves the GUI UID, fixed argv/inputs, exact
@@ -10872,13 +10900,10 @@ run_maintenance() {
   # hourly job.  Point it at this completed tuple immediately before the run.
   write_maintenance_inputs "$worktree" "$target" "$audit"
 
-  exclusive_kickstart_window_ok ||
-    block "exclusive kickstart window is unknown or not strictly <3600s since the fresh install; an automatic hourly run may have fired; refusing kickstart attribution: anchor=${JOB_INSTALL_MONOTONIC_NS:-unset}"
-
   used_before="$(df_used_stable "$MOUNT" "maintenance-$index-$ARM-before" "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
   df -kP "$MOUNT" > "$REPORT_DIR/df/gc-$index-before.txt"
 
-  if ! observed="$("$PYTHON" -c "$LAUNCHD_RUN_PY" run "$INSTALL_SERVICE_TARGET" "$index" \
+  if ! observed="$("$PYTHON" -c "$LAUNCHD_TRUST_PY"$'\n'"$LAUNCHD_RUN_PY" run "$INSTALL_SERVICE_TARGET" "$index" \
     "$RAW_DIR/logs" "$stdout_path" "$stderr_path" "$LAUNCHD_WAIT_SECONDS" \
     "$JOB_START_EPOCH" "$budget" "$PREFLIGHT_RESERVE_SECONDS" \
     "$INSTALL_RECEIPT" "$INSTALL_DEFINITION" "$MAINTENANCE_INPUTS" \
@@ -10887,10 +10912,12 @@ run_maintenance() {
     cat "$log" >&2
     block "launchd maintenance in wt-$index did not prove exactly one fresh receipt-owned maintenance envelope; no direct maintain fallback; service=$INSTALL_SERVICE_TARGET log=$log"
   fi
-  printf '%s\n' "$observed" > "$proof_path"
   used_after="$(df_used_stable "$MOUNT" "maintenance-$index-$ARM-after" "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
   delta=$((used_after - used_before))
   df -kP "$MOUNT" > "$REPORT_DIR/df/gc-$index-after.txt"
+  exclusive_kickstart_window_ok ||
+    block "final measured observation was not strictly <3600s since the fresh install; refusing kickstart attribution"
+  printf '%s\n' "$observed" > "$proof_path"
 
   [ -f "$audit" ] && cp "$audit" "$REPORT_DIR/gc/audit-$index.json" 2>/dev/null || true
   [ -f "$sidecar" ] && cp "$sidecar" "$REPORT_DIR/gc/audit-$index.maintenance.jsonl" 2>/dev/null || true

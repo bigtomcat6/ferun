@@ -358,8 +358,10 @@ PY
     mkdir -m 0700 "$WORK/diagnostics"
     : >"$WORK/product-pending"
     (
+        # Fix the hook and config locations that rollback verification checks.
         env -i HOME="$ISO_HOME" CARGO_HOME="$ISO_HOME/.cargo" \
             TMPDIR="$ISO_HOME/tmp" PATH="${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}" \
+            GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_GLOBAL="$ISO_HOME/.gitconfig" \
             FERUN_LAUNCHD_DIAGNOSTICS_DIR="$WORK/diagnostics" \
             "$bin" install --inputs "$WORK/install/inputs.json" \
             --hook-root "$hook_root" --cargo "$cargo" --json
@@ -371,6 +373,7 @@ PY
         (
             env -i HOME="$ISO_HOME" CARGO_HOME="$ISO_HOME/.cargo" \
                 TMPDIR="$ISO_HOME/tmp" PATH="${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}" \
+                GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_GLOBAL="$ISO_HOME/.gitconfig" \
                 "$bin" uninstall --json
         ) >"$WORK/install/uninstall.stdout.json" 2>"$WORK/install/uninstall.stderr.log" || uninstall_rc=$?
         echo "$uninstall_rc" >"$OUT/uninstall-rc.txt"
@@ -392,7 +395,69 @@ PY
 # On any doubt the caller keeps product-pending, so replay and detach stay
 # blocked until the product-owned cleanup is verified.
 verify_product_cleanup() {
-    local report="$1" evidence target receipt definition owned_stdout owned_stderr
+    local report="$1" mode="${2:-uninstall}" evidence target receipt definition owned_stdout owned_stderr verifier
+    if [ "$mode" = rollback ]; then
+        # A failed bootstrap has no install JSON. Bind the absence probe to the
+        # exact private attempt bytes (and to the bytes selected for replay).
+        verifier="$(cat <<'PY'
+import hashlib, plistlib, re, subprocess
+
+attempt, home, work, replay_sha = sys.argv[1:5]
+match = re.fullmatch(r"attempt-([0-9a-f]{32})", os.path.basename(attempt))
+if not match or os.path.dirname(attempt) != os.path.join(work, "diagnostics"):
+    sys.exit("not the focused product's private attempt")
+label = f"io.github.ferun.maintenance.{match.group(1)}"
+state = os.path.join(home, "Library", "Application Support", "ferun")
+stdout = os.path.join(state, label + ".stdout.log")
+stderr = os.path.join(state, label + ".stderr.log")
+
+def absent(path):
+    directory, name = os.path.split(path)
+    try:
+        with launchd_trusted_dir(directory) as parent:
+            os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    return False
+
+try:
+    for directory in (os.path.dirname(attempt), attempt):
+        with launchd_trusted_dir(directory) as fd:
+            meta = os.fstat(fd)
+            if meta.st_uid != os.geteuid() or meta.st_mode & 0o077:
+                sys.exit("diagnostic attempt is not owner-only")
+    raw = read_launchd_private_file(os.path.join(attempt, "definition.plist.bytes"))
+    doc = plistlib.loads(raw)
+    if (hashlib.sha256(raw).hexdigest() != replay_sha or not isinstance(doc, dict)
+            or doc.get("Label") != label or doc.get("StandardOutPath") != stdout
+            or doc.get("StandardErrorPath") != stderr):
+        sys.exit("private attempt does not bind exact label and log paths")
+    with launchd_trusted_dir(home):
+        pass
+    for path in (os.path.join(state, "install-receipt.json"), stdout, stderr,
+                 os.path.join(home, "Library", "LaunchAgents", "io.github.ferun.maintenance.plist"),
+                 os.path.join(home, ".cargo", "config.toml"),
+                 os.path.join(work, "install", "repo", "post-checkout")):
+        if not absent(path):
+            sys.exit(f"focused product residue remains: {path}")
+    config = os.path.join(home, ".gitconfig")
+    if not absent(config):
+        if not stat.S_ISREG(os.lstat(config).st_mode) or subprocess.run(
+            ["/usr/bin/git", "config", "--file", config, "--get", "core.hooksPath"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ).returncode != 1:
+            sys.exit("focused product global hooks config is not verifiably clear")
+except (OSError, ValueError, plistlib.InvalidFileException):
+    sys.exit("cannot prove private focused attempt and product path absence")
+print(label)
+PY
+)"
+        target="$(python3 -c "$LAUNCHD_TRUST_PY"$'\n'"$verifier" \
+            "$report" "$ISO_HOME" "$WORK" "$ACTUAL_SHA")" || return 1
+        probe_status "$target" "$OUT/input" || return 1
+        [ "$PROBE_STATUS" = absent ]
+        return $?
+    fi
     [ -f "$report" ] || return 1
     evidence="$(python3 - "$report" "$ISO_HOME" <<'PY'
 import json
@@ -855,7 +920,7 @@ mode_run() {
     fi
 
     if [ -e "$WORK/product-pending" ]; then
-        verify_product_cleanup "$WORK/install/install.stdout.json" ||
+        verify_product_cleanup "$ATTEMPT_DIR" rollback ||
             fail "focused install rollback did not prove product-owned receipt/definition/log cleanup and exact label absence; retaining recovery and refusing replay" 3
         rm "$WORK/product-pending"
     fi

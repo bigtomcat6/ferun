@@ -51,8 +51,11 @@ Rules enforced by the harness:
   (no bootout, unlink or detach), and pending stops every later cell.
   The active recovery record is created exclusively and never overwritten.
   Focused install/rollback must also prove the product-owned receipt,
-  definition and log paths are gone before replay or detach; otherwise the
-  recovery record is retained. No sudo, no `ferun maintain`, no `kickstart`.
+  definition and log paths are gone before replay or detach. After a failed
+  install there is no success JSON: the private attempt's exact plist binds
+  the label and log paths, and any remaining product hook or config also
+  blocks replay. If absence is uncertain, the recovery marker is retained.
+  No sudo, no `ferun maintain`, no `kickstart`.
 
 ## Static gate (earliest dependency of both routes)
 

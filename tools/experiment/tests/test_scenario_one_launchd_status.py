@@ -18,18 +18,26 @@ import io
 import json
 import os
 import plistlib
+import shlex
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / "tools" / "experiment" / "scripts" / "scenario-one-apfs.sh"
 MARKER = 'LAUNCHD_RUN_PY="$(cat <<\'PY\'\n'
 PRODUCT = ROOT / "tools" / "experiment" / "tests" / "fixtures" / "hosted-raw" / "product"
 RUNNER_PREFIX = "/Users/runner/work/_temp/scenario-one/ferun-members"
+
+
+def _trust_code() -> str:
+    text = SCRIPT.with_name("launchd-evidence.sh").read_text(encoding="utf-8")
+    marker = 'LAUNCHD_TRUST_PY="$(cat <<\'PY\'\n'
+    return text.split(marker, 1)[1].split('\nPY\n)"', 1)[0]
 
 
 def _module() -> dict:
@@ -40,7 +48,7 @@ def _module() -> dict:
         "\ntry:\n    mode, service, *args = sys.argv[1:]", 1
     )[0]
     module = {"__name__": "launchd-status-only"}
-    exec(compile(body, "LAUNCHD_RUN_PY", "exec"), module)
+    exec(compile(_trust_code() + "\n" + body, "LAUNCHD_RUN_PY", "exec"), module)
     return module
 
 
@@ -51,7 +59,7 @@ def _sha(data: bytes) -> str:
 class LaunchdStatusOnlyProofTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.module = _module()
         self.uid = os.getuid()
         self.nonce = "0123456789abcdef0123456789abcdef"
@@ -169,6 +177,7 @@ class LaunchdStatusOnlyProofTests(unittest.TestCase):
             },
         }
         self.receipt.write_text(json.dumps(document), encoding="utf-8")
+        self.receipt.chmod(0o600)
 
     def _reset_logs(self) -> None:
         # Truncate in place so the receipt-bound inode/mode stay valid.
@@ -346,6 +355,92 @@ class LaunchdStatusOnlyProofTests(unittest.TestCase):
             )
         self.assertIn("differs from the receipt", str(caught.exception))
 
+    def test_receipt_must_be_private_and_not_aliased(self) -> None:
+        calls = []
+        launch = lambda args, timeout: calls.append(args) or 0
+        original = self.receipt.with_name("original-receipt.json")
+        self.receipt.rename(original)
+        self.receipt.symlink_to(original)
+        with self.assertRaises(ValueError):
+            self._run(launch)
+        self.assertEqual(calls, [])
+        self.receipt.unlink()
+        self.receipt.hardlink_to(original)
+        with self.assertRaises(ValueError):
+            self._run(launch)
+        self.assertEqual(calls, [])
+        original.unlink()
+        self.receipt.chmod(0o644)
+        with self.assertRaises(ValueError):
+            self._run(launch)
+        self.assertEqual(calls, [])
+
+    def test_both_receipt_bound_logs_must_exist_before_probing(self) -> None:
+        for log in (self.stdout, self.stderr):
+            with self.subTest(log=log):
+                calls = []
+                saved = log.with_name("saved")
+                log.rename(saved)
+                try:
+                    with self.assertRaisesRegex(ValueError, "scheduler log.*missing"):
+                        self._run(lambda args, timeout: calls.append(args) or 0)
+                    self.assertEqual(calls, [])
+                finally:
+                    saved.rename(log)
+
+    def test_hourly_deadline_bounds_each_probe_and_kickstart(self) -> None:
+        limit = 3600 * 1_000_000_000
+        domain = ["print", f"gui/{self.uid}"]
+        target = ["print", self.service]
+        for completed, expected in ((domain, [domain]), (target, [domain, target])):
+            with self.subTest(crossing=completed):
+                now = limit
+                calls = []
+                self.module["time"] = SimpleNamespace(
+                    time=lambda: 1000.0, monotonic=lambda: now / 1e9,
+                    monotonic_ns=lambda: now,
+                )
+
+                def launch(args, timeout):
+                    nonlocal now
+                    calls.append(args)
+                    if args == completed:
+                        now = limit + 1_000_000_000
+                    self.assertLessEqual(timeout, 1.0, args)
+                    return 0
+
+                with self.assertRaisesRegex(ValueError, "exclusive kickstart window"):
+                    self._run(launch, anchor=1_000_000_000)
+                self.assertEqual(calls, expected)
+
+    def test_cannot_publish_success_if_stderr_observation_crosses_hour(self) -> None:
+        limit = 3600 * 1_000_000_000
+        now = limit
+        self.module["time"] = SimpleNamespace(
+            time=lambda: 1000.0, monotonic=lambda: now / 1e9,
+            monotonic_ns=lambda: now,
+        )
+        snapshot = self.module["log_snapshot"]
+
+        def observed(path, *args):
+            nonlocal now
+            if path == str(self.stderr) and self.sidecar.exists():
+                now = limit + 1_000_000_000
+            return snapshot(path, *args)
+
+        self.module["log_snapshot"] = observed
+
+        def launch(args, timeout):
+            if args[0] == "kickstart":
+                self.audit.write_text("{}\n", encoding="utf-8")
+                self.sidecar.write_bytes(self._sidecar_row())
+                with self.stdout.open("ab") as stream:
+                    stream.write((json.dumps(self.envelope) + "\n").encode())
+            return 0
+
+        with self.assertRaisesRegex(ValueError, "exclusive kickstart window"):
+            self._run(launch, anchor=1_000_000_000)
+
     def test_exclusive_window_rejects_stale_or_unknown_anchor(self) -> None:
         self._reset_logs()
         calls = []
@@ -391,7 +486,7 @@ class FormalUninstallAbsenceTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         text = SCRIPT.read_text(encoding="utf-8")
         start = text.index("ferun_uninstall() {")
         marker = "<<'PY'\n"
@@ -422,29 +517,29 @@ class FormalUninstallAbsenceTests(unittest.TestCase):
         self.cargo_home.mkdir()
         self.out = self.root / "uninstall.json"
         self.report = self.root / "uninstall.stdout.json"
-        self.report.write_text(json.dumps({
-            "schema": "ferun.uninstall/v1",
-            "removed": ["hook", "profile", "scheduler"],
-            "recovered_pending": False,
-        }), encoding="utf-8")
+        self.raw = (ROOT / "tools/experiment/tests/fixtures/hosted-raw/formal-47956854960"
+                    / "raw/uninstall.stdout.json").read_bytes()
+        self.report.write_bytes(self.raw)
+        self.report.chmod(0o600)
         self.stderr = self.root / "uninstall.stderr.log"
         self.stderr.write_bytes(b"")
 
     def tearDown(self) -> None:
         self.temp.cleanup()
 
-    def _run(self, domain_rc: int, target_rc: int) -> tuple[int, dict]:
+    def _run(self, domain_rc: int, target_rc: int, *, known: bool = True,
+             product_rc: int = 0) -> tuple[int, dict]:
         state = self.home / "Library" / "Application Support" / "ferun"
-        code = self.body.replace('"/bin/launchctl"', repr(str(self.stub)))
+        code = _trust_code() + "\n" + self.body.replace('"/bin/launchctl"', repr(str(self.stub)))
         argv = [
             sys.executable, "-c", code,
-            str(self.out), str(self.report), str(self.stderr), "0",
+            str(self.out), str(self.report), str(self.stderr), str(product_rc),
             str(self.root / "hook"), str(self.cargo_home / "config.toml"),
             str(state / "install-receipt.json"),
             str(self.home / "Library" / "LaunchAgents" / "io.github.ferun.maintenance.plist"),
-            self.service,
-            str(state / (self.label + ".stdout.log")),
-            str(state / (self.label + ".stderr.log")),
+            self.service if known else "",
+            str(state / (self.label + ".stdout.log")) if known else "",
+            str(state / (self.label + ".stderr.log")) if known else "",
             str(self.home), str(self.cargo_home),
         ]
         env = dict(
@@ -458,6 +553,52 @@ class FormalUninstallAbsenceTests(unittest.TestCase):
         completed = subprocess.run(argv, text=True, capture_output=True, env=env)
         payload = json.loads(self.out.read_text()) if self.out.exists() else {}
         return completed.returncode, payload
+
+    def _recovery_report(self) -> dict:
+        # Relocate only the modeled run paths in the genuine successful report.
+        report = json.loads(self.raw)
+        state = self.home / "Library" / "Application Support" / "ferun"
+        agents = self.home / "Library" / "LaunchAgents"
+        report.update(receipt=str(state / "install-receipt.json"), recovered_pending=True)
+        report["scheduler"].update(
+            service_target=self.service, definition_dir=str(agents),
+            files=[str(agents / "io.github.ferun.maintenance.plist")],
+            stdout_path=str(state / (self.label + ".stdout.log")),
+            stderr_path=str(state / (self.label + ".stderr.log")),
+        )
+        return report
+
+    def test_early_verification_failure_recovers_exact_uninstalled_target(self) -> None:
+        report = self._recovery_report()
+        self.report.write_text(json.dumps(report), encoding="utf-8")
+        for target_rc, expected in ((113, "absent"), (5, "unknown"), (0, "present")):
+            with self.subTest(target_rc=target_rc):
+                rc, payload = self._run(0, target_rc, known=False)
+                self.assertEqual(payload["launchd_absence"]["status"], expected, payload)
+                self.assertEqual(rc, 0 if expected == "absent" else 3, payload)
+        Path(report["scheduler"]["stderr_path"]).touch()
+        rc, payload = self._run(0, 113, known=False)
+        self.assertEqual(rc, 3, payload)
+        self.assertFalse(payload["verified_absent"]["owned_stderr"], payload)
+
+    def test_missing_or_untrusted_recovery_target_keeps_cleanup_unproven(self) -> None:
+        for reason in ("no-op", "wrong receipt", "wrong log", "nonzero", "symlink"):
+            with self.subTest(reason=reason):
+                report = self._recovery_report()
+                if reason == "no-op":
+                    report.update(removed=False, scheduler=None)
+                elif reason == "wrong receipt":
+                    report["receipt"] += ".other"
+                elif reason == "wrong log":
+                    report["scheduler"]["stdout_path"] += ".other"
+                self.report.write_text(json.dumps(report), encoding="utf-8")
+                if reason == "symlink":
+                    other = self.report.with_suffix(".other")
+                    self.report.rename(other)
+                    self.report.symlink_to(other)
+                rc, payload = self._run(0, 113, known=False, product_rc=int(reason == "nonzero"))
+                self.assertEqual(rc, 3, payload)
+                self.assertFalse(payload["verified_absent"]["launchd_job"], payload)
 
     def test_confirmed_domain_and_exact_113_is_absence(self) -> None:
         rc, payload = self._run(0, 113)
@@ -477,6 +618,30 @@ class FormalUninstallAbsenceTests(unittest.TestCase):
                 self.assertEqual(payload["launchd_absence"]["status"], status)
                 self.assertFalse(payload["verified_absent"]["launchd_job"])
                 self.assertTrue(payload["errors"])
+
+
+class MaintenanceInputDeadlineTests(unittest.TestCase):
+    def test_expired_window_leaves_installed_inputs_unchanged(self) -> None:
+        script = SCRIPT.read_text(encoding="utf-8")
+        functions = []
+        for name in ("exclusive_kickstart_window_ok", "write_maintenance_inputs"):
+            start = script.index(f"\n{name}() {{")
+            end = script.index("\n}\n\n", start)
+            functions.append(script[start:end + 2])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            inputs = root / "inputs.json"
+            inputs.write_text("original")
+            body = "\n".join([
+                "set -euo pipefail", *functions, "INSTALL_ACTIVE=1",
+                'JOB_INSTALL_MONOTONIC_NS=""', "STOCK_CARGO=/bin/true",
+                f"PYTHON={shlex.quote(sys.executable)}", f"MAINTENANCE_INPUTS={shlex.quote(str(inputs))}",
+                "block() { exit 3; }",
+                f"write_maintenance_inputs /work /target {shlex.quote(str(root / 'audit.json'))}",
+            ])
+            completed = subprocess.run(["bash", "-c", body], text=True, capture_output=True)
+            self.assertEqual(inputs.read_text(), "original")
+            self.assertEqual(completed.returncode, 3, completed.stderr)
 
 
 if __name__ == "__main__":

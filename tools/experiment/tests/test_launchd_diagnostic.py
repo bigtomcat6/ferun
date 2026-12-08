@@ -6,6 +6,7 @@ allowlist, and the workflow contracts.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import plistlib
@@ -66,7 +67,7 @@ def write_plist(path: Path, document: dict) -> None:
 class LaunchdDiagnosticInertTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
 
     def tearDown(self) -> None:
         self.temp.cleanup()
@@ -388,6 +389,59 @@ exit "$run_rc"
         self.assertEqual(run("absent"), "fail")
         definition.unlink()
         report.unlink()
+        self.assertEqual(run("absent"), "fail")
+
+    def test_failed_bootstrap_can_prove_rollback_without_install_report(self) -> None:
+        work = self.root
+        home = work / "apfs/home"
+        state = home / "Library/Application Support/ferun"
+        agents = home / "Library/LaunchAgents"
+        hook = work / "install/repo/post-checkout"
+        profile = home / ".cargo/config.toml"
+        for directory in (state, agents, hook.parent, profile.parent):
+            directory.mkdir(parents=True)
+        nonce = "b" * 32
+        label = f"io.github.ferun.maintenance.{nonce}"
+        diag = work / "diagnostics"
+        diag.mkdir(mode=0o700)
+        attempt = diag / f"attempt-{nonce}"
+        attempt.mkdir(mode=0o700)
+        plist = attempt / "definition.plist.bytes"
+        stdout = state / f"{label}.stdout.log"
+        stderr = state / f"{label}.stderr.log"
+        doc = {"Label": label, "StandardOutPath": str(stdout), "StandardErrorPath": str(stderr)}
+        write_plist(plist, doc)
+        plist.chmod(0o600)
+        body = shell_function_body("verify_product_cleanup")
+
+        def run(status: str) -> str:
+            script = (
+                "set -euo pipefail\n"
+                f". {shlex.quote(str(EVIDENCE))}\n"
+                f"WORK={shlex.quote(str(work))}\nISO_HOME={shlex.quote(str(home))}\n"
+                f"OUT={shlex.quote(str(work / 'out'))}\nDOMAIN=gui/{os.getuid()}\n"
+                f"ACTUAL_SHA={hashlib.sha256(plist.read_bytes()).hexdigest()}\n"
+                f"probe_status() {{ [ \"$1\" = {label} ] || exit 88; PROBE_STATUS={status}; }}\n"
+                f"{body}\n"
+                f"if verify_product_cleanup {shlex.quote(str(attempt))} rollback; "
+                "then echo ok; else echo fail; fi\n"
+            )
+            result = subprocess.run([BASH, "-c", script], text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.strip()
+
+        self.assertEqual(run("absent"), "ok")
+        self.assertEqual(run("unknown"), "fail")
+        self.assertEqual(run("present"), "fail")
+        for residue in (state / "install-receipt.json", agents / "io.github.ferun.maintenance.plist",
+                        stdout, stderr, hook, profile):
+            with self.subTest(residue=residue):
+                residue.symlink_to(self.root / "missing")
+                self.assertEqual(run("absent"), "fail")
+                residue.unlink()
+        write_plist(plist, dict(doc, Label="io.github.ferun.maintenance." + "c" * 32))
+        self.assertEqual(run("absent"), "fail")
+        write_plist(plist, dict(doc, StandardOutPath=str(self.root / "not-owned.log")))
         self.assertEqual(run("absent"), "fail")
 
     def test_plist_check_accepts_timer_only(self) -> None:
