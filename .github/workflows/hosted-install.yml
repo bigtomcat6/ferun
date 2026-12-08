@@ -1,25 +1,29 @@
 # Explicit hosted validation for the real Ferun install lifecycle on Linux and
 # Windows.
 #
-# This workflow is manually dispatchable with explicit confirmation and runs
-# from a same-repository, non-draft pull request targeting main, so both hosted
-# cells exercise the current product behavior without changing repository
-# variables, settings, or secrets; it references none.
+# This workflow is manually dispatchable with explicit confirmation. It also
+# runs from any same-repository pull request targeting main, without pinning a
+# head branch, so an opened, synchronized, reopened, or ready-for-review run
+# validates the current pull-request head rather than a stale branch name. It
+# runs again on the merged main commit, so a post-merge advance of main is
+# validated rather than inferred from an older pull-request head. Draft pull
+# requests are intentionally not skipped: a skipped job is not a passing
+# validation.
 #
-# Fork pull requests and other branches are excluded by the same-repository
-# head-ref guards. No secrets are referenced. Actions are pinned to full commit
-# SHAs, job permissions are contents:read only, and both jobs upload their
-# result.json and logs with `if: always()` so a non-pass or failure is as
-# visible as a pass.
+# Fork pull requests are excluded by the same-repository head-repo guard. No
+# secrets, repository variables, or settings are referenced. Actions are pinned
+# to full commit SHAs, job permissions are contents:read only, and both jobs
+# upload their result.json and logs with `if: always()` so a non-pass or failure
+# is as visible as a pass.
 #
 # On Linux the validated user systemd timer is registered by the default build,
-# so the Linux script proves the full lifecycle. On Windows the current product
-# intentionally leaves the native Task Scheduler entry unregistered after the
-# typed `unvalidated_native_scheduler` refusal. Neither script converts a
-# refusal or a missing registration into a pass; unexpected behavior fails
-# closed. A real hosted attempt is a separate verification action; adding this
-# file alone does not run it until a pull request or manual dispatch reaches the
-# workflow.
+# so the Linux script proves the full lifecycle with a real legacy Cargo fixture
+# and a positive ferun.audit/v1 record written by the scheduled maintenance
+# child. On Windows the current product intentionally refuses before any owned
+# file or scheduler entry is created; the Windows script has exactly one passing
+# path: that exact deferred-v0.1 exit code and reason observed with the task and
+# owned files still absent. An unexpected successful native install is a
+# failure, not a second lifecycle pass.
 #
 # The Linux and Windows jobs are intentionally separate so a platform-specific
 # product implementation can land in separate scheduler files later without
@@ -46,6 +50,9 @@ on:
       - synchronize
       - reopened
       - ready_for_review
+  push:
+    branches:
+      - main
 
 permissions:
   contents: read
@@ -66,9 +73,9 @@ jobs:
         (github.event_name == 'workflow_dispatch' &&
          github.event.inputs.confirm == 'yes') ||
         (github.event_name == 'pull_request' &&
-         github.event.pull_request.head.repo.full_name == github.repository &&
-         github.event.pull_request.head.ref == 'feat/v0.1-compression-parity' &&
-         github.event.pull_request.draft == false)
+         github.event.pull_request.head.repo.full_name == github.repository) ||
+        (github.event_name == 'push' &&
+         github.ref == 'refs/heads/main')
       )
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -82,6 +89,21 @@ jobs:
         run: |
           rustc --version
           cargo --version
+      - name: Install pinned legacy Cargo 1.91.1 for the real target fixture
+        shell: bash
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal
+          legacy_cargo="$(rustup which --toolchain 1.91.1 cargo)"
+          legacy_rustc="$(rustup which --toolchain 1.91.1 rustc)"
+          case "$("$legacy_cargo" --version)" in
+            "cargo 1.91.1 "*) ;;
+            *)
+              printf 'error: expected cargo 1.91.1, got %s\n' "$("$legacy_cargo" --version)" >&2
+              exit 1
+              ;;
+          esac
+          printf 'FERUN_HOSTED_LEGACY_CARGO=%s\n' "$legacy_cargo" >>"$GITHUB_ENV"
+          printf 'FERUN_HOSTED_LEGACY_RUSTC=%s\n' "$legacy_rustc" >>"$GITHUB_ENV"
       - name: Build ferun
         shell: bash
         run: cargo build --locked --bin ferun
@@ -125,9 +147,9 @@ jobs:
         (github.event_name == 'workflow_dispatch' &&
          github.event.inputs.confirm == 'yes') ||
         (github.event_name == 'pull_request' &&
-         github.event.pull_request.head.repo.full_name == github.repository &&
-         github.event.pull_request.head.ref == 'feat/v0.1-compression-parity' &&
-         github.event.pull_request.draft == false)
+         github.event.pull_request.head.repo.full_name == github.repository) ||
+        (github.event_name == 'push' &&
+         github.ref == 'refs/heads/main')
       )
     runs-on: windows-latest
     timeout-minutes: 60
