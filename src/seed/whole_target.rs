@@ -211,6 +211,11 @@ fn build_plan(
     let mut all_units: BTreeSet<PathBuf> = BTreeSet::new();
     let mut all_aliases: BTreeSet<PathBuf> = BTreeSet::new();
 
+    // Rejected examples leave a linked `examples/<name>` copy outside the unit
+    // directory. Their ownership must be unique before any alias is pruned;
+    // two observed units claiming the same example path is ambiguous.
+    let example_claims = unique_example_alias_claims(&units)?;
+
     for unit in &units {
         all_units.insert(unit.directory.clone());
         all_aliases.extend(unit.uplift.iter().cloned());
@@ -253,7 +258,27 @@ fn build_plan(
         let canonical_kept_aliases = canonical_relative_set(donor_target, &kept_aliases)?;
         let canonical_all_units = canonical_relative_set(donor_target, &all_units)?;
         let canonical_all_aliases = canonical_relative_set(donor_target, &all_aliases)?;
-        for path in read_dir_sorted(&profile_root)? {
+        let mut dep_info_paths = read_dir_sorted(&profile_root)?;
+        if !example_claims.is_empty() {
+            let examples = profile_root.join("examples");
+            match fs::symlink_metadata(&examples) {
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                    dep_info_paths.extend(read_dir_sorted(&examples)?);
+                }
+                Ok(_) => {
+                    return Err(member_trial::PlanError::new(
+                        "path",
+                        format!(
+                            "example output directory {} is not a real directory",
+                            examples.display()
+                        ),
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error(&examples, error)),
+            }
+        }
+        for path in dep_info_paths {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
@@ -663,6 +688,35 @@ fn io_error(path: &Path, error: std::io::Error) -> member_trial::PlanError {
     member_trial::PlanError::new("io", format!("{}: {error}", path.display()))
 }
 
+/// Reject duplicate ownership of Cargo's rejected `examples/<name>` aliases.
+///
+/// The returned map is also the signal that the examples directory must be
+/// included in dep-info alias scanning. An empty map means no example alias
+/// was observed and the directory is not touched.
+fn unique_example_alias_claims(
+    units: &[UnitFacts],
+) -> Result<BTreeMap<PathBuf, usize>, member_trial::PlanError> {
+    let example_prefix = Path::new("debug").join("examples");
+    let mut claims: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    for unit in units {
+        for alias in &unit.uplift {
+            if alias.starts_with(&example_prefix) {
+                *claims.entry(alias.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    if let Some((path, count)) = claims.iter().find(|(_, count)| **count > 1) {
+        return Err(member_trial::PlanError::new(
+            "path",
+            format!(
+                "example alias {} is claimed by {count} observed units; refusing to guess",
+                path.display()
+            ),
+        ));
+    }
+    Ok(claims)
+}
+
 fn incremental_matches(name: &str, target: &str) -> bool {
     let Some(rest) = name.strip_prefix(target) else {
         return false;
@@ -726,6 +780,31 @@ fn preserved_tag(donor_target: &Path) -> Result<PreservedTag, member_trial::Plan
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn duplicate_example_alias_claims_fail_closed() {
+        let unit = |package: &str, hash: &str| UnitFacts {
+            package: package.to_owned(),
+            hash: hash.to_owned(),
+            origin: member_trial::PackageOrigin::LocalPath,
+            directory: PathBuf::from(format!("debug/build/{package}/{hash}")),
+            uplift: vec![PathBuf::from("debug/examples/demo")],
+        };
+        let error = unique_example_alias_claims(&[
+            unit("one", "0000000000000000"),
+            unit("two", "1111111111111111"),
+        ])
+        .expect_err("duplicate example alias ownership must fail closed");
+        assert_eq!(error.kind(), "path");
+        assert!(error.to_string().contains("claimed by 2"), "{error}");
+
+        let claims = unique_example_alias_claims(&[unit("one", "0000000000000000")]).unwrap();
+        assert_eq!(
+            claims.get(Path::new("debug/examples/demo")),
+            Some(&1),
+            "a single owner must be recorded"
+        );
+    }
 
     #[test]
     fn incremental_name_matches_only_the_exact_target_prefix() {

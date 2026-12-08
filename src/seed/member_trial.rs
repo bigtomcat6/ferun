@@ -2686,7 +2686,11 @@ fn exact_single(values: &[String]) -> Option<&str> {
 }
 
 fn is_library_metadata_target(target: &MetadataTarget) -> bool {
-    target.kind.iter().chain(&target.crate_types).any(|value| {
+    // Cargo metadata can give a non-library target a library-looking
+    // crate_type (for example `kind=["example"], crate_types=["rlib"]`).
+    // Select the target by its Cargo kind first; crate_types is validated only
+    // after the exact target has been selected.
+    target.kind.iter().any(|value| {
         matches!(
             value.as_str(),
             "lib" | "rlib" | "proc-macro" | "cdylib" | "dylib" | "staticlib"
@@ -3202,6 +3206,125 @@ fn scan_opaque_external_unit(
     Ok(unit)
 }
 
+/// Record Cargo's uplifted `examples/<name>` executable without admitting the
+/// example itself.
+///
+/// An excluded example still leaves a linked copy at
+/// `<profile>/examples/<name>`. The whole-target arm must prune that copy (and
+/// its sibling `.d`) or the rejected example survives the clone. Admission is
+/// not widened: this path is recorded only after proving it is a regular
+/// non-symlink file whose bytes and timestamp match exactly the unit's expected
+/// `out/<name>` output. A present but unprovable alias refuses the plan.
+fn record_example_alias(
+    profile_root: &Path,
+    unit_dir: &Path,
+    class_name: &str,
+    uplift: &mut Vec<PathBuf>,
+) -> Result<(), PlanError> {
+    let examples = profile_root.join("examples");
+    match fs::symlink_metadata(&examples) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(PlanError::new(
+                "path",
+                format!(
+                    "example output directory {} is not a real directory",
+                    examples.display()
+                ),
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(PlanError::new(
+                "io",
+                format!("cannot inspect {}: {error}", examples.display()),
+            ));
+        }
+    }
+    let alias = examples.join(class_name);
+    let mut dep_info_name = OsString::from(class_name);
+    dep_info_name.push(".d");
+    let dep_info = examples.join(dep_info_name);
+    match fs::symlink_metadata(&alias) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(PlanError::new(
+                "path",
+                format!(
+                    "local example alias {} is not a regular non-symlink file",
+                    alias.display()
+                ),
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // A sibling dep-info file without the linked copy is still not
+            // ours to leave behind. Refuse instead of pruning an unproven path.
+            match fs::symlink_metadata(&dep_info) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => {
+                    return Err(PlanError::new(
+                        "io",
+                        format!(
+                            "cannot inspect example dep-info {}: {error}",
+                            dep_info.display()
+                        ),
+                    ));
+                }
+                Ok(_) => {
+                    return Err(PlanError::new(
+                        "path",
+                        format!(
+                            "example dep-info {} exists without a proven alias {}",
+                            dep_info.display(),
+                            alias.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        Err(error) => {
+            return Err(PlanError::new(
+                "io",
+                format!(
+                    "cannot inspect local example alias {}: {error}",
+                    alias.display()
+                ),
+            ));
+        }
+    }
+    let internal = unit_dir.join("out").join(class_name);
+    let internal_metadata = fs::symlink_metadata(&internal).map_err(|error| {
+        PlanError::new(
+            "io",
+            format!(
+                "cannot inspect example unit output {}: {error}",
+                internal.display()
+            ),
+        )
+    })?;
+    if internal_metadata.file_type().is_symlink() || !internal_metadata.is_file() {
+        return Err(PlanError::new(
+            "path",
+            format!(
+                "example unit output {} is not a regular non-symlink file",
+                internal.display()
+            ),
+        ));
+    }
+    if !uplift_matches_internal(&alias, std::slice::from_ref(&internal))? {
+        return Err(PlanError::new(
+            "path",
+            format!(
+                "local example alias {} does not match its unit output {}",
+                alias.display(),
+                internal.display()
+            ),
+        ));
+    }
+    uplift.push(alias);
+    Ok(())
+}
+
 fn scan_unit(
     context: &ScanContext<'_>,
     package: &str,
@@ -3411,6 +3534,9 @@ fn scan_unit(
         None
     };
     let Some((class_kind, class_name, target_flavor)) = class_kind else {
+        if let Some(example_name) = class.strip_prefix("example-") {
+            record_example_alias(context.profile_root, dir, example_name, &mut unit.uplift)?;
+        }
         unit.failure.get_or_insert_with(|| {
             (
                 REASON_UNSUPPORTED_TARGET,
@@ -6189,6 +6315,35 @@ crate/src/lib.rs:
                 .0,
             REASON_UNVERIFIED
         );
+
+        // A same-named non-library target can legitimately carry a crate type
+        // that looks library-ish (for example an example target with
+        // crate_types=["rlib"]). The expected Cargo kind selects the library
+        // target; crate_types is validated only after that selection.
+        let facts = target_facts(
+            "pkg",
+            vec![
+                metadata_target("pkg", &["example"], &["rlib"]),
+                metadata_target("pkg", &["lib"], &["lib"]),
+            ],
+        );
+        assert_eq!(
+            library_target_flavor(&facts, "pkg"),
+            Ok(TargetFlavor::Rlib),
+            "the example kind must not hide the genuine same-named library"
+        );
+        let facts = target_facts(
+            "pkg",
+            vec![
+                metadata_target("pkg", &["lib"], &["lib"]),
+                metadata_target("pkg", &["example"], &["rlib"]),
+            ],
+        );
+        assert_eq!(
+            library_target_flavor(&facts, "pkg"),
+            Ok(TargetFlavor::Rlib),
+            "metadata order must not change the library selection"
+        );
     }
 
     #[test]
@@ -6291,6 +6446,56 @@ crate/src/lib.rs:
                 "files={unit_files:?} targets={targets:?}"
             );
         }
+    }
+
+    #[test]
+    fn example_alias_is_recorded_only_after_ownership_proof() {
+        let temp = TempDir::new().unwrap();
+        let profile = temp.path().join("debug");
+        let unit = profile.join("build/libpkg/0123456789abcdef");
+        let out = unit.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let internal = out.join("demo");
+        fs::write(&internal, b"example-binary\n").unwrap();
+        set_test_mtime(&internal, 100);
+        let examples = profile.join("examples");
+        fs::create_dir_all(&examples).unwrap();
+        let alias = examples.join("demo");
+        fs::write(&alias, b"example-binary\n").unwrap();
+        set_test_mtime(&alias, 100);
+
+        let mut uplift = Vec::new();
+        record_example_alias(&profile, &unit, "demo", &mut uplift).unwrap();
+        assert_eq!(uplift, vec![alias.clone()]);
+
+        fs::write(&alias, b"different-binary\n").unwrap();
+        set_test_mtime(&alias, 100);
+        let error = record_example_alias(&profile, &unit, "demo", &mut uplift)
+            .expect_err("a mismatched example alias must fail closed");
+        assert_eq!(error.kind(), "path");
+        assert!(error.to_string().contains("does not match"), "{error}");
+
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&internal, &alias).unwrap();
+        let error = record_example_alias(&profile, &unit, "demo", &mut uplift)
+            .expect_err("a symlinked example alias must fail closed");
+        assert_eq!(error.kind(), "path");
+        assert!(error.to_string().contains("non-symlink"), "{error}");
+
+        fs::remove_file(&alias).unwrap();
+        let mut missing = Vec::new();
+        record_example_alias(&profile, &unit, "demo", &mut missing).unwrap();
+        assert!(missing.is_empty(), "an absent alias is not invented");
+
+        let dep_info = examples.join("demo.d");
+        fs::write(&dep_info, b"unproven").unwrap();
+        let error = record_example_alias(&profile, &unit, "demo", &mut missing)
+            .expect_err("a dep-info sibling without its alias must fail closed");
+        assert_eq!(error.kind(), "path");
+        assert!(
+            error.to_string().contains("without a proven alias"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -8231,6 +8436,12 @@ crate/src/lib.rs:
                 plan.plan.is_some(),
                 "the admitted rlib/proc-macro units must produce a seed plan"
             );
+            assert_eq!(
+                plan.excluded.len(),
+                16,
+                "the pinned all-targets fixture observed 16 rejected local units: {:?}",
+                plan.excluded
+            );
             for member in &plan.excluded {
                 assert_eq!(
                     member.reason, REASON_UNSUPPORTED_TARGET,
@@ -8280,21 +8491,77 @@ crate/src/lib.rs:
                 .iter()
                 .map(|entry| entry.relative().to_path_buf())
                 .collect();
-            for path in [
-                "debug/build/binpkg",
-                "debug/binpkg",
-                "debug/libcdylibpkg.dylib",
-                "debug/libdylibpkg.dylib",
-                "debug/libstaticlibpkg.a",
-                "debug/libmixedpkg.rlib",
-                "debug/libmixedpkg.dylib",
-            ] {
-                let path = Path::new(path);
+            let example_dir = donor.join("target/debug/examples");
+            let example_entries: BTreeSet<PathBuf> = fs::read_dir(&example_dir)
+                .unwrap_or_else(|error| panic!("read {}: {error}", example_dir.display()))
+                .map(|entry| {
+                    let path = entry.expect("example entry").path();
+                    PathBuf::from("debug/examples")
+                        .join(path.file_name().expect("example entry has a file name"))
+                })
+                .collect();
+            assert_eq!(
+                example_entries,
+                BTreeSet::from([
+                    PathBuf::from("debug/examples/demo"),
+                    PathBuf::from("debug/examples/demo.d"),
+                ]),
+                "the real fixture must expose exactly the example binary and its dep-info"
+            );
+            let assert_rejected_shapes_pruned = |pruned: &BTreeSet<PathBuf>, arm: &str| {
+                for path in [
+                    "debug/build/binpkg",
+                    "debug/binpkg",
+                    "debug/binpkg.d",
+                    "debug/libpkg",
+                    "debug/libpkg.d",
+                    "debug/libcdylibpkg.d",
+                    "debug/libcdylibpkg.dylib",
+                    "debug/libdylibpkg.d",
+                    "debug/libdylibpkg.dylib",
+                    "debug/libstaticlibpkg.a",
+                    "debug/libstaticlibpkg.d",
+                    "debug/libmixedpkg.d",
+                    "debug/libmixedpkg.rlib",
+                    "debug/libmixedpkg.dylib",
+                    "debug/examples/demo",
+                    "debug/examples/demo.d",
+                ] {
+                    let path = Path::new(path);
+                    assert!(
+                        pruned
+                            .iter()
+                            .any(|entry| entry == path || entry.starts_with(path)),
+                        "{arm}: rejected shape {path:?} must be pruned; pruned={pruned:?}"
+                    );
+                }
+            };
+            assert_rejected_shapes_pruned(&pruned, "members");
+
+            // The no-reuse/basic arm must keep the same safety even when no
+            // member plan is available: every local unit and every linked
+            // alias, including the rejected example and its sibling .d, is
+            // dropped.
+            let basic = crate::seed::whole_target::plan_basic(
+                &donor,
+                &recipient,
+                &metadata,
+                crate::seed::staging::directory_identity_of(&recipient).unwrap(),
+            )
+            .expect("whole-target basic plan");
+            assert_eq!(basic.admitted, 0);
+            assert_eq!(basic.excluded, 19);
+            let basic_pruned: BTreeSet<PathBuf> = basic
+                .plan
+                .prune()
+                .iter()
+                .map(|entry| entry.relative().to_path_buf())
+                .collect();
+            assert_rejected_shapes_pruned(&basic_pruned, "basic/no-reuse");
+            for relative in &example_entries {
                 assert!(
-                    pruned
-                        .iter()
-                        .any(|entry| entry == path || entry.starts_with(path)),
-                    "rejected shape {path:?} must be pruned; pruned={pruned:?}"
+                    basic_pruned.contains(relative),
+                    "basic/no-reuse: {relative:?} must be pruned; pruned={basic_pruned:?}"
                 );
             }
         }
