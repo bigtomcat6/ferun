@@ -278,10 +278,15 @@ for sub in ("debug/.fingerprint", "debug/build"):
             if child.name == package or child.name.startswith(package + "-"):
                 shutil.rmtree(child)
 if MODE != "copy":
-    for donor in (source / "target" / "debug" / "deps").iterdir():
+    source_target = source / "target"
+    for donor in source_target.rglob("*"):
         if not donor.is_file():
             continue
-        target = dest / "target" / "debug" / "deps" / donor.name
+        target = dest / "target" / donor.relative_to(source_target)
+        if not target.exists() and not target.is_symlink():
+            continue
+        if target.is_dir() and not target.is_symlink():
+            continue
         if target.exists() or target.is_symlink():
             target.unlink()
         if MODE == "hardlink":

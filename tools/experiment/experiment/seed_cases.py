@@ -191,6 +191,24 @@ class SeedCasesError(RuntimeError):
 # --------------------------------------------------------------------------
 
 
+SUPPORT_PACKAGE = "seed_support"
+
+# Every generated fixture carries one path dependency.  Cargo 1.100 keeps a
+# package's own test executable below ``target/debug/build/<package>`` and a
+# correct seed clears that package-local build directory when it forces the
+# member to rebuild.  The dependency's artifacts are the independent donor
+# copies the oracle can observe across every supported Cargo layout.
+SUPPORT_FILES: Dict[str, str] = {
+    f"{SUPPORT_PACKAGE}/Cargo.toml": (
+        "[package]\n"
+        f'name = "{SUPPORT_PACKAGE}"\n'
+        'version = "0.1.0"\n'
+        'edition = "2021"\n'
+    ),
+    f"{SUPPORT_PACKAGE}/src/lib.rs": "pub fn marker() -> u32 {\n    1\n}\n",
+}
+
+
 def _manifest(package: str, *, build_script: bool = False) -> str:
     extra = '\nbuild = "build.rs"\n' if build_script else ""
     return (
@@ -199,6 +217,8 @@ def _manifest(package: str, *, build_script: bool = False) -> str:
         'version = "0.1.0"\n'
         'edition = "2021"\n'
         f"{extra}"
+        "\n[dependencies]\n"
+        f'{SUPPORT_PACKAGE} = {{ path = "{SUPPORT_PACKAGE}" }}\n'
     )
 
 
@@ -721,6 +741,7 @@ def _make_fixture(case_root: Path, name: str, cargo: _Cargo) -> Dict[str, Any]:
     repo = case_root / "repo"
     repo.mkdir(parents=True)
     _write_files(repo, _case_files(name, "base"))
+    _write_files(repo, SUPPORT_FILES)
 
     completed = subprocess.run(
         [cargo.command, "generate-lockfile"],
@@ -745,6 +766,7 @@ def _make_fixture(case_root: Path, name: str, cargo: _Cargo) -> Dict[str, Any]:
     _git(repo, "worktree", "add", "-q", str(destination), "-b", "seed-destination")
 
     _write_files(destination, _case_files(name, "dest"))
+    _write_files(destination, SUPPORT_FILES)
     backdated_ns = _backdate_tree(destination) if spec["backdated"] else None
     _plain_directory_state(repo, "fixture repository", case_root)
     _plain_directory_state(source, "source worktree", case_root)
