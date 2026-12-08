@@ -5,15 +5,22 @@ parsers. It records the exact raw output of the external commands those parsers
 consume on a disposable GitHub-hosted macOS runner. It is not part of the
 experiment matrix, the scenario preflight, or the replay-test suite.
 
-The registered `experiment-capture` workflow is now a dispatch-only APFS
-identity diagnostic (`capture_apfs_identity.py`). It has no push, pull-request,
-schedule, or gate trigger; an operator runs it manually from the reviewed
-branch. It creates one disposable sparse APFS image, records the exact
-`diskutil`/`hdiutil`/`mount` streams and the Python `st_dev`/`statvfs f_fsid`/
-nofollow device-node `st_rdev` identity around the attach lifecycle, then
-detaches and removes only that image and mountpoint. The older generic
-sample-capture script remains available for a deliberate manual run but is not
-wired to a trigger.
+The registered `experiment-capture` workflow has two dispatch-only modes. It
+has no push, pull-request, schedule, or gate trigger; an operator runs it
+manually from the reviewed branch.
+
+* `apfs` (the default) is the identity diagnostic
+  (`capture_apfs_identity.py`). It creates one disposable sparse APFS image,
+  records the exact `diskutil`/`hdiutil`/`mount` streams and the Python
+  `st_dev`/`statvfs f_fsid`/nofollow device-node `st_rdev` identity around the
+  attach lifecycle, then detaches and removes only that image and mountpoint.
+* `signals` is a small read-only parser capture
+  (`capture_signal_samples.py`). It records `mdutil -s` against a known-missing
+  private temp path and the exact production `stat -f '%z'` command against a
+  scratch file with a known byte size.
+
+The older generic sample-capture script remains available for a deliberate
+manual run but is not wired to a trigger.
 
 ## Safety boundary
 
@@ -25,6 +32,9 @@ wired to a trigger.
   under the runner temporary root, one uniquely named transient LaunchAgent in
   the runner GUI domain, and tiny Git/Rust/C fixtures in the same temporary
   root. The image is detached and removed; the LaunchAgent is booted out.
+* The signals mode creates only one scratch file and one private work directory
+  under `RUNNER_TEMP`, then removes the work directory. It does not touch the
+  product, a service manager, or a preflight.
 * Raw stdout and stderr are never rewritten. A separate `manifest.json` records
   argv, cwd, allowlisted environment overrides, expectations, hashes, macOS
   build, runner image, and GitHub run identity. The manifest does not dump the
@@ -41,6 +51,22 @@ wired to a trigger.
   run. Probes share a four-minute budget with a 45-second per-probe ceiling;
   emergency cleanup calls have an independent eight-second timeout. The
   capture step has a five-minute hard limit.
+
+### Signals artifact
+
+```text
+artifact/
+  manifest.json                        # commands, macOS, image, run, hashes
+  raw/mdutil.missing_path.stdout       # exact bytes
+  raw/mdutil.missing_path.stderr       # exact bytes
+  raw/mdutil.missing_path.status       # decimal exit status plus one newline
+  raw/stat.size_exact.stdout           # exact bytes
+  raw/stat.size_exact.stderr           # exact bytes
+  raw/stat.size_exact.status           # decimal exit status plus one newline
+```
+
+The manifest `samples` entries carry the exact argv, cwd, expectation, status,
+stream hashes, and subject (missing path or scratch file) for replay.
 
 ## Artifact layout
 
