@@ -473,48 +473,6 @@ PY
     rm -f "$out/files.jsonl"
 }
 
-# Publish only label identifiers from the GUI domain that match PREFIX.  Raw
-# domain output stays private; no service environment or argv is copied.
-LAUNCHD_LABEL_SCAN_PY="$(cat <<'PY'
-import json
-import re
-import sys
-
-path, out, prefix = sys.argv[1:4]
-labels = []
-try:
-    text = open(path, encoding="utf-8", errors="replace").read()
-except OSError:
-    text = ""
-for line in text.splitlines():
-    match = re.match(r'^\s+"([^"]+)" = \{\s*$', line)
-    if match and match.group(1).startswith(prefix):
-        labels.append(match.group(1))
-with open(out, "w", encoding="utf-8") as stream:
-    json.dump({
-        "schema": "ferun.launchd-label-scan/v1",
-        "prefix": prefix,
-        "count": len(labels),
-        "labels": sorted(set(labels)),
-    }, stream, indent=2, sort_keys=True)
-    stream.write("\n")
-PY
-)"
-
-launchd_evidence_label_scan() {
-    local domain="$1" out="$2" prefix="$3" raw
-    mkdir -p "$out"
-    raw="$(launchd_evidence_raw_dir)" || return 1
-    set +e
-    /bin/launchctl print "$domain" >"$raw/label-scan.txt" 2>"$raw/label-scan.stderr"
-    local rc=$?
-    set -e
-    echo "$rc" >"$out/label-scan.rc"
-    python3 -c "$LAUNCHD_LABEL_SCAN_PY" "$raw/label-scan.txt" "$raw/label-scan.json" "$prefix" || return 1
-    launchd_evidence_publish "$raw/label-scan.json" "$out/label-scan.json"
-    rm -f "$raw/label-scan.txt" "$raw/label-scan.stderr"
-}
-
 # Every existing ancestor of PATH, leaf to root.  Ownership/mode of each
 # ancestor is the launchd owner/auth evidence the hosted runner can capture
 # without sudo.
@@ -583,60 +541,59 @@ launchd_evidence_diskutil() {
         "$raw/diskutil-info.txt" >"$out/filesystem.txt" || true
 }
 
-# Pre/post bootstrap probes.  Raw launchctl output is private; only the
-# numeric exit status, byte count/digest and redacted stderr are published.
-# No launchctl print state/text is parsed or retained.
+# Pre/post bootstrap probes.  Raw launchctl output is private and discarded;
+# only the numeric exit status is published.  No launchctl print state/text is
+# parsed or retained.  A label is reported as ``not-probed`` when no exact
+# intended label was supplied.
 LAUNCHD_PROBES_PY="$(cat <<'PY'
-import hashlib
 import json
 import os
-import re
 import sys
 
-raw, out = sys.argv[1:3]
-home = sys.argv[3] if len(sys.argv) > 3 else ""
-mount = sys.argv[4] if len(sys.argv) > 4 else ""
+raw, out, label = sys.argv[1:4]
 
-def redact(text):
-    if home:
-        text = text.replace(home, "<HOME>")
-    if mount:
-        text = text.replace(mount, "<MOUNT>")
-    text = re.sub(r"/Users/[^/\s:]+", "/Users/<redacted>", text)
-    return text[:1000]
 
-def facts(name):
-    stdout = os.path.join(raw, name + ".txt")
-    stderr = os.path.join(raw, name + ".stderr")
-    rc_path = os.path.join(raw, name + ".rc")
+def exit_code(name):
     try:
-        data = open(stdout, "rb").read()
-    except OSError:
-        data = b""
-    try:
-        err = open(stderr, encoding="utf-8", errors="replace").read()
-    except OSError:
-        err = ""
-    try:
-        rc = int(open(rc_path, encoding="utf-8").read().strip())
+        return int(open(os.path.join(raw, name + ".rc"), encoding="utf-8").read().strip())
     except (OSError, ValueError):
-        rc = None
-    return {
-        "rc": rc,
-        "stdout_bytes": len(data),
-        "stdout_sha256": hashlib.sha256(data).hexdigest(),
-        "stderr": redact(err),
-    }
+        return None
 
+
+def target_status(domain_rc, value):
+    if domain_rc != 0:
+        # A failed domain probe is unknown, never absent.
+        return "unknown"
+    if value == 0:
+        return "present"
+    if value == 113:
+        return "absent"
+    return "unknown"
+
+
+domain_rc = exit_code("domain-print")
+label_rc = exit_code("label-print") if label else None
 payload = {
     "schema": "ferun.launchd-probes-sanitized/v1",
-    "domain": facts("domain-print"),
-    "disabled": facts("disabled-print"),
+    "status_only": True,
+    "domain": {
+        "exit_code": domain_rc,
+        "status": "present" if domain_rc == 0 else "unknown",
+    },
+    "disabled": {
+        "exit_code": exit_code("disabled-print"),
+    },
+    "label": (
+        {
+            "probed": True,
+            "label": label,
+            "exit_code": label_rc,
+            "status": target_status(domain_rc, label_rc),
+        }
+        if label
+        else {"probed": False, "status": "not-probed", "exit_code": None}
+    ),
 }
-label_path = os.path.join(raw, "label-print.txt")
-if os.path.exists(label_path) or os.path.exists(os.path.join(raw, "label-print.rc")):
-    payload["label"] = facts("label-print")
-    payload["label"]["present"] = payload["label"]["rc"] == 0
 with open(out, "w", encoding="utf-8") as stream:
     json.dump(payload, stream, indent=2, sort_keys=True)
     stream.write("\n")
@@ -650,17 +607,16 @@ launchd_evidence_probes() {
     prefix="$raw/probes.$$.$RANDOM"
     mkdir -m 0700 "$prefix" 2>/dev/null || return 1
     set +e
-    /bin/launchctl print "$domain" >"$prefix/domain-print.txt" 2>"$prefix/domain-print.stderr"
+    /bin/launchctl print "$domain" >/dev/null 2>&1
     echo "$?" >"$prefix/domain-print.rc"
-    /bin/launchctl print-disabled "$domain" >"$prefix/disabled-print.txt" 2>"$prefix/disabled-print.stderr"
+    /bin/launchctl print-disabled "$domain" >/dev/null 2>&1
     echo "$?" >"$prefix/disabled-print.rc"
     if [ -n "$label" ]; then
-        /bin/launchctl print "$domain/$label" >"$prefix/label-print.txt" 2>"$prefix/label-print.stderr"
+        /bin/launchctl print "$domain/$label" >/dev/null 2>&1
         echo "$?" >"$prefix/label-print.rc"
     fi
     set -e
-    chmod 0600 "$prefix"/* 2>/dev/null || true
-    python3 -c "$LAUNCHD_PROBES_PY" "$prefix" "$raw/probes.json" "$HOME" "${LAUNCHD_EVIDENCE_MOUNT:-}" || return 1
+    python3 -c "$LAUNCHD_PROBES_PY" "$prefix" "$raw/probes.json" "$label" || return 1
     launchd_evidence_publish "$raw/probes.json" "$out/probes.json"
     rm -rf "$prefix"
 }

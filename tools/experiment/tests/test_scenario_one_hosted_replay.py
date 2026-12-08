@@ -34,7 +34,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 EXPERIMENT = ROOT / "tools" / "experiment"
 SCRIPT = EXPERIMENT / "scripts" / "scenario-one-apfs.sh"
-LAUNCHD_SCRIPT = EXPERIMENT / "scripts" / "launchd-diagnostic.sh"
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hosted-raw"
 CAPTURE_MANIFEST = FIXTURES / "manifest.json"
 PRODUCT_MANIFEST = FIXTURES / "product" / "manifest.json"
@@ -55,7 +54,6 @@ KNOWN_KINDS = {
     "hdiutil.attach",
     "hdiutil.info",
     "mount.table",
-    "launchctl.absence",
     "ls.acl",
     "git.worktree",
     "ferun.gc",
@@ -70,7 +68,6 @@ KNOWN_KINDS = {
     "stat.identity",
     "volume.authority",
     "launchctl.exit",
-    "launchctl.print-shape",
 }
 
 
@@ -104,8 +101,8 @@ def _body_after(text: str, start_marker: str) -> str:
 def _shell_function_body(name: str, path: Path = SCRIPT) -> str:
     """Extract one shell function without reimplementing it in the test.
 
-    The production shell helpers are the parser seams for ``df``/``stat`` and
-    the launchctl absence predicate.  Extracting the exact source lines keeps
+    The production shell helpers are the parser seams for ``df``/``stat``.
+    Extracting the exact source lines keeps
     the test on the production text while letting the test provide a private
     command shim and the captured bytes.
     """
@@ -779,71 +776,6 @@ class ScenarioEmbeddedParserReplayTests(HostedReplayBase):
         absent_source, absent_line = module["mount_source"]("/not/mounted")
         self.assertIsNone(absent_source)
         self.assertIsNone(absent_line)
-
-    def test_launchctl_absence_shell_predicate_replay(self) -> None:
-        """Exercise the production shell absence predicate with real stderr.
-
-        ``captured_absence`` is a shell function, so the test extracts its exact
-        source and runs it under bash with the captured streams and status.
-        The user-domain absence must pass; the captured system-domain absence
-        must fail under the same GUI predicate, and an extra stdout byte must
-        fail closed.
-        """
-
-        body = _shell_function_body("captured_absence", LAUNCHD_SCRIPT)
-        cases = (
-            ("launchctl.print_absent_before_bootstrap", "gui/501", True),
-            ("launchctl.print_absent_after_bootout", "gui/501", True),
-            ("launchctl.print_absent_system", "gui/501", False),
-        )
-        for sample_id, domain, want in cases:
-            sample = self.sample(sample_id)
-            match = re.search(r'Could not find service "([^"]+)"', sample.stderr_text)
-            self.assertIsNotNone(
-                match,
-                f"{sample_id}: authentic absence stderr shape is missing: "
-                f"{sample.stderr_text!r}",
-            )
-            label = match.group(1)
-            with tempfile.TemporaryDirectory() as tmp:
-                capture = Path(tmp)
-                (capture / "stdout").write_bytes(sample.stdout)
-                (capture / "stderr").write_bytes(sample.stderr)
-                script = (
-                    "set -euo pipefail\n"
-                    f"DOMAIN={shlex.quote(domain)}\n"
-                    f"CAPTURE_RC={sample.status}\n"
-                    f"CAPTURE={shlex.quote(str(capture))}\n"
-                    f"{body}\n"
-                    f"if captured_absence {shlex.quote(label)}; then echo true; "
-                    "else echo false; fi\n"
-                )
-                completed = subprocess.run(
-                    ["bash", "-c", script], capture_output=True, text=True,
-                    check=False,
-                )
-                self.assertEqual(
-                    completed.returncode, 0,
-                    f"{sample_id}: predicate shell failed: {completed.stderr!r}",
-                )
-                observed = completed.stdout.strip() == "true"
-                self.assertEqual(
-                    observed, want,
-                    f"{sample_id}: observed stderr={sample.stderr_text!r} "
-                    f"domain={domain!r} label={label!r} -> {observed!r}; "
-                    f"expected {want!r}",
-                )
-                if want:
-                    (capture / "stdout").write_bytes(b"x")
-                    completed = subprocess.run(
-                        ["bash", "-c", script], capture_output=True, text=True,
-                        check=False,
-                    )
-                    self.assertEqual(
-                        completed.stdout.strip(), "false",
-                        f"{sample_id}: non-empty stdout must fail the absence "
-                        f"predicate; observed stderr={sample.stderr_text!r}",
-                    )
 
     def test_launchctl_exit_only_status_provenance(self) -> None:
         record = self.replay("launchctl.exit-only")

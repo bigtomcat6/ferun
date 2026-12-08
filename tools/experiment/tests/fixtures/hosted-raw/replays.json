@@ -298,14 +298,6 @@
       ]
     },
     {
-      "expect": {},
-      "id": "launchctl.absence",
-      "kind": "launchctl.absence",
-      "samples": [
-        "launchctl.print_absent_before_bootstrap"
-      ]
-    },
-    {
       "expect": {
         "compiled": 2,
         "compiler_artifacts": 2,
@@ -414,28 +406,6 @@
         "launchctl.bootstrap",
         "launchctl.kickstart",
         "launchctl.bootout"
-      ]
-    },
-    {
-      "expect": {
-        "domain": "gui/501",
-        "status": 113
-      },
-      "id": "launchctl.absence.after-bootout",
-      "kind": "launchctl.absence",
-      "samples": [
-        "launchctl.print_absent_after_bootout"
-      ]
-    },
-    {
-      "expect": {
-        "domain": "system",
-        "status": 113
-      },
-      "id": "launchctl.absence.system",
-      "kind": "launchctl.absence",
-      "samples": [
-        "launchctl.print_absent_system"
       ]
     },
     {

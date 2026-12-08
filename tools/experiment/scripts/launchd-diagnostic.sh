@@ -17,10 +17,13 @@
 #
 # The exact private bytes stay in the runner-private work directory.  Only
 # redacted result/probe/stat/owners/log artifacts are written under --out for
-# upload.  Each cell requires the exact label to be absent, verifies the actual
-# plist has no immediate/persistent non-timer trigger, bootstraps in the same
-# gui/<uid> domain, and verifies its own cleanup.  The result is evidence, not
-# a root-cause claim.
+# upload.  Each cell requires the exact label to be verifiably absent
+# (status-only probe), verifies the actual plist has no immediate/persistent
+# non-timer trigger, and bootstraps in the same gui/<uid> domain.  Cleanup is
+# status-only: a confirmed-absent target may remove only an independently owned
+# file; a present/unknown target is ambiguous and is left for recovery
+# (pending), never booted out from parsed text.  The result is evidence, not a
+# root-cause claim.
 #
 # Inert entry points (no launchctl/mount/write):
 #   launchd-diagnostic.sh --check
@@ -216,7 +219,7 @@ cells=sequential
 control_program=/usr/bin/true
 control_trigger=StartInterval 3600
 private_bytes=definition.plist.bytes (never uploaded)
-safety=no-sudo no-ferun-maintain no-kickstart exact-label-absent own-cleanup
+safety=no-sudo no-ferun-maintain no-kickstart exact-label-absent status-only-probe pending-on-ambiguity
 PLAN
 }
 
@@ -381,6 +384,9 @@ PY
     return 0
 }
 
+# Recovery intent only: this record names the exact label, destination and
+# written digest, but it never proves that the job is (or is not) registered.
+# Recovery must re-probe the exact target numerically before any action.
 write_active_state() {
     local label="$1" destination="$2" cell="$3" written_sha="$4"
     python3 - "$WORK/active.json" "$DOMAIN" "$label" "$destination" "$cell" "$written_sha" <<'PY'
@@ -448,88 +454,69 @@ capture_launchctl() {
     CAPTURE_RC="$(cat "$CAPTURE/rc")"
 }
 
-captured_absence() {
-    local expected
-    expected="$(printf 'Bad request.\nCould not find service "%s" in domain for user gui: %s' "$1" "${DOMAIN#gui/}")"
-    [ "$CAPTURE_RC" = 113 ] && [ ! -s "$CAPTURE/stdout" ] &&
-        [ "$(cat "$CAPTURE/stderr")" = "$expected" ]
-}
-
-live_identity_matches() {
-    local label="$1" destination="$2" written_sha="$3" out="$4"
-    local result="$CAPTURE/identity.json"
-    if ! python3 - "$DOMAIN/$label" "$destination" "$written_sha" "$CAPTURE/stdout" <<'PY' >"$result"; then
-import hashlib
+# Status-only exact-target probe.  launchctl stdout/stderr are discarded and
+# never parsed.  A failed domain probe or any status other than the recognized
+# 0/113 is unknown, never absence.  Sets:
+#   PROBE_STATUS      present | absent | unknown
+#   PROBE_DOMAIN_RC   numeric domain print status
+#   PROBE_TARGET_RC   numeric exact-target print status (empty if not probed)
+probe_status() {
+    local label="$1" out="${2:-}"
+    local domain_rc="" target_rc=""
+    set +e
+    /bin/launchctl print "$DOMAIN" >/dev/null 2>&1
+    domain_rc=$?
+    if [ "$domain_rc" -eq 0 ]; then
+        /bin/launchctl print "$DOMAIN/$label" >/dev/null 2>&1
+        target_rc=$?
+    fi
+    set -e
+    PROBE_DOMAIN_RC="$domain_rc"
+    PROBE_TARGET_RC="$target_rc"
+    if [ "$domain_rc" -ne 0 ]; then
+        PROBE_STATUS="unknown"
+    else
+        case "$target_rc" in
+            0) PROBE_STATUS="present" ;;
+            113) PROBE_STATUS="absent" ;;
+            *) PROBE_STATUS="unknown" ;;
+        esac
+    fi
+    if [ -n "$out" ]; then
+        mkdir -p "$out"
+        python3 - "$out/probe.json" "$DOMAIN" "$label" "$PROBE_STATUS" \
+            "$domain_rc" "$target_rc" <<'PY'
 import json
-import os
-import stat
 import sys
 
-target, destination, written_sha, live = sys.argv[1:5]
-lines = open(live, encoding="utf-8", errors="replace").read().splitlines()
-def field(key):
-    prefix = f"\t{key} = "
-    return [line[len(prefix):] for line in lines[1:] if line.startswith(prefix)]
-reference_match = bool(lines and lines[0] == f"{target} = {{")
-path_match = field("path") == [destination]
-type_ok = field("type") == ["LaunchAgent"]
-interval_ok = field("run interval") == ["3600 seconds"]
-try:
-    with os.fdopen(os.open(destination, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-        st = os.fstat(stream.fileno())
-        digest_match = (os.path.realpath(destination) == destination and stat.S_ISREG(st.st_mode)
-                        and st.st_uid == os.geteuid() and st.st_nlink == 1
-                        and st.st_size <= 1048576
-                        and hashlib.sha256(stream.read()).hexdigest() == written_sha)
-except OSError:
-    digest_match = False
-match = reference_match and path_match and type_ok and interval_ok and digest_match
-print(json.dumps({
-    "match": match,
-    "reference_match": reference_match,
-    "path_match": path_match,
-    "type_ok": type_ok,
-    "interval_ok": interval_ok,
-    "digest_match": digest_match,
-}))
-sys.exit(0 if match else 1)
+out, domain, label, status, domain_rc, target_rc = sys.argv[1:7]
+with open(out, "w", encoding="utf-8") as stream:
+    json.dump({
+        "schema": "ferun.launchd-diagnostic-probe/v1",
+        "domain": domain,
+        "label": label,
+        "status": status,
+        "domain_exit_code": int(domain_rc),
+        "target_exit_code": int(target_rc) if target_rc != "" else None,
+        "parsed_output": False,
+        "status_only": True,
+    }, stream, indent=2, sort_keys=True)
+    stream.write("\n")
 PY
-        launchd_evidence_publish "$result" "$out/identity-ambiguous.json"
-        return 1
     fi
-    launchd_evidence_publish "$result" "$out/identity.json"
 }
 
-label_present() {
-    local label="$1"
-    /bin/launchctl print "$DOMAIN/$label" >/dev/null 2>&1
-}
-
-# Return 0 only when the exact label is absent and the failure is the known
-# "Could not find service" shape.  Any other rc is a refusal, never permission
-# to touch the job.
-label_absent_verified() {
-    local label="$1" out="$2"
-    capture_launchctl print "$DOMAIN/$label" || return 1
-    printf '%s\n' "$CAPTURE_RC" >"$out/absent.rc" || return 1
-    captured_absence "$label"
-}
-
+# Remove only a confirmed-absent cell file after independent ownership checks.
+# Returns 0 on confirmed absence with the owned file removed (or already
+# absent), 2 when the live identity is ambiguous (present) or the target
+# status is unknown -- no bootout/unlink/detach is attempted and the recovery
+# record stays intact -- and 1 on a hard file ownership/removal failure.
 cleanup_cell() {
     local label="$1" destination="$2" written_sha="$3" out="$4"
-    capture_launchctl print "$DOMAIN/$label" || return 1
-    if [ "$CAPTURE_RC" -eq 0 ]; then
-        [ ! -s "$CAPTURE/stderr" ] || return 1
-        live_identity_matches "$label" "$destination" "$written_sha" "$out" || return 2
-        capture_launchctl bootout "$DOMAIN/$label" || return 1
-        printf '%s\n' "$CAPTURE_RC" >"$out/bootout.rc" || return 1
-    elif ! captured_absence "$label"; then
-        return 1
-    fi
-    if ! label_absent_verified "$label" "$out/absent-after"; then
-        return 1
-    fi
-    python3 - "$destination" "$written_sha" <<'PY'
+    probe_status "$label" "$out"
+    case "$PROBE_STATUS" in
+        absent)
+            python3 - "$destination" "$written_sha" <<'PY'
 import hashlib, os, stat, sys
 
 path, digest = sys.argv[1:3]
@@ -549,15 +536,23 @@ except FileNotFoundError:
     pass
 sys.exit(int(os.path.lexists(path)))
 PY
+            ;;
+        *)
+            # present: live identity cannot be proven without parsing print
+            # text; unknown: the numeric probe did not prove absence.  Either
+            # way, never bootout, unlink or detach.
+            return 2
+            ;;
+    esac
 }
 
 run_cell() {
     local id="$1" kind="$2" class="$3"
     local dir="$OUT/cells/$id" src label root mount destination
     local label_absent=0 bootstrap_rc="" cleanup_ok=0 status="blocked" reason=""
-    local created_dir=0 written_sha="" CREATED_LAUNCHAGENTS=0
-    mkdir -m 0700 "$dir" && mkdir -m 0700 "$dir/pre-label" "$dir/absent-after" ||
-        fail "cannot securely create the two absence probe directories" 1
+    local created_dir=0 written_sha="" CREATED_LAUNCHAGENTS=0 cleanup_rc=0
+    mkdir -m 0700 "$dir" ||
+        fail "cannot securely create the cell evidence directory" 1
     mkdir -p "$dir/probes-before" "$dir/probes-after" "$dir/plist" \
         "$dir/stat" "$dir/diskutil" "$dir/log" || return 1
     if [ "$kind" = "actual" ]; then
@@ -578,12 +573,22 @@ run_cell() {
     fi
     destination="$root/Library/LaunchAgents/ferun-launchd-diagnostic-$id.plist"
 
-    if label_present "$label"; then
+    probe_status "$label" "$dir"
+    if [ "$PROBE_STATUS" = "present" ]; then
         reason="exact diagnostic label $label is already present; refusing"
-    elif [ "$label" != "$CONTROL_LABEL" ] && label_present "$CONTROL_LABEL"; then
-        reason="control diagnostic label $CONTROL_LABEL is already present; refusing"
-    elif [ "$label" != "$ACTUAL_LABEL" ] && [ -n "${ACTUAL_LABEL:-}" ] && label_present "$ACTUAL_LABEL"; then
-        reason="actual diagnostic label $ACTUAL_LABEL is already present; refusing"
+    elif [ "$PROBE_STATUS" = "unknown" ]; then
+        reason="exact diagnostic label $label status is unknown; refusing"
+    elif [ "$label" != "$CONTROL_LABEL" ]; then
+        probe_status "$CONTROL_LABEL" "$dir"
+        if [ "$PROBE_STATUS" != "absent" ]; then
+            reason="control diagnostic label $CONTROL_LABEL is not verifiably absent (status=$PROBE_STATUS); refusing"
+        fi
+    fi
+    if [ -z "$reason" ] && [ "$label" != "$ACTUAL_LABEL" ] && [ -n "${ACTUAL_LABEL:-}" ]; then
+        probe_status "$ACTUAL_LABEL" "$dir"
+        if [ "$PROBE_STATUS" != "absent" ]; then
+            reason="actual diagnostic label $ACTUAL_LABEL is not verifiably absent (status=$PROBE_STATUS); refusing"
+        fi
     fi
 
     if [ -z "$reason" ] && [ "$class" = "isolated" ] && [ -n "$ISOLATED_ERROR" ]; then
@@ -605,8 +610,9 @@ run_cell() {
     fi
 
     if [ -z "$reason" ]; then
-        if ! label_absent_verified "$label" "$dir/pre-label"; then
-            reason="exact label is not verifiably absent before bootstrap"
+        probe_status "$label" "$dir"
+        if [ "$PROBE_STATUS" != "absent" ]; then
+            reason="exact label is not verifiably absent before bootstrap (status=$PROBE_STATUS)"
         else
             label_absent=1
             # Record before creating the destination so interrupted runs are recoverable.
@@ -640,14 +646,19 @@ PY
             launchd_evidence_probes "$DOMAIN" "$label" "$dir/probes-after"
             LAUNCHD_EVIDENCE_MOUNT="$mount" launchd_evidence_log_show \
                 "$label" "$dir/log"
-            if cleanup_cell "$label" "$destination" "$written_sha" "$dir"; then
+            cleanup_rc=0
+            cleanup_cell "$label" "$destination" "$written_sha" "$dir" || cleanup_rc=$?
+            if [ "$cleanup_rc" -eq 0 ]; then
                 cleanup_ok=1
                 clear_active_state || return 1
                 status="completed"
                 reason=""
+            elif [ "$cleanup_rc" -eq 2 ]; then
+                status="cleanup-pending"
+                reason="live identity ambiguous or exact target status unknown; bootout/unlink/detach deferred and recovery record retained"
             else
                 status="cleanup-failed"
-                reason="own bootout/absence/file-removal verification failed"
+                reason="confirmed-absent file ownership/removal verification failed"
             fi
         fi
     fi
@@ -756,8 +767,11 @@ mode_run() {
     fi
 
     if [ -e "$WORK/product-pending" ]; then
-        [ -n "$ACTUAL_LABEL" ] && capture_launchctl print "$DOMAIN/$ACTUAL_LABEL" &&
-            captured_absence "$ACTUAL_LABEL" || fail "focused install rollback not verified; refusing replay" 3
+        [ -n "$ACTUAL_LABEL" ] ||
+            fail "focused install rollback has no exact intended label; refusing replay" 3
+        probe_status "$ACTUAL_LABEL" "$OUT/input"
+        [ "$PROBE_STATUS" = "absent" ] ||
+            fail "focused install rollback not verified (label status=$PROBE_STATUS); refusing replay" 3
         rm "$WORK/product-pending"
     fi
     CONTROL_PLIST="$WORK/control.plist"
@@ -860,11 +874,23 @@ PY
     if [ "$ACTUAL_ALLOWED" != "1" ] || [ -n "${ISOLATED_ERROR:-}" ]; then
         return 3
     fi
+    if ! python3 - "$OUT/result.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    document = json.load(stream)
+raise SystemExit(0 if document.get("evidence_complete") else 3)
+PY
+    then
+        echo "Cleanup pending or unverified in at least one cell; refusing evidence-complete"
+        return 3
+    fi
     return 0
 }
 
 mode_cleanup() {
-    local out="" label destination written_sha recovery record
+    local out="" label destination written_sha recovery record cleanup_rc=0
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --out) out="${2:-}"; shift 2 ;;
@@ -881,6 +907,8 @@ mode_cleanup() {
     if [ -e "$WORK/product-pending" ]; then
         fail "product state not verified; recovery will not touch it or detach its mount"
     fi
+    # active.json is intent only.  The exact target is re-probed numerically;
+    # a present or unknown result is ambiguous and never mutates here.
     if [ -e "$WORK/active.json" ] || [ -L "$WORK/active.json" ]; then
         record="$(python3 - "$WORK" "$HOME" "$DOMAIN" "$CONTROL_LABEL" <<'PY'
 import json, os, re, stat, sys
@@ -912,9 +940,13 @@ PY
         written_sha="${record##*$'\n'}"
         destination="${record#*$'\n'}"; destination="${destination%$'\n'*}"
         recovery="$(mktemp -d "$WORK/recovery.XXXXXX")"
-        mkdir -m 0700 "$recovery/absent-after"
-        cleanup_cell "$label" "$destination" "$written_sha" "$recovery" ||
-            fail "cleanup refused: exact live reference/path/digest or verified absence missing; ambiguity preserved"
+        cleanup_cell "$label" "$destination" "$written_sha" "$recovery" || cleanup_rc=$?
+        if [ "$cleanup_rc" -eq 2 ]; then
+            fail "cleanup pending: live identity ambiguous or exact target status unknown; no bootout/unlink/detach performed and recovery record retained" 3
+        fi
+        if [ "$cleanup_rc" -ne 0 ]; then
+            fail "cleanup refused: confirmed-absent file ownership/removal verification failed; ambiguity preserved"
+        fi
         clear_active_state
     fi
     if mount | grep -F " on $WORK/apfs " >/dev/null 2>&1; then

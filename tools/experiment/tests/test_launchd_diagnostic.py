@@ -12,6 +12,7 @@ import plistlib
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -33,6 +34,15 @@ def run_script(*args: str, stdin: str | None = None,
         check=False,
         env=env,
     )
+
+
+def evidence_embedded(name: str) -> str:
+    """Extract one embedded Python scanner from launchd-evidence.sh."""
+    text = EVIDENCE.read_text(encoding="utf-8")
+    marker = f'{name}="$(cat <<\'PY\'\n'
+    start = text.index(marker) + len(marker)
+    end = text.index("\nPY\n)\"", start)
+    return text[start:end]
 
 
 def write_plist(path: Path, document: dict) -> None:
@@ -61,6 +71,7 @@ class LaunchdDiagnosticInertTests(unittest.TestCase):
         self.assertIn("actual  real", result.stdout)
         self.assertIn("control isolated", result.stdout)
         self.assertIn("definition.plist.bytes", result.stdout)
+        self.assertIn("status-only-probe", result.stdout)
 
     def test_cleanup_rejects_local_call_before_any_state_lookup(self) -> None:
         env = os.environ.copy()
@@ -97,8 +108,6 @@ command, target, *args = sys.argv[1:]
 if command == "bootstrap":
     dest = Path(args[0])
     cell = dest.stem.removeprefix("ferun-launchd-diagnostic-")
-    for probe in ("pre-label", "absent-after"):
-        assert (out / "cells" / cell / probe).stat().st_mode & 0o777 == 0o700
     data = dest.read_bytes()
     label = plistlib.loads(data)["Label"]
     with (root / "attempts").open("a") as stream:
@@ -109,29 +118,33 @@ if command == "bootstrap":
     if "control" in cell:
         print("Bootstrap failed: 5: Input/output error", file=sys.stderr)
         sys.exit(5)
-    state.write_text(json.dumps([target + "/" + label, str(dest)]))
+    if mode in ("present", "unknown"):
+        state.write_text(json.dumps([target + "/" + label, str(dest)]))
+    # success: no persisted live registration, so the exact target reads absent.
 elif command == "print":
+    parts = target.split("/")
+    if len(parts) == 2:
+        sys.exit(0)  # domain probe is present
+    _, uid, label = parts
     if state.exists():
-        expected, dest = json.loads(state.read_text())
+        expected, _dest = json.loads(state.read_text())
         if target == expected:
-            reference = "gui/999/other" if mode == "wrong-reference" else target
-            print(reference + " = {\\n\\tpath = " + dest + "\\n\\ttype = LaunchAgent"
-                  + "\\n\\trun interval = 3600 seconds\\n\\tPRIVATE_SENTINEL\\n}")
-            sys.exit(0)
-    _, uid, label = target.split("/", 2)
+            if mode == "unknown":
+                sys.exit(2)  # unrecognized status, never treated as absent
+            sys.exit(0)  # present, identity ambiguous without parsed text
     print(f'Bad request.\\nCould not find service "{label}" in domain for user gui: {uid}', file=sys.stderr)
     sys.exit(113)
 elif command == "bootout":
-    assert json.loads(state.read_text())[0] == target
     (root / "bootout-called").touch()
-    state.unlink()
+    sys.exit(0)
 else:
     sys.exit(127)
 ''', encoding="utf-8")
         script = SCRIPT.read_text(encoding="utf-8").rsplit('\ncommand="${1:-}"', 1)[0]
         script = script.replace('. "$SCRIPT_DIR/launchd-evidence.sh"', f'. {shlex.quote(str(EVIDENCE))}')
-        script = script.replace('LC_ALL=C /bin/launchctl', 'LC_ALL=C fixture_launchctl')
-        script = script.replace('/bin/launchctl print "$DOMAIN/$label"', 'fixture_launchctl print "$DOMAIN/$label"')
+        # Status-only calls carry no parseable payload; route every launchctl
+        # invocation through the inert fixture.
+        script = script.replace('/bin/launchctl', 'fixture_launchctl')
         script += r'''
 fixture_launchctl() { python3 "$RUNNER_TEMP/fake-launchctl.py" "$@"; }
 require_hosted() { :; }
@@ -141,6 +154,21 @@ launchd_evidence_probes() { :; }
 launchd_evidence_plist() { :; }
 launchd_evidence_log_show() { :; }
 launchd_evidence_diskutil() { :; }
+private_dir() {
+    python3 - "$1" <<'PY'
+import os
+import stat
+import sys
+
+st = os.lstat(sys.argv[1])
+sys.exit(0 if (
+    stat.S_ISDIR(st.st_mode)
+    and not stat.S_ISLNK(st.st_mode)
+    and st.st_uid == os.geteuid()
+    and stat.S_IMODE(st.st_mode) == 0o700
+) else 1)
+PY
+}
 create_isolated_mount() {
     ISO_MOUNT="$WORK/apfs"
     ISO_HOME="$ISO_MOUNT/home"
@@ -163,17 +191,11 @@ PY
 }
 run_rc=0
 ( mode_run --out "$OUT_FIXTURE" --diagnostics "$RUNNER_TEMP/diagnostics" ) || run_rc=$?
-if [ "$MODE_FIXTURE" = wrong-reference ]; then
+if [ "$MODE_FIXTURE" = present ] || [ "$MODE_FIXTURE" = unknown ]; then
     set_run_paths "$OUT_FIXTURE"
-    # First prove a mismatched state domain is rejected before launchctl is queried.
-    sed 's/"domain": "gui\/[0-9]*"/"domain": "gui\/999999"/' "$WORK/active.json" >"$WORK/bad.json"
-    cp "$WORK/active.json" "$WORK/good.json"
-    cat "$WORK/bad.json" >"$WORK/active.json"
-    if ( mode_cleanup --out "$OUT_FIXTURE" ); then exit 99; fi
-    cat "$WORK/good.json" >"$WORK/active.json"
-    # Recovery should refuse the wrong live reference; then safely recover an exact one.
-    if ( mode_cleanup --out "$OUT_FIXTURE" ); then exit 98; fi
-    MODE_FIXTURE=cleanup mode_cleanup --out "$OUT_FIXTURE"
+    ( mode_cleanup --out "$OUT_FIXTURE" ) \
+        >"$OUT_FIXTURE/cleanup.stdout" 2>"$OUT_FIXTURE/cleanup.stderr" \
+        || echo $? >"$OUT_FIXTURE/cleanup.rc"
 fi
 exit "$run_rc"
 '''
@@ -189,6 +211,10 @@ exit "$run_rc"
         self.assertTrue(summary["evidence_complete"])
         self.assertEqual(summary["recorded_bootstraps"], 4)
         self.assertEqual([cell["bootstrap_exit_code"] for cell in summary["cells"]], [0, 5, 0, 5])
+        self.assertTrue(all(cell["cleanup_verified"] for cell in summary["cells"]))
+        # Confirmed absent after the run: only independently owned files are
+        # unlinked.  No bootout is ever attempted from a status-only probe.
+        self.assertFalse((self.root / "bootout-called").exists())
         attempts = [line.split() for line in (self.root / "attempts").read_text().splitlines()]
         self.assertEqual(len(attempts), 4)
         self.assertEqual(attempts[0][1], attempts[2][1])
@@ -206,15 +232,70 @@ exit "$run_rc"
         self.assertEqual(summary["recorded_bootstraps"], 0)
         self.assertFalse(list(out.glob("cells/*/bootstrap.rc")))
 
-    def test_inert_recovery_refuses_wrong_domain_and_reference_then_cleans_exact_match(self) -> None:
-        out, result = self.run_with_inert_launchctl("wrong-reference")
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("invalid recovery record", result.stderr)
-        self.assertIn("exact live reference/path/digest or verified absence missing", result.stderr)
-        self.assertIn("cleanup verified", result.stdout)
-        self.assertFalse((self.root / "state-fixture.json").exists())
-        self.assertFalse(list((self.root / "runner-home").rglob("*.plist")))
-        self.assertEqual(json.loads((out / "result.json").read_text())["recorded_bootstraps"], 1)
+    def _assert_pending_recovery_performs_no_mutation(self, mode: str) -> None:
+        out, result = self.run_with_inert_launchctl(mode)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        summary = json.loads((out / "result.json").read_text())
+        self.assertFalse(summary["evidence_complete"])
+        # Only the first cell bootstraps; the remaining cells correctly refuse
+        # because the first cell's label is (ambiguously) still present.
+        self.assertEqual(summary["recorded_bootstraps"], 1)
+        self.assertEqual(summary["cells"][0]["status"], "cleanup-pending")
+        self.assertTrue(all(cell["status"] == "blocked" for cell in summary["cells"][1:]))
+        self.assertEqual(int((out / "cleanup.rc").read_text().strip()), 3)
+        self.assertIn("pending", (out / "cleanup.stderr").read_text())
+        # Ambiguous live identity: no bootout, no unlink, no detach.
+        self.assertFalse((self.root / "bootout-called").exists())
+        self.assertTrue((self.root / "state-fixture.json").exists())
+        self.assertTrue(list((self.root / "launchd-diagnostic-work").glob("*/active.json")))
+        self.assertTrue(list((self.root / "runner-home").rglob("*.plist")))
+        self.assertTrue(list((out / "cells").glob("*/probe.json")))
+
+    def test_inert_present_recovery_performs_no_mutation(self) -> None:
+        self._assert_pending_recovery_performs_no_mutation("present")
+
+    def test_inert_unknown_status_recovery_performs_no_mutation(self) -> None:
+        self._assert_pending_recovery_performs_no_mutation("unknown")
+
+    def test_probe_data_is_status_only_and_unknown_is_not_absent(self) -> None:
+        code = evidence_embedded("LAUNCHD_PROBES_PY")
+
+        def probe(domain_rc, label_rc, label="io.github.ferun.maintenance." + "a" * 32):
+            raw = self.root / "raw"
+            if raw.exists():
+                for path in raw.iterdir():
+                    path.unlink()
+            raw.mkdir(parents=True, exist_ok=True)
+            (raw / "domain-print.rc").write_text(f"{domain_rc}\n", encoding="utf-8")
+            (raw / "disabled-print.rc").write_text("0\n", encoding="utf-8")
+            if label_rc is not None:
+                (raw / "label-print.rc").write_text(f"{label_rc}\n", encoding="utf-8")
+            out = self.root / "probes.json"
+            subprocess.run(
+                [sys.executable, "-c", code, str(raw), str(out), label],
+                check=True, capture_output=True, text=True,
+            )
+            document = json.loads(out.read_text())
+            self.assertNotIn("stdout_bytes", json.dumps(document))
+            self.assertNotIn("stderr", json.dumps(document))
+            self.assertNotIn("scalars", json.dumps(document))
+            return document
+
+        not_probed = probe(0, None, label="")
+        self.assertEqual(not_probed["label"]["probed"], False)
+        self.assertEqual(not_probed["label"]["status"], "not-probed")
+
+        absent = probe(0, 113)
+        self.assertEqual(absent["label"]["status"], "absent")
+        present = probe(0, 0)
+        self.assertEqual(present["label"]["status"], "present")
+
+        # A failed domain probe or an unrecognized target status is unknown,
+        # never absent.
+        failed_domain = probe(2, 113)
+        self.assertEqual(failed_domain["label"]["status"], "unknown")
+        unrecognized = probe(0, 5)
+        self.assertEqual(unrecognized["label"]["status"], "unknown")
 
     def test_plist_check_accepts_timer_only(self) -> None:
         path = self.root / "safe.plist"
@@ -460,8 +541,12 @@ class ScenarioHarnessWiringTests(unittest.TestCase):
     def test_prestate_and_pre_rollback_facts_are_captured(self) -> None:
         self.assertIn("capture_install_prestate", self.harness)
         self.assertIn("pre_rollback", self.harness)
-        self.assertIn("preexisting_ferun_labels", self.harness)
-        self.assertIn("launchd_evidence_label_scan", self.harness)
+        # No exact intended label exists before install, so prestate must say
+        # "not probed" and must not build a domain-wide label inventory.
+        self.assertIn("exact_label_probed", self.harness)
+        self.assertIn("exact_label_status", self.harness)
+        self.assertNotIn("preexisting_ferun_labels", self.harness)
+        self.assertNotIn("launchd_evidence_label_scan", self.harness)
         self.assertIn('launchd_evidence_log_show "$failed_label" "$diag_out/log"', self.harness)
         # Prestate is recorded before the install invocation.
         self.assertLess(

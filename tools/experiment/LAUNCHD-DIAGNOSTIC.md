@@ -42,10 +42,14 @@ Rules enforced by the harness:
   non-timer trigger (`RunAtLoad`, `KeepAlive`, `WatchPaths`,
   `QueueDirectories`, `StartOnMount`, `MachServices`, `Sockets`,
   `LaunchEvents`). A violating plist is refused, not bootstrapped.
-- Each cell checks the exact label is absent before bootstrap, uses the same
-  `gui/<uid>` domain, records rc/date/mount/Owners/ancestor ownership, and
-  verifies its own `bootout`, label absence and file removal. No sudo, no
-  `ferun maintain`, no `kickstart`.
+- Each cell probes the exact label numerically (0 present, recognized 113
+  absent, any other status or failed domain unknown) before bootstrap, uses
+  the same `gui/<uid>` domain, records rc/date/mount/Owners/ancestor
+  ownership, and never parses `launchctl print` text. A confirmed-absent
+  target may remove only an independently owned file; a present or unknown
+  target is ambiguous and is left pending with the recovery record retained
+  (no bootout, unlink or detach). No sudo, no `ferun maintain`, no
+  `kickstart`.
 
 ## Static gate (earliest dependency of both routes)
 

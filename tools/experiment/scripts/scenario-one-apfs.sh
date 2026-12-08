@@ -6784,8 +6784,10 @@ prepare_install_diagnostics() {
 capture_install_prestate() {
   local out="$RAW_DIR/logs/install-prestate"
   mkdir -p "$out/probes" "$out/stat" "$out/diskutil"
+  # The exact intended label does not exist before install.  Only the numeric
+  # domain/disabled status is probed; the label is explicitly not probed and
+  # is never reported absent, and no domain-wide label inventory is built.
   launchd_evidence_probes "$DOMAIN" "" "$out/probes" 2>/dev/null || true
-  launchd_evidence_label_scan "$DOMAIN" "$out" "io.github.ferun.maintenance." 2>/dev/null || true
   launchd_evidence_stat_chain "$INSTALL_DEFINITION" "$out/stat/definition.json" 2>/dev/null || true
   launchd_evidence_stat_chain "$MEASURED_HOME/Library/LaunchAgents" "$out/stat/launchagents.json" 2>/dev/null || true
   launchd_evidence_stat_chain "$MEASURED_HOME/Library" "$out/stat/library.json" 2>/dev/null || true
@@ -6794,21 +6796,31 @@ capture_install_prestate() {
   launchd_evidence_diskutil "$MOUNT" "$out/diskutil"
   "$PYTHON" - "$out/prestate.json" "$INSTALL_DEFINITION" \
     "$MEASURED_HOME/Library/LaunchAgents" "$MEASURED_HOME" "$MOUNT" \
-    "$out/diskutil/owners.txt" "$out/label-scan.json" <<'PY'
+    "$out/diskutil/owners.txt" "$out/probes/probes.json" <<'PY'
 import json
 import sys
 import time
 
-(out, definition, launchagents, home, mount, owners_path, labels_path) = sys.argv[1:8]
+(out, definition, launchagents, home, mount, owners_path, probes_path) = sys.argv[1:8]
 def read(path):
     try:
         return open(path, encoding="utf-8").read().strip()
     except OSError:
         return None
-try:
-    labels = json.loads(labels_path) if labels_path else None
-except (OSError, ValueError):
-    labels = None
+def probe(path):
+    try:
+        with open(path, encoding="utf-8") as stream:
+            return json.load(stream)
+    except (OSError, ValueError):
+        return None
+probes = probe(probes_path) or {}
+label = probes.get("label") if isinstance(probes.get("label"), dict) else {}
+exact_probed = bool(label.get("probed"))
+exact_status = label.get("status") if isinstance(label.get("status"), str) else ""
+if not exact_probed:
+    # No exact intended label is known before install; absence is never
+    # inferred from a domain-wide inventory.
+    exact_status = "not-probed"
 payload = {
     "schema": "ferun.launchd-prestate/v1",
     "captured_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -6817,7 +6829,9 @@ payload = {
     "home": home,
     "mount": mount,
     "owners": read(owners_path),
-    "preexisting_ferun_labels": labels,
+    "exact_label_probed": exact_probed,
+    "exact_label_status": exact_status,
+    "domain_probe": probes.get("domain") if isinstance(probes.get("domain"), dict) else None,
     "mutated": False,
 }
 with open(out, "w", encoding="utf-8") as stream:
