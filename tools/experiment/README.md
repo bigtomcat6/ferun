@@ -210,23 +210,25 @@ device/inode matches both recorded snapshots. Overlapping slices, replacements,
 short reads, and live-validation/retained-byte mismatches are marked
 `uncertain` rather than guessed.
 
-The audit validation verdict is attached separately after the existing strict
-validator runs, and the bytes read by that live validator are used to check
-the retained slice. These records are diagnostic only and do not change
-summary status, audit validation, refusal semantics, or any experiment gate.
-If the evidence volume falls below its 64 MiB reserve before a process starts,
-that process falls back to the ordinary log directory and the record is
-explicitly incomplete; the session summary reports `complete: false` and the
-incomplete invocation IDs separately from the experiment verdict. The metadata
-records are separate files so an earlier record is never truncated by a later
-writer or a full volume.
+Only after live validation does the ledger write audit evidence. It records
+the exact input read to EOF with its source fd identity and byte bounds,
+retaining it separately if it differs from the observed slice. These records
+are diagnostic only and do not change audit validation or experiment gates.
+If the session cannot start, free space falls below the 64 MiB reserve, or
+a stream file cannot be opened, the harness reads stdout in memory for its
+report and discards stderr rather than writing streams on the measured
+volume. The evidence is explicitly incomplete. The session summary tracks
+incomplete invocation IDs, including reservations without a process outcome,
+separately from the experiment verdict.
 
 The hosted `all` command also writes the artifact bundle directly to
 `FERUN_EXPERIMENT_ARTIFACT_ROOT` (the workflow sets
 `$RUNNER_TEMP/ferun-evidence/artifact`). The harness rejects an explicit bundle
 inside the measured tree or on the measured device before creating it, and
 publishes a `bundle-status.json` plus any already-written results/logs when the
-run fails before a summary exists. Leaving the variable unset preserves the
+run fails before a summary exists. If standalone `prepare` fails before `all`
+can publish, always-run staging packages the partial results/logs at the same
+off-volume destination. Leaving the variable unset preserves the
 legacy in-root `artifact/` location for uninstrumented callers.
 
 The report schema is not final. The audit contract is pinned to

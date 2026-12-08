@@ -29,7 +29,7 @@ import stat
 import subprocess
 import tomllib
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from . import REPORT_SCHEMA
 from .invocation_evidence import InvocationEvidence, audit_file_state
@@ -300,6 +300,7 @@ class FerunRunner:
         allowed_target_parent: Optional[os.PathLike] = None,
         registry: Optional[ProcessRegistry] = None,
         evidence: Optional[InvocationEvidence] = None,
+        evidence_setup_error: Optional[str] = None,
     ) -> None:
         self.binary = str(Path(binary).resolve())
         self.config_path = str(Path(config_path).resolve())
@@ -313,6 +314,7 @@ class FerunRunner:
         )
         self.registry = registry
         self.evidence = evidence
+        self.evidence_setup_error = evidence_setup_error
 
     def probe(self) -> Dict[str, Any]:
         if not Path(self.binary).exists():
@@ -352,7 +354,8 @@ class FerunRunner:
         arm: str,
         label: str,
         timeout_s: float = 1800.0,
-        reservation: Optional[Mapping[str, Any]] = None,
+        reservation: Optional[Dict[str, Any]] = None,
+        off_volume_streams: bool = False,
         kill_after_ms: Optional[float] = None,
         kill_after_activity_ms: Optional[float] = None,
         activity_paths: Iterable[Path] = (),
@@ -370,6 +373,8 @@ class FerunRunner:
             # measured APFS and copying them afterwards.
             stdout_path = Path(str(reservation["stdout_path"]))
             stderr_path = Path(str(reservation["stderr_path"]))
+        elif off_volume_streams:
+            stdout_path = stderr_path = None
         else:
             prefix = self.logs_dir / arm / f"step-{step_index:03d}-ferun-{label}"
             prefix.parent.mkdir(parents=True, exist_ok=True)
@@ -396,8 +401,19 @@ class FerunRunner:
             kill_activity_timeout_s=kill_activity_timeout_s,
             registry=self.registry,
             extra={"ferun_label": label},
+            memory_on_stream_error=off_volume_streams,
         )
-        stdout = Path(result.stdout_path).read_text("utf-8", "replace")
+        if result.stream_open_error and reservation is not None:
+            reservation.update(status="spool-open-failed", reason=result.stream_open_error)
+        if result.stdout_path is None:
+            raw_stdout = result.stdout_bytes or b""
+            stdout = raw_stdout.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+            stdout_tail = raw_stdout[-2000:].decode("utf-8", "replace")
+            stderr_tail = ""
+        else:
+            stdout = Path(result.stdout_path).read_text("utf-8", "replace")
+            stdout_tail = tail_text(result.stdout_path, 2000)
+            stderr_tail = tail_text(result.stderr_path, 2000)
         parsed: Dict[str, Any] = {
             "argv": list(argv),
             "cwd": result.cwd,
@@ -415,15 +431,15 @@ class FerunRunner:
             "timed_out": result.timed_out,
             "stdout_path": result.stdout_path,
             "stderr_path": result.stderr_path,
-            "stdout_tail": tail_text(result.stdout_path, 2000),
-            "stderr_tail": tail_text(result.stderr_path, 2000),
+            "stdout_tail": stdout_tail,
+            "stderr_tail": stderr_tail,
             "stream_errors": dict(result.stream_errors),
             "stream_capture": (
                 "direct-evidence"
                 if reservation is not None and reservation.get("status") == "reserved"
                 else (
-                    "skipped-low-space"
-                    if reservation is not None
+                    "stdout-memory-only"
+                    if off_volume_streams
                     else "logs"
                 )
             ),
@@ -542,6 +558,7 @@ class FerunRunner:
             label,
             timeout_s=timeout_s,
             reservation=reservation,
+            off_volume_streams=self.evidence is not None or self.evidence_setup_error is not None,
             kill_after_ms=kill_after_ms,
             kill_after_activity_ms=kill_after_activity_ms,
             activity_paths=() if staged_progress else scan_paths,
@@ -624,11 +641,7 @@ class FerunRunner:
 
 
 class AuditRecords(list):
-    """Parsed audit records that retain the exact bytes the reader consumed.
-
-    The invocation-evidence writer can reuse these bytes for its retained
-    audit slice instead of opening and reading the audit file a second time.
-    """
+    """Parsed records and the source of the exact bytes read to EOF."""
 
     def __init__(
         self,
@@ -637,20 +650,36 @@ class AuditRecords(list):
         raw_bytes: bytes,
         path: str,
         offset: int,
+        fd_before: Optional[dict] = None,
+        fd_after: Optional[dict] = None,
+        missing: bool = False,
     ) -> None:
         super().__init__(records)
         self.raw_bytes = raw_bytes
         self.path = path
         self.offset = offset
+        self.fd_before = fd_before
+        self.fd_after = fd_after
+        self.missing = missing
+
+
+def _audit_fd_state(handle) -> Optional[dict]:
+    try:
+        info = os.fstat(handle.fileno())
+    except OSError:
+        return None  # Missing diagnostics must not affect live validation.
+    return {"dev": info.st_dev, "ino": info.st_ino, "size": info.st_size}
 
 
 def read_audit_slice(audit_path: os.PathLike, offset: int) -> AuditRecords:
     p = Path(audit_path)
     if not p.exists():
-        return AuditRecords([], raw_bytes=b"", path=str(p), offset=offset)
+        return AuditRecords([], raw_bytes=b"", path=str(p), offset=offset, missing=True)
     with p.open("rb") as handle:
         handle.seek(offset)
+        fd_before = _audit_fd_state(handle)
         raw = handle.read()
+        fd_after = _audit_fd_state(handle)
     records: List[dict] = []
     for line in raw.decode("utf-8", "replace").splitlines():
         line = line.strip()
@@ -662,7 +691,8 @@ def read_audit_slice(audit_path: os.PathLike, offset: int) -> AuditRecords:
             records.append({"_json_error": line[:1000]})
             continue
         records.append(value)
-    return AuditRecords(records, raw_bytes=raw, path=str(p), offset=offset)
+    return AuditRecords(records, raw_bytes=raw, path=str(p), offset=offset,
+                        fd_before=fd_before, fd_after=fd_after)
 
 
 def audit_summary(records: Sequence[dict]) -> Dict[str, Any]:

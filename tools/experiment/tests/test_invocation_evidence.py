@@ -19,7 +19,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from experiment.ferun_cli import FerunRunner
+from experiment.audit import validate_audit
+from experiment.ferun_cli import FerunRunner, read_audit_slice
 from experiment.invocation_evidence import (
     InvocationEvidence,
     InvocationEvidenceError,
@@ -627,6 +628,8 @@ class FerunRunnerEvidenceTests(unittest.TestCase):
                     call_site="maintenance-between",
                 )
                 try:
+                    records = read_audit_slice(audit, 0)
+                    evidence.attach_audit(invoked, validate_audit(records, invoked), audit_records=records)
                     self.assertTrue(invoked.get("invocation_id"))
                     record = json.loads(Path(invoked["evidence_record"]).read_text())
                     self.assertEqual(record["call_site"], "maintenance-between")
@@ -683,7 +686,10 @@ class FerunRunnerEvidenceTests(unittest.TestCase):
                 kill_activity_timeout_s=2,
             )
             try:
+                summary = evidence.finish()
                 record = json.loads(Path(invoked["evidence_record"]).read_text())
+                self.assertIn(invoked["invocation_id"], summary["incomplete_records"])
+                self.assertFalse(record["evidence_complete"])
                 self.assertTrue(record["killed"])
                 self.assertEqual(record["exit_code"], -9)
                 self.assertTrue(record["termination"]["confirmed"])

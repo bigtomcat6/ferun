@@ -568,7 +568,7 @@ jobs:
         if: always()
         shell: python
         run: |
-          import os, pathlib, shutil
+          import os, pathlib, shutil, sys
           root = os.environ.get("FERUN_EXPERIMENT_ROOT")
           staging = pathlib.Path(os.environ["RUNNER_TEMP"]) / "ferun-evidence"
           staging.mkdir(parents=True, exist_ok=True)
@@ -580,9 +580,12 @@ jobs:
                   candidate = source / name
                   if candidate.is_file():
                       shutil.copy2(candidate, staging / name)
-              # The bundle is produced directly under
-              # $RUNNER_TEMP/ferun-evidence/artifact, not on the measured
-              # volume; never re-copy a legacy in-root artifact here.
+              artifact = staging / "artifact"
+              if source.is_dir() and not (artifact / "artifact-manifest.json").is_file():
+                  # Standalone prepare can fail before all gets to publish.
+                  sys.path.insert(0, "tools/experiment")
+                  from experiment.report import publish_failed_bundle
+                  publish_failed_bundle({"root": str(source)}, RuntimeError("all did not publish an artifact bundle"), artifact)
       - name: Upload experiment artifact
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -1407,7 +1410,7 @@ jobs:
         if: always()
         shell: python
         run: |
-          import os, pathlib, shutil
+          import os, pathlib, shutil, sys
           root = os.environ.get("FERUN_EXPERIMENT_ROOT")
           staging = pathlib.Path(os.environ["RUNNER_TEMP"]) / "ferun-evidence"
           staging.mkdir(parents=True, exist_ok=True)
@@ -1419,9 +1422,12 @@ jobs:
                   candidate = source / name
                   if candidate.is_file():
                       shutil.copy2(candidate, staging / name)
-              # The bundle is produced directly under
-              # $RUNNER_TEMP/ferun-evidence/artifact, not on the measured
-              # volume; never re-copy a legacy in-root artifact here.
+              artifact = staging / "artifact"
+              if source.is_dir() and not (artifact / "artifact-manifest.json").is_file():
+                  # Standalone prepare can fail before all gets to publish.
+                  sys.path.insert(0, "tools/experiment")
+                  from experiment.report import publish_failed_bundle
+                  publish_failed_bundle({"root": str(source)}, RuntimeError("all did not publish an artifact bundle"), artifact)
       - name: Upload regression artifact
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

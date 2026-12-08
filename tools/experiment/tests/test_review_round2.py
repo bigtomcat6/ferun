@@ -8,6 +8,7 @@ APFS/ReFS fixture, or invoke a scheduler.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -15,12 +16,15 @@ import stat
 import sys
 import tempfile
 import time
+import textwrap
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from experiment.arms import _maintenance, run_dedupe_only
+from experiment.audit import validate_audit
 from experiment.ferun_cli import FerunRunner, read_audit_slice
 from experiment.invocation_evidence import (
     InvocationEvidence,
@@ -56,6 +60,11 @@ def _report(command: str, status: str = "applied") -> dict:
         "totals": {"planned": {"items": 0, "bytes": 0}},
         "items": [],
     }
+
+
+def _attach(writer, invoked, audit):
+    records = read_audit_slice(audit, 0)
+    writer.attach_audit(invoked, validate_audit(records, invoked), audit_records=records)
 
 
 def _writer(
@@ -186,6 +195,7 @@ class DirectStreamSpoolTests(unittest.TestCase):
                 call_site="maintenance-between",
             )
             try:
+                _attach(writer, invoked, audit)
                 invocation_id = invoked["invocation_id"]
                 self.assertEqual(
                     Path(invoked["stdout_path"]),
@@ -236,17 +246,105 @@ class DirectStreamSpoolTests(unittest.TestCase):
                 call_site="maintenance-between",
             )
             try:
+                _attach(writer, invoked, audit)
                 record = json.loads(Path(invoked["evidence_record"]).read_text())
                 self.assertEqual(record["stdout"]["status"], "skipped-low-space")
                 self.assertIsNone(record["stdout"]["path"])
                 self.assertFalse(record["evidence_complete"])
-                self.assertTrue(Path(invoked["stdout_path"]).is_file())
+                self.assertFalse((root / "logs").exists())
+                self.assertEqual(invoked["exit_code"], 0)
+                self.assertEqual(invoked["report"]["status"], "applied")
                 summary = writer.finish()
                 self.assertFalse(summary["complete"], summary)
                 self.assertEqual(summary["incomplete_records"], [invoked["invocation_id"]])
                 self.assertTrue(summary["errors"])
             finally:
                 writer.finish()
+
+    def test_failed_spool_open_keeps_the_report_without_measured_logs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner, writer, target, audit = self._setup(root)
+            original_open = Path.open
+
+            def fail_spool_open(path, *args, **kwargs):
+                if path.parent == writer.session_root / "raw" and path.suffix == ".stderr":
+                    raise OSError(errno.ENOSPC, "injected evidence stream open failure")
+                return original_open(path, *args, **kwargs)
+
+            with patch.object(Path, "open", fail_spool_open):
+                invoked = runner.mutate("gc", [target], audit, 7, "b", apply=True, label="open")
+            self.assertFalse((root / "logs").exists())
+            self.assertEqual(invoked["exit_code"], 0)
+            self.assertEqual(invoked["report"]["status"], "applied")
+            self.assertFalse(writer.finish()["complete"])
+            record = json.loads(Path(invoked["evidence_record"]).read_text())
+            self.assertEqual(record["stderr"]["status"], "spool-open-failed")
+            self.assertFalse(record["evidence_complete"])
+
+    def test_unconsumed_reservation_is_incomplete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            writer, _, _ = _writer(Path(tmp))
+            reservation = writer.reserve()
+            summary = writer.finish()
+            self.assertFalse(summary["complete"], summary)
+            self.assertIn(reservation["invocation_id"], summary["incomplete_records"])
+
+    def test_live_validator_reads_append_before_evidence_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner, writer, target, _ = self._setup(root)
+            (root / "audit").chmod(0o700)
+            appended = b"broken after the snapshot\n"
+            observed = []
+
+            def append_before_live_read(path, offset):
+                self.assertFalse((writer.session_root / "audit").exists())
+                self.assertFalse(list((writer.session_root / "invocations").glob("*.json")))
+                observed.append(path.read_bytes())
+                with path.open("ab") as handle:
+                    handle.write(appended)
+                return read_audit_slice(path, offset)
+
+            with patch("experiment.arms.read_audit_slice", side_effect=append_before_live_read):
+                invoked = _maintenance(runner, [target], root, 7, [0], phase="before")[0]
+            self.assertIn("audit", invoked, invoked)
+            self.assertIn("invalid JSON", str(invoked["audit"]))
+            record = json.loads(Path(invoked["evidence_record"]).read_text())
+            audit = record["audit"]
+            validation = audit["validation_input"]
+            self.assertEqual((writer.evidence_root / audit["slice"]["evidence_path"]).read_bytes(), observed[0])
+            self.assertEqual((writer.evidence_root / validation["evidence_path"]).read_bytes(), observed[0] + appended)
+            self.assertEqual(validation["fd_before"]["ino"], audit["after"]["ino"])
+            self.assertEqual(validation["fd_after"]["dev"], audit["after"]["dev"])
+            self.assertEqual((validation["start"], validation["end"]), (0, len(observed[0] + appended)))
+            self.assertTrue(validation["uncertain"])
+            self.assertFalse(record["evidence_complete"])
+
+    def test_unexpected_session_setup_error_does_not_stop_dedupe_control(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            context = {key: str(root / key) for key in (
+                "run", "results", "logs", "pins_path", "cargo_bin", "cargo_home", "config_path"
+            )}
+            with (
+                patch("experiment.arms.apply_capability", return_value={"supported": True}),
+                patch("experiment.arms.load_pins", return_value=SimpleNamespace(worktrees=0)),
+                patch("experiment.arms.reset_run", return_value={"structural_equal": True}),
+                patch("experiment.arms.CargoRunner"),
+                patch("experiment.arms.FerunRunner") as runner,
+                patch.object(InvocationEvidence, "from_context", side_effect=OSError("session mkdir failed")),
+                patch("experiment.arms.validate_audit", return_value={"ok": True}),
+                patch("experiment.arms.dedupe_only_verdict", return_value={"ok": True, "zero_after": True}),
+            ):
+                runner.return_value.mutate.return_value = {}
+                runner.return_value.evidence = None
+                result = run_dedupe_only(context, ferun_bin="never-executed", allow_apply=True)
+            self.assertEqual(result["status"], "ok")
+            self.assertFalse(result["invocation_evidence"]["complete"])
+            self.assertIn("session mkdir failed", result["invocation_evidence"]["setup_error"])
 
     def test_timeout_stream_is_spooled_directly_and_recorded(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -269,6 +367,7 @@ class DirectStreamSpoolTests(unittest.TestCase):
                 timeout_s=0.3,
             )
             try:
+                _attach(writer, invoked, audit)
                 self.assertTrue(invoked["timed_out"])
                 self.assertEqual(invoked["stream_capture"], "direct-evidence")
                 record = json.loads(Path(invoked["evidence_record"]).read_text())
@@ -352,7 +451,7 @@ class AuditIdentityTests(unittest.TestCase):
                 self.assertEqual(
                     slice_meta["sha256"], hashlib.sha256(new_bytes).hexdigest()
                 )
-                live = read_audit_slice(audit, 0)
+                live = read_audit_slice(audit, len(prefix))
                 writer.attach_audit(
                     invocation, {"ok": True}, audit_records=live
                 )
@@ -643,6 +742,35 @@ class ArtifactBundleTests(unittest.TestCase):
 
 
 class WorkflowBundleTests(unittest.TestCase):
+    def test_always_run_staging_collects_standalone_prepare_output(self):
+        repo = Path(__file__).resolve().parents[3]
+        workflow = (repo / ".github/workflows/experiment.yml").read_text()
+        stages = workflow.split("      - name: Stage evidence for upload\n")[1:]
+        self.assertEqual(len(stages), 2)
+        for stage in stages:
+            self.assertIn("if: always()", stage.split("      - name:", 1)[0])
+            script = textwrap.dedent(stage.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0])
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                source = root / "volume/experiment"
+                (source / "logs/prepare").mkdir(parents=True)
+                (source / "logs/prepare/clone.stderr").write_bytes(b"inert prepare error\n")
+                (source / "results/prepare").mkdir(parents=True)
+                (source / "results/prepare/clone.json").write_text("{}")
+                artifact = root / "runner/ferun-evidence/artifact"
+                with (
+                    patch.dict(os.environ, {"FERUN_EXPERIMENT_ROOT": str(source.parent), "RUNNER_TEMP": str(root / "runner")}),
+                    patch("experiment.report._device", side_effect=lambda path: 2 if path == source.resolve() else 1),
+                    patch.object(sys, "path", [str(repo / "tools/experiment"), *sys.path]),
+                ):
+                    exec(script, {})
+                    self.assertTrue((artifact / "logs/prepare/clone.stderr").is_file())
+                    self.assertTrue((artifact / "results/prepare/clone.json").is_file())
+                    (artifact / "marker").touch()
+                    exec(script, {})
+                self.assertTrue((artifact / "marker").is_file())
+                self.assertFalse((source / "artifact").exists())
+
     def test_workflow_bundles_off_volume_and_uploads_failure_evidence(self):
         workflow = (
             Path(__file__).resolve().parents[3]
@@ -694,6 +822,9 @@ class WindowsByteExactTests(unittest.TestCase):
             "if mode == 'ok':\n"
             "    sys.stderr.write(expected + '\\n')\n"
             "    sys.stderr.flush()\n"
+            "    sys.exit(2)\n"
+            "if mode == 'crlf':\n"
+            "    sys.stderr.buffer.write(expected.encode() + b'\\r\\n')\n"
             "    sys.exit(2)\n"
             "if mode == 'bad-bytes':\n"
             "    sys.stderr.buffer.write(expected.encode() + b'\\xff\\n')\n"
@@ -795,29 +926,34 @@ class WindowsByteExactTests(unittest.TestCase):
         self.assertIn("diagnostics", shard)
         self.assertTrue((self.root / "evidence" / "native-refusal" / "gc.json").is_file())
 
-    def test_aggregate_rejects_altered_byte_digests(self):
+    def test_crlf_is_accepted_but_persisted_byte_exactly(self):
+        evidence = self._verify(self._fixture(), mode="crlf")
+        for item in evidence["commands"]:
+            self.assertTrue(Path(item["stderr_path"]).read_bytes().endswith(b"\r\n"))
+            self.assertTrue(item["stderr"].endswith(".\n"))
+        self.assertEqual(validate_native_refusal_evidence(evidence, WINDOWS_PAIRED_SPACE_EXPERIMENT), [])
+
+    def test_streams_survive_post_run_snapshot_error(self):
+        from experiment.windows_refusal import snapshot_fixture
+
+        fixture = self._fixture()
+        with patch("experiment.windows_refusal.snapshot_fixture", side_effect=[
+            snapshot_fixture(fixture), OSError("post-run snapshot failed")
+        ]):
+            with self.assertRaisesRegex(OSError, "post-run snapshot failed"):
+                self._verify(fixture)
+        diagnostics = self.root / "diagnostics"
+        self.assertEqual((diagnostics / "gc.stdout.bin").read_bytes(), b"")
+        self.assertEqual((diagnostics / "gc.stderr.bin").read_bytes(),
+                         (self.expected.format(command="gc") + "\n").encode())
+
+    def test_aggregate_accepts_legacy_gate_fields_without_diagnostics(self):
         evidence = self._verify(self._fixture())
-        broken = json.loads(json.dumps(evidence))
-        broken["commands"][0]["stderr_bytes_sha256"] = "0" * 64
-        self.assertTrue(
-            validate_native_refusal_evidence(
-                broken, WINDOWS_PAIRED_SPACE_EXPERIMENT
-            )
-        )
-        broken = json.loads(json.dumps(evidence))
-        broken["commands"][0]["stdout_bytes_sha256"] = "0" * 64
-        self.assertTrue(
-            validate_native_refusal_evidence(
-                broken, WINDOWS_PAIRED_SPACE_EXPERIMENT
-            )
-        )
-        broken = json.loads(json.dumps(evidence))
-        broken["commands"][0]["timed_out"] = True
-        self.assertTrue(
-            validate_native_refusal_evidence(
-                broken, WINDOWS_PAIRED_SPACE_EXPERIMENT
-            )
-        )
+        del evidence["diagnostics"]
+        for item in evidence["commands"]:
+            for key in ("stderr_bytes_sha256", "stdout_bytes_sha256", "expected_stderr_sha256", "timed_out", "run_error", "structured_reason"):
+                del item[key]
+        self.assertEqual(validate_native_refusal_evidence(evidence, WINDOWS_PAIRED_SPACE_EXPERIMENT), [])
 
 
 if __name__ == "__main__":

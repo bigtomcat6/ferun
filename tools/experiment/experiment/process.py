@@ -171,8 +171,8 @@ class ProcessResult:
     ended_unix_ms: int
     duration_ms: float
     exit_code: Optional[int]
-    stdout_path: str
-    stderr_path: str
+    stdout_path: Optional[str]
+    stderr_path: Optional[str]
     timed_out: bool = False
     killed: bool = False
     cancelled: bool = False
@@ -185,6 +185,8 @@ class ProcessResult:
     stream_errors: Dict[str, Optional[str]] = field(default_factory=dict)
     error: Optional[str] = None
     extra: Dict[str, object] = field(default_factory=dict)
+    stdout_bytes: Optional[bytes] = field(default=None, repr=False)
+    stream_open_error: Optional[str] = None
 
     def as_dict(self) -> dict:
         return {
@@ -235,27 +237,41 @@ class RunningProcess:
         argv: Sequence[str],
         cwd: Path,
         env: Dict[str, str],
-        stdout_path: Path,
-        stderr_path: Path,
+        stdout_path: Optional[Path],
+        stderr_path: Optional[Path],
+        *,
+        memory_on_stream_error: bool = False,
     ) -> None:
         if os.name == "posix" and signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
             raise RuntimeError("cannot pin process-group identity with a non-default SIGCHLD handler")
         self.argv = [str(a) for a in argv]
         self.cwd = str(cwd)
-        self.stdout_path = Path(stdout_path)
-        self.stderr_path = Path(stderr_path)
-        self.stdout_path.parent.mkdir(parents=True, exist_ok=True)
-        self.stderr_path.parent.mkdir(parents=True, exist_ok=True)
-        self._stdout = self.stdout_path.open("wb")
-        self._stderr = self.stderr_path.open("wb")
+        self.stdout_path = stdout_path
+        self.stderr_path = stderr_path
+        self._stdout = self._stderr = None
+        self._stream_open_error: Optional[str] = None
+        if stdout_path is not None and stderr_path is not None:
+            try:
+                stdout_path.parent.mkdir(parents=True, exist_ok=True)
+                stderr_path.parent.mkdir(parents=True, exist_ok=True)
+                self._stdout = stdout_path.open("wb")
+                self._stderr = stderr_path.open("wb")
+            except OSError as err:
+                if self._stdout is not None:
+                    self._stdout.close()
+                if not memory_on_stream_error:
+                    raise
+                self.stdout_path = self.stderr_path = None
+                self._stdout = None
+                self._stream_open_error = str(err)
         self.started_unix_ms = now_unix_ms()
         self._started_mono = monotonic_ms()
         self._started_ns = time.time_ns()
         kwargs = {
             "cwd": self.cwd,
             "env": env,
-            "stdout": self._stdout,
-            "stderr": self._stderr,
+            "stdout": self._stdout if self._stdout is not None else subprocess.PIPE,
+            "stderr": self._stderr if self._stderr is not None else subprocess.DEVNULL,
         }
         if os.name == "nt":
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
@@ -264,8 +280,9 @@ class RunningProcess:
         try:
             self.popen = subprocess.Popen(self.argv, **kwargs)
         except BaseException:
-            self._stdout.close()
-            self._stderr.close()
+            for handle in (self._stdout, self._stderr):
+                if handle is not None:
+                    handle.close()
             raise
         self.pid = self.popen.pid
         self._kill_lock = threading.Lock()
@@ -296,6 +313,20 @@ class RunningProcess:
             "stderr": None,
         }
         self.error: Optional[str] = None
+        self._stdout_bytes: Optional[bytes] = None
+        self._stdout_reader: Optional[threading.Thread] = None
+        if self.popen.stdout is not None:
+            # Keep the same process supervision and JSON report without writing
+            # raw streams to disk when the off-volume spool is unavailable.
+            self._stdout_reader = threading.Thread(target=self._read_stdout, daemon=True)
+            self._stdout_reader.start()
+
+    def _read_stdout(self) -> None:
+        try:
+            with self.popen.stdout as handle:
+                self._stdout_bytes = handle.read()
+        except OSError as err:
+            self.stream_errors["stdout"] = f"stdout pipe read failed: {err}"
 
     def exited(self) -> bool:
         # Do not reap the POSIX session leader yet: its reserved PID pins
@@ -538,7 +569,13 @@ class RunningProcess:
         if not self.stopped:
             self.kill()
             code = self.popen.returncode
+        if self._stdout_reader is not None:
+            self._stdout_reader.join(timeout=1)
+            if self._stdout_reader.is_alive():
+                self.stream_errors["stdout"] = "stdout pipe did not reach EOF after shutdown"
         for key, handle in (("stdout", self._stdout), ("stderr", self._stderr)):
+            if handle is None:
+                continue
             try:
                 handle.flush()
             except OSError as err:
@@ -572,8 +609,8 @@ class RunningProcess:
             ended_unix_ms=ended,
             duration_ms=duration_ms,
             exit_code=code,
-            stdout_path=str(self.stdout_path),
-            stderr_path=str(self.stderr_path),
+            stdout_path=str(self.stdout_path) if self.stdout_path is not None else None,
+            stderr_path=str(self.stderr_path) if self.stderr_path is not None else None,
             killed=self.killed,
             cancelled=self.cancelled,
             alive_at_kill=self.alive_at_kill,
@@ -585,6 +622,8 @@ class RunningProcess:
             stream_errors=dict(self.stream_errors),
             error=self.error,
             extra=dict(extra or {}),
+            stdout_bytes=self._stdout_bytes,
+            stream_open_error=self._stream_open_error,
         )
 
 
@@ -592,8 +631,8 @@ def run_process(
     argv: Sequence[str],
     cwd: os.PathLike,
     env: Dict[str, str],
-    stdout_path: os.PathLike,
-    stderr_path: os.PathLike,
+    stdout_path: Optional[os.PathLike],
+    stderr_path: Optional[os.PathLike],
     *,
     timeout_s: float = 1800.0,
     kill_after_ms: Optional[float] = None,
@@ -608,6 +647,7 @@ def run_process(
     kill_activity_timeout_s: float = 30.0,
     registry: Optional[ProcessRegistry] = None,
     extra: Optional[Dict[str, object]] = None,
+    memory_on_stream_error: bool = False,
 ) -> ProcessResult:
     """Run one process, optionally killing it after a verified checkpoint.
 
@@ -617,7 +657,12 @@ def run_process(
     stopped for cleanup but the kill is marked ``activity-timeout`` and must
     not be counted as landed fault evidence by callers.
     """
-    proc = RunningProcess(argv, Path(cwd), env, Path(stdout_path), Path(stderr_path))
+    proc = RunningProcess(
+        argv, Path(cwd), env,
+        Path(stdout_path) if stdout_path is not None else None,
+        Path(stderr_path) if stderr_path is not None else None,
+        memory_on_stream_error=memory_on_stream_error,
+    )
     if registry is not None:
         registry.add(proc)
     killer: Optional[threading.Thread] = None

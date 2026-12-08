@@ -15,7 +15,7 @@ from .audit import validate_audit
 from .cargo import CargoRunner, cargo_evidence_problem, cargo_step_invocations
 from .ferun_cli import FerunRunner, apply_capability, read_audit_slice
 from .fixture_protocol import capture_fixture_toolchain, verify_legacy_initial_locks
-from .invocation_evidence import InvocationEvidence, InvocationEvidenceError
+from .invocation_evidence import InvocationEvidence
 from .process import ProcessRegistry, confirmed_interruption
 from .materialize import (
     compare_structural,
@@ -1023,7 +1023,7 @@ def run_arm(
             evidence = InvocationEvidence.from_context(
                 context, scope={"arm": arm, "repeat": repeat_index}
             )
-        except InvocationEvidenceError as err:
+        except Exception as err:
             # Evidence setup failure is reported separately from the
             # experiment verdict; it never silently becomes a pass or a
             # product failure.
@@ -1037,6 +1037,7 @@ def run_arm(
             allowed_target_parent=Path(context["run"]) / "worktrees",
             registry=registry,
             evidence=evidence,
+            evidence_setup_error=evidence_setup_error,
         )
         ferun_probe = ferun.probe()
         write_json(results_dir / "ferun-probe.json", ferun_probe)
@@ -1593,7 +1594,7 @@ def run_dedupe_only(
         dedupe_evidence = InvocationEvidence.from_context(
             context, scope={"arm": "dedupe-only", "repeat": None}
         )
-    except InvocationEvidenceError as err:
+    except Exception as err:
         dedupe_evidence = None
         dedupe_evidence_setup_error = str(err)
     ferun = FerunRunner(
@@ -1604,6 +1605,7 @@ def run_dedupe_only(
         allowed_target_parent=Path(context["run"]) / "worktrees",
         registry=registry,
         evidence=dedupe_evidence,
+        evidence_setup_error=dedupe_evidence_setup_error,
     )
     roots = _target_roots(run, pins)
     baseline = []
