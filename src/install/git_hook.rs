@@ -263,8 +263,12 @@ fn render_script(
     let ferun = quote_posix(text(ferun_executable, "ferun executable"));
     let inputs = quote_posix(text(inputs, "maintenance inputs"));
     let cargo = quote_posix(text(cargo, "pinned cargo"));
+    // A cold wrapper always forwards the legacy opt-out. That keeps an old
+    // binary's default-on behavior from re-enabling member reuse after a
+    // binary-only rollback, and it makes the exact wrapper distinguish a new
+    // explicit opt-in from a pre-A6 wrapper that forwarded nothing.
     let reuse_flag = if no_local_reuse {
-        "''"
+        "'--no-local-reuse'"
     } else {
         "'--reuse-members'"
     };
@@ -500,8 +504,12 @@ mod tests {
         let cold_plan = super::plan(&cold_spec).unwrap();
         let cold = std::str::from_utf8(&cold_plan.contents).unwrap();
         assert!(
-            cold.contains("local_reuse_flag=''"),
-            "the default hook seed must not opt into member reuse:\n{cold}"
+            cold.contains("local_reuse_flag='--no-local-reuse'"),
+            "a cold wrapper must keep the explicit legacy opt-out for rollback safety:\n{cold}"
+        );
+        assert!(
+            !cold.contains("local_reuse_flag=''"),
+            "a new cold wrapper must not be indistinguishable from a pre-A6 wrapper:\n{cold}"
         );
     }
 
@@ -777,6 +785,19 @@ mod tests {
                 text.contains("|1"),
                 "recursion guard env must be set: {text}"
             );
+            assert!(
+                text.contains("--reuse-members"),
+                "the explicit opt-in wrapper must forward the new flag: {text}"
+            );
+
+            // A pre-A6 wrapper forwarded an empty reuse flag. It must stay a
+            // cold invocation on the new binary because the new default is
+            // cold; it must never acquire an implicit opt-in.
+            let legacy = std::str::from_utf8(&plan.contents)
+                .unwrap()
+                .replace("local_reuse_flag='--reuse-members'", "local_reuse_flag=''");
+            assert!(!legacy.contains("--reuse-members"));
+            executable(&hook, &legacy);
 
             // Now let Git itself invoke the wrapper from a real `worktree add`.
             git(
@@ -802,11 +823,20 @@ mod tests {
             let output = worktree.output().unwrap();
             assert!(output.status.success(), "{output:?}");
             let text = fs::read_to_string(&log).unwrap();
+            let legacy_line = text
+                .lines()
+                .find(|line| {
+                    line.contains("ferun:hook-seed") && line.contains(real_linked.to_str().unwrap())
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "real Git hook did not seed a new linked worktree: {text}\nstderr: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    )
+                });
             assert!(
-                text.lines().any(|line| line.contains("ferun:hook-seed")
-                    && line.contains(real_linked.to_str().unwrap())),
-                "real Git hook did not seed a new linked worktree: {text}\nstderr: {}",
-                String::from_utf8_lossy(&output.stderr)
+                !legacy_line.contains("--reuse-members"),
+                "a pre-A6 wrapper must stay cold when the flag is absent: {legacy_line}"
             );
 
             // Detached worktrees are the experiment harness's normal shape.

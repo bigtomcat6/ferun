@@ -83,6 +83,15 @@ ferun dedupe TARGET ... --apply [--audit FILE] [--json] [--config FILE]
   validated Windows block-clone path. There is no hard-link or physical-copy
   fallback. Unsupported filesystems are reported and left untouched.
 
+`ferun install` records the member-reuse choice in its receipt and generated
+Git hook wrapper. A binary-only upgrade leaves an existing verified pre-A6
+wrapper untouched; because it forwarded no member flag, it stays cold under
+the new default. Re-running install with `--reuse-members` over such a receipt
+fails closed with explicit uninstall/reinstall guidance rather than reporting an
+unchanged install whose hook cannot opt in. Every new cold wrapper spells the
+legacy `--no-local-reuse` flag, so a binary-only rollback to a default-on
+release cannot silently re-enable member reuse.
+
 `--json` emits `ferun.report/v1`. Human output is deliberately small; the JSON
 report is authoritative. `--apply` must be the exact flag; `--apply=false` and
 any other `--apply=VALUE` spelling is rejected rather than treated as enabled.

@@ -333,6 +333,7 @@ pub fn install_with_environment(
             }
         }
         verify_installed_drift(&existing, options)?;
+        verify_existing_member_reuse_wrapper(&existing)?;
         if existing.scheduler.registered {
             scheduler.verify_live_bound(
                 existing.platform,
@@ -1906,6 +1907,55 @@ fn verify_installed_drift(
     Ok(())
 }
 
+/// Confirm that the verified existing wrapper actually encodes the receipt's
+/// member-reuse choice.
+///
+/// A pre-A6 receipt with `no_local_reuse: false` is byte-identical to the new
+/// explicit opt-in request, but its verified wrapper forwarded no flag and so
+/// never passed `--reuse-members`. The receipt is authentic, not drifted; the
+/// only safe outcome is an explicit uninstall/reinstall rather than silently
+/// reporting an unchanged install whose hook still runs cold. The exact new
+/// wrapper is rendered from the receipt's own inputs, so no substring or
+/// heuristic comparison is used.
+fn verify_existing_member_reuse_wrapper(receipt: &InstallReceipt) -> Result<(), InstallError> {
+    let chain = git_hook::Chain {
+        entries: receipt
+            .hook
+            .chained
+            .iter()
+            .map(|kind| match kind {
+                ChainedKind::Path { path } => ChainedHook::Path(path.clone()),
+                ChainedKind::RepositoryDefault => ChainedHook::RepositoryDefault,
+            })
+            .collect(),
+    };
+    let spec = HookSpec {
+        hooks_dir: receipt.hook.hooks_dir.clone(),
+        ferun_executable: receipt.ferun_executable.clone(),
+        inputs: receipt.inputs.clone(),
+        cargo: receipt.cargo.clone(),
+        no_local_reuse: receipt.no_local_reuse,
+        chain,
+    };
+    let expected = git_hook::plan(&spec)?;
+    if expected.contents == receipt.hook.contents {
+        return Ok(());
+    }
+    if receipt.no_local_reuse {
+        return Err(InstallError::Invalid(
+            "the existing verified hook does not encode the explicit cold \
+             --no-local-reuse choice; run ferun uninstall and then rerun ferun install"
+                .to_owned(),
+        ));
+    }
+    Err(InstallError::Invalid(
+        "the existing verified hook predates explicit member reuse and does not forward \
+         --reuse-members; run ferun uninstall, then rerun ferun install with --reuse-members \
+         to opt in. Nothing was modified"
+            .to_owned(),
+    ))
+}
+
 fn validate_receipt_locations(
     receipt: &InstallReceipt,
     options: &UninstallOptions,
@@ -2608,6 +2658,97 @@ fn git_config(
 
 /// Re-export the hidden hook runner used by the generated wrapper.
 pub use hook_runner::{HookSeedReport, run_hook_seed};
+
+#[cfg(all(test, unix))]
+mod member_reuse_wrapper_tests {
+    use super::*;
+
+    fn receipt(plan: &git_hook::HookPlan, no_local_reuse: bool) -> InstallReceipt {
+        InstallReceipt {
+            schema: receipt::SCHEMA.to_owned(),
+            pending: false,
+            launchd_cleanup_started: false,
+            version: "test".to_owned(),
+            argv: Vec::new(),
+            inputs: PathBuf::from("/tmp/inputs.json"),
+            ferun_executable: PathBuf::from("/usr/bin/ferun"),
+            cargo: PathBuf::from("/usr/bin/cargo"),
+            no_local_reuse,
+            platform: Platform::SystemdUser,
+            hook: HookReceipt {
+                hooks_dir: plan.path.parent().unwrap().to_path_buf(),
+                hook_path: plan.path.clone(),
+                contents: plan.contents.clone(),
+                sha256: plan.sha256.clone(),
+                chained: plan.chain.entries.iter().map(ChainedKind::from).collect(),
+                original: None,
+                forwarders: Vec::new(),
+            },
+            git: GitReceipt {
+                effective_hooks_path: plan.path.parent().unwrap().to_path_buf(),
+                set_global: false,
+            },
+            profile: None,
+            scheduler: SchedulerReceipt {
+                platform: Platform::SystemdUser,
+                definition_dir: PathBuf::from("/tmp/units"),
+                files: Vec::new(),
+                links: Vec::new(),
+                registered: false,
+                non_registration: None,
+            },
+        }
+    }
+
+    fn spec(no_local_reuse: bool) -> HookSpec {
+        HookSpec {
+            hooks_dir: PathBuf::from("/tmp/hooks"),
+            ferun_executable: PathBuf::from("/usr/bin/ferun"),
+            inputs: PathBuf::from("/tmp/inputs.json"),
+            cargo: PathBuf::from("/usr/bin/cargo"),
+            no_local_reuse,
+            chain: git_hook::Chain::default(),
+        }
+    }
+
+    #[test]
+    fn explicit_opt_in_wrapper_is_accepted() {
+        let plan = git_hook::plan(&spec(false)).unwrap();
+        let receipt = receipt(&plan, false);
+        verify_existing_member_reuse_wrapper(&receipt).unwrap();
+    }
+
+    #[test]
+    fn pre_a6_empty_flag_wrapper_is_refused_with_reinstall_guidance() {
+        let plan = git_hook::plan(&spec(false)).unwrap();
+        let receipt = receipt(&plan, false);
+        let current = std::str::from_utf8(&plan.contents).unwrap();
+        let legacy = current.replace("local_reuse_flag='--reuse-members'", "local_reuse_flag=''");
+        assert_ne!(legacy, current);
+        let legacy_bytes = legacy.into_bytes();
+        let mut legacy_receipt = receipt;
+        legacy_receipt.hook.contents = legacy_bytes.clone();
+        legacy_receipt.hook.sha256 = sha::digest_hex(&legacy_bytes);
+
+        let error = verify_existing_member_reuse_wrapper(&legacy_receipt).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("ferun uninstall"), "{message}");
+        assert!(message.contains("--reuse-members"), "{message}");
+        assert!(message.contains("Nothing was modified"), "{message}");
+    }
+
+    #[test]
+    fn cold_wrapper_uses_the_legacy_opt_out_and_is_accepted() {
+        let plan = git_hook::plan(&spec(true)).unwrap();
+        let text = std::str::from_utf8(&plan.contents).unwrap();
+        assert!(
+            text.contains("local_reuse_flag='--no-local-reuse'"),
+            "{text}"
+        );
+        let receipt = receipt(&plan, true);
+        verify_existing_member_reuse_wrapper(&receipt).unwrap();
+    }
+}
 
 #[cfg(all(test, unix))]
 mod scheduler_file_removal_tests {

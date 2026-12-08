@@ -1838,6 +1838,19 @@ mod tests {
         assert!(parse_args(&["uninstall", "target"]).is_err());
 
         let worktree = native_absolute("repo/wt");
+        let ParseOutcome::Run(args) =
+            parse_args(&["hook-seed", "--inputs", &inputs, "--worktree", &worktree]).unwrap()
+        else {
+            panic!("expected run");
+        };
+        assert_eq!(args.command, CommandKind::HookSeed);
+        assert_eq!(args.inputs, Some(PathBuf::from(&inputs)));
+        assert_eq!(args.worktree, Some(PathBuf::from(&worktree)));
+        assert!(
+            !args.reuse_members,
+            "an old wrapper without a member flag must stay cold"
+        );
+
         let ParseOutcome::Run(args) = parse_args(&[
             "hook-seed",
             "--inputs",
