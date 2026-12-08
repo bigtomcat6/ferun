@@ -806,16 +806,23 @@ def execute_step(
             }
             if kind in ("build", "release") and kill_build is not None:
                 profile = "release" if kind == "release" else "debug"
+                profile_dir = worktree / "target" / profile
                 # Kill only after this invocation's rustc writes the crate's
                 # dep-info file.  The .d contents embed this worktree's
                 # absolute paths, so it is uniquely attributable: neither a
                 # concurrent dedupe clone nor another worktree's build can
-                # produce it.  Stdout or a live PID is not accepted.
+                # produce it.  Stdout or a live PID is not accepted.  Older
+                # Cargo writes deps/*.d; current Cargo stages the same
+                # dep-info at build/<package>/<hash>/out/*.d and only uplifts
+                # it to the profile root after the unit exits.  Scan the
+                # profile tree deep enough for both, because the uplifted
+                # copy alone is visible too late to interrupt a live build.
                 kwargs.update(
                     {
                         "kill_after_activity_ms": kill_build["delay_ms"],
-                        "activity_paths": [worktree / "target" / profile / "deps"],
+                        "activity_paths": [profile_dir],
                         "activity_suffixes": (".d",),
+                        "activity_max_depth": 4,
                         "kill_activity_timeout_s": kill_build.get(
                             "activity_timeout_s", 30
                         ),

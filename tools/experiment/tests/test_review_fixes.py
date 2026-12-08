@@ -273,6 +273,54 @@ class PairingTests(unittest.TestCase):
                 self.assertEqual(result["tests"]["passed"], 1)
                 self.assertGreater(result.get("cargo_messages", {}).get(counter, 0), 0, result)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX interruption evidence")
+    def test_build_kill_observes_staged_dep_info_before_cargo_exits(self):
+        # Current Cargo stages the crate dep-info under
+        # target/<profile>/build/<package>/<hash>/out and only uplifts it to
+        # the profile root after the unit exits.  Watching the profile root or
+        # deps alone misses the live build window, so the build-kill
+        # checkpoint must see the staged file and terminate the process while
+        # it is still running.
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            wt = run / "worktrees" / "wt-00"
+            wt.mkdir(parents=True)
+            fake = run / "fake-cargo"
+            fake.write_text(
+                f"#!{sys.executable}\n"
+                "import pathlib, time\n"
+                "out = pathlib.Path.cwd() / 'target' / 'debug' / 'build' / 'app' / 'deadbeef' / 'out'\n"
+                "out.mkdir(parents=True, exist_ok=True)\n"
+                "(out / 'app-deadbeef.d').write_text('app: src/lib.rs\\n')\n"
+                "print('{\"reason\": \"build-finished\", \"success\": true}')\n"
+                "time.sleep(5)\n"
+            )
+            fake.chmod(0o700)
+            pins = Path(__file__).resolve().parents[1] / "pins.json"
+            cargo = CargoRunner(
+                load_pins(pins), str(fake), run / "home", run / "logs",
+                offline=True, jobs=1,
+            )
+            result = execute_step(
+                {"pins_path": str(pins)},
+                {"index": 1, "kind": "build", "worktree": 0},
+                cargo,
+                run,
+                run / "results",
+                arm="a",
+                kill_build={"step": 1, "delay_ms": 0, "activity_timeout_s": 5},
+            )["result"]
+            self.assertTrue(fault_landed(result), result)
+            self.assertTrue(result["killed"], result)
+            self.assertEqual(result["exit_code"], -signal.SIGKILL, result)
+            self.assertTrue(
+                any(
+                    "/build/app/deadbeef/out/app-deadbeef.d" in str(item.get("path"))
+                    for item in result["progress_evidence"]
+                ),
+                result,
+            )
+
     def _step(
         self,
         index,
