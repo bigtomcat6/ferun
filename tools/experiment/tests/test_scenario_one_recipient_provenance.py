@@ -713,5 +713,196 @@ class RecipientProvenanceSummaryTests(unittest.TestCase):
             self.assertIn("no-hit `True`", text)
 
 
+class RecipientProvenanceGateTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.provenance = _provenance_namespace()
+
+    def _by_unit(self, phase1: dict, phase2: dict,
+                 label: str = "fresh-hydration_context") -> dict:
+        unit = {
+            "phase1": {"recipient_breakpoint": phase1},
+            "phase2": {"recipient_breakpoint": phase2},
+        }
+        return {
+            label: {
+                "phase1_donor_present": self.provenance.exact_hit(unit, "phase1"),
+                "phase2_donor_removed": self.provenance.exact_hit(unit, "phase2"),
+            }
+        }
+
+    def test_exact_hits_before_and_after_open_the_a6_gate(self):
+        gate = self.provenance.before_after_gate(
+            self._by_unit(_stopped_hit(), _stopped_hit())
+        )
+        self.assertTrue(gate["all_selected_probes_hit_both_phases"])
+        self.assertEqual(gate["phase1_exact_hits"], 1)
+        self.assertEqual(gate["phase2_exact_hits"], 1)
+
+    def test_phase1_miss_with_phase2_hit_is_rejected(self):
+        gate = self.provenance.before_after_gate(
+            self._by_unit(_genuine_miss(), _stopped_hit())
+        )
+        self.assertFalse(gate["all_selected_probes_hit_both_phases"])
+        self.assertEqual(gate["phase1_exact_hits"], 0)
+        self.assertEqual(gate["phase2_exact_hits"], 1)
+
+    def test_phase2_stop_without_rendered_source_is_rejected(self):
+        gate = self.provenance.before_after_gate(
+            self._by_unit(
+                _stopped_hit(),
+                _stopped_hit(source_available=False, no_source=True),
+            )
+        )
+        self.assertFalse(gate["all_selected_probes_hit_both_phases"])
+        self.assertEqual(gate["phase2_exact_hits"], 0)
+
+    def test_expected_line_text_must_be_rendered_in_both_phases(self):
+        gate = self.provenance.before_after_gate(
+            self._by_unit(
+                _stopped_hit(),
+                _stopped_hit(expected_line_in_rendered_excerpt=False),
+            )
+        )
+        self.assertFalse(gate["all_selected_probes_hit_both_phases"])
+
+    def test_every_selected_probe_must_hit_in_both_phases(self):
+        by_unit = self._by_unit(_stopped_hit(), _stopped_hit())
+        by_unit["rebuilt-reactive_stores"] = {
+            "phase1_donor_present": self.provenance.exact_hit(
+                {"phase1": {"recipient_breakpoint": _stopped_hit()}}, "phase1"
+            ),
+            "phase2_donor_removed": self.provenance.exact_hit(
+                {"phase2": {"recipient_breakpoint": _genuine_miss()}}, "phase2"
+            ),
+        }
+        gate = self.provenance.before_after_gate(by_unit)
+        self.assertFalse(gate["all_selected_probes_hit_both_phases"])
+        self.assertEqual(gate["unit_count"], 2)
+        self.assertEqual(gate["phase1_exact_hits"], 2)
+        self.assertEqual(gate["phase2_exact_hits"], 1)
+
+    def test_mapping_off_never_verifies_a6_even_with_hits(self):
+        treatment = self.provenance.treatment_verification(
+            "ferun-members", "--reuse-members", "off", False, True
+        )
+        self.assertTrue(treatment["enabled"])
+        self.assertTrue(treatment["measured_member_arm_opted_in"])
+        self.assertFalse(treatment["verified"])
+
+    def test_mapping_on_with_the_full_gate_verifies_the_opt_in_arm(self):
+        treatment = self.provenance.treatment_verification(
+            "ferun-members", "--reuse-members", "on", False, True
+        )
+        self.assertTrue(treatment["enabled"])
+        self.assertTrue(treatment["measured_member_arm_opted_in"])
+        self.assertTrue(treatment["verified"])
+
+    def test_mapping_on_without_the_before_after_gate_is_not_verified(self):
+        treatment = self.provenance.treatment_verification(
+            "ferun-members", "--reuse-members", "on", False, False
+        )
+        self.assertFalse(treatment["verified"])
+
+    def test_cold_default_and_legacy_opt_out_are_not_member_reuse(self):
+        for flag in ("", "--no-local-reuse"):
+            treatment = self.provenance.treatment_verification(
+                "ferun-members", flag, "on", False, True
+            )
+            self.assertFalse(treatment["enabled"], flag)
+            self.assertFalse(treatment["verified"], flag)
+
+    def test_fork_control_never_verifies_the_a6_treatment(self):
+        treatment = self.provenance.treatment_verification(
+            "fork", "", "on", True, True
+        )
+        self.assertFalse(treatment["enabled"])
+        self.assertFalse(treatment["verified"])
+
+
+class ForkStopClassificationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.provenance = _provenance_namespace()
+
+    def test_shifted_stop_is_not_reported_as_observational_no_hit(self):
+        status = self.provenance.classify_fork_status([
+            _stopped_hit(stopped_at_requested_line=False, bp_moved=True)
+        ])
+        self.assertEqual(status, "observational_stopped_unexpected_line")
+        self.assertNotEqual(status, "observational_no_hit")
+
+    def test_stop_without_rendered_source_is_not_a_no_hit(self):
+        status = self.provenance.classify_fork_status([
+            _stopped_hit(source_available=False, no_source=True)
+        ])
+        self.assertEqual(status, "observational_stopped_no_source")
+        self.assertNotEqual(status, "observational_no_hit")
+
+    def test_stop_without_expected_rendered_text_is_not_a_no_hit(self):
+        status = self.provenance.classify_fork_status([
+            _stopped_hit(expected_line_in_rendered_excerpt=False)
+        ])
+        self.assertEqual(status, "observational_stopped_unexpected_source")
+        self.assertNotEqual(status, "observational_no_hit")
+
+    def test_genuine_caller_completed_miss_is_the_only_no_hit(self):
+        status = self.provenance.classify_fork_status([_genuine_miss()])
+        self.assertEqual(status, "observational_no_hit")
+
+    def test_mixed_caller_miss_and_real_stop_is_not_a_no_hit(self):
+        status = self.provenance.classify_fork_status([
+            _genuine_miss(),
+            _stopped_hit(stopped_at_requested_line=False, bp_moved=True),
+        ])
+        self.assertEqual(status, "observational_stopped_unexpected_line")
+
+    def test_exact_hit_is_reported_as_an_observational_hit(self):
+        status = self.provenance.classify_fork_status([_stopped_hit()])
+        self.assertEqual(status, "observational_hit")
+
+    def test_skipped_recorded_path_probe_is_not_counted(self):
+        status = self.provenance.classify_fork_status([
+            {"status": "skipped"}, _genuine_miss()
+        ])
+        self.assertEqual(status, "observational_no_hit")
+
+
+def _genuine_miss(**overrides) -> dict:
+    probe = {
+        "status": "ran_no_hit",
+        "resolved": False,
+        "stopped": False,
+        "no_hit": True,
+        "caller_completed": True,
+        "no_source": False,
+        "bp_moved": False,
+        "resolved_only": False,
+        "stopped_at_requested_line": False,
+        "source_available": None,
+        "expected_line_in_rendered_excerpt": False,
+    }
+    probe.update(overrides)
+    return probe
+
+
+def _stopped_hit(**overrides) -> dict:
+    probe = {
+        "status": "stopped",
+        "resolved": True,
+        "stopped": True,
+        "no_hit": False,
+        "caller_completed": False,
+        "no_source": False,
+        "bp_moved": False,
+        "resolved_only": False,
+        "stopped_at_requested_line": True,
+        "source_available": True,
+        "expected_line_in_rendered_excerpt": True,
+    }
+    probe.update(overrides)
+    return probe
+
+
 if __name__ == "__main__":
     unittest.main()

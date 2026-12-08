@@ -96,12 +96,14 @@ class ScenarioInstallHookTests(unittest.TestCase):
             check=False,
         )
 
-    def _install_fixture(self, mode: str = "basic") -> tuple[Path, Path]:
+    def _install_fixture(self, mode: str = "basic",
+                         reuse_flag: str | None = None) -> tuple[Path, Path]:
         hook_path = self.hook_root / HOOK_NAME
-        reuse = (
-            "local_reuse_flag='--no-local-reuse'" if mode == "basic"
-            else "local_reuse_flag=''"
-        )
+        if reuse_flag is None:
+            reuse_flag = (
+                "--no-local-reuse" if mode == "basic" else "--reuse-members"
+            )
+        reuse = f"local_reuse_flag='{reuse_flag}'"
         hook_path.write_text(
             "#!/bin/sh\n"
             "# >>> ferun-managed git post-checkout v1 begin >>>\n"
@@ -237,11 +239,31 @@ class ScenarioInstallHookTests(unittest.TestCase):
         self.assertEqual(payload["profile_sha256"], PIN)
         self.assertEqual(payload["receipt_label"], self.label)
         self.assertTrue(payload["service_target"].startswith("gui/"))
+        self.assertEqual(payload["install_reuse_flag"], "--no-local-reuse")
+        self.assertFalse(payload["member_reuse_enabled"])
 
-    def test_members_mode_requires_the_default_reuse_hook(self) -> None:
+    def test_basic_default_cold_hook_is_accepted(self) -> None:
+        report, _ = self._install_fixture("basic", reuse_flag="")
+        result = self._verify_install(report, "basic")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["install_reuse_flag"], "")
+        self.assertFalse(payload["member_reuse_enabled"])
+
+    def test_members_mode_requires_the_explicit_reuse_hook(self) -> None:
         report, _ = self._install_fixture("members")
         result = self._verify_install(report, "members")
         self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["install_reuse_flag"], "--reuse-members")
+        self.assertTrue(payload["member_reuse_enabled"])
+
+    def test_members_hook_without_the_explicit_flag_is_rejected(self) -> None:
+        report, _ = self._install_fixture("members", reuse_flag="")
+        result = self._verify_install(report, "members")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("local_reuse_flag", result.stderr)
+        self.assertIn("never member reuse", result.stderr)
 
     def test_profile_pin_mismatch_is_rejected(self) -> None:
         report, _ = self._install_fixture("basic")
@@ -329,9 +351,10 @@ class ScenarioInstallHookTests(unittest.TestCase):
 
     def _verify_hook(self, stderr: Path, donor: Path, mode: str = "basic",
                      before_git: int = 100, after_git: int = 155,
-                     index: int = 1) -> subprocess.CompletedProcess:
-        return self._run(
-            "--hook-evidence-verify",
+                     index: int = 1,
+                     install_reuse_flag: str | None = None
+                     ) -> subprocess.CompletedProcess:
+        args = [
             "--stderr", str(stderr),
             "--recipient", str(self.worktree),
             "--donor", str(donor),
@@ -343,7 +366,10 @@ class ScenarioInstallHookTests(unittest.TestCase):
             "--cargo-home", str(self.cargo_home.resolve()),
             "--out", str(self.root / "hook-accounting.json"),
             "--seed-out", str(self.root / "seed-record.json"),
-        )
+        ]
+        if install_reuse_flag is not None:
+            args.extend(["--install-reuse-flag", install_reuse_flag])
+        return self._run("--hook-evidence-verify", *args)
 
     def test_hook_evidence_reconciles_git_boundary_and_seed_delta(self) -> None:
         stderr, donor, _ = self._hook_fixture()
@@ -470,6 +496,37 @@ class ScenarioInstallHookTests(unittest.TestCase):
         result = self._verify_hook(stderr, donor, "members")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("no-op", result.stderr)
+
+    def test_child_seed_mode_must_follow_the_actual_install_flag(self) -> None:
+        stderr, donor, _ = self._hook_fixture()
+        line = stderr.read_text()
+        payload = json.loads(line.split("FERUN_HOOK_SEED_EVIDENCE ", 1)[1])
+        payload["seed"]["mode"] = "members"
+        stderr.write_text("FERUN_HOOK_SEED_EVIDENCE " + json.dumps(payload) + "\n")
+        result = self._verify_hook(
+            stderr, donor, "members", install_reuse_flag=""
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("omission is cold", result.stderr)
+
+        result = self._verify_hook(
+            stderr, donor, "members", install_reuse_flag="--reuse-members"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        accepted = json.loads(result.stdout)
+        self.assertEqual(accepted["install_reuse_flag"], "--reuse-members")
+        self.assertTrue(accepted["child_seed_reuse_members"])
+
+    def test_scenario_install_and_hook_use_the_actual_reuse_flag(self) -> None:
+        text = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("install_args+=(--no-local-reuse)", text)
+        self.assertIn("install_args+=(--reuse-members)", text)
+        self.assertIn('--install-reuse-flag "$INSTALL_REUSE_FLAG"', text)
+        self.assertIn("FERUN_SCENARIO_INSTALL_REUSE_FLAG=", text)
+        # The install validator accepts the explicit member flag and the cold
+        # spellings, but never treats an omitted flag as member reuse.
+        self.assertIn('("--reuse-members",)', text)
+        self.assertIn('("--no-local-reuse", "")', text)
 
     # -- Task1 outcomes ----------------------------------------------------
 

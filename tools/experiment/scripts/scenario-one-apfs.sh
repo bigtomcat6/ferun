@@ -17,13 +17,14 @@
 #          install (not a hand-written config) owns the slim block, Git hook
 #          and hourly launchd job inside the isolated HOME/CARGO_HOME.  Worktree
 #          zero is built once as the donor; later worktrees are created
-#          just-in-time, the installed hook seeds each from that donor with
-#          `--no-local-reuse`, and each is rebuilt cold.
+#          just-in-time, the installed hook seeds each from that donor cold with
+#          the explicit `--no-local-reuse`, and each is rebuilt cold.
 #   ferun-members
 #          identical to `ferun` (same B commit, image size, Leptos pin,
 #          packages, Rust 1.100.1, installed slim block, GC schedule) except
-#          every hook-seeded recipient omits `--no-local-reuse`, so local reuse
-#          stays on by default.
+#          the install explicitly passes `--reuse-members`, so the installed
+#          hook opts each member seed into reviewed local reuse.  A6 is cold by
+#          default; omission never enables member reuse.
 #
 # Debug-provenance probe: ferun-members is strict and fork is the matching
 # observational before/after control, both after the benchmark final df.  The
@@ -31,10 +32,11 @@
 # debugger settings override and no target.source-map, reports caller
 # completion plus the displayed file:line/source, and removes the donor only
 # after measurement.  `FERUN_SCENARIO_A_MAPPING=off|on` is an explicit
-# treatment switch, default off: `on` requires a positive exact phase-2 stop
-# for ferun-members, while a genuine fork no-hit remains observational and is
-# never converted into a pass.  The A6 treatment is reported from the actual
-# arm/install mode and actual probe evidence.
+# treatment switch, default off: `on` requires an exact recipient file:line
+# stop with rendered source for the same selected probes both before and after
+# donor removal.  Mapping-off reports observed probes but never claims a
+# debugger positive; a genuine fork no-hit stays observational and is never
+# converted into a pass.
 #
 # Bootstrap/-Z policy: the harness only forbids *adding* RUSTC_BOOTSTRAP or -Z
 # for stock/Ferun.  The factory fork may inject its own bootstrap/-Z into its
@@ -50,13 +52,14 @@
 # Contract supplied by A/B (arguments are used verbatim):
 #   ferun install --inputs <absolute ferun.maintenance.inputs/v1 file> \
 #     --hook-root <absolute Git root> --cargo <absolute real stock Cargo> \
-#     [--no-local-reuse] --json
-#   Local reuse is on by default; only the basic `ferun` arm passes
-#   `--no-local-reuse` to install, and `ferun-members` omits it.  The installed
-#   post-checkout hook performs the per-recipient seed:
+#     [--reuse-members|--no-local-reuse] --json
+#   A6 member reuse is cold by default.  The basic `ferun` arm passes the
+#   explicit `--no-local-reuse`; `ferun-members` passes the explicit
+#   `--reuse-members`.  The installed post-checkout hook performs the per-recipient
+#   seed with the same actual flag:
 #   ferun seed <absolute destination worktree> \
 #     --donor <absolute donor worktree> --cargo <absolute real stock Cargo> \
-#     [--no-local-reuse] --json
+#     [--reuse-members|--no-local-reuse] --json
 #   ferun gc <absolute workspace/target> --worktree <absolute workspace> \
 #     --cargo <absolute real stock Cargo> --apply \
 #     --audit <outside-target measured root file> --json
@@ -2708,6 +2711,7 @@ def main(argv):
         errors.append(f"hooks_dir {hook.get('hooks_dir')!r} != {hook_root!r}")
     if hook.get("set_global_hooks_path") is not True:
         errors.append("the install did not set the isolated global core.hooksPath")
+    observed_reuse_flag = None
     if hook_path and os.path.isfile(hook_path):
         observed = sha256(hook_path)
         if observed != hook.get("sha256"):
@@ -2719,12 +2723,22 @@ def main(argv):
         except Exception as err:
             errors.append(f"hook unreadable: {err}")
             text = ""
-        expected_flag = (
-            "local_reuse_flag='--no-local-reuse'" if mode == "basic"
-            else "local_reuse_flag=''"
+        reuse_match = re.search(
+            r"^local_reuse_flag='([^']*)'$", text, re.MULTILINE
         )
+        observed_reuse_flag = reuse_match.group(1) if reuse_match else None
+        allowed_reuse_flags = (
+            ("--no-local-reuse", "")
+            if mode == "basic"
+            else ("--reuse-members",)
+        )
+        if observed_reuse_flag not in allowed_reuse_flags:
+            errors.append(
+                f"hook local_reuse_flag {observed_reuse_flag!r} is not one of "
+                f"{allowed_reuse_flags!r} for mode {mode!r}; an omitted flag "
+                "means cold, never member reuse"
+            )
         for marker in (
-            expected_flag,
             f"ferun_executable='{ferun}'",
             f"maintenance_inputs='{inputs}'",
             f"pinned_cargo='{cargo}'",
@@ -2913,6 +2927,11 @@ def main(argv):
         "stderr_path": stderr_path,
         "hook_path": hook_path,
         "hook_sha256": hook.get("sha256"),
+        "install_reuse_flag": observed_reuse_flag,
+        "member_reuse_enabled": observed_reuse_flag == "--reuse-members",
+        "member_reuse_source": (
+            "installed hook local_reuse_flag (never inferred from omission)"
+        ),
         "profile_path": profile_path,
         "profile_sha256": profile.get("sha256"),
         "receipt": receipt,
@@ -3060,6 +3079,24 @@ def main(argv):
     before_git = int(values["before-git"])
     after_git = int(values["after-git"])
     mode = values["mode"]
+    install_reuse_flag = values.get("install-reuse-flag")
+    if install_reuse_flag is not None:
+        if install_reuse_flag not in (
+            "--reuse-members", "--no-local-reuse", ""
+        ):
+            errors.append(
+                f"install reuse flag {install_reuse_flag!r} is not a known "
+                "install hook flag"
+            )
+        flag_mode = (
+            "members" if install_reuse_flag == "--reuse-members" else "basic"
+        )
+        if flag_mode != mode:
+            errors.append(
+                f"install hook flag {install_reuse_flag!r} describes "
+                f"{flag_mode!r} while the caller expected {mode!r}; omission "
+                "is cold and never means member reuse"
+            )
     index = int(values["index"])
     profile_pin = values["profile-pin"]
     expected_cargo_home = values["cargo-home"]
@@ -3129,6 +3166,16 @@ def main(argv):
         errors.append(
             f"seed mode {seed.get('mode')!r} != expected {expected_mode!r}"
         )
+    if install_reuse_flag is not None:
+        flag_seed_mode = (
+            "members" if install_reuse_flag == "--reuse-members" else "basic"
+        )
+        if seed.get("mode") != flag_seed_mode:
+            errors.append(
+                f"child seed mode {seed.get('mode')!r} does not follow the "
+                f"actual installed hook flag {install_reuse_flag!r}; omission "
+                "is cold and never means member reuse"
+            )
     if seed.get("complete") is not True:
         errors.append("seed complete is not true")
     published = seed.get("published_target")
@@ -3211,6 +3258,11 @@ def main(argv):
     else:
         worktree_delta = seed_delta = git_delta = overhead = None
 
+    effective_reuse_flag = install_reuse_flag
+    if effective_reuse_flag is None:
+        effective_reuse_flag = (
+            "--reuse-members" if mode == "members" else "--no-local-reuse"
+        )
     payload = {
         "schema": "ferun.scenario-one.hook-accounting/v1",
         "ok": not errors,
@@ -3266,6 +3318,13 @@ def main(argv):
             and tag_bytes == donor_bytes
         ),
         "install_profile_sha256": profile_pin,
+        "install_reuse_flag": install_reuse_flag,
+        "child_seed_mode": seed.get("mode"),
+        "child_seed_reuse_members": seed.get("mode") == "members",
+        "enablement_proof": (
+            "actual installed hook local_reuse_flag plus child seed mode; "
+            "omission is cold and is never treated as member reuse"
+        ),
         "raw_stderr_path": os.path.abspath(values["stderr"]),
         "no_manual_seed": True,
         "source": "git-post-checkout-hook",
@@ -3281,9 +3340,10 @@ def main(argv):
             "argv": [
                 "git", "worktree", "add", "...", "post-checkout hook",
                 "ferun", "seed", "--json",
-            ] + (["--no-local-reuse"] if mode == "basic" else []),
+            ] + ([effective_reuse_flag] if effective_reuse_flag else []),
             "no_local_reuse": mode == "basic",
             "reuse_members": mode == "members",
+            "local_reuse_flag": effective_reuse_flag or None,
             "ferun_hosted_trial_env": False,
             "exit_code": 0 if seed_exit == 0 else seed_exit,
             "used_kib_before": used_before,
@@ -3650,9 +3710,10 @@ case "$INCREMENTAL_MODE" in
     ;;
 esac
 # The debug-provenance A mapping is a separate explicit treatment, default
-# off.  `on` means a positive exact recipient stop after donor removal is
-# required for the ferun-members cell; `off` keeps the existing strict
-# evidence gates but never claims an A6 positive from a no-hit.
+# off.  `on` means an exact recipient file:line stop with rendered source is
+# required for the same selected probes both before and after donor removal in
+# the measured opt-in ferun-members cell; `off` keeps observed probe evidence
+# but never claims an A6 positive from a no-hit or from mapping-off evidence.
 A_MAPPING_MODE="${FERUN_SCENARIO_A_MAPPING:-off}"
 case "$A_MAPPING_MODE" in
   off|on) ;;
@@ -3972,8 +4033,8 @@ FERUN_A_COMMIT="${FERUN_A_COMMIT:-}"
 # contract; it never installs, seeds or applies a local B build.
 FERUN_B_COMMIT="${FERUN_B_COMMIT:-}"
 
-CONTRACT_INSTALL='ferun install --inputs <absolute ferun.maintenance.inputs/v1 file> --hook-root <absolute Git root> --cargo <absolute real stock Cargo> [--no-local-reuse] --json'
-CONTRACT_SEED='installed Git post-checkout hook runs ferun seed <absolute destination worktree> --donor <absolute donor worktree> --cargo <absolute real stock Cargo> [--no-local-reuse] (local reuse on by default)'
+CONTRACT_INSTALL='ferun install --inputs <absolute ferun.maintenance.inputs/v1 file> --hook-root <absolute Git root> --cargo <absolute real stock Cargo> [--reuse-members|--no-local-reuse] --json'
+CONTRACT_SEED='installed Git post-checkout hook runs ferun seed <absolute destination worktree> --donor <absolute donor worktree> --cargo <absolute real stock Cargo> [--reuse-members|--no-local-reuse] (member reuse is cold unless the explicit --reuse-members flag is passed)'
 CONTRACT_GC='ferun gc <absolute workspace/target> --worktree <absolute workspace> --cargo <absolute real stock Cargo> --apply --audit <outside-target measured root file> --json'
 CONTRACT_MAINTAIN='ABS_FERUN maintain --inputs <absolute owner-controlled ferun.maintenance.inputs/v1 file>'
 MAINTAIN_SUPPORTED=""
@@ -3982,6 +4043,8 @@ STATUS="running"
 REASON=""
 INSTALL_ATTEMPTED=0
 INSTALL_ACTIVE=0
+INSTALL_REUSE_FLAG=""
+INSTALL_MEMBER_REUSE=0
 INSTALL_DEFINITION=""
 INSTALL_SERVICE_TARGET=""
 INSTALL_RECEIPT_LABEL=""
@@ -6722,9 +6785,13 @@ ferun_install() {
     install --inputs "$MAINTENANCE_INPUTS" --hook-root "$GIT_ROOT"
     --cargo "$STOCK_CARGO" --json
   )
-  if [ "$mode" = "basic" ]; then
-    install_args+=(--no-local-reuse)
-  fi
+  # A6 is cold by default.  The basic ferun arm names the default explicitly;
+  # the measured member arm explicitly opts in.  The installed hook must carry
+  # the same actual flag; omission is never treated as member reuse.
+  case "$mode" in
+    basic) install_args+=(--no-local-reuse) ;;
+    members) install_args+=(--reuse-members) ;;
+  esac
   set +e
   ( cd "$MOUNT" && "${measured_env[@]}" FERUN_LAUNCHD_DIAGNOSTICS_DIR="$INSTALL_DIAGNOSTICS_DIR" "$FERUN_BIN" "${install_args[@]}" ) \
     > "$install_stdout" 2> "$install_stderr"
@@ -6759,6 +6826,18 @@ ferun_install() {
   INSTALL_RECEIPT="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["receipt"])' "$REPORT_DIR/install.json")"
   INSTALL_HOOK_PATH="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["hook_path"])' "$REPORT_DIR/install.json")"
   INSTALL_PROFILE_PATH="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["profile_path"])' "$REPORT_DIR/install.json")"
+  # Child hook enablement proof comes from the actual installed hook flag, not
+  # from ARM or from assuming omission means enabled.
+  INSTALL_REUSE_FLAG="$("$PYTHON" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("install_reuse_flag") or "")' "$REPORT_DIR/install.json")"
+  INSTALL_MEMBER_REUSE="$("$PYTHON" -c 'import json,sys; d=json.load(open(sys.argv[1])); print("1" if d.get("member_reuse_enabled") is True else "0")' "$REPORT_DIR/install.json")"
+  if [ "$ARM" = "ferun-members" ]; then
+    [ "$INSTALL_REUSE_FLAG" = "--reuse-members" ] && [ "$INSTALL_MEMBER_REUSE" = "1" ] ||
+      block "ferun-members install did not prove the explicit --reuse-members hook flag (observed ${INSTALL_REUSE_FLAG:-empty}); a cold default is not member reuse"
+  else
+    { [ "$INSTALL_REUSE_FLAG" = "--no-local-reuse" ] || [ "$INSTALL_REUSE_FLAG" = "" ]; } &&
+      [ "$INSTALL_MEMBER_REUSE" = "0" ] ||
+      block "ferun basic install must stay cold (explicit --no-local-reuse or default cold), observed ${INSTALL_REUSE_FLAG:-empty}"
+  fi
   INSTALL_ACTIVE=1
 
   # The job must belong to this GUI user and be live before any build.
@@ -8278,7 +8357,8 @@ payload = {
     "contract": {
         "install": (
             "ferun install --inputs ABS_JSON --hook-root ABS_GIT_ROOT "
-            "--cargo ABS [--no-local-reuse] --json"
+            "--cargo ABS [--reuse-members|--no-local-reuse] --json; member "
+            "reuse is cold unless the explicit --reuse-members flag is passed"
         ),
         "seed": seed_contract,
         "gc": gc_contract,
@@ -8635,15 +8715,36 @@ if provenance and provenance.get("status") != "not_applicable":
             f"source rendered `{rc2.get('source_available')}` no-source `{rc2.get('no_source')}`; "
             f"selected rlib unchanged `{unit.get('rlib_unchanged')}`"
         )
+    positive = provenance.get("positive_hit") or {}
+    gate = positive.get("gate") or {}
+    treatment = provenance.get("experimental_treatment") or {}
+    claim = provenance.get("debugger_source_claim") or {}
+    observed = positive.get("observed") or provenance.get("observed_probes") or {}
     lines.extend([
         "",
         f"## Recipient debug provenance ({provenance.get('arm')}, after final df)",
         f"- Status: **{provenance_status}**; observational control "
         f"`{provenance.get('observational_control')}`; A mapping mode "
-        f"`{provenance.get('a_mapping_mode')}`; A6 treatment verified "
-        f"`{(provenance.get('experimental_treatment') or {}).get('verified')}`; "
-        f"positive phase-2 exact hit with source "
-        f"`{(provenance.get('positive_hit') or {}).get('any_phase2_exact_hit_with_source')}`",
+        f"`{provenance.get('a_mapping_mode')}`; A6 default cold with measured "
+        f"member install flag `{treatment.get('install_reuse_flag')}` "
+        f"(measured member arm opted in "
+        f"`{treatment.get('measured_member_arm_opted_in')}`); A6 "
+        f"enabled `{treatment.get('enabled')}`; A6 treatment verified "
+        f"`{treatment.get('verified')}`",
+        f"- Exact recipient file:line + rendered source for the same selected "
+        f"probes: phase1 (donor present) `{gate.get('phase1_exact_hits')}/"
+        f"{gate.get('unit_count')}`, phase2 (donor removed) "
+        f"`{gate.get('phase2_exact_hits')}/{gate.get('unit_count')}`, both "
+        f"`{gate.get('all_selected_probes_hit_both_phases')}`; observed hits "
+        f"retained phase1 `{positive.get('any_phase1_exact_hit_with_source')}`, "
+        f"phase2 `{positive.get('any_phase2_exact_hit_with_source')}`; genuine "
+        f"caller-completed no-hits "
+        f"`{observed.get('genuine_caller_completed_no_hits')}`; real stops "
+        f"`{observed.get('real_stops')}`",
+        f"- Debugger source claim `{claim.get('claimed')}`: {claim.get('reason')}. "
+        "Mapping-off evidence is reported but never claims an A6 debugger "
+        "success; a genuine caller-completed no-hit remains valid production "
+        "output.",
         f"- Donor removed after final df: `{(provenance.get('donor_removal') or {}).get('removed')}` "
         f"(donor gone `{(provenance.get('donor_removal') or {}).get('donor_gone')}`, "
         f"still registered "
@@ -9310,7 +9411,7 @@ case "$ARM" in ferun|ferun-members)
   # measured step so a pin without it fails with the literal missing surface.
   INSTALL_HELP="$("$FERUN_BIN" install --help 2>&1 || true)"
   echo "$INSTALL_HELP" > "$RAW_DIR/logs/install-help.txt"
-  for required in --inputs --hook-root --cargo --json; do
+  for required in --inputs --hook-root --cargo --reuse-members --json; do
     printf '%s\n' "$INSTALL_HELP" | grep -q -- "$required" || {
       tail -n 80 "$RAW_DIR/logs/install-help.txt" || true
       block "pinned Ferun binary $FERUN_BIN install --help does not advertise $required; the PR4 install/hook contract is required (no manual seed fallback)"
@@ -9373,8 +9474,9 @@ payload = {
     "b_gc_or_reuse_change": False,
     "install_contract": (
         "ferun install --inputs ABS_JSON --hook-root ABS_GIT_ROOT "
-        "--cargo ABS [--no-local-reuse] --json; the installed hook seeds "
-        "each new linked worktree from the owner-controlled donor tuple"
+        "--cargo ABS [--reuse-members|--no-local-reuse] --json; the "
+        "installed hook seeds each new linked worktree from the "
+        "owner-controlled donor tuple with the same actual flag"
     ),
     "manual_seed_fallback_present": False,
     "maintain_contract": (
@@ -9385,7 +9487,8 @@ payload = {
     "install_capability_verified": True,
     "install_contract": (
         "ferun install --inputs ABS_JSON --hook-root ABS_GIT_ROOT "
-        "--cargo ABS [--no-local-reuse] --json"
+        "--cargo ABS [--reuse-members|--no-local-reuse] --json; member reuse "
+        "is cold unless the explicit --reuse-members flag is passed"
     ),
     "manual_seed_fallback_present": False,
     "maintain_help_sha256": __import__("hashlib").sha256(
@@ -9436,7 +9539,17 @@ create_worktree() {
   local index="$1" measure="$2"
   local wt="$GIT_ROOT/wt-$index" before after
   local hook_mode="basic"
-  [ "$ARM" = "ferun-members" ] && hook_mode="members"
+  if [ "$ferun_arm" -eq 1 ]; then
+    if [ "$INSTALL_MEMBER_REUSE" = "1" ]; then
+      hook_mode="members"
+    fi
+    if [ "$ARM" = "ferun-members" ] && [ "$hook_mode" != "members" ]; then
+      fail_arm "ferun-members requires the explicit --reuse-members install/hook flag before wt-$index is added"
+    fi
+    if [ "$ARM" = "ferun" ] && [ "$hook_mode" != "basic" ]; then
+      fail_arm "ferun basic arm must stay cold; the installed hook unexpectedly enables member reuse before wt-$index"
+    fi
+  fi
   local hook_stderr="$RAW_DIR/logs/worktree-add-$index.stderr"
   local hook_stdout="$RAW_DIR/logs/worktree-add-$index.stdout"
   local hook_evidence_out="$REPORT_DIR/seed/hook-evidence-$index.json"
@@ -9468,6 +9581,7 @@ create_worktree() {
     "$PYTHON" -c "$HOOK_EVIDENCE_PY" \
       --stderr "$hook_stderr" --recipient "$wt" --donor "$GIT_ROOT/wt-0" \
       --before-git "$before" --after-git "$after" --mode "$hook_mode" \
+      --install-reuse-flag "$INSTALL_REUSE_FLAG" \
       --index "$index" --profile-pin "$INSTALL_PROFILE_SHA256" \
       --cargo-home "$cargo_canonical" \
       --out "$hook_evidence_out" --seed-out "$hook_seed_out" \
@@ -9593,8 +9707,10 @@ case "$ARM" in ferun|ferun-members) ferun_arm=1 ;; *) ferun_arm=0 ;; esac
 create_worktree 0 pre-post-fetch
 
 # Both Ferun arms install the pinned product (and only the product) into the
-# measured HOME/CARGO_HOME.  Basic disables local reuse at install time; member
-# leaves the default.  The installed hook owns all later recipient seeds.
+# measured HOME/CARGO_HOME.  A6 is cold by default: basic passes the explicit
+# --no-local-reuse, and the measured member arm passes the explicit
+# --reuse-members.  The installed hook owns all later recipient seeds with the
+# same actual flag.
 case "$ARM" in ferun|ferun-members) ferun_install ;; esac
 
 {
@@ -10559,7 +10675,7 @@ for ((i = 0; i < WORKTREES; i++)); do
   seed_mode="cold"
   if [ "$ferun_arm" -eq 1 ] && [ "$i" -gt 0 ]; then
     if [ "$ARM" = "ferun-members" ]; then
-      seed_mode="seeded-local-reuse-default-cold-expected"
+      seed_mode="seeded-members-optin-expected"
     else
       seed_mode="seeded-cold-expected"
     fi
@@ -13036,6 +13152,7 @@ run_recipient_debug_provenance() {
   local prov_dir="$REPORT_DIR/provenance"
   local rc=0
   mkdir -p "$prov_dir"
+  FERUN_SCENARIO_INSTALL_REUSE_FLAG="${INSTALL_REUSE_FLAG:-}" \
   "$PYTHON" - "$ARM" "$GIT_ROOT/wt-1" "$GIT_ROOT/wt-0" "$GIT_DIR" \
     "$STOCK_RUSTC" "$prov_dir" "$out_json" \
     "$REPORT_DIR/builds/build-1.json" "$RAW_DIR/logs/build-1.jsonl" \
@@ -13222,6 +13339,185 @@ def du_kib(path):
         return int(proc.stdout.split()[0])
     except (IndexError, ValueError):
         return None
+
+
+# ---------------------------------------------------------------------------
+# Pure probe evidence: an exact hit is a stop at the exact recipient file:line
+# with rendered source and the expected line text.  Nothing below converts a
+# shifted stop, an empty render, a resolve-only result or a tool failure into a
+# hit.  The A gate needs that exact evidence for the same selected probes both
+# before and after donor removal.
+# ---------------------------------------------------------------------------
+
+
+def probe_evidence(probe):
+    probe = probe or {}
+    exact = bool(
+        probe.get("stopped_at_requested_line")
+        and probe.get("source_available")
+        and probe.get("expected_line_in_rendered_excerpt")
+    )
+    return {
+        "exact_recipient_stop_with_source_and_expected_line": exact,
+        "stopped_at_requested_line": bool(probe.get("stopped_at_requested_line")),
+        "source_rendered": bool(probe.get("source_available")),
+        "expected_line_in_rendered_excerpt": bool(
+            probe.get("expected_line_in_rendered_excerpt")
+        ),
+        "status": probe.get("status"),
+        "stopped": bool(probe.get("stopped")),
+        "bp_moved": bool(probe.get("bp_moved")),
+        "no_source": bool(probe.get("no_source")),
+        "resolved_only": bool(probe.get("resolved_only")),
+        "no_hit": bool(probe.get("no_hit")),
+        "caller_completed": bool(probe.get("caller_completed")),
+        "caller_marker": probe.get("program_marker"),
+    }
+
+
+def exact_hit(unit, phase):
+    return probe_evidence((unit.get(phase) or {}).get("recipient_breakpoint"))
+
+
+def before_after_gate(by_unit):
+    values = list(by_unit.values())
+    key = "exact_recipient_stop_with_source_and_expected_line"
+    phase1 = [
+        bool(value.get("phase1_donor_present", {}).get(key)) for value in values
+    ]
+    phase2 = [
+        bool(value.get("phase2_donor_removed", {}).get(key)) for value in values
+    ]
+    return {
+        "requirement": (
+            "exact recipient file:line stop with rendered source and the "
+            "expected line text for the same selected probes both before and "
+            "after donor removal"
+        ),
+        "unit_count": len(values),
+        "phase1_exact_hits": sum(1 for hit in phase1 if hit),
+        "phase2_exact_hits": sum(1 for hit in phase2 if hit),
+        "all_selected_probes_hit_both_phases": bool(values)
+        and all(phase1)
+        and all(phase2),
+        "any_phase1_exact_hit_with_source": any(phase1),
+        "any_phase2_exact_hit_with_source": any(phase2),
+    }
+
+
+def treatment_verification(arm, install_reuse_flag, a_mapping_mode, control,
+                           gate_passed):
+    # A6 is the measured ferun-members arm that actually installed the exact
+    # --reuse-members flag; the default install is cold.  Verification also
+    # needs the explicit mapping switch and the complete before/after gate.
+    # Mapping-off evidence can be reported but never verifies A6.
+    enabled = bool(
+        arm == "ferun-members" and install_reuse_flag == "--reuse-members"
+    )
+    verified = bool(
+        enabled
+        and a_mapping_mode == "on"
+        and not control
+        and gate_passed
+    )
+    return {
+        "enabled": enabled,
+        "verified": verified,
+        "gate_passed": bool(gate_passed),
+        "install_reuse_flag": install_reuse_flag or None,
+        "measured_member_arm_opted_in": enabled,
+        "a_mapping_mode": a_mapping_mode,
+        "reason": (
+            "A6 is verified only by the measured ferun-members install that "
+            "actually passed the explicit --reuse-members flag, with A mapping "
+            "on and the full before/after exact recipient stop gate."
+            if verified else
+            "A6 is enabled only by the explicit --reuse-members install flag "
+            "on the measured ferun-members arm; mapping-off evidence or a "
+            "before/after miss never verifies it."
+        ),
+    }
+
+
+def probe_stop_class(probe):
+    probe = probe or {}
+    if probe.get("status") == "skipped":
+        return "skipped"
+    if probe.get("tool_failure") or probe.get("status") in (
+        "tool_failure", "not_run"
+    ):
+        return "tool_failure"
+    if probe_evidence(probe)[
+        "exact_recipient_stop_with_source_and_expected_line"
+    ]:
+        return "exact_hit"
+    if probe.get("stopped"):
+        if not probe.get("stopped_at_requested_line"):
+            return "stopped_unexpected_line"
+        if not probe.get("source_available"):
+            return "stopped_no_source"
+        return "stopped_unexpected_source"
+    if probe.get("no_hit") and probe.get("caller_completed"):
+        return "no_hit"
+    return "incomplete"
+
+
+def classify_fork_status(probes):
+    classes = [
+        value for value in (probe_stop_class(probe) for probe in probes if probe)
+        if value != "skipped"
+    ]
+    if not classes:
+        return "observational_incomplete"
+    if "tool_failure" in classes:
+        return "observational_tool_failure"
+    if "exact_hit" in classes:
+        return "observational_hit"
+    if all(value == "no_hit" for value in classes):
+        return "observational_no_hit"
+    if "stopped_unexpected_line" in classes:
+        return "observational_stopped_unexpected_line"
+    if "stopped_no_source" in classes:
+        return "observational_stopped_no_source"
+    if "stopped_unexpected_source" in classes:
+        return "observational_stopped_unexpected_source"
+    return "observational_incomplete"
+
+
+def selected_probes(units):
+    probes = []
+    for unit in units:
+        if (unit.get("compile") or {}).get("status") != "compiled":
+            continue
+        for phase_key in ("phase1", "phase2"):
+            phase = unit.get(phase_key) or {}
+            for probe_key in (
+                "recipient_breakpoint", "recorded_path_breakpoint"
+            ):
+                probe = phase.get(probe_key) or {}
+                if not probe or probe.get("status") == "skipped":
+                    continue
+                probes.append(probe)
+    return probes
+
+
+def summarize_probes(probes):
+    counts = {}
+    for probe in probes:
+        value = probe_stop_class(probe)
+        counts[value] = counts.get(value, 0) + 1
+    return {
+        "counts": counts,
+        "exact_hits": counts.get("exact_hit", 0),
+        "genuine_caller_completed_no_hits": counts.get("no_hit", 0),
+        "real_stops": {
+            "unexpected_line": counts.get("stopped_unexpected_line", 0),
+            "no_source": counts.get("stopped_no_source", 0),
+            "unexpected_source": counts.get("stopped_unexpected_source", 0),
+        },
+        "all_genuine_caller_completed_misses": bool(counts)
+        and set(counts) == {"no_hit"},
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -14381,6 +14677,9 @@ def main():
     # evidence gates.
     control = arm == "fork"
     a_mapping_mode = os.environ.get("FERUN_SCENARIO_A_MAPPING", "off") or "off"
+    install_reuse_flag = (
+        os.environ.get("FERUN_SCENARIO_INSTALL_REUSE_FLAG", "") or ""
+    )
     os.makedirs(prov_dir, exist_ok=True)
     os.makedirs(os.path.join(prov_dir, "tmp"), exist_ok=True)
     os.makedirs(os.path.join(prov_dir, "home"), exist_ok=True)
@@ -14419,19 +14718,28 @@ def main():
         "experimental_treatment": {
             "id": "A6",
             "arm": "ferun-members",
-            "enabled": arm == "ferun-members",
+            "enabled": False,
+            "default": (
+                "cold: local member reuse requires the explicit "
+                "--reuse-members flag"
+            ),
             "install_option": (
-                "local reuse on by default; no extra install flag is added"
+                "--reuse-members explicitly opts the measured member arm in; "
+                "without it every local unit is cold and --no-local-reuse "
+                "names that default"
             ),
             "a_mapping_mode": a_mapping_mode,
+            "install_reuse_flag": install_reuse_flag or None,
             "positive_hit_required": bool(
                 a_mapping_mode == "on" and not control
             ),
             "verified": None,
             "note": (
-                "A6 is reported from the actual arm/install mode and actual "
-                "probe evidence. A default-off A mapping is never reported as "
-                "a verified positive."
+                "A6 is reported from the actual validated install/hook flag "
+                "and actual probe evidence.  The production install is cold; "
+                "only the measured ferun-members arm opts in.  Mapping-off "
+                "evidence is retained but never reported as a verified "
+                "debugger positive."
             ),
         },
         "incremental_mode": incremental_mode,
@@ -14835,20 +15143,12 @@ def main():
             finish_result(ctx, result)
             return 0 if control else 7
 
-        def exact_hit(unit, phase):
-            probe = ((unit.get(phase) or {}).get("recipient_breakpoint") or {})
-            caller = probe
-            return {
-                "stopped_at_requested_line": bool(
-                    probe.get("stopped_at_requested_line")
-                ),
-                "source_available": probe.get("source_available"),
-                "expected_line_in_rendered_excerpt": bool(
-                    probe.get("expected_line_in_rendered_excerpt")
-                ),
-                "caller_completed": bool(caller.get("caller_completed")),
-                "caller_marker": caller.get("program_marker"),
-            }
+        observed_probes = selected_probes(result["units"])
+        observed = summarize_probes(observed_probes)
+        result["observed_probes"] = observed
+        result["no_hit_valid"] = bool(
+            observed["all_genuine_caller_completed_misses"]
+        )
 
         positive_hit = {
             unit["label"]: {
@@ -14858,44 +15158,83 @@ def main():
             for unit in result["units"]
             if unit.get("compile", {}).get("status") == "compiled"
         }
-        any_positive = any(
-            value["phase2_donor_removed"]["stopped_at_requested_line"]
-            and bool(value["phase2_donor_removed"]["source_available"])
-            and value["phase2_donor_removed"]["expected_line_in_rendered_excerpt"]
-            for value in positive_hit.values()
-        )
+        gate = before_after_gate(positive_hit)
         result["positive_hit"] = {
-            "any_phase2_exact_hit_with_source": any_positive,
+            "gate": gate,
+            "any_phase1_exact_hit_with_source": gate[
+                "any_phase1_exact_hit_with_source"
+            ],
+            "any_phase2_exact_hit_with_source": gate[
+                "any_phase2_exact_hit_with_source"
+            ],
+            "observed": observed,
             "by_unit": positive_hit,
             "a_mapping_mode": a_mapping_mode,
             "positive_hit_required": bool(a_mapping_mode == "on" and not control),
             "note": (
-                "A hit requires the recipient breakpoint to stop at the "
-                "requested file:line with rendered source and the expected line "
-                "text; caller completion is reported separately."
+                "An exact hit requires the recipient breakpoint to stop at the "
+                "requested file:line with rendered source and the expected "
+                "line text.  A6 requires that exact evidence for the same "
+                "selected probes both before and after donor removal; observed "
+                "hits are retained even when the mapping switch is off.  "
+                "Caller completion is reported separately."
             ),
         }
-        result["experimental_treatment"]["verified"] = bool(
-            any_positive and not control
+        treatment = treatment_verification(
+            arm,
+            install_reuse_flag,
+            a_mapping_mode,
+            control,
+            gate["all_selected_probes_hit_both_phases"],
         )
+        result["experimental_treatment"].update(treatment)
         result["experimental_treatment"]["actual_evidence"] = {
-            "positive_phase2_exact_hit_with_source": any_positive,
+            "phase1_exact_hits": gate["phase1_exact_hits"],
+            "phase2_exact_hits": gate["phase2_exact_hits"],
+            "unit_count": gate["unit_count"],
+            "all_selected_probes_hit_both_phases": gate[
+                "all_selected_probes_hit_both_phases"
+            ],
+            "observed": observed,
             "arm": arm,
+            "install_reuse_flag": install_reuse_flag or None,
             "a_mapping_mode": a_mapping_mode,
         }
-        if a_mapping_mode == "on" and not control and not any_positive:
+        result["debugger_source_claim"] = {
+            "claimed": bool(
+                a_mapping_mode == "on"
+                and not control
+                and result["experimental_treatment"]["verified"]
+            ),
+            "a_mapping_mode": a_mapping_mode,
+            "reason": (
+                "the fork arm is observational and never claims a Ferun or "
+                "debugger success"
+                if control else
+                "A mapping is off (production default): observed probes are "
+                "retained but no debugger source-resolution success is claimed"
+                if a_mapping_mode != "on" else
+                "A mapping is on: success is claimed only for the explicit "
+                "--reuse-members measured ferun-members arm with the full "
+                "before/after exact recipient stop gate"
+            ),
+        }
+        if a_mapping_mode == "on" and not control and not gate[
+            "all_selected_probes_hit_both_phases"
+        ]:
             result["status"] = "a_mapping_expected_positive_missing"
             result["reason"] = (
-                "FERUN_SCENARIO_A_MAPPING=on requires a positive exact "
-                "recipient stop with rendered source in phase 2; the actual "
-                "probe produced no such hit, so no A6 positive is claimed"
+                "FERUN_SCENARIO_A_MAPPING=on requires an exact recipient "
+                "file:line stop with rendered source for the same selected "
+                "probes both before and after donor removal; phase1 exact hits "
+                f"{gate['phase1_exact_hits']}/{gate['unit_count']}, phase2 "
+                f"exact hits {gate['phase2_exact_hits']}/{gate['unit_count']}, "
+                "so no A6 positive is claimed"
             )
             finish_result(ctx, result)
             return 6
         if control:
-            result["status"] = (
-                "observational_hit" if any_positive else "observational_no_hit"
-            )
+            result["status"] = classify_fork_status(observed_probes)
         else:
             result["status"] = "ok"
         finish_result(ctx, result)
@@ -14955,7 +15294,10 @@ def write_summary(ctx, result):
     donor = result.get("donor_removal") or {}
     measurement = result.get("recipient_measurement") or {}
     positive = result.get("positive_hit") or {}
+    gate = positive.get("gate") or {}
+    observed = positive.get("observed") or result.get("observed_probes") or {}
     treatment = result.get("experimental_treatment") or {}
+    claim = result.get("debugger_source_claim") or {}
     lines = [
         f"# Recipient debug provenance: scenario-one {result.get('arm')} (wt-1)",
         "",
@@ -14965,11 +15307,25 @@ def write_summary(ctx, result):
         f"observational control `{result.get('observational_control')}`",
         f"- Plain CLI LLDB from the exact receiver worktree cwd, no debugger "
         f"settings override and no target.source-map; A mapping mode "
-        f"`{result.get('a_mapping_mode')}`; A6 treatment enabled "
-        f"`{treatment.get('enabled')}` verified `{treatment.get('verified')}` "
-        f"(positive required `{positive.get('positive_hit_required')}`)",
-        f"- Positive phase-2 exact hit with rendered source: "
-        f"`{positive.get('any_phase2_exact_hit_with_source')}`",
+        f"`{result.get('a_mapping_mode')}`; A6 default cold with measured "
+        f"member install flag `{treatment.get('install_reuse_flag')}` "
+        f"(measured member arm opted in "
+        f"`{treatment.get('measured_member_arm_opted_in')}`); A6 "
+        f"enabled `{treatment.get('enabled')}` verified "
+        f"`{treatment.get('verified')}` (positive required "
+        f"`{positive.get('positive_hit_required')}`)",
+        f"- Exact recipient file:line with rendered source and expected line "
+        f"text for the same selected probes: phase1 (donor present) "
+        f"`{gate.get('phase1_exact_hits')}/{gate.get('unit_count')}`, phase2 "
+        f"(donor removed) `{gate.get('phase2_exact_hits')}/"
+        f"{gate.get('unit_count')}`; both `"
+        f"{gate.get('all_selected_probes_hit_both_phases')}`",
+        f"- Observed hits retained regardless of the mapping switch: phase1 "
+        f"`{positive.get('any_phase1_exact_hit_with_source')}`, phase2 "
+        f"`{positive.get('any_phase2_exact_hit_with_source')}`; genuine "
+        f"caller-completed misses `{observed.get('genuine_caller_completed_no_hits')}`, "
+        f"real stops `{observed.get('real_stops')}`",
+        f"- Debugger source claim `{claim.get('claimed')}`: {claim.get('reason')}",
         f"- Leptos `{LEPTOS_REPO}` tag `{LEPTOS_TAG}` commit "
         f"`{result.get('leptos', {}).get('commit')}`",
         f"- Tools: rustc `{result.get('tools', {}).get('rustc')}`; dwarfdump "
@@ -14981,6 +15337,9 @@ def write_summary(ctx, result):
         "`.rlib`s with the pinned absolute rustc and actual artifact "
         "directories; it never runs cargo and never rewrites a selected "
         "artifact, manifest, config or source.",
+        "- A genuine caller-completed no-hit is valid A6 output; a shifted stop, "
+        "an empty/unavailable source render or a tool failure is reported "
+        "separately and is never called a no-hit.",
         "",
     ]
     if units:
