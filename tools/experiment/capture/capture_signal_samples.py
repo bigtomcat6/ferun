@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
-"""Capture two exact parser signals on a disposable Intel macOS runner.
+"""Capture exact parser signals on a disposable Intel macOS runner.
 
 This is a deliberately small companion to ``capture_apfs_identity.py``.  It
 does not install or run Ferun, touch a LaunchAgent or any other service, run
 the benchmark, or run a preflight.  It records only:
 
 * ``/usr/bin/mdutil -s`` against a known-missing private path under
-  ``RUNNER_TEMP`` (the production decision branches on a non-zero status);
+  ``RUNNER_TEMP``.  Hosted run 47977579704 proved that this prints
+  ``Error: invalid path`` on stdout and exits zero, so it is retained as a
+  status-zero invalid-path negative, not as the production non-zero gate;
+* ``/usr/bin/mdutil`` with no argv, a deliberate usage error.  This exercises
+  the non-zero status branch only and is explicitly not a normal ``-s path``
+  invocation; no genuinely non-zero normal status path is known;
 * ``/usr/bin/stat -f %z`` against a freshly written scratch file whose exact
   size is known.
 
@@ -102,6 +107,92 @@ def remove_work(work: Path, runner_temp: Path) -> None:
     shutil.rmtree(work, ignore_errors=True)
 
 
+def invalid_path_stdout(path: Path) -> bytes:
+    """Exact Darwin ``mdutil -s`` stdout for a path mdutil cannot resolve."""
+
+    return f"Error: invalid path `{path}'.\n".encode("utf-8")
+
+
+def expectation_met(
+    *,
+    status: int,
+    stdout: bytes,
+    timed_out: bool,
+    spawn_error: str | None,
+    expected: str,
+    expected_stdout: bytes | None,
+) -> bool:
+    if expected == "zero":
+        status_ok = status == 0
+    elif expected == "nonzero":
+        status_ok = status != 0
+    else:
+        raise ValueError(f"unknown expectation: {expected!r}")
+    return (
+        status_ok
+        and not timed_out
+        and spawn_error is None
+        and (expected_stdout is None or stdout == expected_stdout)
+    )
+
+
+def signal_sample_specs(missing: Path, scratch: Path) -> list[dict]:
+    """The exact, testable capture plan for the signals mode."""
+
+    return [
+        {
+            "sample_id": "mdutil.usage_no_argv",
+            "argv": [MDUTIL],
+            "expected": "nonzero",
+            "notes": (
+                "deliberate missing-argument usage error; this is not a normal "
+                "`mdutil -s path` invocation and exercises only the non-zero "
+                "status branch, because a genuinely non-zero normal status "
+                "path is not known"
+            ),
+            "subject": {
+                "kind": "usage_error",
+                "argv": [MDUTIL],
+            },
+            "expected_stdout": None,
+        },
+        {
+            "sample_id": "mdutil.missing_path",
+            "argv": [MDUTIL, "-s", str(missing)],
+            "expected": "zero",
+            "notes": (
+                "known-missing private temp path; hosted run 47977579704 "
+                "proved mdutil prints `Error: invalid path` on stdout and "
+                "exits zero, so this is a status-zero invalid-path negative, "
+                "not the non-zero production gate"
+            ),
+            "subject": {
+                "kind": "missing_path",
+                "path": str(missing),
+                "exists_before": False,
+            },
+            "expected_stdout": invalid_path_stdout(missing),
+        },
+        {
+            "sample_id": "stat.size_exact",
+            "argv": [STAT, "-f", "%z", str(scratch)],
+            "expected": "zero",
+            "notes": (
+                "exact production stat_size argv and output for a scratch "
+                "file whose byte size is known"
+            ),
+            "subject": {
+                "kind": "scratch_file",
+                "path": str(scratch),
+                "bytes": len(SCRATCH_BYTES),
+                "sha256": sha256_bytes(SCRATCH_BYTES),
+                "content_utf8": SCRATCH_BYTES.decode("utf-8"),
+            },
+            "expected_stdout": f"{len(SCRATCH_BYTES)}\n".encode("ascii"),
+        },
+    ]
+
+
 def base_environment(work: Path) -> dict[str, str]:
     return {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
@@ -185,17 +276,13 @@ def capture_sample(
         spawn_error = str(error)
     duration_ms = int((time.monotonic() - started) * 1000)
 
-    if expected == "zero":
-        status_ok = status == 0
-    elif expected == "nonzero":
-        status_ok = status != 0
-    else:
-        raise ValueError(f"unknown expectation: {expected!r}")
-    expectation_met = (
-        status_ok
-        and not timed_out
-        and spawn_error is None
-        and (expected_stdout is None or stdout == expected_stdout)
+    met = expectation_met(
+        status=status,
+        stdout=stdout,
+        timed_out=timed_out,
+        spawn_error=spawn_error,
+        expected=expected,
+        expected_stdout=expected_stdout,
     )
 
     stdout_path = f"raw/{sample_id}.stdout"
@@ -227,7 +314,7 @@ def capture_sample(
         "timed_out": timed_out,
         "spawn_error": spawn_error,
         "duration_ms": duration_ms,
-        "expectation_met": expectation_met,
+        "expectation_met": met,
         "published": True,
         "status_path": status_path,
         "stdout": {
@@ -243,7 +330,7 @@ def capture_sample(
         "captured_at": utc_now(),
     }
     print(
-        f"[signals] {sample_id}: status={status} met={expectation_met}",
+        f"[signals] {sample_id}: status={status} met={met}",
         flush=True,
     )
     return record
@@ -342,54 +429,24 @@ def main(argv: list[str]) -> int:
         missing = work / "mdutil-missing" / "absent"
         if os.path.lexists(missing):
             raise RuntimeError(f"missing mdutil path unexpectedly exists: {missing}")
-        report["samples"].append(
-            capture_sample(
-                out,
-                "mdutil.missing_path",
-                [MDUTIL, "-s", str(missing)],
-                work,
-                env,
-                expected="nonzero",
-                notes=(
-                    "known-missing private temp path; mdutil_reports_disabled "
-                    "accepts disabled text only when the exit status is zero, "
-                    "so this is the authentic non-zero boundary"
-                ),
-                subject={
-                    "kind": "missing_path",
-                    "path": str(missing),
-                    "exists_before": os.path.lexists(missing),
-                },
-            )
-        )
-        if os.path.lexists(missing):
-            raise RuntimeError(f"mdutil unexpectedly created the missing path: {missing}")
-
         scratch = work / SCRATCH_NAME
         scratch.write_bytes(SCRATCH_BYTES)
-        expected_stdout = f"{len(SCRATCH_BYTES)}\n".encode("ascii")
-        report["samples"].append(
-            capture_sample(
-                out,
-                "stat.size_exact",
-                [STAT, "-f", "%z", str(scratch)],
-                work,
-                env,
-                expected="zero",
-                expected_stdout=expected_stdout,
-                notes=(
-                    "exact production stat_size argv and output for a scratch "
-                    "file whose byte size is known"
-                ),
-                subject={
-                    "kind": "scratch_file",
-                    "path": str(scratch),
-                    "bytes": len(SCRATCH_BYTES),
-                    "sha256": sha256_bytes(SCRATCH_BYTES),
-                    "content_utf8": SCRATCH_BYTES.decode("utf-8"),
-                },
+        for spec in signal_sample_specs(missing, scratch):
+            report["samples"].append(
+                capture_sample(
+                    out,
+                    spec["sample_id"],
+                    spec["argv"],
+                    work,
+                    env,
+                    expected=spec["expected"],
+                    notes=spec["notes"],
+                    subject=spec["subject"],
+                    expected_stdout=spec["expected_stdout"],
+                )
             )
-        )
+        if os.path.lexists(missing):
+            raise RuntimeError(f"mdutil unexpectedly created the missing path: {missing}")
 
         failed = [
             sample["id"]

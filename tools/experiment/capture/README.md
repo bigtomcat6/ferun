@@ -15,9 +15,12 @@ manually from the reviewed branch.
   `st_dev`/`statvfs f_fsid`/nofollow device-node `st_rdev` identity around the
   attach lifecycle, then detaches and removes only that image and mountpoint.
 * `signals` is a small read-only parser capture
-  (`capture_signal_samples.py`). It records `mdutil -s` against a known-missing
-  private temp path and the exact production `stat -f '%z'` command against a
-  scratch file with a known byte size.
+  (`capture_signal_samples.py`). It records a deliberate no-argv `mdutil`
+  usage error for the non-zero status branch, `mdutil -s` against a
+  known-missing private temp path as a status-zero invalid-path negative, and
+  the exact production `stat -f '%z'` command against a scratch file with a
+  known byte size. The no-argv probe is explicitly not a normal `-s path`
+  invocation; no genuinely non-zero normal status path is known.
 
 The older generic sample-capture script remains available for a deliberate
 manual run but is not wired to a trigger.
@@ -33,8 +36,9 @@ manual run but is not wired to a trigger.
   the runner GUI domain, and tiny Git/Rust/C fixtures in the same temporary
   root. The image is detached and removed; the LaunchAgent is booted out.
 * The signals mode creates only one scratch file and one private work directory
-  under `RUNNER_TEMP`, then removes the work directory. It does not touch the
-  product, a service manager, or a preflight.
+  under `RUNNER_TEMP`, then removes the work directory. It runs `mdutil` only
+  for a usage error and a missing-path status read; it does not change indexing
+  state. It does not touch the product, a service manager, or a preflight.
 * Raw stdout and stderr are never rewritten. A separate `manifest.json` records
   argv, cwd, allowlisted environment overrides, expectations, hashes, macOS
   build, runner image, and GitHub run identity. The manifest does not dump the
@@ -57,6 +61,9 @@ manual run but is not wired to a trigger.
 ```text
 artifact/
   manifest.json                        # commands, macOS, image, run, hashes
+  raw/mdutil.usage_no_argv.stdout      # exact bytes
+  raw/mdutil.usage_no_argv.stderr      # exact bytes
+  raw/mdutil.usage_no_argv.status      # decimal exit status plus one newline
   raw/mdutil.missing_path.stdout       # exact bytes
   raw/mdutil.missing_path.stderr       # exact bytes
   raw/mdutil.missing_path.status       # decimal exit status plus one newline
@@ -66,7 +73,14 @@ artifact/
 ```
 
 The manifest `samples` entries carry the exact argv, cwd, expectation, status,
-stream hashes, and subject (missing path or scratch file) for replay.
+stream hashes, and subject (usage error, missing path, or scratch file) for
+replay. The known-missing path is expected to exit zero with an exact
+`Error: invalid path` stdout; it is a useful negative, never the non-zero gate.
+The no-argv usage probe is expected to exit non-zero but is not a normal
+`mdutil -s path` invocation. The separate static replay module
+`tests/test_signal_samples.py` reads the authentic run 47977579704 artifact
+fixture and runs its bytes through the production `stat_size` helper and
+`mdutil_reports_disabled` parser.
 
 ## Artifact layout
 

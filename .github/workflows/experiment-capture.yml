@@ -10,9 +10,11 @@
 # the Python st_dev/f_fsid/st_rdev identifiers around the attach lifecycle,
 # then detaches and removes only that image and mountpoint.
 #
-# The signals mode is a much smaller read-only capture: one mdutil status probe
-# against a known-missing private temp path and one exact `stat -f '%z'` probe
-# against a known scratch file.
+# The signals mode is a much smaller read-only capture: one deliberate no-argv
+# mdutil usage error for the non-zero status branch, one mdutil status probe
+# against a known-missing private temp path (status-zero invalid-path negative),
+# and one exact `stat -f '%z'` probe against a known scratch file.  The usage
+# error is explicitly not a normal `mdutil -s path` invocation.
 #
 # Neither mode runs the benchmark, the scenario script, or the product.
 
