@@ -185,6 +185,29 @@ the dedupe pass is a zero-rebuild failure.
 - Cargo observations are self-contained (`cargo_messages` summaries plus
   raw JSONL paths) because the Ferun report schema is still provisional.
 
+### Per-invocation evidence (short regression)
+
+`FERUN_INVOCATION_EVIDENCE_ROOT` enables a one-record-per-invocation ledger
+for every real `gc`/`dedupe` process. The short regression sets it to
+`$RUNNER_TEMP/ferun-invocation-evidence`, which is outside the measured APFS
+or loop-volume fixture and is uploaded as its own artifact with `if: always()`.
+The harness refuses a root that is inside (or contains) the measured tree or
+that shares its device, so the writer cannot inflate the measured volume.
+
+Each record has a unique ID and carries the seed, platform label, arm, repeat,
+step, call-site (`maintenance-between`, `maintenance-background`,
+`concurrent-dedupe`, or `dedupe-only`), command, full argv, process exit/kill
+and termination evidence, the parsed `ferun.report/v1` object (or `null` for a
+malformed report), Ferun's own structured `refusal` object when present
+(never inferred), byte-exact stdout/stderr copies, and the observed audit
+file identity plus `[offset, length)` slice hash and path-reuse/overlap/no-op
+flags. The audit validation verdict is attached separately after the existing
+strict validator runs. These records are diagnostic only and do not change
+summary status, audit validation, refusal semantics, or any experiment gate.
+Raw-stream copies are skipped with an explicit status when the evidence volume
+would fall below its 64 MiB reserve; the metadata records are separate files
+so an earlier record is never truncated by a later writer or a full volume.
+
 The report schema is not final. The audit contract is pinned to
 `ferun.audit/v1`; the report reader only insists on the fields the experiment
 needs and reports a mismatch rather than guessing. The user should pin the

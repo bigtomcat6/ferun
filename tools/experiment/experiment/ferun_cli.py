@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from . import REPORT_SCHEMA
+from .invocation_evidence import InvocationEvidence, audit_file_state
 from .process import ProcessRegistry, run_process
 from .util import tail_text
 
@@ -298,6 +299,7 @@ class FerunRunner:
         allow_apply: bool,
         allowed_target_parent: Optional[os.PathLike] = None,
         registry: Optional[ProcessRegistry] = None,
+        evidence: Optional[InvocationEvidence] = None,
     ) -> None:
         self.binary = str(Path(binary).resolve())
         self.config_path = str(Path(config_path).resolve())
@@ -310,6 +312,7 @@ class FerunRunner:
             else None
         )
         self.registry = registry
+        self.evidence = evidence
 
     def probe(self) -> Dict[str, Any]:
         if not Path(self.binary).exists():
@@ -450,6 +453,7 @@ class FerunRunner:
         kill_activity_timeout_s: float = 30.0,
         audit_progress: bool = False,
         staged_progress: bool = False,
+        call_site: str = "unspecified",
     ) -> Dict[str, Any]:
         if command not in ("gc", "dedupe"):
             raise FerunError(f"unsupported mutation command {command!r}")
@@ -466,7 +470,8 @@ class FerunRunner:
             audit = Path(validate_audit_parent(audit_path, canonical_roots))
         else:
             audit = Path(audit_path)
-        before = audit.stat().st_size if audit.exists() else 0
+        before_state = audit_file_state(audit)
+        before = int(before_state["size"]) if before_state.get("exists") is True else 0
         # The config supplies ages/excludes only.  Explicit positional roots
         # take precedence over any config roots, and the apply resolver
         # ignores inherited directory overrides, so scope cannot widen.
@@ -520,7 +525,8 @@ class FerunRunner:
             activity_probe=probe,
             activity_recheck=staged_progress,
         )
-        after = audit.stat().st_size if audit.exists() else before
+        after_state = audit_file_state(audit)
+        after = int(after_state["size"]) if after_state.get("exists") is True else before
         result.update(
             {
                 "command": command,
@@ -529,6 +535,8 @@ class FerunRunner:
                 "audit_offset_before": before,
                 "audit_offset_after": after,
                 "audit_growth_bytes": max(0, after - before),
+                "audit_file_before": before_state,
+                "audit_file_after": after_state,
             }
         )
         self._validate_report(
@@ -538,6 +546,14 @@ class FerunRunner:
             step_start=result.get("started_unix_ms"),
             step_end=result.get("ended_unix_ms"),
         )
+        if self.evidence is not None:
+            self.evidence.capture(
+                result,
+                step_index=step_index,
+                arm=arm,
+                label=label,
+                call_site=call_site,
+            )
         return result
 
     def _validate_report(

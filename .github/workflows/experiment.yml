@@ -1220,6 +1220,7 @@ jobs:
       FERUN_EXPERIMENT_SIZE: ${{ matrix.size }}
       FERUN_EXPERIMENT_APPLY: "1"
       FERUN_EXPERIMENT_SEED: ${{ matrix.seed }}
+      FERUN_EXPERIMENT_PLATFORM: ${{ matrix.platform }}
     steps:
       - name: Runner info (first step)
         shell: bash
@@ -1341,6 +1342,11 @@ jobs:
       - name: Run short regression pair
         if: matrix.provision != 'windows'
         shell: python
+        env:
+          # The invocation ledger lives on the runner-temp host volume, not the
+          # measured APFS/XFS fixture. The harness verifies containment and
+          # device separation before writing a record.
+          FERUN_INVOCATION_EVIDENCE_ROOT: ${{ runner.temp }}/ferun-invocation-evidence
         run: |
           import os, subprocess, sys
           root = os.path.join(os.environ["FERUN_EXPERIMENT_ROOT"], "experiment")
@@ -1426,6 +1432,14 @@ jobs:
             ${{ runner.temp }}/ferun-evidence/summary.md
             ${{ runner.temp }}/ferun-evidence/regression-repro.md
             ${{ runner.temp }}/ferun-evidence/shard.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload per-invocation evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ferun-invocations-${{ matrix.platform }}-${{ matrix.fs }}-${{ matrix.seed }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/ferun-invocation-evidence
           if-no-files-found: warn
           retention-days: 14
       - name: Clean up filesystem (Unix)

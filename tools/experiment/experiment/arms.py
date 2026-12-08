@@ -15,6 +15,7 @@ from .audit import validate_audit
 from .cargo import CargoRunner, cargo_evidence_problem, cargo_step_invocations
 from .ferun_cli import FerunRunner, apply_capability, read_audit_slice
 from .fixture_protocol import capture_fixture_toolchain, verify_legacy_initial_locks
+from .invocation_evidence import InvocationEvidence
 from .process import ProcessRegistry, confirmed_interruption
 from .materialize import (
     compare_structural,
@@ -309,6 +310,7 @@ class BackgroundMaintenance(threading.Thread):
                 arm="b",
                 apply=True,
                 label=f"concurrent-{counter}-{command}",
+                call_site="maintenance-background",
             )
             records = read_audit_slice(audit, 0)
             invoked["audit"] = validate_audit(
@@ -316,6 +318,8 @@ class BackgroundMaintenance(threading.Thread):
                 invoked,
                 expected_complete=not invoked.get("cancelled"),
             )
+            if getattr(self.runner, "evidence", None) is not None:
+                self.runner.evidence.attach_audit(invoked, invoked["audit"])
             return invoked
         except Exception as err:
             cancelled = self._halt.is_set() or bool(
@@ -675,9 +679,12 @@ def _maintenance(
                 arm="b",
                 apply=True,
                 label=f"{phase}-{command}",
+                call_site=f"maintenance-{phase}",
             )
             records = read_audit_slice(audit, 0)
             invoked["audit"] = validate_audit(records, invoked)
+            if getattr(runner, "evidence", None) is not None:
+                runner.evidence.attach_audit(invoked, invoked["audit"])
             out.append(invoked)
         except Exception as err:
             out.append(
@@ -1007,6 +1014,9 @@ def run_arm(
     if arm == "b":
         if not ferun_bin:
             raise ExperimentError("Arm B requires a Ferun binary")
+        evidence = InvocationEvidence.from_context(
+            context, scope={"arm": arm, "repeat": repeat_index}
+        )
         ferun = FerunRunner(
             ferun_bin,
             config_path,
@@ -1014,6 +1024,7 @@ def run_arm(
             allow_apply=allow_apply,
             allowed_target_parent=Path(context["run"]) / "worktrees",
             registry=registry,
+            evidence=evidence,
         )
         ferun_probe = ferun.probe()
         write_json(results_dir / "ferun-probe.json", ferun_probe)
@@ -1146,11 +1157,14 @@ def run_arm(
                             ),
                             audit_progress=audit_progress,
                             staged_progress=staging_scan,
+                            call_site="concurrent-dedupe",
                         )
                         records = read_audit_slice(audit, 0)
                         invoked["audit"] = validate_audit(
                             records, invoked, expected_complete=not should_kill
                         )
+                        if ferun.evidence is not None:
+                            ferun.evidence.attach_audit(invoked, invoked["audit"])
                         if should_kill:
                             landed = fault_landed(invoked)
                             if landed:
@@ -1486,6 +1500,8 @@ def run_arm(
         arm_result["faults_not_certified"] = list(
             schedule["faults"].get("not_certified") or []
         )
+    if arm == "b" and ferun is not None and ferun.evidence is not None:
+        ferun.evidence.finish()
     write_json(results_dir / "arm.json", arm_result)
     log(
         f"arm {arm.upper()} repeat {repeat_index} finished: {status} "
@@ -1549,6 +1565,9 @@ def run_dedupe_only(
         jobs=int(context.get("jobs") or 4),
         registry=registry,
     )
+    dedupe_evidence = InvocationEvidence.from_context(
+        context, scope={"arm": "dedupe-only", "repeat": None}
+    )
     ferun = FerunRunner(
         ferun_bin,
         Path(context["config_path"]),
@@ -1556,6 +1575,7 @@ def run_dedupe_only(
         allow_apply=allow_apply,
         allowed_target_parent=Path(context["run"]) / "worktrees",
         registry=registry,
+        evidence=dedupe_evidence,
     )
     roots = _target_roots(run, pins)
     baseline = []
@@ -1574,10 +1594,13 @@ def run_dedupe_only(
         arm="dedupe-only",
         apply=True,
         label="dedupe-only",
+        call_site="dedupe-only",
     )
     dedupe["audit"] = validate_audit(
         read_audit_slice(audit, 0), dedupe, require_clone=True
     )
+    if ferun.evidence is not None:
+        ferun.evidence.attach_audit(dedupe, dedupe["audit"])
     after = []
     for index in range(pins.worktrees):
         build = cargo.build_json(9003, "dedupe-only", index, _worktree_path(run, index))
@@ -1592,6 +1615,8 @@ def run_dedupe_only(
     registry.cancel_all()
     if registry.active():
         raise ExperimentError("dedupe-only process shutdown unproven; refusing another restore")
+    if dedupe_evidence is not None:
+        dedupe_evidence.finish()
     result = {
         "schema": "ferun.experiment.dedupe-only/v1",
         "status": "ok" if verdict["ok"] else "failed",
