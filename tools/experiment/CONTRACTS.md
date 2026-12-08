@@ -93,6 +93,21 @@ to inspect without the TBD Ferun report schema.
 
 `ferun.experiment.artifact/v1` lists every packaged file with size and SHA-256.
 
+## Hosted Windows expected refusal (`ferun.experiment.windows-refusal/v1`)
+
+The Windows short regression and Windows formal cell never claim a paired
+space pass. The built task-1 CLI is executed against a valid but inert tagged
+ReFS target for both `gc --apply` and `dedupe --apply`. The harness requires
+exit code `2`, empty stdout, the exact native stderr reason, no audit/state
+creation, and a byte-identical fixture tree after each invocation. The
+resulting `shard.json` blocker carries that `native_refusal` evidence and a
+top-level `paired_space_experiment` object with `status: not_run`,
+`supported: false`, and `metrics: []`. The aggregate accepts only that exact
+Windows refusal as an explicit blocker; any missing/mismatched evidence,
+unexpected runnable Windows summary, or non-Windows blocker fails. The PR
+regression may pass its assertion while still reporting the aggregate status
+as `blocked`; formal dispatch remains strictly blocked.
+
 ## Hosted short smoke (`ferun.experiment.smoke-sample/v1`)
 
 The optional xcode-27 smoke writes a separate evidence object under the

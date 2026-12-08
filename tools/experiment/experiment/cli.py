@@ -26,6 +26,11 @@ from .seed_cases import CASE_NAMES, DEFAULT_TIMEOUT_S as DEFAULT_SEED_TIMEOUT_S
 from .seed_cases import run_seed_cases
 from .spec import capture_spec
 from .util import now_unix_ms, read_json, utc_now_iso, write_json
+from .windows_refusal import (
+    WINDOWS_BLOCKED_REASON,
+    run_hosted_refusal,
+    validate_native_refusal_evidence,
+)
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_PINS = HERE.parent / "pins.json"
@@ -59,6 +64,32 @@ def cmd_spec(args: argparse.Namespace) -> int:
     if args.out:
         write_json(args.out, spec)
     _print_json(spec)
+    return 0
+
+
+def cmd_windows_refusal(args: argparse.Namespace) -> int:
+    shard = run_hosted_refusal(
+        Path(args.root),
+        Path(args.ferun_bin),
+        Path(args.out),
+        kind=args.kind,
+        platform=args.platform,
+        fs=args.fs,
+        seed=args.seed,
+        iterations=args.iterations,
+        repeats=args.repeats,
+        runner_spec_base=args.runner_spec_base,
+        runner_spec_volume=args.runner_spec_volume,
+    )
+    _print_json(
+        {
+            "status": shard["status"],
+            "reason": shard["reason"],
+            "native_refusal": shard["native_refusal"]["status"],
+            "paired_space_experiment": shard["paired_space_experiment"]["status"],
+            "out": str(Path(args.out).resolve()),
+        }
+    )
     return 0
 
 
@@ -723,7 +754,12 @@ MATRIX_CELLS = {
             "runner": "ubuntu-latest",
             "fs": "xfs",
             "provision": "linux",
-            "size": "8G",
+            # Observed run 48065215834 exhausted the old 8G loop during the
+            # five-worktree warm snapshot (ficlone ENOSPC) while the host had
+            # ~87G free.  Keep the formal cells unchanged; this regression
+            # fixture gets 4x the failed capacity and the provision script
+            # proves the mounted volume actually has it.
+            "size": "32G",
         },
         {
             "kind": "regression",
@@ -1256,10 +1292,20 @@ def _validate_summary(summary: Any, spec: dict) -> Tuple[str, List[str]]:
     return ("failed" if issues else "ok"), issues
 
 
-def _validate_blocker(blocker: Any, spec: dict) -> Tuple[str, List[str], str]:
+def _validate_blocker(
+    blocker: Any, spec: dict
+) -> Tuple[str, List[str], str, bool]:
+    """Validate an explicit shard blocker.
+
+    A blocker is not a general escape hatch.  Only the Windows ReFS shard has
+    an approved expected refusal, and that refusal must carry the exact native
+    status/reason/no-side-effect evidence plus an explicitly NOT RUN paired
+    experiment.  Every other platform must provide a validated summary.
+    """
+
     issues: List[str] = []
     if not isinstance(blocker, dict):
-        return "failed", ["shard blocker is not a JSON object"], ""
+        return "failed", ["shard blocker is not a JSON object"], "", False
     checks = {
         "schema": SHARD_SCHEMA,
         "kind": spec["kind"],
@@ -1293,9 +1339,28 @@ def _validate_blocker(blocker: Any, spec: dict) -> Tuple[str, List[str], str]:
             f"{spec['platform']}: blocker build_outcome is {build_outcome!r}, "
             "not a successfully built blocked state"
         )
+    expected_refusal = False
+    if spec["platform"] == "windows-refs":
+        expected_refusal = True
+        if reason != WINDOWS_BLOCKED_REASON:
+            issues.append(
+                f"{spec['platform']}: blocker reason is not the exact Windows "
+                "NOT RUN expected-refusal reason"
+            )
+        issues.extend(
+            validate_native_refusal_evidence(
+                blocker.get("native_refusal"),
+                blocker.get("paired_space_experiment"),
+            )
+        )
+    else:
+        issues.append(
+            f"{spec['platform']}: only the Windows ReFS expected refusal may be "
+            "an explicit blocker"
+        )
     if issues:
-        return "failed", issues, ""
-    return "blocked", [], reason
+        return "failed", issues, "", False
+    return "blocked", [], reason, expected_refusal
 
 
 def merge_artifact_shards(
@@ -1368,6 +1433,7 @@ def merge_artifact_shards(
             "schedule_sha256": None,
             "artifact": artifact.name,
             "status": "incomplete",
+            "expected_refusal": False,
             "issues": [],
         }
         if summary_path:
@@ -1412,10 +1478,14 @@ def merge_artifact_shards(
                     f"{spec['platform']}: unreadable shard.json: {read_error}"
                 ]
                 reason = ""
+                expected_refusal = False
             else:
-                status, blocker_issues, reason = _validate_blocker(blocker, spec)
+                status, blocker_issues, reason, expected_refusal = _validate_blocker(
+                    blocker, spec
+                )
             entry["status"] = status
             entry["issues"] = blocker_issues
+            entry["expected_refusal"] = expected_refusal
             issues.extend(blocker_issues)
             if isinstance(blocker, dict):
                 entry["seed"] = blocker.get("seed")
@@ -1499,7 +1569,22 @@ def merge_artifact_shards(
     elif status == "failed":
         exit_code = 1
     elif status == "blocked":
-        exit_code = 2
+        # The PR regression has exactly one approved expected refusal: the
+        # Windows ReFS shard proves the native --apply refusal and explicitly
+        # does not run the paired space experiment.  Accepting that assertion
+        # keeps the short regression meaningful without claiming a Windows
+        # pass.  Formal dispatch stays strict (exit 2) because the paired
+        # experiment is not run and no formal acceptance can be claimed.
+        expected_only = (
+            profile == "regression"
+            and bool(shards)
+            and all(
+                shard["status"] == "ok" or shard.get("expected_refusal")
+                for shard in shards
+            )
+            and any(shard.get("expected_refusal") for shard in shards)
+        )
+        exit_code = 0 if expected_only else 2
     elif status == "uncertain":
         exit_code = 3
     else:
@@ -1602,6 +1687,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--root", default=".")
     p.add_argument("--out")
     p.set_defaults(func=cmd_spec)
+
+    p = sub.add_parser(
+        "windows-refusal",
+        help="verify the native Windows --apply refusal on an inert ReFS fixture",
+    )
+    p.add_argument("--root", required=True)
+    p.add_argument("--ferun-bin", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--kind", choices=("experiment", "regression"), required=True)
+    p.add_argument("--platform", default="windows-refs")
+    p.add_argument("--fs", default="refs")
+    p.add_argument("--seed", type=int, required=True)
+    p.add_argument("--iterations", type=int, required=True)
+    p.add_argument("--repeats", type=int, required=True)
+    p.add_argument("--runner-spec-base")
+    p.add_argument("--runner-spec-volume")
+    p.set_defaults(func=cmd_windows_refusal)
 
     p = sub.add_parser("prepare", help="clone pins, warm worktrees, make the initial snapshot")
     p.add_argument("--root", required=True)

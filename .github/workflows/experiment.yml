@@ -14,8 +14,8 @@
 #      public B maintain commit; the documented all-zero placeholder is
 #      rejected before any scenario cell starts.
 #   2. pull_request — short three-platform regression matrix, but only when
-#      the change touches gc, dedupe, or a native clone backend. The full
-#      matrix is never a PR gate.
+#      the change touches gc, dedupe, a native clone backend, or the experiment
+#      harness/workflow. The full matrix is never a PR gate.
 #
 # Matrix (one job per (platform, seed); seeds are distinct schedules, not
 # vacuous repeats of the same value. Change numbers only with user approval):
@@ -40,8 +40,10 @@
 #
 # Windows formal A/B is intentionally BLOCKED: the Task 1 v0.1 trial CLI
 # refuses `--apply` on Windows until audited-handle privacy is implemented.
-# The Windows shard still captures runner/filesystem evidence and uploads an
-# explicit blocker; it never reports a pass.
+# The Windows shard executes that native refusal on an inert ReFS fixture,
+# verifies the exact exit status/reason and no filesystem side effects, and
+# uploads an explicit blocker that marks the paired space experiment NOT RUN.
+# It never reports a pass or fabricates a paired metric.
 #
 # `xcode-27` / `xcode-27-xlarge` are the official actions/runner-images labels
 # (macOS 27, arm64, Xcode 27). actionlint 1.7.12 predates them, so
@@ -107,6 +109,11 @@ on:
       # macos, windows, and the shared mod.rs). This glob matches exactly one
       # directory level so unrelated top-level source changes do not trigger.
       - "src/*/*.rs"
+      # The harness and this workflow are part of the regression contract.
+      # Include them so a repair PR actually exercises the short matrix on its
+      # own head; the full formal matrix is still never a PR gate.
+      - ".github/workflows/experiment.yml"
+      - "tools/experiment/**"
 
 permissions:
   contents: read
@@ -510,8 +517,9 @@ jobs:
               "--mode", "formal", "--allow-apply",
               "--repeats-override", "${{ matrix.repeats }}",
           ], check=True)
-      - name: Record explicit Windows apply blocker
-        if: always() && matrix.provision == 'windows'
+      - name: Verify native Windows --apply refusal on inert ReFS fixture
+        id: windows-refusal
+        if: matrix.provision == 'windows' && steps.build-ferun.outcome == 'success'
         shell: python
         env:
           SHARD_PLATFORM: ${{ matrix.platform }}
@@ -519,48 +527,24 @@ jobs:
           SHARD_ITERATIONS: ${{ matrix.iterations }}
           SHARD_REPEATS: ${{ matrix.repeats }}
           SHARD_KIND: experiment
-          BUILD_OUTCOME: ${{ steps.build-ferun.outcome }}
         run: |
-          import json, os, pathlib
+          import os, pathlib, subprocess, sys
           temp = pathlib.Path(os.environ["RUNNER_TEMP"])
-          evidence = temp / "ferun-evidence"
-          evidence.mkdir(parents=True, exist_ok=True)
-          def read_spec(name):
-              path = temp / name
-              if not path.is_file():
-                  return None
-              try:
-                  return json.loads(path.read_text(encoding="utf-8"))
-              except Exception as err:
-                  return {"read_error": str(err)}
-          reason = (
-              "Windows formal A/B is BLOCKED by design: the Task 1 v0.1 trial CLI "
-              "refuses ferun gc/dedupe --apply on Windows until audited-handle "
-              "privacy is implemented. This job did not attempt an apply and does "
-              "not claim a Windows pass; runner and ReFS filesystem evidence are "
-              "still collected."
-          )
-          blocker = {
-              "schema": "ferun.experiment.shard/v1",
-              "kind": os.environ["SHARD_KIND"],
-              "platform": os.environ["SHARD_PLATFORM"],
-              "fs": os.environ["SHARD_FS"],
-              "iterations": int(os.environ["SHARD_ITERATIONS"]),
-              "repeats": int(os.environ["SHARD_REPEATS"]),
-              "seed": int(os.environ["FERUN_EXPERIMENT_SEED"]),
-              "status": "blocked",
-              "reason": reason,
-              "build_outcome": os.environ.get("BUILD_OUTCOME", "unknown"),
-              "runner_spec_base": read_spec("runner-spec-base.json"),
-              "runner_spec_volume": read_spec("runner-spec-volume.json"),
-          }
-          (evidence / "shard.json").write_text(
-              json.dumps(blocker, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-              encoding="utf-8",
-          )
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
-              out.write("## Windows shard: BLOCKED\n\n")
-              out.write(reason + "\n")
+          out = temp / "ferun-evidence" / "shard.json"
+          subprocess.run([
+              sys.executable, "tools/experiment/run.py", "windows-refusal",
+              "--root", os.environ["FERUN_EXPERIMENT_ROOT"],
+              "--ferun-bin", os.environ["FERUN_BIN"],
+              "--out", str(out),
+              "--kind", os.environ["SHARD_KIND"],
+              "--platform", os.environ["SHARD_PLATFORM"],
+              "--fs", os.environ["SHARD_FS"],
+              "--seed", os.environ["FERUN_EXPERIMENT_SEED"],
+              "--iterations", os.environ["SHARD_ITERATIONS"],
+              "--repeats", os.environ["SHARD_REPEATS"],
+              "--runner-spec-base", str(temp / "runner-spec-base.json"),
+              "--runner-spec-volume", str(temp / "runner-spec-volume.json"),
+          ], check=True)
       - name: Publish job summary
         if: always()
         shell: python
@@ -593,12 +577,6 @@ jobs:
                   if target.exists():
                       shutil.rmtree(target)
                   shutil.copytree(artifact, target, symlinks=True)
-      - name: Fail closed on Windows apply blocker
-        if: always() && matrix.provision == 'windows' && steps.build-ferun.outcome == 'success'
-        shell: bash
-        run: |
-          echo "::error::Windows formal A/B is BLOCKED: the Task 1 v0.1 trial CLI refuses --apply on Windows; no pass is claimed."
-          exit 1
       - name: Upload experiment artifact
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -1304,54 +1282,34 @@ jobs:
           subprocess.run(common + ["all", "--root", root, "--ferun-bin",
                                    os.environ["FERUN_BIN"], "--mode", "formal",
                                    "--allow-apply"], check=True)
-      - name: Record explicit Windows apply blocker
-        if: always() && matrix.provision == 'windows'
+      - name: Verify native Windows --apply refusal on inert ReFS fixture
+        id: windows-refusal
+        if: matrix.provision == 'windows' && steps.build-ferun.outcome == 'success'
         shell: python
         env:
           SHARD_PLATFORM: ${{ matrix.platform }}
           SHARD_FS: ${{ matrix.fs }}
-          BUILD_OUTCOME: ${{ steps.build-ferun.outcome }}
+          SHARD_ITERATIONS: "20"
+          SHARD_REPEATS: "1"
+          SHARD_KIND: regression
         run: |
-          import json, os, pathlib
+          import os, pathlib, subprocess, sys
           temp = pathlib.Path(os.environ["RUNNER_TEMP"])
-          evidence = temp / "ferun-evidence"
-          evidence.mkdir(parents=True, exist_ok=True)
-          def read_spec(name):
-              path = temp / name
-              if not path.is_file():
-                  return None
-              try:
-                  return json.loads(path.read_text(encoding="utf-8"))
-              except Exception as err:
-                  return {"read_error": str(err)}
-          reason = (
-              "Windows formal A/B is BLOCKED by design: the Task 1 v0.1 trial CLI "
-              "refuses ferun gc/dedupe --apply on Windows until audited-handle "
-              "privacy is implemented. This job did not attempt an apply and does "
-              "not claim a Windows pass; runner and ReFS filesystem evidence are "
-              "still collected."
-          )
-          blocker = {
-              "schema": "ferun.experiment.shard/v1",
-              "kind": "regression",
-              "platform": os.environ["SHARD_PLATFORM"],
-              "fs": os.environ["SHARD_FS"],
-              "iterations": 20,
-              "repeats": 1,
-              "seed": int(os.environ["FERUN_EXPERIMENT_SEED"]),
-              "status": "blocked",
-              "reason": reason,
-              "build_outcome": os.environ.get("BUILD_OUTCOME", "unknown"),
-              "runner_spec_base": read_spec("runner-spec-base.json"),
-              "runner_spec_volume": read_spec("runner-spec-volume.json"),
-          }
-          (evidence / "shard.json").write_text(
-              json.dumps(blocker, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-              encoding="utf-8",
-          )
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
-              out.write("## Windows shard: BLOCKED\n\n")
-              out.write(reason + "\n")
+          out = temp / "ferun-evidence" / "shard.json"
+          subprocess.run([
+              sys.executable, "tools/experiment/run.py", "windows-refusal",
+              "--root", os.environ["FERUN_EXPERIMENT_ROOT"],
+              "--ferun-bin", os.environ["FERUN_BIN"],
+              "--out", str(out),
+              "--kind", os.environ["SHARD_KIND"],
+              "--platform", os.environ["SHARD_PLATFORM"],
+              "--fs", os.environ["SHARD_FS"],
+              "--seed", os.environ["FERUN_EXPERIMENT_SEED"],
+              "--iterations", os.environ["SHARD_ITERATIONS"],
+              "--repeats", os.environ["SHARD_REPEATS"],
+              "--runner-spec-base", str(temp / "runner-spec-base.json"),
+              "--runner-spec-volume", str(temp / "runner-spec-volume.json"),
+          ], check=True)
       - name: Stage evidence for upload
         if: always()
         shell: python
@@ -1374,12 +1332,6 @@ jobs:
                   if target.exists():
                       shutil.rmtree(target)
                   shutil.copytree(artifact, target, symlinks=True)
-      - name: Fail closed on Windows apply blocker
-        if: always() && matrix.provision == 'windows' && steps.build-ferun.outcome == 'success'
-        shell: bash
-        run: |
-          echo "::error::Windows short regression is BLOCKED: the Task 1 v0.1 trial CLI refuses --apply on Windows; no pass is claimed."
-          exit 1
       - name: Upload regression artifact
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

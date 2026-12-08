@@ -213,9 +213,17 @@ seeds; the short xcode smoke never enters that aggregate.
 The workflow is manual (`workflow_dispatch`) for formal/regression runs and
 uses pinned action SHAs, no secrets, no `pull_request_target`, and no push
 trigger. It also has a path-filtered `pull_request` short regression for
-changes to `src/gc.rs`, `src/dedupe.rs`, or `src/*/*.rs`; that PR path runs
-three 20 x 1 mini cells and never the full matrix. It provisions Linux loop
-volumes and a Windows ReFS VHDX with `tools/experiment/scripts/`.
+changes to `src/gc.rs`, `src/dedupe.rs`, `src/*/*.rs`, the experiment
+workflow, or the experiment harness; that PR path runs three 20 x 1 mini cells
+and never the full matrix. It provisions Linux loop volumes and a Windows ReFS
+VHDX with `tools/experiment/scripts/`.
+
+The regression Linux XFS loop is sized at 32 GiB (the formal cells keep their
+separate 10 GiB budget). Run 48065215834 exhausted the previous 8 GiB loop
+during the five-worktree warm snapshot while the host still had ~87 GiB free.
+The provision script now proves the mounted capacity is at least 95% of the
+requested image size before the harness starts, so a silently smaller volume
+cannot pass.
 `xcode-27` is optional, explicitly selected, and separate from the default
 matrix; it uses the ordinary runner-temp root, not a provisioned volume.
 
@@ -226,8 +234,12 @@ intentionally limited to three short platforms: `macos-26-intel` (APFS),
 `ubuntu-latest` (XFS), and `windows-latest` (ReFS). The same three cells run
 automatically on the path-filtered `pull_request` trigger. Each runs 20
 iterations x 1 repeat. The full matrix is not a PR gate, and the xcode smoke
-is not a PR gate either. Windows `--apply` remains blocked by design, so the
-PR aggregate surfaces an explicit blocked status rather than a Windows pass.
+is not a PR gate either. Windows `--apply` remains blocked by design: the
+Windows job executes the native refusal on an inert ReFS fixture, requires the
+exact exit status/reason and no side effects, and marks the paired space
+experiment NOT RUN. The PR aggregate surfaces that explicit blocked status
+(without a Windows pass); formal dispatch stays strictly blocked because the
+paired experiment was not run.
 
 ## Local smoke
 

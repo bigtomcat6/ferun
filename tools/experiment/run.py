@@ -9,6 +9,7 @@ Ferun binary inside those generated worktrees.
 
 Usage:
     python3 tools/experiment/run.py spec
+    python3 tools/experiment/run.py windows-refusal --root E:/ferun-experiment --ferun-bin ... --out shard.json
     python3 tools/experiment/run.py smoke --work-dir /tmp/ferun-smoke
     python3 tools/experiment/run.py prepare --root /tmp/ferun-exp
     python3 tools/experiment/run.py run-arm --root /tmp/ferun-exp --arm a
