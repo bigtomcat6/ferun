@@ -16,7 +16,11 @@
 //! (worktree path prefixes aside) and compatible Cargo/rustc/config inputs.
 //! Every admitted local unit is still checked by the reviewed member rules:
 //! complete whole-package file sets, bytes, `.d` sources, encoded environment,
-//! and the observed closure. Changed or unknown local inputs are omitted.
+//! and the observed closure. Only an ordinary default library or explicit
+//! `rlib` with its exact `.rlib`/`.rmeta` outputs is reusable, plus an exact
+//! proc-macro target as a compilation-time-only exception; linked binaries,
+//! test/bench/example harnesses, cdylibs, dylibs, staticlibs, and mixed or
+//! unknown shapes are omitted. Changed or unknown local inputs are omitted.
 //!
 //! Every seed clones the donor target with one native same-volume
 //! copy-on-write directory clone. With `--reuse-members` it keeps the local

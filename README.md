@@ -58,10 +58,14 @@ ferun dedupe TARGET ... --apply [--audit FILE] [--json] [--config FILE]
   and share a volume. The commits need not match: equivalent locked Cargo
   metadata and matching Cargo/rustc configuration inputs are the gate. Local
   member reuse is explicitly opt-in: only `--reuse-members` preserves reviewed
-  local whole units, and every rejected local unit is pruned. Without the flag
-  (and with the legacy `--no-local-reuse` spelling) every local unit is
-  dropped. Registry and git units are preserved verbatim. A seed always writes
-  one JSON object to stdout
+  local whole units, and every rejected local unit is pruned. The only admitted
+  local shapes are an ordinary default library or explicit `rlib` with its
+  exact `.rlib`/`.rmeta` outputs, plus an exact `proc-macro` target as a
+  compilation-time-only exception. Bins, test/lib-test/bench/example harnesses,
+  cdylibs, dylibs, staticlibs, and mixed or unknown target/output shapes are
+  pruned. Without the flag (and with the legacy `--no-local-reuse` spelling)
+  every local unit is dropped. Registry and git units are preserved verbatim. A
+  seed always writes one JSON object to stdout
   (including a structured refusal), creates no target when nothing publishable
   exists, and never claims Cargo freshness; the recipient Cargo invocation is
   the measurement. `seed` is not available on non-macOS platforms and does not
@@ -71,11 +75,17 @@ ferun dedupe TARGET ... --apply [--audit FILE] [--json] [--config FILE]
   literal CLI LLDB mapping (`settings append target.source-map <donor>
   <receiver>`) can render a reused rlib's line and source from the receiver in
   a scratch test, but Ferun does not install or manage `~/.lldbinit` and makes
-  no automatic per-working-directory mapping claim. Copied executables can
-  also carry Mach-O `N_OSO` debug-map references to donor target object files;
-  a pure source map did not restore those in testing. CodeLLDB's configured
-  `sourceMap` is separate and is not automatic. Automatic debugger source
-  resolution after donor removal is unverified.
+  no automatic per-working-directory mapping claim. Apple LLDB
+  `lldb-2103.0.34.407` was exercised against inert relinked A/B binaries after
+  donor deletion: manually installed maps resolved exact donor and current-root
+  breakpoints and rendered the current source. `-O`/`-S` are not an automatic
+  per-target hook; a stop hook runs too late; a root-wide reverse map can
+  misroute current-root files and a donor-scoped prefix is required. Do not
+  load cwd `.lldbinit` or import cwd Python by bare module name. Copied
+  executables can also carry Mach-O `N_OSO` debug-map references to donor
+  target object files; a pure source map did not restore those in testing.
+  CodeLLDB's configured `sourceMap` is separate and is not automatic. See
+  `docs/member-reuse-fallback.md`; this is not an automatic debugger mapping.
 * `dedupe` groups byte-identical regular files that share a volume, are at
   least the configured floor (hard minimum 16 KiB), and are single-link. It
   replaces destinations only with a verified native copy-on-write clone:
