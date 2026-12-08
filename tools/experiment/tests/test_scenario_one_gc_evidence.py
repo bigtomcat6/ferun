@@ -1212,8 +1212,13 @@ class ScenarioOnePostKickstartDecisionTests(unittest.TestCase):
             target, object_path, package_path, build_jsonl = _loose_fixture(root)
             _run_loose_diagnostic(root, target, package_path, build_jsonl)
             original = object_path.read_bytes()
-            object_path.unlink()
-            object_path.write_bytes(original)
+            # Create the replacement while the original still exists so the
+            # filesystem cannot hand back the freed inode.  Unlinking first can
+            # reuse the same inode on Linux/overlayfs and would turn this into
+            # a survivor test by accident.
+            replacement = object_path.with_name(object_path.name + ".replacement")
+            replacement.write_bytes(original)
+            os.replace(replacement, object_path)
             audit = self._evidence(root, object_path)
             seed = self._seed(root, target)
             completed, after = _run_loose_diagnostic(

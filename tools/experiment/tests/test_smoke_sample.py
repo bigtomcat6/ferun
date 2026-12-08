@@ -1,4 +1,5 @@
 import json
+import os
 import stat
 import sys
 import tempfile
@@ -9,6 +10,15 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from experiment.smoke_sample import run_smoke_sample
+
+
+def _temporary_directory() -> tempfile.TemporaryDirectory:
+    """Place disposable test roots where the hosted-root guard expects them."""
+    runner_temp = os.environ.get("RUNNER_TEMP")
+    hosted = os.environ.get("GITHUB_ACTIONS") == "true"
+    if hosted and runner_temp and Path(runner_temp).is_dir():
+        return tempfile.TemporaryDirectory(dir=runner_temp)
+    return tempfile.TemporaryDirectory()
 
 
 def _write_pins(path: Path, *, url: str, name: str = "generated-smoke") -> None:
@@ -29,7 +39,7 @@ def _write_pins(path: Path, *, url: str, name: str = "generated-smoke") -> None:
 
 class SmokeSampleSafetyTests(unittest.TestCase):
     def test_report_only_ten_step_pair_is_not_verified(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _temporary_directory() as tmp:
             root = Path(tmp) / "smoke-root"
             pins = Path(tmp) / "pins.json"
             _write_pins(pins, url="https://example.invalid/repo", name="test")
@@ -56,7 +66,7 @@ class SmokeSampleSafetyTests(unittest.TestCase):
             self.assertNotEqual(result["status"], "ok")
 
     def test_generated_pins_and_stub_binary_are_refused_before_cargo(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _temporary_directory() as tmp:
             root = Path(tmp) / "smoke-root"
             pins = Path(tmp) / "generated-pins.json"
             stub = Path(tmp) / "stub-ferun.py"
@@ -80,7 +90,7 @@ class SmokeSampleSafetyTests(unittest.TestCase):
             self.assertFalse((root / "run").exists())
 
     def test_stub_binary_is_refused_for_real_pins(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _temporary_directory() as tmp:
             root = Path(tmp) / "smoke-root"
             pins = Path(tmp) / "pins.json"
             pins_source = Path(__file__).resolve().parents[1] / "pins.json"
@@ -100,7 +110,7 @@ class SmokeSampleSafetyTests(unittest.TestCase):
             self.assertFalse((root / "run").exists())
 
     def test_bootstrap_binary_without_command_surface_is_blocked_before_prepare(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _temporary_directory() as tmp:
             root = Path(tmp) / "smoke-root"
             pins = Path(tmp) / "pins.json"
             pins_source = Path(__file__).resolve().parents[1] / "pins.json"
@@ -129,7 +139,7 @@ class SmokeSampleSafetyTests(unittest.TestCase):
             self.assertEqual(evidence["ferun_commands"], [])
 
     def test_non_empty_root_is_refused_without_writing(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _temporary_directory() as tmp:
             root = Path(tmp) / "smoke-root"
             root.mkdir()
             (root / "keep.txt").write_text("do not replace", encoding="utf-8")

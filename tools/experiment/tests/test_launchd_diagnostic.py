@@ -23,13 +23,15 @@ EVIDENCE = EXPERIMENT / "scripts" / "launchd-evidence.sh"
 BASH = os.environ.get("BASH", "bash")
 
 
-def run_script(*args: str, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
+def run_script(*args: str, stdin: str | None = None,
+               env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [BASH, str(SCRIPT), *args],
         input=stdin,
         text=True,
         capture_output=True,
         check=False,
+        env=env,
     )
 
 
@@ -47,7 +49,13 @@ class LaunchdDiagnosticInertTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_check_is_inert_and_prints_the_plan(self) -> None:
-        result = run_script("--check")
+        # The plan is inert and must print on every host that runs the Python
+        # suite.  The hosted-only gate belongs to run/cleanup and is covered
+        # separately below.
+        env = dict(os.environ)
+        env.pop("GITHUB_ACTIONS", None)
+        env.pop("RUNNER_ENVIRONMENT", None)
+        result = run_script("--check", env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("formal_experiment=never", result.stdout)
         self.assertIn("actual  real", result.stdout)
@@ -137,6 +145,21 @@ create_isolated_mount() {
     ISO_MOUNT="$WORK/apfs"
     ISO_HOME="$ISO_MOUNT/home"
     mkdir -p "$ISO_HOME/Library"
+}
+private_dir() {
+    python3 - "$1" <<'PY'
+import os
+import stat
+import sys
+
+st = os.lstat(sys.argv[1])
+sys.exit(0 if (
+    stat.S_ISDIR(st.st_mode)
+    and not stat.S_ISLNK(st.st_mode)
+    and st.st_uid == os.geteuid()
+    and stat.S_IMODE(st.st_mode) == 0o700
+) else 1)
+PY
 }
 run_rc=0
 ( mode_run --out "$OUT_FIXTURE" --diagnostics "$RUNNER_TEMP/diagnostics" ) || run_rc=$?
