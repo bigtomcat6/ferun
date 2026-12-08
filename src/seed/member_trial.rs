@@ -3206,19 +3206,15 @@ fn scan_opaque_external_unit(
     Ok(unit)
 }
 
-/// Record Cargo's uplifted `examples/<name>` executable without admitting the
-/// example itself.
-///
-/// An excluded example still leaves a linked copy at
-/// `<profile>/examples/<name>`. The whole-target arm must prune that copy (and
-/// its sibling `.d`) or the rejected example survives the clone. Admission is
-/// not widened: this path is recorded only after proving it is a regular
-/// non-symlink file whose bytes and timestamp match exactly the unit's expected
-/// `out/<name>` output. A present but unprovable alias refuses the plan.
-fn record_example_alias(
+/// Record only matches for this unit; the whole-target planner requires one
+/// owner across all units. In particular, a check unit shares the build unit's
+/// fingerprint class but does not have its linked output.
+fn record_example_alias_matches(
     profile_root: &Path,
     unit_dir: &Path,
     class_name: &str,
+    hash: &str,
+    files: &[PathBuf],
     uplift: &mut Vec<PathBuf>,
 ) -> Result<(), PlanError> {
     let examples = profile_root.join("examples");
@@ -3241,87 +3237,48 @@ fn record_example_alias(
             ));
         }
     }
-    let alias = examples.join(class_name);
-    let mut dep_info_name = OsString::from(class_name);
-    dep_info_name.push(".d");
-    let dep_info = examples.join(dep_info_name);
-    match fs::symlink_metadata(&alias) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
-        Ok(_) => {
-            return Err(PlanError::new(
-                "path",
-                format!(
-                    "local example alias {} is not a regular non-symlink file",
-                    alias.display()
-                ),
-            ));
+    let crate_name = class_name.replace('-', "_");
+    // Cargo keeps dashes in the binary alias, but rustc normalizes the
+    // internal binary and both library filenames. Only libraries keep the
+    // unit hash in their internal linked filenames.
+    let outputs = std::iter::once((class_name.to_owned(), crate_name.clone())).chain(
+        ["rlib", "dylib", "so", "a"].into_iter().map(|ext| {
+            (
+                format!("lib{crate_name}.{ext}"),
+                format!("lib{crate_name}-{hash}.{ext}"),
+            )
+        }),
+    );
+    let out = unit_dir.join("out");
+    for (alias_name, output_name) in outputs {
+        let internal = out.join(output_name);
+        if !files.contains(&internal) {
+            continue;
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // A sibling dep-info file without the linked copy is still not
-            // ours to leave behind. Refuse instead of pruning an unproven path.
-            match fs::symlink_metadata(&dep_info) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(error) => {
-                    return Err(PlanError::new(
-                        "io",
-                        format!(
-                            "cannot inspect example dep-info {}: {error}",
-                            dep_info.display()
-                        ),
-                    ));
-                }
-                Ok(_) => {
-                    return Err(PlanError::new(
-                        "path",
-                        format!(
-                            "example dep-info {} exists without a proven alias {}",
-                            dep_info.display(),
-                            alias.display()
-                        ),
-                    ));
-                }
+        let alias = examples.join(alias_name);
+        match fs::symlink_metadata(&alias) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                return Err(PlanError::new(
+                    "path",
+                    format!(
+                        "example alias {} is not a regular non-symlink file",
+                        alias.display()
+                    ),
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(PlanError::new(
+                    "io",
+                    format!("cannot inspect {}: {error}", alias.display()),
+                ));
             }
         }
-        Err(error) => {
-            return Err(PlanError::new(
-                "io",
-                format!(
-                    "cannot inspect local example alias {}: {error}",
-                    alias.display()
-                ),
-            ));
+        if uplift_matches_internal(&alias, &[internal])? {
+            uplift.push(alias);
         }
     }
-    let internal = unit_dir.join("out").join(class_name);
-    let internal_metadata = fs::symlink_metadata(&internal).map_err(|error| {
-        PlanError::new(
-            "io",
-            format!(
-                "cannot inspect example unit output {}: {error}",
-                internal.display()
-            ),
-        )
-    })?;
-    if internal_metadata.file_type().is_symlink() || !internal_metadata.is_file() {
-        return Err(PlanError::new(
-            "path",
-            format!(
-                "example unit output {} is not a regular non-symlink file",
-                internal.display()
-            ),
-        ));
-    }
-    if !uplift_matches_internal(&alias, std::slice::from_ref(&internal))? {
-        return Err(PlanError::new(
-            "path",
-            format!(
-                "local example alias {} does not match its unit output {}",
-                alias.display(),
-                internal.display()
-            ),
-        ));
-    }
-    uplift.push(alias);
     Ok(())
 }
 
@@ -3471,6 +3428,7 @@ fn scan_unit(
         });
     }
     unit.own_hash = hash_values.into_iter().next();
+    let single_class = classes.len() == 1;
     let Some(class) = classes.into_iter().next() else {
         return Ok(unit);
     };
@@ -3534,8 +3492,19 @@ fn scan_unit(
         None
     };
     let Some((class_kind, class_name, target_flavor)) = class_kind else {
-        if let Some(example_name) = class.strip_prefix("example-") {
-            record_example_alias(context.profile_root, dir, example_name, &mut unit.uplift)?;
+        if single_class
+            && let Some(example_name) = class
+                .strip_prefix("example-")
+                .filter(|name| !name.is_empty())
+        {
+            record_example_alias_matches(
+                context.profile_root,
+                dir,
+                example_name,
+                hash,
+                &unit.files,
+                &mut unit.uplift,
+            )?;
         }
         unit.failure.get_or_insert_with(|| {
             (
@@ -6449,7 +6418,7 @@ crate/src/lib.rs:
     }
 
     #[test]
-    fn example_alias_is_recorded_only_after_ownership_proof() {
+    fn example_unit_records_only_matching_outputs() {
         let temp = TempDir::new().unwrap();
         let profile = temp.path().join("debug");
         let unit = profile.join("build/libpkg/0123456789abcdef");
@@ -6465,37 +6434,32 @@ crate/src/lib.rs:
         set_test_mtime(&alias, 100);
 
         let mut uplift = Vec::new();
-        record_example_alias(&profile, &unit, "demo", &mut uplift).unwrap();
+        let scan = |files: &[PathBuf], uplift: &mut Vec<PathBuf>| {
+            record_example_alias_matches(&profile, &unit, "demo", "0123456789abcdef", files, uplift)
+        };
+        let files = [internal.clone()];
+        scan(&files, &mut uplift).unwrap();
         assert_eq!(uplift, vec![alias.clone()]);
+        uplift.clear();
 
-        fs::write(&alias, b"different-binary\n").unwrap();
+        fs::write(&alias, b"changed-binary\n").unwrap();
         set_test_mtime(&alias, 100);
-        let error = record_example_alias(&profile, &unit, "demo", &mut uplift)
-            .expect_err("a mismatched example alias must fail closed");
-        assert_eq!(error.kind(), "path");
-        assert!(error.to_string().contains("does not match"), "{error}");
+        scan(&files, &mut uplift).unwrap();
+        assert!(
+            uplift.is_empty(),
+            "mismatched bytes must not count as a claim"
+        );
 
         fs::remove_file(&alias).unwrap();
         std::os::unix::fs::symlink(&internal, &alias).unwrap();
-        let error = record_example_alias(&profile, &unit, "demo", &mut uplift)
-            .expect_err("a symlinked example alias must fail closed");
+        let error =
+            scan(&files, &mut uplift).expect_err("a symlinked example alias must fail closed");
         assert_eq!(error.kind(), "path");
         assert!(error.to_string().contains("non-symlink"), "{error}");
 
         fs::remove_file(&alias).unwrap();
-        let mut missing = Vec::new();
-        record_example_alias(&profile, &unit, "demo", &mut missing).unwrap();
-        assert!(missing.is_empty(), "an absent alias is not invented");
-
-        let dep_info = examples.join("demo.d");
-        fs::write(&dep_info, b"unproven").unwrap();
-        let error = record_example_alias(&profile, &unit, "demo", &mut missing)
-            .expect_err("a dep-info sibling without its alias must fail closed");
-        assert_eq!(error.kind(), "path");
-        assert!(
-            error.to_string().contains("without a proven alias"),
-            "{error}"
-        );
+        scan(&files, &mut uplift).unwrap();
+        assert!(uplift.is_empty(), "an absent alias is not invented");
     }
 
     #[test]
@@ -8272,6 +8236,150 @@ crate/src/lib.rs:
                     && member.reason == REASON_UNRESOLVED_DEPENDENCY),
                 "{:?}",
                 plan.excluded
+            );
+        }
+
+        fn assert_example_prunes(
+            example: &str,
+            crate_types: &str,
+            check_first: bool,
+            expected: &[&str],
+        ) {
+            let Some(cargo) = cargo_1_100_1() else {
+                eprintln!("skipping: no Cargo 1.100.1 available");
+                return;
+            };
+            let temp = TempDir::new().unwrap();
+            let donor = temp.path().join("donor");
+            let recipient = temp.path().join("recipient");
+            fs::create_dir_all(donor.join("examples")).unwrap();
+            fs::create_dir_all(donor.join("src")).unwrap();
+            fs::create_dir(&recipient).unwrap();
+            fs::write(
+                donor.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"example-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                     [profile.dev]\nincremental = false\n\n\
+                     [[example]]\nname = \"{example}\"\ncrate-type = {crate_types}\n"
+                ),
+            )
+            .unwrap();
+            fs::write(donor.join("src/lib.rs"), "pub fn value() -> u32 { 7 }\n").unwrap();
+            fs::write(
+                donor.join("examples").join(format!("{example}.rs")),
+                "pub fn demo() {}\nfn main() {}\n",
+            )
+            .unwrap();
+            write_metadata_lock(&donor, "example-fixture").unwrap();
+            for subcommand in if check_first {
+                &["check", "build"][..]
+            } else {
+                &["build"][..]
+            } {
+                let output = command(&cargo, &donor)
+                    .env("CARGO_BUILD_RUSTC_WRAPPER", "")
+                    .args([subcommand, "--locked", "--offline", "--example", example])
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{subcommand}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            copy_without_target(&donor, &recipient).unwrap();
+            set_tree_mtime(&recipient, min_unit_mtime(&donor.join("target")));
+            let expected: BTreeSet<_> = expected
+                .iter()
+                .map(|name| Path::new("debug/examples").join(name))
+                .collect();
+            let actual: BTreeSet<_> = fs::read_dir(donor.join("target/debug/examples"))
+                .unwrap()
+                .map(|entry| Path::new("debug/examples").join(entry.unwrap().file_name()))
+                .collect();
+            assert_eq!(actual, expected, "unexpected files from Cargo");
+
+            let (metadata, members) = plan_for(&cargo, &donor, &recipient);
+            assert!(members.plan.is_some(), "{:?}", members.excluded);
+            assert_eq!(
+                members.admitted.len(),
+                1,
+                "only the built library is reusable"
+            );
+            assert_eq!(
+                members
+                    .excluded
+                    .iter()
+                    .filter(|unit| {
+                        unit.reason == REASON_UNSUPPORTED_TARGET
+                            && donor
+                                .join("target/debug/build")
+                                .join(&unit.package)
+                                .join(&unit.unit_hash)
+                                .join(format!("fingerprint/example-{example}.json"))
+                                .is_file()
+                    })
+                    .count(),
+                if check_first { 2 } else { 1 },
+                "each observed example remains excluded: {:?}",
+                members.excluded
+            );
+            let identity = crate::seed::staging::directory_identity_of(&recipient).unwrap();
+            for whole in [
+                crate::seed::whole_target::plan_basic(&donor, &recipient, &metadata, identity),
+                crate::seed::whole_target::plan_members(
+                    &donor, &recipient, &metadata, &members, identity,
+                ),
+            ] {
+                let whole = whole.expect("whole-target plan");
+                let pruned: BTreeSet<_> = whole
+                    .plan
+                    .prune()
+                    .iter()
+                    .filter(|entry| entry.relative().starts_with("debug/examples"))
+                    .map(|entry| entry.relative().to_path_buf())
+                    .collect();
+                assert_eq!(
+                    pruned, expected,
+                    "{:?}: must prune exactly Cargo's example aliases and sidecars",
+                    whole.mode
+                );
+            }
+        }
+
+        #[test]
+        fn real_example_library_aliases_are_pruned() {
+            assert_example_prunes(
+                "demo",
+                "[\"cdylib\"]",
+                false,
+                &["libdemo.dylib", "libdemo.d"],
+            );
+        }
+
+        #[test]
+        fn real_example_check_and_build_accept_the_unique_build_owner() {
+            assert_example_prunes("demo", "[\"bin\"]", true, &["demo", "demo.d"]);
+            assert_example_prunes(
+                "dash-demo",
+                "[\"bin\"]",
+                true,
+                &["dash-demo", "dash-demo.d"],
+            );
+        }
+
+        #[test]
+        fn real_example_crate_types_share_one_cargo_sidecar() {
+            assert_example_prunes(
+                "mixed-demo",
+                "[\"rlib\", \"cdylib\", \"staticlib\"]",
+                true,
+                &[
+                    "libmixed_demo.a",
+                    "libmixed_demo.d",
+                    "libmixed_demo.dylib",
+                    "libmixed_demo.rlib",
+                ],
             );
         }
 
