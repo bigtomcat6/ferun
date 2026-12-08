@@ -43,6 +43,51 @@ use support::report::{self, Audit};
 #[cfg(not(windows))]
 const CARGO_TIMEOUT: Duration = Duration::from_secs(600);
 
+const HOSTED_CARGO_VERSION: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/hosted-output/macos-26.6.1/cargo-version.txt"
+));
+#[cfg(not(windows))]
+const HOSTED_BUILD_MESSAGES: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/hosted-output/macos-26.6.1/cargo-build-messages.jsonl"
+));
+
+#[test]
+fn shared_cargo_version_parser_accepts_actual_hosted_output() {
+    assert_eq!(
+        support::fixture::cargo_version_text(HOSTED_CARGO_VERSION),
+        Some((1, 100, 1)),
+        "observed hosted cargo --version output: {HOSTED_CARGO_VERSION:?}"
+    );
+}
+
+#[cfg(not(windows))]
+#[test]
+fn shared_cargo_artifact_parser_accepts_actual_hosted_output() {
+    let artifacts = support::process::parse_cargo_artifacts(HOSTED_BUILD_MESSAGES);
+    assert_eq!(
+        artifacts.len(),
+        4,
+        "observed hosted cargo --message-format=json output:\n{HOSTED_BUILD_MESSAGES}"
+    );
+    assert_eq!(
+        artifacts[0].package_id,
+        "registry+https://github.com/rust-lang/crates.io-index#itoa@1.0.11"
+    );
+    assert_eq!(artifacts[0].target_name, "itoa");
+    assert!(!artifacts[0].fresh);
+    assert_eq!(artifacts[0].filenames.len(), 2);
+    assert_eq!(artifacts[2].target_name, "build-script-build");
+    assert_eq!(
+        artifacts[2].filenames,
+        vec![PathBuf::from(
+            "/Users/runner/work/_temp/scenario-one/ferun/apfs/leptos/wt-0/target/debug/build/leptos/b19275efc7d272d1/out/build_script_build"
+        )]
+    );
+    assert_eq!(artifacts[3].target_name, "leptos");
+}
+
 // ---------------------------------------------------------------------------
 // du: read-only inventory on a real three-worktree build
 // ---------------------------------------------------------------------------

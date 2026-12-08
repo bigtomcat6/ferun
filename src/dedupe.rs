@@ -35,8 +35,8 @@ use crate::lock::{
     LockError, LockEvidence, ProfileLock, lock_profiles_with, revalidate_held_set_before_write,
 };
 use crate::report::{
-    Command, CommandReport, ConfigSummary, ItemReport, LayoutReport, Mode, ReclaimBasis, RunStatus,
-    UnitReport, UnresolvedReport,
+    Command, CommandReport, ConfigSummary, ItemReport, LayoutReport, Mode, ReclaimBasis,
+    RefusalReason, RunStatus, UnitReport, UnresolvedReport,
 };
 use crate::roots::{FilesystemSafety, ResolvedRoots, filesystem_check};
 use crate::util::{is_volatile_path, layout_name, system_time_to_unix_ms};
@@ -232,16 +232,21 @@ pub fn run(
     // not a successful no-op. Refuse truthfully and exit non-zero instead of
     // claiming success or promoting the report-only evidence.
     if plan.iter().all(|item| item.report.status != "planned") && !co_location_unproven.is_empty() {
-        report.status = RunStatus::Refused;
-        report.complete = false;
-        report.errors.push(format!(
+        let detail = format!(
             "no profile is mutation-safe: Cargo build/target co-location unproven for {}",
             co_location_unproven
                 .iter()
                 .map(|profile| profile.display().to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
-        ));
+        );
+        report.refuse(
+            Command::Dedupe,
+            report.roots.first().cloned().unwrap_or_default(),
+            RefusalReason::ReportOnlyModernLayout,
+            detail.clone(),
+        );
+        report.errors.push(detail);
         return Ok(report);
     }
 
@@ -633,12 +638,17 @@ fn apply_plan(
         .find(|profile| !eligible_profiles.contains_key(*profile))
         .cloned();
     if let Some(profile) = missing_endpoint {
-        report.status = RunStatus::Refused;
-        report.complete = false;
-        report.errors.push(format!(
+        let detail = format!(
             "dedupe endpoint {} has no carried lock evidence; refusing",
             profile.display()
-        ));
+        );
+        report.refuse(
+            Command::Dedupe,
+            report.roots.first().cloned().unwrap_or_default(),
+            RefusalReason::EvidenceMismatch,
+            detail.clone(),
+        );
+        report.errors.push(detail);
         mark_planned_skipped(
             report,
             &mut plan,
@@ -678,32 +688,53 @@ fn apply_plan(
     // after acquisition refuses before any side effect.
     if let Err(error) = revalidate_held_set_before_write(&locks) {
         drop(locks);
-        report.status = RunStatus::Refused;
-        report.complete = false;
-        report
-            .errors
-            .push(format!("lock evidence changed before apply: {error}"));
+        let detail = format!("lock evidence changed before apply: {error}");
+        report.refuse(
+            Command::Dedupe,
+            report.roots.first().cloned().unwrap_or_default(),
+            RefusalReason::LockUnavailable,
+            detail.clone(),
+        );
+        report.errors.push(detail);
         mark_planned_skipped(report, &mut plan, "lock evidence changed before apply");
         return Ok(report.clone());
     }
 
-    let audit_path = match options.audit.clone().or_else(|| config.audit.clone()) {
-        Some(path) => path,
-        None => crate::audit::default_audit_path().map_err(DedupeError::AuditDefault)?,
+    let explicit_audit = options.audit.clone().or_else(|| config.audit.clone());
+    // Protect every resolved target root that planning or discovery observed,
+    // plus the configured exclusions. This intentionally includes skipped,
+    // unresolved, and uninventoried target paths; an automatic audit write
+    // must not land inside any of them. Config roots are not repeated here:
+    // read-only config roots may be broad ancestors while only the resolved
+    // target set is managed.
+    let mut protected_paths = Vec::new();
+    protected_paths.extend(config.excludes.iter().cloned());
+    protected_paths.extend(report.roots.iter().cloned());
+    protected_paths.extend(
+        report
+            .layouts
+            .iter()
+            .map(|layout| layout.target_root.clone()),
+    );
+    protected_paths.extend(report.unresolved.iter().map(|note| note.path.clone()));
+    protected_paths.sort();
+    protected_paths.dedup();
+    let audit_result = match explicit_audit.as_deref() {
+        Some(path) => AuditLog::open_explicit(path, &protected_paths),
+        None => AuditLog::open_default(&protected_paths),
     };
-    let target_dirs: Vec<PathBuf> = report
-        .layouts
-        .iter()
-        .filter(|layout| layout.path == layout.target_root)
-        .map(|layout| layout.target_root.clone())
-        .collect();
-    let mut audit = match AuditLog::open(&audit_path, &target_dirs) {
+    let mut audit = match audit_result {
         Ok(audit) => audit,
         Err(error) => {
             drop(locks);
-            report.status = RunStatus::Refused;
-            report.complete = false;
-            report.errors.push(error.to_string());
+            let detail = error.to_string();
+            report.refuse(
+                Command::Dedupe,
+                report.roots.first().cloned().unwrap_or_default(),
+                RefusalReason::AuditUnavailable,
+                detail.clone(),
+            );
+            report.errors.push(detail);
             mark_planned_skipped(report, &mut plan, "audit log could not be opened");
             return Ok(report.clone());
         }
@@ -949,11 +980,14 @@ fn sync_plan_items(report: &mut CommandReport, plan: &[PlanItem]) {
 }
 
 fn refuse_locked(report: &mut CommandReport, plan: &mut [PlanItem], error: &LockError) {
-    report.status = RunStatus::Refused;
-    report.complete = false;
-    report
-        .errors
-        .push(format!("preflight lock failure: {error}"));
+    let detail = format!("preflight lock failure: {error}");
+    report.refuse(
+        Command::Dedupe,
+        report.roots.first().cloned().unwrap_or_default(),
+        RefusalReason::LockUnavailable,
+        detail.clone(),
+    );
+    report.errors.push(detail);
     for item in plan.iter_mut() {
         if item.report.status == "planned" {
             item.report.status = "skipped".to_owned();
@@ -1421,6 +1455,11 @@ mod tests {
         let applied = run(&resolved, &config, true, Some(audit.clone()));
         assert_eq!(applied.status, RunStatus::Refused, "{applied:#?}");
         assert!(!applied.complete);
+        assert_eq!(
+            applied.refusal.as_ref().map(|refusal| refusal.reason),
+            Some(RefusalReason::ReportOnlyModernLayout),
+            "{applied:#?}"
+        );
         assert_eq!(fs::read(deps.join("one.rlib")).unwrap(), bytes);
         assert_eq!(fs::read(deps.join("two.rlib")).unwrap(), bytes);
         assert!(!audit.exists(), "refusal must precede any audit write");

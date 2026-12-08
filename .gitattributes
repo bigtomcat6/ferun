@@ -4,3 +4,8 @@ tools/experiment/tests/fixtures/hosted-raw/** -text -whitespace
 tools/experiment/tests/fixtures/raw-outputs/** -text -whitespace
 tools/experiment/tests/fixtures/signal-samples-47977579704-1/** -text -whitespace
 tools/experiment/tests/fixtures/signal-samples-47978735621-1/** -text -whitespace
+
+# Hosted parser samples are compared as exact bytes. Disable Git's text/EOL
+# conversion for every fixture so a Windows checkout cannot turn CRLF into a
+# different Blake3 digest.
+tests/fixtures/hosted-output/** -text

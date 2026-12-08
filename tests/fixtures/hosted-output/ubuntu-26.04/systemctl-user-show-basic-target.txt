@@ -1,0 +1,8 @@
+LoadState=loaded
+ActiveState=active
+SubState=active
+FragmentPath=/usr/lib/systemd/user/basic.target
+DropInPaths=
+UnitFileState=static
+Job=
+NeedDaemonReload=no

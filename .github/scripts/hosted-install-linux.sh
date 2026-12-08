@@ -1,0 +1,843 @@
+#!/usr/bin/env bash
+# Explicit hosted validation for a real, user-level Ferun install lifecycle on
+# Linux.
+#
+# This script is intentionally for an approved GitHub-hosted verification run,
+# not for a developer workstation. It refuses to execute the lifecycle unless
+# GITHUB_ACTIONS=true, RUNNER_ENVIRONMENT=github-hosted, it is running on
+# GitHub-hosted Ubuntu, and it is not root. The workflow gate separately limits
+# this to an explicitly approved same-repository run. A `--check` invocation is
+# inert: it validates only local command availability and prints the planned
+# phases; it never runs `ferun install`, `ferun maintain`, a scheduler command,
+# a linger command, or any `--apply` operation.
+#
+# The lifecycle under test is:
+#   real ferun install -> query the registered user/hourly timer ->
+#   trigger that registered timer exactly once -> verify the scheduler actually
+#   completed the unit -> ferun uninstall -> verify the timer disappeared and
+#   the pre-install hook, Cargo config, Git config, state directory, and
+#   scheduler definition directory were restored exactly.
+#
+# The scheduled command is the product's fixed `ferun maintain` contract. This
+# script never invokes `ferun maintain`, `ferun gc`, or `ferun dedupe` directly:
+# the only trigger is the native systemd user manager.
+#
+# Current product behavior on Linux installs the validated user systemd timer by
+# default: install succeeds only when the timer is registered, and this harness
+# then triggers it and verifies a real maintenance invocation. A full lifecycle
+# is reported as `pass` only after the native timer is observed loaded and
+# hourly, one native start produced a successful invocation, uninstall removed
+# the timer and owned files, and the pre-install state was restored
+# byte-for-byte. If install succeeds without a loaded hourly timer, the harness
+# fails closed rather than converting the missing registration into a pass.
+#
+# The user manager is the real GitHub-hosted runner account, not a private
+# manager. This script may invoke the explicitly authorized non-interactive
+# linger request for the verified actual user:
+# `sudo -n loginctl enable-linger "$ACTUAL_USER"`. If that changes an originally
+# disabled setting, it restores it with `sudo -n loginctl disable-linger
+# "$ACTUAL_USER"`. It never stops or signals the ambient runner user manager or
+# session bus.
+#
+# Required environment for a real run:
+#   GITHUB_ACTIONS=true
+#   RUNNER_ENVIRONMENT=github-hosted
+#   RUNNER_TEMP=<hosted runner temp>
+#   FERUN_HOSTED_BIN=<absolute built ferun binary>
+# Optional:
+#   FERUN_HOSTED_ARTIFACT_DIR=<artifact directory>
+#   FERUN_HOSTED_CARGO=<absolute Cargo binary>
+#
+# Product seam (not changed here): a platform-only scheduler implementation in
+# a new src/install/scheduler/systemd_user.rs, plus the mac-owned dispatcher
+# match in src/install/scheduler.rs. This validation consumes only the public
+# install/uninstall contract and the native user manager.
+#
+# Exit codes:
+#   0  pass (full lifecycle proven)
+#   1  harness/product failure that contradicts the expected contract
+#   2  environment or usage refusal
+#   3  non-pass: the product refused or a required capability is unavailable
+#
+# All outcomes write result.json under the artifact directory. The workflow
+# uploads it with `if: always()` so failures are as visible as passes.
+set -euo pipefail
+IFS=$'\n\t'
+
+readonly SCHEMA='ferun.hosted-install-result/v1'
+readonly PLATFORM='linux'
+readonly SERVICE_NAME='ferun-maintenance.service'
+readonly TIMER_NAME='ferun-maintenance.timer'
+
+MODE="${1:-run}"
+case "$MODE" in
+  run | --run) MODE=run ;;
+  check | --check) MODE=check ;;
+  *)
+    printf 'usage: %s [run|--check]\n' "$0" >&2
+    exit 2
+    ;;
+esac
+
+PHASE='startup'
+RESULT_FILE=''
+ARTIFACT_DIR=''
+INSTALL_EXIT=''
+INSTALL_REASON=''
+HOOK_INSTALLED='false'
+PROFILE_INSTALLED='false'
+SCHEDULER_REGISTERED='false'
+TRIGGER_COUNT='0'
+COMPLETION='not-attempted'
+UNINSTALL_EXIT=''
+UNINSTALL_REMOVED='false'
+RESTORATION='not-checked'
+TASK_ABSENT='not-checked'
+TASK_ABSENT_REASON=''
+CLEANUP_FALLBACK='false'
+USER_MANAGER_READY='false'
+USER_MANAGER_REASON=''
+ACTUAL_UID=''
+ACTUAL_USER=''
+RUNTIME_DIR=''
+LINGER_ORIGINAL='unknown'
+LINGER_CHANGED='false'
+LINGER_RESTORED='not-needed'
+LINGER_RESTORE_ATTEMPTED='false'
+PRE_HOOK_TREE=''
+PRE_CARGO_HASH=''
+PRE_STATE_TREE=''
+PRE_SCHED_TREE=''
+PRE_GITCONFIG_HASH=''
+PRE_HOOKS_PATH=''
+
+log() {
+  printf '%s\n' "$*"
+}
+
+json_escape() {
+  python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"
+}
+
+init_artifacts() {
+  if [[ -n "${FERUN_HOSTED_ARTIFACT_DIR:-}" ]]; then
+    ARTIFACT_DIR="$FERUN_HOSTED_ARTIFACT_DIR"
+  else
+    ARTIFACT_DIR="${GITHUB_WORKSPACE:-$PWD}/hosted-artifacts/linux"
+  fi
+  mkdir -p "$ARTIFACT_DIR"
+  RESULT_FILE="$ARTIFACT_DIR/result.json"
+}
+
+write_result() {
+  local status="$1"
+  local reason="$2"
+  [[ -n "$RESULT_FILE" ]] || return 0
+  cat >"$RESULT_FILE" <<EOF
+{
+  "schema": "$SCHEMA",
+  "platform": "$PLATFORM",
+  "status": $(json_escape "$status"),
+  "reason": $(json_escape "$reason"),
+  "phase": $(json_escape "$PHASE"),
+  "install_exit": $(json_escape "$INSTALL_EXIT"),
+  "install_reason": $(json_escape "$INSTALL_REASON"),
+  "hook_installed": $HOOK_INSTALLED,
+  "profile_installed": $PROFILE_INSTALLED,
+  "scheduler_registered": $SCHEDULER_REGISTERED,
+  "trigger_count": $TRIGGER_COUNT,
+  "completion": $(json_escape "$COMPLETION"),
+  "uninstall_exit": $(json_escape "$UNINSTALL_EXIT"),
+  "uninstall_removed": $UNINSTALL_REMOVED,
+  "restoration": $(json_escape "$RESTORATION"),
+  "task_absent": $(json_escape "$TASK_ABSENT"),
+  "task_absent_reason": $(json_escape "$TASK_ABSENT_REASON"),
+  "cleanup_fallback": $CLEANUP_FALLBACK,
+  "user_manager_ready": $USER_MANAGER_READY,
+  "user_manager_reason": $(json_escape "$USER_MANAGER_REASON"),
+  "linger_original": $(json_escape "$LINGER_ORIGINAL"),
+  "linger_changed": $LINGER_CHANGED,
+  "linger_restored": $(json_escape "$LINGER_RESTORED")
+}
+EOF
+}
+
+finish() {
+  local status="$1"
+  local code="$2"
+  local reason="$3"
+  if declare -F restore_linger >/dev/null 2>&1; then
+    restore_linger
+  fi
+  if [[ "$status" == pass && "$LINGER_RESTORED" == failed ]]; then
+    status='non-pass'
+    code=3
+    reason="the lifecycle completed but the original linger setting could not be restored; $reason"
+  fi
+  write_result "$status" "$reason"
+  log "$status: $reason"
+  exit "$code"
+}
+
+nonpass() {
+  finish non-pass 3 "$1"
+}
+
+fail() {
+  finish fail 1 "$1"
+}
+
+usage_fail() {
+  finish fail 2 "$1"
+}
+
+# shellcheck disable=SC2329
+on_exit() {
+  local code=$?
+  if declare -F restore_linger >/dev/null 2>&1; then
+    restore_linger
+  fi
+  if [[ -n "$RESULT_FILE" && ! -f "$RESULT_FILE" ]]; then
+    write_result fail "unexpected exit $code during phase $PHASE"
+  fi
+}
+trap on_exit EXIT
+
+check_only() {
+  init_artifacts
+  PHASE='check'
+  local missing=0
+  for command in bash git cargo python3; do
+    if ! command -v "$command" >/dev/null 2>&1; then
+      log "check: missing required command: $command"
+      missing=1
+    fi
+  done
+  if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+    log 'check: neither sha256sum nor shasum is available'
+    missing=1
+  fi
+  if [[ "$missing" -ne 0 ]]; then
+    fail "inert check: required local commands are missing"
+  fi
+  if [[ "$(uname -s)" == Linux ]]; then
+    log "check: host is Linux; a real run would attempt the hosted lifecycle"
+  else
+    log "check: host is $(uname -s); inert check only, a real run will refuse"
+  fi
+  write_result check "inert path validation only; no install, maintain, scheduler, or --apply was executed"
+  log "check: ok (inert)"
+  exit 0
+}
+
+if [[ "$MODE" == check ]]; then
+  check_only
+fi
+
+require_real_run_environment() {
+  [[ "${GITHUB_ACTIONS:-}" == true ]] ||
+    usage_fail "GITHUB_ACTIONS must be exactly true; refusing a non-hosted run"
+  [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]] ||
+    usage_fail "RUNNER_ENVIRONMENT must be exactly github-hosted; refusing a non-hosted or self-hosted runner"
+  [[ "${RUNNER_OS:-Linux}" == Linux ]] ||
+    usage_fail "RUNNER_OS must be Linux, got ${RUNNER_OS:-unset}"
+  [[ "$(uname -s)" == Linux ]] ||
+    usage_fail "this hosted validation is Linux-only, got $(uname -s)"
+  if [[ ! -r /etc/os-release ]] || ! grep -q '^ID=ubuntu$' /etc/os-release; then
+    usage_fail "this disposable run requires GitHub-hosted Ubuntu"
+  fi
+  [[ "$(id -u)" -ne 0 ]] ||
+    usage_fail "root is refused: this validation must run with user-level privileges only"
+  [[ -n "${RUNNER_TEMP:-}" ]] ||
+    usage_fail "RUNNER_TEMP must be set by the hosted runner"
+  [[ -n "${FERUN_HOSTED_BIN:-}" ]] ||
+    usage_fail "FERUN_HOSTED_BIN must name the built ferun executable"
+  [[ -x "$FERUN_HOSTED_BIN" ]] ||
+    usage_fail "FERUN_HOSTED_BIN is not executable: $FERUN_HOSTED_BIN"
+  local command
+  for command in git python3 sha256sum realpath mktemp; do
+    command -v "$command" >/dev/null 2>&1 ||
+      usage_fail "required command is unavailable: $command"
+  done
+}
+
+hash_file() {
+  sha256sum "$1" | awk '{print $1}'
+}
+
+snapshot_tree() {
+  local root="$1"
+  [[ -e "$root" ]] || return 0
+  find "$root" -type f -print0 2>/dev/null | sort -z |
+    while IFS= read -r -d '' path; do
+      printf '%s\t%s\n' "${path#"$root"/}" "$(hash_file "$path")"
+    done
+}
+
+write_fixture() {
+  local root="$1"
+  local cargo_bin="$2"
+  local worktree="$root/repo"
+  local target="$worktree/target"
+  local inputs="$root/inputs.json"
+  local audit="$root/audit.jsonl"
+
+  mkdir -p "$worktree/src" "$target" "$root/tmp"
+  printf '[package]\nname = "ferun-hosted-fixture"\nversion = "0.1.0"\nedition = "2021"\n' \
+    >"$worktree/Cargo.toml"
+  printf "pub fn marker() -> &'static str { \"hosted\" }\n" >"$worktree/src/lib.rs"
+  printf 'Signature: 8a477f597d28d172789f06886806bc55' >"$target/CACHEDIR.TAG"
+
+  python3 - "$inputs" "$worktree" "$target" "$cargo_bin" "$audit" <<'PY'
+import json
+import sys
+
+path, worktree, target, cargo, audit = sys.argv[1:]
+document = {
+    "schema": "ferun.maintenance.inputs/v1",
+    "targets": [
+        {
+            "worktree": worktree,
+            "target": target,
+            "cargo": cargo,
+            "audit": audit,
+        }
+    ],
+}
+with open(path, "w", encoding="utf-8", newline="\n") as handle:
+    json.dump(document, handle, separators=(",", ":"))
+    handle.write("\n")
+PY
+  chmod 600 "$inputs"
+}
+
+linger_state() {
+  loginctl show-user "$ACTUAL_USER" -p Linger --value 2>/dev/null || true
+}
+
+# The only elevated operations this harness performs are the authorized linger
+# request and, only if this run changed it, the restoration of the original
+# disabled setting.
+restore_linger() {
+  [[ "$LINGER_CHANGED" == true ]] || return 0
+  [[ "$LINGER_RESTORE_ATTEMPTED" != true ]] || return 0
+  LINGER_RESTORE_ATTEMPTED='true'
+  local log_path='/dev/null'
+  if [[ -n "$ARTIFACT_DIR" ]]; then
+    log_path="$ARTIFACT_DIR/linger-restore.log"
+  fi
+  # The redirect is intentionally performed by the unprivileged shell into this
+  # user-owned artifact directory; sudo applies only to loginctl itself.
+  # shellcheck disable=SC2024
+  if sudo -n loginctl disable-linger "$ACTUAL_USER" >"$log_path" 2>&1; then
+    LINGER_RESTORED='true'
+    log "linger: restored the original disabled setting for $ACTUAL_USER"
+  else
+    LINGER_RESTORED='failed'
+    log "warning: could not restore the original linger setting for $ACTUAL_USER; see $log_path"
+  fi
+}
+
+# Reach the real GitHub-hosted user manager. The previous private manager was
+# spawned under the runner temp directory, where the product and systemctl
+# could not reliably reach it. Here the runtime directory and session bus are
+# pinned to the verified uid under /run/user, and the ambient manager is never
+# stopped or signalled.
+prepare_linux_user_manager() {
+  ACTUAL_UID="$(id -u)"
+  ACTUAL_USER="$(id -un)"
+  if [[ ! "$ACTUAL_UID" =~ ^[0-9]+$ || "$ACTUAL_UID" -eq 0 ]]; then
+    USER_MANAGER_REASON="cannot establish a user manager for uid '$ACTUAL_UID'"
+    return 0
+  fi
+  local passwd_uid
+  passwd_uid="$(getent passwd "$ACTUAL_USER" 2>/dev/null | cut -d: -f3 || true)"
+  if [[ "$passwd_uid" != "$ACTUAL_UID" ]]; then
+    USER_MANAGER_REASON="id -un '$ACTUAL_USER' does not match uid $ACTUAL_UID in the password database"
+    return 0
+  fi
+  if [[ -n "${USER:-}" && "${USER}" != "$ACTUAL_USER" ]]; then
+    log "user-manager: USER=${USER} differs from verified account $ACTUAL_USER; using the verified account"
+  fi
+  if ! command -v loginctl >/dev/null 2>&1 || ! command -v systemctl >/dev/null 2>&1; then
+    USER_MANAGER_REASON='loginctl or systemctl is not available; cannot reach the hosted user manager'
+    return 0
+  fi
+
+  # Pin the runtime directory to the verified uid before any product install, so
+  # no install path can silently inherit an unrelated runtime or bus.
+  RUNTIME_DIR="/run/user/$ACTUAL_UID"
+  export XDG_RUNTIME_DIR="$RUNTIME_DIR"
+
+  LINGER_ORIGINAL="$(linger_state)"
+  case "$LINGER_ORIGINAL" in
+    yes) ;;
+    no)
+      if ! command -v sudo >/dev/null 2>&1; then
+        USER_MANAGER_REASON='sudo is not available; cannot request lingering for the actual user'
+        return 0
+      fi
+      # Same deliberate unprivileged redirect into the user-owned artifact dir.
+      # shellcheck disable=SC2024
+      if ! sudo -n loginctl enable-linger "$ACTUAL_USER" \
+        >"$ARTIFACT_DIR/linger-enable.log" 2>&1; then
+        USER_MANAGER_REASON="sudo -n loginctl enable-linger $ACTUAL_USER exited nonzero; see linger-enable.log"
+        return 0
+      fi
+      LINGER_CHANGED='true'
+      ;;
+    *)
+      USER_MANAGER_REASON="cannot read the current linger setting for $ACTUAL_USER; refusing to change an unknown ambient setting"
+      return 0
+      ;;
+  esac
+
+  if [[ "$LINGER_CHANGED" == true ]]; then
+    for _ in $(seq 1 50); do
+      if [[ "$(linger_state)" == yes ]]; then break; fi
+      sleep 0.1
+    done
+    if [[ "$(linger_state)" != yes ]]; then
+      USER_MANAGER_REASON="loginctl did not report Linger=yes for $ACTUAL_USER after enable-linger"
+      return 0
+    fi
+  fi
+
+  local dir_uid dir_mode
+  for _ in $(seq 1 50); do
+    dir_uid="$(stat -c '%u' "$RUNTIME_DIR" 2>/dev/null || true)"
+    dir_mode="$(stat -c '%a' "$RUNTIME_DIR" 2>/dev/null || true)"
+    if [[ -d "$RUNTIME_DIR" && ! -L "$RUNTIME_DIR" &&
+      "$dir_uid" == "$ACTUAL_UID" && "$dir_mode" == 700 ]]; then
+      break
+    fi
+    sleep 0.1
+  done
+  dir_uid="$(stat -c '%u' "$RUNTIME_DIR" 2>/dev/null || true)"
+  dir_mode="$(stat -c '%a' "$RUNTIME_DIR" 2>/dev/null || true)"
+  if [[ ! -d "$RUNTIME_DIR" || -L "$RUNTIME_DIR" ||
+    "$dir_uid" != "$ACTUAL_UID" || "$dir_mode" != 700 ]]; then
+    USER_MANAGER_REASON="runtime directory $RUNTIME_DIR must be a non-symlink directory owned by uid $ACTUAL_UID with mode 700 (owner=${dir_uid:-missing}, mode=${dir_mode:-missing})"
+    return 0
+  fi
+
+  local bus_socket="$RUNTIME_DIR/bus"
+  unset DBUS_SESSION_BUS_ADDRESS
+  local bus_uid
+  for _ in $(seq 1 50); do
+    bus_uid="$(stat -c '%u' "$bus_socket" 2>/dev/null || true)"
+    if [[ -S "$bus_socket" && "$bus_uid" == "$ACTUAL_UID" ]]; then break; fi
+    sleep 0.1
+  done
+  bus_uid="$(stat -c '%u' "$bus_socket" 2>/dev/null || true)"
+  if [[ ! -S "$bus_socket" || "$bus_uid" != "$ACTUAL_UID" ]]; then
+    USER_MANAGER_REASON="session bus $bus_socket must be a socket owned by uid $ACTUAL_UID (owner=${bus_uid:-missing})"
+    return 0
+  fi
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus_socket"
+
+  if systemctl --user list-timers --all --no-pager \
+    >"$ARTIFACT_DIR/user-manager-list-timers.txt" 2>&1; then
+    USER_MANAGER_READY='true'
+    USER_MANAGER_REASON="hosted user manager for uid $ACTUAL_UID is reachable through $XDG_RUNTIME_DIR and $DBUS_SESSION_BUS_ADDRESS"
+  else
+    USER_MANAGER_REASON='systemctl --user list-timers exited nonzero; see user-manager-list-timers.txt'
+  fi
+  return 0
+}
+
+scheduler_query() {
+  local out="$ARTIFACT_DIR/scheduler-query.txt"
+  {
+    printf '=== hosted user manager ===\n'
+    printf 'actual_uid=%s\nactual_user=%s\n' "$ACTUAL_UID" "$ACTUAL_USER"
+    printf 'XDG_RUNTIME_DIR=%s\nDBUS_SESSION_BUS_ADDRESS=%s\n' \
+      "${XDG_RUNTIME_DIR:-}" "${DBUS_SESSION_BUS_ADDRESS:-}"
+    printf '\n=== systemctl --user list-timers --all ===\n'
+    systemctl --user list-timers --all --no-pager 2>&1 || true
+    printf '\n=== systemctl --user show %s ===\n' "$TIMER_NAME"
+    systemctl --user show "$TIMER_NAME" \
+      -p LoadState -p UnitFileState -p ActiveState -p FragmentPath \
+      -p NextElapseUSecRealtime -p TimersCalendar --no-pager 2>&1 || true
+    printf '\n=== systemctl --user show %s ===\n' "$SERVICE_NAME"
+    systemctl --user show "$SERVICE_NAME" \
+      -p LoadState -p FragmentPath -p Result -p ExecMainStatus -p InvocationID \
+      --no-pager 2>&1 || true
+    printf '\n=== systemctl --user list-timers %s ===\n' "$TIMER_NAME"
+    systemctl --user list-timers --all "$TIMER_NAME" --no-pager 2>&1 || true
+  } >"$out"
+}
+
+timer_is_registered_and_hourly() {
+  local timer_path="$1"
+  local service_path="$2"
+
+  [[ -f "$timer_path" && -f "$service_path" ]] || return 1
+  grep -qx 'OnCalendar=hourly' "$timer_path" || return 1
+  grep -qx 'WantedBy=timers.target' "$timer_path" || return 1
+  grep -q '^Type=oneshot$' "$service_path" || return 1
+  grep -q 'maintain' "$service_path" || return 1
+  grep -q -- '--inputs' "$service_path" || return 1
+  grep -qF "$FERUN_HOSTED_BIN" "$service_path" || return 1
+  grep -qF "$ROOT/inputs.json" "$service_path" || return 1
+  systemctl --user show "$TIMER_NAME" -p LoadState --value 2>/dev/null |
+    grep -qx 'loaded' || return 1
+  systemctl --user show "$TIMER_NAME" -p ActiveState --value 2>/dev/null |
+    grep -qx 'active' || return 1
+  local fragment
+  fragment="$(systemctl --user show "$TIMER_NAME" -p FragmentPath --value 2>/dev/null || true)"
+  [[ "$fragment" == "$timer_path" ]] || return 1
+  local next_elapse
+  next_elapse="$(systemctl --user show "$TIMER_NAME" -p NextElapseUSecRealtime --value 2>/dev/null || true)"
+  [[ -n "$next_elapse" && "$next_elapse" != n/a && "$next_elapse" != 0 ]] || return 1
+}
+
+# Report absence only when the manager answered. A nonzero systemctl result is
+# recorded as `unavailable`, never as absence or presence.
+query_task_absence() {
+  local load_state status
+  TASK_ABSENT='unavailable'
+  TASK_ABSENT_REASON=''
+  set +e
+  load_state="$(systemctl --user show "$TIMER_NAME" -p LoadState --value 2>&1)"
+  status=$?
+  set -e
+  if [[ "$status" -ne 0 ]]; then
+    TASK_ABSENT_REASON="systemctl --user show $TIMER_NAME exited $status: $(printf '%s' "$load_state" | tr '\n' ' ')"
+    return 0
+  fi
+  if [[ -z "$load_state" || "$load_state" == 'not-found' ]]; then
+    TASK_ABSENT='true'
+  else
+    TASK_ABSENT='false'
+  fi
+}
+
+run_uninstall() {
+  PHASE='uninstall'
+  UNINSTALL_REMOVED='false'
+  set +e
+  "$FERUN_HOSTED_BIN" uninstall --json \
+    >"$ARTIFACT_DIR/uninstall.stdout" 2>"$ARTIFACT_DIR/uninstall.stderr"
+  UNINSTALL_EXIT=$?
+  set -e
+  if [[ "$UNINSTALL_EXIT" -eq 0 ]] &&
+    grep -q '"removed": true' "$ARTIFACT_DIR/uninstall.stdout"; then
+    UNINSTALL_REMOVED='true'
+  fi
+}
+
+require_uninstall_removed() {
+  if [[ "$UNINSTALL_REMOVED" != true ]]; then
+    fail "uninstall exited 0 without removed:true during $1; refusing to treat the receipt as removed"
+  fi
+}
+
+manifest_now() {
+  printf 'hook\t%s\n' "$(snapshot_tree "$HOOK_ROOT")"
+  printf 'cargo-config\t%s\n' "$(
+    if [[ -f "$CARGO_HOME_DIR/config.toml" ]]; then hash_file "$CARGO_HOME_DIR/config.toml"; else printf absent; fi
+  )"
+  printf 'state\t%s\n' "$(snapshot_tree "$STATE_DIR")"
+  printf 'scheduler\t%s\n' "$(snapshot_tree "$SCHEDULER_DIR")"
+  printf 'gitconfig\t%s\n' "$(
+    if [[ -f "$GITCONFIG" ]]; then hash_file "$GITCONFIG"; else printf absent; fi
+  )"
+  printf 'hooks-path\t%s\n' "$(git config --global --get core.hooksPath 2>/dev/null || true)"
+}
+
+state_matches_pre() {
+  [[ "$(snapshot_tree "$HOOK_ROOT")" == "$PRE_HOOK_TREE" ]] &&
+    [[ "$(
+      if [[ -f "$CARGO_HOME_DIR/config.toml" ]]; then hash_file "$CARGO_HOME_DIR/config.toml"; else printf absent; fi
+    )" == "$PRE_CARGO_HASH" ]] &&
+    [[ "$(snapshot_tree "$STATE_DIR")" == "$PRE_STATE_TREE" ]] &&
+    [[ "$(snapshot_tree "$SCHEDULER_DIR")" == "$PRE_SCHED_TREE" ]] &&
+    [[ "$(
+      if [[ -f "$GITCONFIG" ]]; then hash_file "$GITCONFIG"; else printf absent; fi
+    )" == "$PRE_GITCONFIG_HASH" ]] &&
+    [[ "$(git config --global --get core.hooksPath 2>/dev/null || true)" == "$PRE_HOOKS_PATH" ]]
+}
+
+verify_restoration() {
+  manifest_now >"$ARTIFACT_DIR/post-uninstall.manifest"
+  if state_matches_pre; then
+    RESTORATION='exact'
+  else
+    RESTORATION='drift'
+    cp "$ARTIFACT_DIR/post-uninstall.manifest" "$ARTIFACT_DIR/post-uninstall.mismatch" || true
+    fail "uninstall did not restore the pre-install state exactly; see post-uninstall.mismatch"
+  fi
+  query_task_absence
+  case "$TASK_ABSENT" in
+    true) ;;
+    false) fail "the owned hourly timer is still present after uninstall" ;;
+    unavailable)
+      log "diagnostic: cannot verify $TIMER_NAME absence: $TASK_ABSENT_REASON; not claiming absence"
+      ;;
+  esac
+}
+
+installation_touched_artifacts() {
+  manifest_now >"$ARTIFACT_DIR/post-failed-install.manifest"
+  ! state_matches_pre
+}
+
+init_artifacts
+rm -f "$RESULT_FILE"
+require_real_run_environment
+
+ROOT="$(mktemp -d "$RUNNER_TEMP/ferun-hosted-install.XXXXXX")"
+chmod 700 "$ROOT"
+HOME_DIR="$ROOT/home"
+CARGO_HOME_DIR="$ROOT/cargo-home"
+XDG_CONFIG_DIR="$ROOT/xdg-config"
+XDG_STATE_DIR="$ROOT/xdg-state"
+HOOK_ROOT="$ROOT/git-hooks"
+GITCONFIG="$ROOT/gitconfig"
+GITCONFIG_SYSTEM="$ROOT/gitconfig-system"
+SCHEDULER_DIR="$HOME_DIR/.config/systemd/user"
+STATE_DIR="$XDG_STATE_DIR/ferun"
+SERVICE_PATH="$SCHEDULER_DIR/$SERVICE_NAME"
+TIMER_PATH="$SCHEDULER_DIR/$TIMER_NAME"
+CARGO_BIN="${FERUN_HOSTED_CARGO:-}"
+if [[ -z "$CARGO_BIN" ]]; then
+  if command -v rustup >/dev/null 2>&1; then
+    CARGO_BIN="$(rustup which cargo)"
+  else
+    CARGO_BIN="$(command -v cargo || true)"
+  fi
+fi
+ORIGINAL_HOME="${HOME:-}"
+ORIGINAL_RUSTUP_HOME="${RUSTUP_HOME:-$ORIGINAL_HOME/.rustup}"
+
+if [[ -z "$CARGO_BIN" ]]; then
+  usage_fail 'Cargo is not on PATH and FERUN_HOSTED_CARGO is unset'
+fi
+CARGO_BIN="$(realpath "$CARGO_BIN")"
+FERUN_HOSTED_BIN="$(realpath "$FERUN_HOSTED_BIN")"
+
+for directory in "$HOME_DIR" "$CARGO_HOME_DIR" "$XDG_CONFIG_DIR" \
+  "$XDG_STATE_DIR" "$HOOK_ROOT" "$ROOT/tmp"; do
+  mkdir -p "$directory"
+  chmod 700 "$directory"
+done
+printf '' >"$GITCONFIG"
+chmod 600 "$GITCONFIG"
+printf '' >"$GITCONFIG_SYSTEM"
+chmod 600 "$GITCONFIG_SYSTEM"
+
+export HOME="$HOME_DIR"
+export USERPROFILE="$HOME_DIR"
+export CARGO_HOME="$CARGO_HOME_DIR"
+export XDG_CONFIG_HOME="$XDG_CONFIG_DIR"
+export XDG_STATE_HOME="$XDG_STATE_DIR"
+export GIT_CONFIG_GLOBAL="$GITCONFIG"
+export GIT_CONFIG_SYSTEM="$GITCONFIG_SYSTEM"
+export GIT_CONFIG_NOSYSTEM=1
+export TMPDIR="$ROOT/tmp"
+export CARGO_INCREMENTAL=0
+if [[ -d "$ORIGINAL_RUSTUP_HOME" ]]; then
+  export RUSTUP_HOME="$ORIGINAL_RUSTUP_HOME"
+fi
+
+PHASE='user-manager'
+prepare_linux_user_manager
+if [[ "$USER_MANAGER_READY" != true ]]; then
+  # Keep going: the current product's typed non-registration can still be
+  # asserted and cleaned up, but no manager-dependent claim will be made.
+  log "warning: $USER_MANAGER_REASON"
+fi
+if [[ "$USER_MANAGER_READY" == true ]] &&
+  systemctl --user show "$TIMER_NAME" -p LoadState --value 2>/dev/null | grep -qx 'loaded'; then
+  usage_fail "refusing to adopt a pre-existing $TIMER_NAME registration"
+fi
+
+write_fixture "$ROOT" "$CARGO_BIN"
+
+# Seed ordinary pre-install content so uninstall must restore bytes, not just
+# remove Ferun-owned files. The hook is a real executable predecessor and the
+# Cargo config has unrelated keys/comments.
+printf '#!/bin/sh\nprintf "preexisting-hook:%%s\\n" "$*"\n' >"$HOOK_ROOT/post-commit"
+chmod 755 "$HOOK_ROOT/post-commit"
+printf '[net]\noffline = true\n# hosted pre-existing key\n' >"$CARGO_HOME_DIR/config.toml"
+chmod 600 "$CARGO_HOME_DIR/config.toml"
+
+PRE_HOOK_TREE="$(snapshot_tree "$HOOK_ROOT")"
+PRE_CARGO_HASH="$(hash_file "$CARGO_HOME_DIR/config.toml")"
+PRE_STATE_TREE="$(snapshot_tree "$STATE_DIR")"
+PRE_SCHED_TREE="$(snapshot_tree "$SCHEDULER_DIR")"
+PRE_GITCONFIG_HASH="$(hash_file "$GITCONFIG")"
+PRE_HOOKS_PATH="$(git config --global --get core.hooksPath 2>/dev/null || true)"
+manifest_now >"$ARTIFACT_DIR/pre-install.manifest"
+cp "$ARTIFACT_DIR/pre-install.manifest" "$ARTIFACT_DIR/pre-install.baseline"
+
+PHASE='install'
+set +e
+"$FERUN_HOSTED_BIN" install \
+  --inputs "$ROOT/inputs.json" \
+  --hook-root "$HOOK_ROOT" \
+  --cargo "$CARGO_BIN" \
+  --json >"$ARTIFACT_DIR/install.stdout" 2>"$ARTIFACT_DIR/install.stderr"
+INSTALL_EXIT=$?
+set -e
+
+if [[ "$INSTALL_EXIT" -ne 0 ]]; then
+  INSTALL_REASON="$(tr '\n' ' ' <"$ARTIFACT_DIR/install.stderr" | sed 's/[[:space:]]\+/ /g; s/ $//')"
+  if installation_touched_artifacts; then
+    HOOK_INSTALLED="$(if [[ "$(snapshot_tree "$HOOK_ROOT")" != "$PRE_HOOK_TREE" ]]; then printf true; else printf false; fi)"
+    PROFILE_INSTALLED="$(if [[ -f "$CARGO_HOME_DIR/config.toml" && "$(hash_file "$CARGO_HOME_DIR/config.toml")" != "$PRE_CARGO_HASH" ]]; then printf true; else printf false; fi)"
+    log 'install refused after changing owned artifacts; requiring exact uninstall restoration'
+    run_uninstall
+    if [[ "$UNINSTALL_EXIT" -ne 0 ]]; then
+      fail "partial install was refused but uninstall failed: $(tr '\n' ' ' <"$ARTIFACT_DIR/uninstall.stderr")"
+    fi
+    require_uninstall_removed 'refused partial install'
+    verify_restoration
+    REFUSED_REASON="install refused after a partial install; hook/profile were asserted and uninstall restored the pre-install state exactly: $INSTALL_REASON"
+    if [[ "$TASK_ABSENT" == unavailable ]]; then
+      REFUSED_REASON="$REFUSED_REASON; timer absence is unverified: $TASK_ABSENT_REASON"
+    fi
+    nonpass "$REFUSED_REASON"
+  fi
+
+  # Fail-closed path: the installer must not have changed any owned artifact.
+  if ! state_matches_pre; then
+    fail 'install refused but the pre-install state changed without a residual product receipt'
+  fi
+  HOOK_INSTALLED='false'
+  PROFILE_INSTALLED='false'
+  SCHEDULER_REGISTERED='false'
+  TASK_ABSENT='not-applicable'
+  RESTORATION='exact'
+  nonpass "install refused fail-closed and changed no owned artifact: $INSTALL_REASON"
+fi
+
+PHASE='parse-install'
+if ! python3 - "$ARTIFACT_DIR/install.stdout" >"$ARTIFACT_DIR/install.fields" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    report = json.load(handle)
+if report.get("schema") != "ferun.install/v1":
+    raise SystemExit("unexpected install schema")
+if not isinstance(report.get("hook", {}).get("hook_path"), str):
+    raise SystemExit("install report has no hook path")
+if not isinstance(report.get("scheduler", {}).get("files"), list):
+    raise SystemExit("install report has no scheduler files")
+print("hook_path\t" + report["hook"]["hook_path"])
+print("hook_sha256\t" + report["hook"]["sha256"])
+print("registered\t" + str(bool(report["scheduler"].get("registered"))).lower())
+print("non_registration\t" + str(report["scheduler"].get("non_registration") or ""))
+print("apply_supported\t" + str(bool(report.get("maintenance_apply_supported", False))).lower())
+profile = report.get("profile")
+if profile is None:
+    print("profile_installed\tfalse")
+    print("profile_path\t")
+else:
+    print("profile_installed\t" + str(bool(profile.get("installed"))).lower())
+    print("profile_path\t" + str(profile.get("path", "")))
+PY
+then
+  fail 'ferun install exited successfully but its JSON report is not the expected contract'
+fi
+
+field() {
+  awk -F '\t' -v key="$1" '$1 == key { print $2 }' "$ARTIFACT_DIR/install.fields"
+}
+
+REPORT_HOOK_PATH="$(field hook_path)"
+REPORT_HOOK_SHA="$(field hook_sha256)"
+REPORT_PROFILE_INSTALLED="$(field profile_installed)"
+REPORT_PROFILE_PATH="$(field profile_path)"
+REPORT_APPLY_SUPPORTED="$(field apply_supported)"
+REPORT_NON_REGISTRATION="$(field non_registration)"
+
+if [[ ! -f "$REPORT_HOOK_PATH" ]]; then
+  fail "install reported hook evidence at a path that does not exist: $REPORT_HOOK_PATH"
+fi
+if [[ "$(hash_file "$REPORT_HOOK_PATH")" != "$REPORT_HOOK_SHA" ]]; then
+  fail 'installed hook bytes do not match the reported SHA-256'
+fi
+HOOK_INSTALLED='true'
+
+if [[ "$REPORT_PROFILE_INSTALLED" == true ]]; then
+  if [[ -z "$REPORT_PROFILE_PATH" || ! -f "$REPORT_PROFILE_PATH" ]]; then
+    fail 'install reported a profile but the Cargo config file does not exist'
+  fi
+  PROFILE_INSTALLED='true'
+fi
+
+PHASE='query'
+scheduler_query
+if [[ "$USER_MANAGER_READY" != true ]]; then
+  log "diagnostic: $USER_MANAGER_REASON"
+  run_uninstall
+  if [[ "$UNINSTALL_EXIT" -ne 0 ]]; then
+    fail "cannot verify registration because the hosted user manager is unavailable, and uninstall failed: $(tr '\n' ' ' <"$ARTIFACT_DIR/uninstall.stderr")"
+  fi
+  require_uninstall_removed 'unavailable user manager'
+  verify_restoration
+  nonpass "install succeeded but the hosted user manager is unavailable ($USER_MANAGER_REASON); the timer could not be listed or verified, and uninstall restored the pre-install state (task absence: $TASK_ABSENT)"
+fi
+if timer_is_registered_and_hourly "$TIMER_PATH" "$SERVICE_PATH"; then
+  SCHEDULER_REGISTERED='true'
+else
+  SCHEDULER_REGISTERED='false'
+  fail "install succeeded without a loaded user/hourly timer; the default Linux backend must register the timer, and no typed non-registration was reported (got '$REPORT_NON_REGISTRATION')"
+fi
+
+PHASE='trigger'
+BEFORE_INVOCATION="$(systemctl --user show "$SERVICE_NAME" -p InvocationID --value 2>/dev/null || true)"
+set +e
+systemctl --user start "$SERVICE_NAME" \
+  >"$ARTIFACT_DIR/trigger.stdout" 2>"$ARTIFACT_DIR/trigger.stderr"
+TRIGGER_STATUS=$?
+set -e
+TRIGGER_COUNT=1
+if command -v journalctl >/dev/null 2>&1; then
+  journalctl --user -u "$SERVICE_NAME" -n 50 --no-pager -o cat     >>"$ARTIFACT_DIR/trigger.stdout" 2>&1 || true
+fi
+systemctl --user status "$SERVICE_NAME" --no-pager   >>"$ARTIFACT_DIR/trigger.stdout" 2>&1 || true
+AFTER_RESULT="$(systemctl --user show "$SERVICE_NAME" -p Result --value 2>/dev/null || true)"
+AFTER_EXIT="$(systemctl --user show "$SERVICE_NAME" -p ExecMainStatus --value 2>/dev/null || true)"
+AFTER_INVOCATION="$(systemctl --user show "$SERVICE_NAME" -p InvocationID --value 2>/dev/null || true)"
+
+COMPLETION='failed'
+if [[ "$TRIGGER_STATUS" -eq 0 && "$AFTER_RESULT" == success &&
+  "$AFTER_EXIT" == 0 && -n "$AFTER_INVOCATION" &&
+  "$AFTER_INVOCATION" != "$BEFORE_INVOCATION" ]]; then
+  COMPLETION='verified'
+fi
+{
+  printf 'trigger_status\t%s\n' "$TRIGGER_STATUS"
+  printf 'before_invocation\t%s\n' "$BEFORE_INVOCATION"
+  printf 'after_invocation\t%s\n' "$AFTER_INVOCATION"
+  printf 'result\t%s\n' "$AFTER_RESULT"
+  printf 'exec_main_status\t%s\n' "$AFTER_EXIT"
+  printf 'completion\t%s\n' "$COMPLETION"
+} >"$ARTIFACT_DIR/trigger-verification.txt"
+
+run_uninstall
+if [[ "$UNINSTALL_EXIT" -ne 0 ]]; then
+  fail "uninstall failed after the timer ran: $(tr '\n' ' ' <"$ARTIFACT_DIR/uninstall.stderr")"
+fi
+require_uninstall_removed 'complete lifecycle'
+verify_restoration
+
+if [[ "$COMPLETION" != verified ]]; then
+  nonpass "the registered hourly timer was triggered once but did not complete successfully (result=$AFTER_RESULT, exec=$AFTER_EXIT); uninstall removed the timer and restored the pre-install state"
+fi
+if [[ "$REPORT_APPLY_SUPPORTED" != true ]]; then
+  nonpass 'the scheduled maintenance unit completed, but the install report says GC/dedupe apply is unsupported on this target; no full lifecycle pass is claimed'
+fi
+if [[ "$USER_MANAGER_READY" != true ]]; then
+  nonpass "the lifecycle otherwise completed but the hosted user manager was unavailable ($USER_MANAGER_REASON); no pass is claimed"
+fi
+if [[ "$TASK_ABSENT" != true ]]; then
+  nonpass "the lifecycle completed but timer absence could not be verified ($TASK_ABSENT_REASON); no pass is claimed"
+fi
+
+PHASE='complete'
+finish pass 0 'real install, hourly user timer query, one native trigger, verified completion, uninstall, timer disappearance, and exact pre-install restoration all passed'
