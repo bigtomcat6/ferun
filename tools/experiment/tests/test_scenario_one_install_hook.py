@@ -611,39 +611,25 @@ class ScenarioInstallHookTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("equal is not true", result.stderr)
 
-    def test_launchd_requires_known_idle_baseline_exact_completion_and_budget(self) -> None:
-        service = "gui/501/io.github.ferun.maintenance.test"
-        before = self.root / "before.txt"
-        after = self.root / "after.txt"
+    def test_launchd_deadline_protects_whole_job_budget(self) -> None:
+        """The status-only helper still refuses to run past the whole budget.
 
-        def capture(runs, state="not running", active=0, exit_code="0"):
-            run_line = f"\truns = {runs}\n" if runs is not None else ""
-            return (f"{service} = {{\n\tstate = {state}\n\tactive count = {active}\n"
-                    f"{run_line}\tlast exit code = {exit_code}\n}}\n")
-
-        idle = capture(0, exit_code="(never exited)")
-        for baseline, completion, now, expected in (
-            (idle, capture(1), 450, 510),
-            (idle, capture(1), 510, None),
-            (capture(None), capture(1), 450, None),
-            (capture(0, "running", 1), capture(1), 450, None),
-            (idle, capture(0), 450, None),
-            (idle, capture(2), 450, None),
-            (idle, capture(1, "unknown"), 450, None),
-            (idle, capture(1, active=1), 450, None),
-            (idle, capture(1, exit_code="1"), 450, None),
-        ):
-            with self.subTest(baseline=baseline, completion=completion, now=now):
-                before.write_text(baseline)
-                after.write_text(completion)
-                result = self._run("--launchd-evidence-verify", service, str(before),
-                                   str(after), str(now), "600", "0", "600", "90")
-                if expected is None:
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertNotIn("usage:", result.stderr)
-                else:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(json.loads(result.stdout)["deadline"], expected)
+        The launchd proof no longer parses ``launchctl print`` text; this test
+        keeps the surviving deadline math inert and launchctl-free.
+        """
+        text = SCRIPT.read_text(encoding="utf-8")
+        marker = 'LAUNCHD_RUN_PY="$(cat <<\'PY\'\n'
+        start = text.index(marker) + len(marker)
+        end = text.index('\nPY\n)"', start)
+        body = text[start:end].split(
+            "\ntry:\n    mode, service, *args = sys.argv[1:]", 1
+        )[0]
+        module = {"__name__": "launchd-deadline"}
+        exec(compile(body, "LAUNCHD_RUN_PY", "exec"), module)
+        deadline = module["deadline"]
+        self.assertEqual(deadline(450, 600, 0, 600, 90), 510)
+        with self.assertRaises(ValueError):
+            deadline(510, 600, 0, 600, 90)
 
 
 if __name__ == "__main__":

@@ -62,9 +62,8 @@ exact reasons, so it cannot be mistaken for a full-capture pass.
 | `ScenarioEmbeddedParserReplayTests.test_mdutil_decision_replay_and_nonzero_gate` | Pure `VOLUME_VERIFY_PY.mdutil_reports_disabled` decision; authentic enabled/disabled/disable streams; nonzero exit gate | `volume.mdutil_status_enabled`, `volume.mdutil_status_disabled`, `volume.mdutil_disable` | pass; "not indexed"/authentic nonzero mdutil stream gap |
 | `ScenarioEmbeddedParserReplayTests.test_hdiutil_attach_and_inventory_replay` | `mounted_entity` exact/ambiguous/absent mount and `image_rows` | `volume.hdiutil_attach_plist`, `volume.hdiutil_info_plist_attached` | pass |
 | `ScenarioEmbeddedParserReplayTests.test_mount_parser_replay_and_ambiguity` | `mount_source` exact line, ambiguous duplicate, absent mount | `volume.mount` | pass |
-| `ScenarioEmbeddedParserReplayTests.test_launchctl_absent_shape_rejected` | `LAUNCHD_RUN_PY.state` rejects the absent/empty shape | `launchctl.print_absent_before_bootstrap` | pass; successful print state/identity replay withheld (host-inherited env) |
 | `ScenarioEmbeddedParserReplayTests.test_launchctl_absence_shell_predicate_replay` | Exact production shell `captured_absence`: user-domain absence accepted, system-domain absence rejected, extra stdout fails closed | `launchctl.print_absent_before_bootstrap`, `launchctl.print_absent_after_bootout`, `launchctl.print_absent_system` | pass |
-| `ScenarioEmbeddedParserReplayTests.test_launchctl_exit_only_and_domain_shapes` | Exit-only bootstrap/kickstart/bootout status/stream shape; `LAUNCHD_RUN_PY.state` rejects domain-level `print-disabled` output | `launchctl.bootstrap`, `launchctl.kickstart`, `launchctl.bootout`, `launchctl.print_disabled_domain` | pass |
+| `ScenarioEmbeddedParserReplayTests.test_launchctl_exit_only_status_provenance` | Exit-only bootstrap/kickstart/bootout status/stream shape (status-only; no print text parsed) | `launchctl.bootstrap`, `launchctl.kickstart`, `launchctl.bootout` | pass |
 | `ScenarioEmbeddedParserReplayTests.test_trusted_ancestry_acl_replay_keeps_current_policy` | `open_dir_nofollow(..., trusted=True)` ACL allowlist predicate | `disk.ls_blde_root`, `volume.ls_acl_allow`, `volume.ls_acl_deny` | pass (asserts current policy; see observation below) |
 | `ScenarioEmbeddedParserReplayTests.test_provenance_git_worktree_replay_and_donor_exits` | `git_worktree_list`, `donor_registered`, `remove_donor` already-absent and not-registered exits | `git.worktree_list_porcelain`, `git.worktree_list_after_remove` | pass |
 | `ScenarioEmbeddedParserReplayTests.test_provenance_main_exit_only_statuses` | Provenance `main` not-applicable, missing-tool, missing-worktree, missing-record, selection-failed exits | none (constructed minimal filesystem) | pass |
@@ -94,7 +93,7 @@ exact reasons, so it cannot be mistaken for a full-capture pass.
 | `statvfs`/`fstatvfs` `f_fsid` + nofollow device-node `st_rdev` | `VOLUME_VERIFY_PY.statvfs_fsid`, pure `volume_authority_decision` | `HostedVolumeAuthorityReplayTests`; `test_scenario_one_integrity` | authentic Intel `f_fsid` evidence + synthetic fail-closed variants |
 | `ls -blde` ancestry ACL | `VOLUME_VERIFY_PY.open_dir_nofollow(trusted=True)` | `test_trusted_ancestry_acl_replay_keeps_current_policy`; `test_scenario_one_integrity` | authentic |
 | `mdutil -s` / `-i off` status text | Pure `VOLUME_VERIFY_PY.mdutil_reports_disabled`; `main` decision branch | `test_mdutil_decision_replay_and_nonzero_gate`; `test_scenario_one_integrity.VolumeVerificationRefusalTests` | authentic enabled/disabled/disable streams; "not indexed" text and authentic nonzero mdutil exit are declared gaps |
-| `launchctl print` whole-job state | `LAUNCHD_RUN_PY.state`, `baseline`, `completed` | `test_launchctl_absent_shape_rejected`; `test_launchctl_exit_only_and_domain_shapes`; `test_scenario_one_install_hook`; successful-print authentic replay withheld | partial: authentic absence/domain-rejection/exit-only shapes; success/identity still withheld (host-inherited env) |
+| `launchctl` maintenance proof | Internal install-receipt ownership, numeric domain/target/kickstart status, stable owned-log device/inode+prefix, one fresh validated envelope+sidecar | `test_scenario_one_launchd_status`; `test_scenario_one_install_hook` (deadline only) | status-only: no `launchctl print` state/text is parsed; authentic success envelope replay is not claimed |
 | `ferun install/v1` report and durable receipt | `INSTALL_REPORT_PY` | `test_scenario_install_report_replay_is_fail_closed` (authentic report, missing owned files); `test_scenario_one_install_hook` (synthetic full contract) | partial authentic; success path gap |
 | Hook seed evidence stderr line and df JSON | `HOOK_EVIDENCE_PY` | `test_scenario_one_install_hook` (synthetic shapes) | gap: raw seed stderr line not retained by hosted artifacts |
 | Additive maintenance outcomes | `OUTCOMES_VERIFY_PY` | `test_maintenance_envelope_and_outcomes_verifier_replay`; `test_scenario_one_install_hook` | authentic + existing |
@@ -120,7 +119,7 @@ exact reasons, so it cannot be mistaken for a full-capture pass.
 | Private bytes ownership/mode/size | `PRIVATE_CHECK_PY` | `test_launchd_diagnostic` | existing (stat only, not external output) |
 | `launchctl print` live reference/path/interval/digest | `live_identity_matches` inline parser | `test_launchd_diagnostic` fake launchctl | gap: authentic product print withheld for host-inherited `SSH_AUTH_SOCK` |
 | `launchctl print` absence error shape | Shell `captured_absence` | `test_launchctl_absence_shell_predicate_replay`; `test_launchd_diagnostic` (interrupted/wrong reference) | authentic user-domain acceptance, system-domain rejection, non-empty-stdout rejection |
-| `launchctl print` domain/label/print-disabled probes | `LAUNCHD_PROBES_PY`, `LAUNCHD_LABEL_SCAN_PY` | `test_launchd_diagnostic`; `test_launchctl_exit_only_and_domain_shapes` | partial existing; authentic domain-level `print-disabled` shape is rejected as job state |
+| `launchctl print` domain/label/print-disabled probes | `LAUNCHD_PROBES_PY` (status/byte/digest only), `LAUNCHD_LABEL_SCAN_PY` | `test_launchd_diagnostic` | partial existing; no print state/text is parsed |
 | `plutil -lint` and plist facts | `LAUNCHD_PLIST_PY` | `test_launchd_diagnostic` | partial existing; raw plist gap |
 | `bootstrap-before.txt` / `bootstrap-result.json` sanitizers | `LAUNCHD_BEFORE_PY`, `LAUNCHD_RESULT_PY` | `test_launchd_diagnostic` imports sanitizer allowlists only | gap: authentic replay of the sanitizer with the product inputs |
 | Install/uninstall receipts around focused install | `focused_install` rc/stdout/stderr, `mode_run` attempt selection | `test_launchd_diagnostic` fake launchctl | gap: raw install/uninstall receipt JSON not in uploaded artifact |
@@ -155,7 +154,7 @@ exact reasons, so it cannot be mistaken for a full-capture pass.
 | hdiutil missing/duplicate mount entity | `VOLUME_VERIFY_PY.mounted_entity` | `test_hdiutil_attach_and_inventory_replay` | authentic |
 | mount ambiguous/absent line | `VOLUME_VERIFY_PY.mount_source` | `test_mount_parser_replay_and_ambiguity` | authentic |
 | Volume authority refusal before mutation | `VOLUME_VERIFY_PY.main` / `volume_operation` | `test_scenario_one_integrity.VolumeVerificationRefusalTests` | existing synthetic; authentic main path gap (requires device files) |
-| Launchd unknown/missing fields / non-idle baseline / no completion | `LAUNCHD_RUN_PY.state`, `baseline`, `completed` | `test_launchctl_absent_shape_rejected`; `test_launchctl_exit_only_and_domain_shapes`; existing launchd test | partial: authentic absence and domain-level rejection; success path withheld |
+| Launchd stale/partial/rotated/mismatched or missing envelope | `LAUNCHD_RUN_PY` status-only proof: receipt ownership, numeric status, stable log identity, one fresh envelope+sidecar | `test_scenario_one_launchd_status`; `test_launchctl_exit_only_status_provenance` | status-only: no print state/text parsed; success path not claimed |
 | Launchd absence predicate (rc 113 + exact stderr + empty stdout) | Shell `captured_absence` | `test_launchctl_absence_shell_predicate_replay` | authentic user-domain accept; system-domain and extra-stdout reject |
 | LLDB ran-no-hit (launched, marker, exit 0, no stop) | Provenance `run_lldb`/`parse_lldb` | `test_lldb_authentic_no_hit_replay` | authentic no-hit probe from formal run `47956854960` |
 | Provenance not-applicable / not-run / selection-failed | Provenance `main` | `test_provenance_main_exit_only_statuses` | constructed filesystem |
@@ -221,13 +220,14 @@ exact reasons, so it cannot be mistaken for a full-capture pass.
    those exact bytes to `parse_lldb` and to `run_lldb` with the subprocess
    boundary replaced, and asserts the production no-hit status.  This replaces
    the previous declared gap rather than adding a synthetic pass.
-7. **Domain-level launchctl output is not a job state.** The authentic
-   `launchctl print-disabled gui/501` stream starts with a blank line and
-   `disabled services = {`; `LAUNCHD_RUN_PY.state` rejects it.  Bootstrap,
-   kickstart, and bootout are genuine exit-only success streams (status 0,
-   empty stdout/stderr).  The GUI absence predicate accepts the exact
-   user-domain 113 shape, rejects the system-domain 113 shape, and rejects
-   any non-empty stdout.
+7. **Launchctl status is numeric only.** The maintenance proof no longer
+   parses `launchctl print` state/text: it validates the internal install
+   receipt, uses only numeric domain/target/kickstart status, pins the owned
+   log device/inode and prefix, and requires exactly one fresh validated
+   envelope plus proof sidecar.  Bootstrap, kickstart, and bootout remain
+   genuine exit-only success streams (status 0, empty stdout/stderr).  The GUI
+   absence predicate accepts the exact user-domain 113 shape, rejects the
+   system-domain 113 shape, and rejects any non-empty stdout.
 
 ## Gap list (must not be read as passes)
 
@@ -261,10 +261,10 @@ stream and does not add a collector or a new capture workflow:
   adds `lldb.fresh_hydration_no_hit` from formal run `47956854960` and replays
   it through `parse_lldb` and `run_lldb`.
 - **launchctl**: `bootstrap`, `kickstart`, `bootout`,
-  `print_absent_after_bootout`, `print_absent_system`, and
-  `print_disabled_domain` from `47840685697` drive the exit-only,
-  absence-predicate, and domain-shape tests.  No successful `launchctl print`
-  stream or host-inherited environment is added.
+  `print_absent_after_bootout`, and `print_absent_system` from `47840685697`
+  drive the exit-only and absence-predicate tests.  The maintenance proof is
+  status-only; no `launchctl print` state/text is parsed and no successful
+  print stream or host-inherited environment is added.
 
 Untouched by D: `.github/workflows/experiment.yml`, the collector
 (`tools/experiment/capture/`), product authority behavior, and any acceptance
@@ -293,11 +293,10 @@ FERUN_HOSTED_REPLAY_REQUIRE_FULL=1 python3 -m unittest discover \
   -s tools/experiment/tests -p 'test_scenario_one_hosted_replay.py' -v
 ```
 
-Result: 34 tests, all passed.  The launchctl success/identity replay is
-withheld rather than fed host-inherited bytes and is listed as a non-gated
-gap, not a green parser claim.  The exact `stat -f '%z'` stream, `du -sk`
-stream, and authentic nonzero mdutil stream also remain declared gaps rather
-than synthetic passes.
+Result: 33 tests, all passed.  The launchctl maintenance proof is status-only;
+the success-envelope replay is not claimed and no host-inherited bytes are
+fed.  The exact `stat -f '%z'` stream, `du -sk` stream, and authentic nonzero
+mdutil stream also remain declared gaps rather than synthetic passes.
 
 This continuation ran only the targeted replay and parser suites above; the
 full harness suite was not rerun.  Earlier D validation reported six

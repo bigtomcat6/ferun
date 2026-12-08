@@ -780,17 +780,6 @@ class ScenarioEmbeddedParserReplayTests(HostedReplayBase):
         self.assertIsNone(absent_source)
         self.assertIsNone(absent_line)
 
-    def test_launchctl_absent_shape_rejected(self) -> None:
-        module = _module(_embedded("LAUNCHD_RUN_PY").split(
-            "\ntry:\n    mode, service, *args = sys.argv[1:]", 1
-        )[0], "launchd-run")
-        absent = self.sample("launchctl.print_absent_before_bootstrap")
-        with tempfile.TemporaryDirectory() as tmp:
-            empty = Path(tmp) / "empty.txt"
-            empty.write_bytes(absent.stdout)
-            with self.assertRaises(ValueError):
-                module["state"](empty, "gui/501/io.github.ferun.absent")
-
     def test_launchctl_absence_shell_predicate_replay(self) -> None:
         """Exercise the production shell absence predicate with real stderr.
 
@@ -856,7 +845,7 @@ class ScenarioEmbeddedParserReplayTests(HostedReplayBase):
                         f"predicate; observed stderr={sample.stderr_text!r}",
                     )
 
-    def test_launchctl_exit_only_and_domain_shapes(self) -> None:
+    def test_launchctl_exit_only_status_provenance(self) -> None:
         record = self.replay("launchctl.exit-only")
         expect = record["expect"]
         for sample_id in record["samples"]:
@@ -879,19 +868,6 @@ class ScenarioEmbeddedParserReplayTests(HostedReplayBase):
                 ["/bin/launchctl", sample_id.split(".", 1)[1]],
                 f"{sample_id}: unexpected authentic argv {sample.record['argv']!r}",
             )
-
-        module = _module(_embedded("LAUNCHD_RUN_PY").split(
-            "\ntry:\n    mode, service, *args = sys.argv[1:]", 1
-        )[0], "launchd-run-domain")
-        domain_print = self.sample("launchctl.print_disabled_domain")
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "domain.txt"
-            path.write_bytes(domain_print.stdout)
-            with self.assertRaises(ValueError) as caught:
-                module["state"](
-                    path, "gui/501/io.github.ferun.capture.47840685697.a287d81e"
-                )
-            self.assertIn("did not identify", str(caught.exception))
 
     def test_trusted_ancestry_acl_replay_keeps_current_policy(self) -> None:
         module = _module(_embedded("VOLUME_VERIFY_PY"), "volume-verify-acl")

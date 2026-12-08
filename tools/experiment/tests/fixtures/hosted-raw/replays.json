@@ -440,16 +440,6 @@
     },
     {
       "expect": {
-        "job_state": false
-      },
-      "id": "launchctl.domain-print",
-      "kind": "launchctl.print-shape",
-      "samples": [
-        "launchctl.print_disabled_domain"
-      ]
-    },
-    {
-      "expect": {
         "device": "/dev/disk3s1",
         "mount": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt",
         "source": "/dev/disk3s1",

@@ -583,8 +583,9 @@ launchd_evidence_diskutil() {
         "$raw/diskutil-info.txt" >"$out/filesystem.txt" || true
 }
 
-# Pre/post bootstrap probes.  Raw launchctl output is private; only rc, byte
-# count/digest, redacted stderr and a small scalar allowlist are published.
+# Pre/post bootstrap probes.  Raw launchctl output is private; only the
+# numeric exit status, byte count/digest and redacted stderr are published.
+# No launchctl print state/text is parsed or retained.
 LAUNCHD_PROBES_PY="$(cat <<'PY'
 import hashlib
 import json
@@ -595,7 +596,6 @@ import sys
 raw, out = sys.argv[1:3]
 home = sys.argv[3] if len(sys.argv) > 3 else ""
 mount = sys.argv[4] if len(sys.argv) > 4 else ""
-ALLOW = {"state", "runs", "active count", "pid", "last exit code", "type", "domain"}
 
 def redact(text):
     if home:
@@ -621,18 +621,11 @@ def facts(name):
         rc = int(open(rc_path, encoding="utf-8").read().strip())
     except (OSError, ValueError):
         rc = None
-    text = data.decode("utf-8", "replace")
-    scalars = {}
-    for line in text.splitlines():
-        match = re.match(r"^\s+([a-z ]+) = (.+)$", line)
-        if match and match.group(1) in ALLOW:
-            scalars[match.group(1)] = match.group(2)[:500]
     return {
         "rc": rc,
         "stdout_bytes": len(data),
         "stdout_sha256": hashlib.sha256(data).hexdigest(),
         "stderr": redact(err),
-        "scalars": scalars,
     }
 
 payload = {

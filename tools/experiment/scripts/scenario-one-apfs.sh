@@ -2458,8 +2458,12 @@ PY
 )"
 
 LAUNCHD_RUN_PY="$(cat <<'PY'
-import json, os, re, stat, subprocess, sys, time
+import hashlib, json, os, plistlib, re, stat, subprocess, sys, time
 from pathlib import Path
+
+LABEL_RE = re.compile(
+    r"^io\.github\.ferun\.maintenance\.([0-9a-f]{32})\.(stdout|stderr)\.log$"
+)
 
 
 def deadline(now, wait, start, budget, reserve):
@@ -2469,52 +2473,29 @@ def deadline(now, wait, start, budget, reserve):
     return end
 
 
-def state(path, service):
-    lines = path.read_text(encoding="utf-8").strip().splitlines()
-    if not lines or lines[0] != f"{service} = {{" or lines[-1] != "}":
-        raise ValueError("launchctl print did not identify the receipt-owned service")
-    indent = re.match(r"[ \t]+", lines[1]) if len(lines) > 2 else None
-    fields = {}
-    for line in lines[1:-1]:
-        match = re.fullmatch(re.escape(indent[0]) + r"(state|runs|active count|pid|last exit code) = (.+)", line) if indent else None
-        if match:
-            key, value = match.groups()
-            if key in fields:
-                raise ValueError(f"duplicate launchctl field: {key}")
-            fields[key] = value
-    for key in ("runs", "active count", "pid", "last exit code"):
-        value = fields.get(key)
-        if value is not None and re.fullmatch(r"[0-9]+", value):
-            fields[key] = int(value)
-        elif key in ("runs", "active count", "pid") and (key != "pid" or value is not None):
-            raise ValueError(f"unknown launchctl {key}: {value!r}")
-    return fields
+def real(value):
+    return os.path.realpath(value) if isinstance(value, str) and os.path.isabs(value) else None
 
 
-def idle(fields):
-    return (fields.get("state") == "not running" and fields["active count"] == 0
-            and fields.get("pid", 0) == 0)
+def load_json(path, what):
+    try:
+        with open(path, encoding="utf-8") as stream:
+            return json.load(stream)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{what} unreadable: {error}")
 
 
-def baseline(fields):
-    exit_code = fields.get("last exit code")
-    if not idle(fields) or not (type(exit_code) is int or
-                               (fields["runs"] == 0 and exit_code == "(never exited)")):
-        raise ValueError(f"launchd baseline is not known idle: {fields}")
+def launch_status(args, timeout):
+    # Status-only: never read or retain launchctl stdout/stderr.  The exact
+    # numeric exit status is the only authority here.
+    completed = subprocess.run(
+        ["/bin/launchctl", *args], stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, timeout=timeout,
+    )
+    return completed.returncode
 
 
-def completed(before, after):
-    advanced = after["runs"] - before["runs"]
-    if advanced not in (0, 1):
-        raise ValueError(f"launchd run count changed by {advanced}, expected exactly one")
-    if advanced == 1 and idle(after):
-        if after.get("last exit code") != 0:
-            raise ValueError(f"completed launchd run did not exit zero: {after}")
-        return True
-    return False
-
-
-def log_snapshot(path):
+def log_snapshot(path, uid):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -2523,13 +2504,189 @@ def log_snapshot(path):
         meta = os.fstat(stream.fileno())
         if not stat.S_ISREG(meta.st_mode):
             raise ValueError(f"owned scheduler log is not a regular file: {path}")
+        if meta.st_uid != uid:
+            raise ValueError(f"owned scheduler log is not owned by UID {uid}: {path}")
         data = stream.read(meta.st_size)
         if len(data) != meta.st_size:
             raise ValueError(f"owned scheduler log was truncated while reading: {path}")
         return (meta.st_dev, meta.st_ino), data
 
 
-def run(service, index, directory, stdout, stderr, wait, start, budget, reserve):
+def receipt_ownership(receipt_path, definition_path, inputs_path, service,
+                      stdout, stderr):
+    """Verify the internal install receipt before any launchctl action.
+
+    The receipt is the durable authority for the GUI UID, label/nonce,
+    definition bytes, argv/inputs and owned log paths.  Nothing here trusts a
+    ``launchctl print`` payload.
+    """
+    uid = os.getuid()
+    receipt = load_json(receipt_path, "install receipt")
+    if not isinstance(receipt, dict):
+        raise ValueError("install receipt is not an object")
+    if receipt.get("schema") != "ferun.install.receipt/v1":
+        raise ValueError("install receipt schema is not ferun.install.receipt/v1")
+    if receipt.get("pending") is not False:
+        raise ValueError("install receipt is not complete (pending is not false)")
+    if receipt.get("inputs") != inputs_path:
+        raise ValueError("install receipt inputs differ from the installed inputs")
+    argv = receipt.get("argv")
+    if (not isinstance(argv, list) or not argv
+            or not all(isinstance(item, str) for item in argv)):
+        raise ValueError("install receipt argv is not a non-empty string list")
+    scheduler = receipt.get("scheduler")
+    if not isinstance(scheduler, dict):
+        raise ValueError("install receipt has no scheduler record")
+    files = scheduler.get("files")
+    if not isinstance(files, list) or len(files) != 1:
+        raise ValueError("install receipt scheduler.files is not exactly one definition")
+    entry = files[0]
+    if not isinstance(entry, dict):
+        raise ValueError("install receipt scheduler.files[0] is not an object")
+    evidence = entry.get("launchd_evidence")
+    if not isinstance(evidence, dict):
+        raise ValueError("install receipt scheduler.files[0].launchd_evidence is absent")
+    for key, expected in (
+        ("service_target", service),
+        ("stdout_path", stdout),
+        ("stderr_path", stderr),
+    ):
+        if evidence.get(key) != expected:
+            raise ValueError(f"install receipt launchd_evidence.{key} differs from the owned {key}")
+    match = re.fullmatch(r"gui/([0-9]+)/(.+)", service)
+    if not match:
+        raise ValueError(f"service target is not gui/<uid>/<label>: {service!r}")
+    if match.group(1) != str(uid):
+        raise ValueError(f"service target is not the exact GUI UID {uid}: {service!r}")
+    label = match.group(2)
+    nonces = []
+    for path, kind in ((stdout, "stdout"), (stderr, "stderr")):
+        match = LABEL_RE.fullmatch(os.path.basename(path))
+        if not match:
+            raise ValueError(f"{kind} path is not a receipt-owned log: {path!r}")
+        nonces.append(match.group(1))
+    if nonces[0] != nonces[1]:
+        raise ValueError("receipt-owned stdout/stderr nonces differ")
+    if f"io.github.ferun.maintenance.{nonces[0]}" != label:
+        raise ValueError("receipt-owned log nonce differs from the service label")
+    if real(definition_path) is None:
+        raise ValueError("installed definition path is not absolute")
+    try:
+        info = os.lstat(definition_path)
+    except OSError as error:
+        raise ValueError(f"installed definition is unreadable: {error}")
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"installed definition is not a regular file: {definition_path}")
+    if info.st_uid != uid:
+        raise ValueError(f"installed definition is not owned by UID {uid}: {definition_path}")
+    if info.st_size > 1048576:
+        raise ValueError("installed definition is unexpectedly large")
+    try:
+        with open(definition_path, "rb") as stream:
+            definition_bytes = stream.read()
+        document = plistlib.loads(definition_bytes)
+    except (OSError, plistlib.InvalidFileException, ValueError) as error:
+        raise ValueError(f"installed definition is not a readable plist: {error}")
+    if not isinstance(document, dict):
+        raise ValueError("installed definition plist is not a dictionary")
+    if document.get("Label") != label:
+        raise ValueError("installed definition Label differs from the receipt-owned label")
+    program = document.get("ProgramArguments")
+    if not isinstance(program, list) or not program or not all(
+            isinstance(item, str) for item in program):
+        raise ValueError("installed definition has no ProgramArguments list")
+    digest = hashlib.sha256(definition_bytes).hexdigest()
+    for key in ("definition_sha256", "plist_sha256", "sha256"):
+        stored = evidence.get(key)
+        if isinstance(stored, str) and stored != digest:
+            raise ValueError(f"installed definition bytes differ from the receipt {key}")
+    return {
+        "uid": uid,
+        "label": label,
+        "nonce": nonces[0],
+        "definition_sha256": digest,
+    }
+
+
+def validate_envelope(fresh, worktree, target, audit, sidecar):
+    """Return the one complete successful envelope, or None while partial."""
+    text = fresh.decode("utf-8", "strict")
+    stripped = text.strip()
+    if not stripped:
+        return None
+    decoder = json.JSONDecoder()
+    try:
+        document, end = decoder.raw_decode(stripped)
+    except json.JSONDecodeError:
+        if stripped.endswith("}"):
+            raise ValueError("fresh maintenance stdout is not one complete JSON envelope")
+        return None
+    if stripped[end:].strip():
+        raise ValueError("fresh maintenance stdout appended more than one envelope")
+    if not isinstance(document, dict):
+        raise ValueError("fresh maintenance stdout is not a JSON object")
+    if document.get("schema") != "ferun.maintenance/v1":
+        raise ValueError("fresh maintenance envelope schema is not ferun.maintenance/v1")
+    targets = document.get("targets")
+    if not isinstance(targets, list) or len(targets) != 1 or not isinstance(targets[0], dict):
+        raise ValueError("fresh maintenance envelope is not exactly one target")
+    target_row = targets[0]
+    if (real(target_row.get("worktree")) != real(worktree)
+            or real(target_row.get("target")) != real(target)):
+        raise ValueError("fresh maintenance envelope worktree/target does not match this invocation")
+    gc = target_row.get("gc")
+    dedupe = target_row.get("dedupe")
+    for report, command, status, complete in (
+        (gc, "gc", "applied", True),
+        (dedupe, "dedupe", "refused", False),
+    ):
+        if (not isinstance(report, dict) or report.get("schema") != "ferun.report/v1"
+                or report.get("schema_version") != 1 or report.get("command") != command
+                or report.get("mode") != "apply" or report.get("status") != status
+                or report.get("complete") is not complete
+                or report.get("roots") != [real(target)]):
+            raise ValueError(
+                f"fresh maintenance envelope {command} is not the expected {status} report"
+            )
+    if (real(gc.get("audit_path")) != real(audit)
+            or not os.path.isfile(audit) or os.path.islink(audit)):
+        raise ValueError("fresh maintenance GC report does not match an actual audit")
+    outcomes = target_row.get("outcomes")
+    if not isinstance(outcomes, list) or len(outcomes) != 2 or not isinstance(outcomes[1], dict):
+        raise ValueError("fresh maintenance envelope lacks the two pinned outcomes")
+    refused = outcomes[1]
+    if (real(refused.get("evidence_path")) != real(sidecar)
+            or not os.path.isfile(sidecar) or os.path.islink(sidecar)
+            or refused.get("refusal") != dedupe.get("refusal")):
+        raise ValueError("fresh maintenance dedupe report does not match the proof sidecar")
+    expected = {
+        "schema": "ferun.maintenance.evidence/v1", "schema_version": 1,
+        "kind": "refused-no-change", "operation": "dedupe",
+        "worktree": target_row["worktree"], "target": target_row["target"],
+        "refusal": refused.get("refusal"), "zero_change": refused.get("zero_change"),
+    }
+    with open(sidecar, encoding="utf-8") as stream:
+        row = stream.readline()
+        if not row.endswith("\n") or stream.read(1) or json.loads(row) != expected:
+            raise ValueError("fresh maintenance proof sidecar is not exactly one matching refusal row")
+    return {
+        "envelope_sha256": hashlib.sha256(fresh).hexdigest(),
+        "envelope_worktree": target_row["worktree"],
+        "envelope_target": target_row["target"],
+        "envelope_audit": gc.get("audit_path"),
+        "sidecar": sidecar,
+    }
+
+
+def run(service, index, directory, stdout, stderr, wait, start, budget, reserve,
+        receipt_path, definition_path, inputs_path, audit_path, sidecar_path,
+        worktree, target):
+    directory = Path(directory)
+    owned = receipt_ownership(
+        receipt_path, definition_path, inputs_path, service, stdout, stderr
+    )
+    if os.path.lexists(audit_path) or os.path.lexists(sidecar_path):
+        raise ValueError("maintenance audit or proof sidecar already exists before the run")
     now = time.time()
     end = deadline(now, wait, start, budget, reserve)
     monotonic_end = time.monotonic() + (end - now)
@@ -2537,60 +2694,88 @@ def run(service, index, directory, stdout, stderr, wait, start, budget, reserve)
     def remaining():
         left = min(end - time.time(), monotonic_end - time.monotonic())
         if left <= 0:
-            raise ValueError("launchd deadline reached without verified completion")
+            raise ValueError("launchd deadline reached without one verified maintenance envelope")
         return left
 
-    def launch(command, out, err):
-        with out.open("wb") as out_stream, err.open("wb") as err_stream:
-            rc = subprocess.run(["/bin/launchctl", command, service], stdout=out_stream,
-                                stderr=err_stream, timeout=remaining()).returncode
-        if rc != 0:
-            raise ValueError(f"launchctl {command} exited {rc}; see {err}")
-        remaining()
-
-    before_path = directory / f"launchd-{index}-before.txt"
-    after_path = directory / f"launchd-{index}-after.txt"
-    launch("print", before_path, before_path.with_suffix(".stderr"))
-    before = state(before_path, service)
-    baseline(before)
-    identity, prefix = log_snapshot(stdout)
+    uid = owned["uid"]
+    identity, prefix = log_snapshot(stdout, uid)
+    domain = f"gui/{uid}"
+    proof = None
+    data = b""
+    domain_rc = target_rc = kickstart_rc = None
     try:
-        launch("kickstart", directory / f"kickstart-{index}.stdout",
-               directory / f"kickstart-{index}.stderr")
+        domain_rc = launch_status(["print", domain], remaining())
+        if domain_rc != 0:
+            raise ValueError(
+                f"GUI domain {domain} is not present (launchctl print exited {domain_rc})"
+            )
+        target_rc = launch_status(["print", service], remaining())
+        if target_rc != 0:
+            raise ValueError(
+                f"receipt-owned service {service} is not present "
+                f"(launchctl print exited {target_rc})"
+            )
+        # Exactly one receipt-owned kickstart; no direct maintain, no fallback.
+        kickstart_rc = launch_status(["kickstart", service], remaining())
+        if kickstart_rc != 0:
+            raise ValueError(f"launchctl kickstart exited {kickstart_rc}")
         while True:
-            launch("print", after_path, after_path.with_suffix(".stderr"))
-            after = state(after_path, service)
-            if completed(before, after):
+            after_identity, data = log_snapshot(stdout, uid)
+            if identity is None and after_identity is not None:
+                identity = after_identity
+            if identity is not None and after_identity != identity:
+                raise ValueError("owned launchd stdout rotated (device/inode changed)")
+            if not data.startswith(prefix):
+                raise ValueError("owned launchd stdout was truncated or rewritten")
+            fresh = data[len(prefix):]
+            proof = validate_envelope(fresh, worktree, target, audit_path, sidecar_path)
+            if proof is not None:
+                (directory / f"maintenance-{index}.appended.json").write_bytes(fresh)
                 break
             time.sleep(min(1, remaining()))
-        after_identity, data = log_snapshot(stdout)
-        if (identity is not None and after_identity != identity) or not data.startswith(prefix):
-            raise ValueError("owned launchd stdout rotated or was truncated/rewritten")
-        fresh = data[len(prefix):]
-        if not fresh:
-            raise ValueError("completed launchd run has no fresh stdout")
-        (directory / f"maintenance-{index}.appended.json").write_bytes(fresh)
-        remaining()
     finally:
-        # Capture the receipt log even when kickstart or completion validation fails.
-        (directory / f"maintenance-{index}.stderr").write_bytes(log_snapshot(stderr)[1])
-    print(before["runs"], after["runs"], before.get("pid", -1), after.get("pid", -1),
-          len(prefix), len(data))
+        # Capture the receipt stderr log even when the run proof fails.
+        (directory / f"maintenance-{index}.stderr").write_bytes(
+            log_snapshot(stderr, uid)[1]
+        )
+    result = {
+        "schema": "ferun.scenario-one.launchd-status-proof/v1",
+        "service_target": service,
+        "domain": domain,
+        "receipt_uid": owned["uid"],
+        "receipt_label": owned["label"],
+        "receipt_nonce": owned["nonce"],
+        "definition_sha256": owned["definition_sha256"],
+        "domain_print_exit_code": domain_rc,
+        "target_print_exit_code": target_rc,
+        "kickstart_exit_code": kickstart_rc,
+        "kickstart_count": 1,
+        "log_dev": identity[0] if identity is not None else None,
+        "log_ino": identity[1] if identity is not None else None,
+        "stdout_bytes_before": len(prefix),
+        "stdout_bytes_after": len(data),
+        "fresh_bytes": len(data) - len(prefix),
+        "envelope_sha256": proof["envelope_sha256"],
+        "envelope_worktree": proof["envelope_worktree"],
+        "envelope_target": proof["envelope_target"],
+        "envelope_audit": proof["envelope_audit"],
+        "proof_sidecar_present": True,
+        "direct_maintain_invocation": False,
+    }
+    print(json.dumps(result, sort_keys=True))
 
 
 try:
     mode, service, *args = sys.argv[1:]
-    if mode == "run":
-        index, directory, stdout, stderr, *limits = args
-        run(service, index, Path(directory), stdout, stderr, *map(int, limits))
-    else:
-        before_path, after_path, *limits = args
-        end = deadline(*map(int, limits))
-        before = state(Path(before_path), service)
-        baseline(before)
-        if not completed(before, state(Path(after_path), service)):
-            raise ValueError("launchd did not complete exactly one new run")
-        print(json.dumps({"deadline": end}))
+    if mode != "run":
+        raise ValueError(f"unknown launchd helper mode: {mode!r}")
+    (index, directory, stdout, stderr, wait, start, budget, reserve,
+     receipt_path, definition_path, inputs_path, audit_path, sidecar_path,
+     worktree, target) = args
+    run(service, index, directory, stdout, stderr,
+        int(wait), int(start), int(budget), int(reserve),
+        receipt_path, definition_path, inputs_path, audit_path, sidecar_path,
+        worktree, target)
 except (OSError, ValueError, subprocess.TimeoutExpired) as error:
     raise SystemExit(str(error))
 PY
@@ -3645,10 +3830,7 @@ if [ "${1:-}" = "--maintenance-outcomes-verify" ]; then
   shift
   exec "$PYTHON" -c "$OUTCOMES_VERIFY_PY" "$@"
 fi
-if [ "${1:-}" = "--launchd-evidence-verify" ]; then
-  shift
-  exec "$PYTHON" -c "$LAUNCHD_RUN_PY" verify "$@"
-fi
+
 
 ARM="${1:-}"
 case "$ARM" in
@@ -6845,11 +7027,10 @@ ferun_install() {
   target_uid="${target_uid%%/*}"
   [ "$target_uid" = "$(id -u)" ] ||
     block "installed launchd service target $INSTALL_SERVICE_TARGET is not this GUI user $(id -u)"
-  /bin/launchctl print "$INSTALL_SERVICE_TARGET" \
-    > "$RAW_DIR/logs/launchd-install-print.txt" 2>&1 || {
-    local launchctl_state
-    launchctl_state="$(tail -n 5 "$RAW_DIR/logs/launchd-install-print.txt" 2>/dev/null | tr '\n' ' ')"
-    block "installed launchd job is not live: $INSTALL_SERVICE_TARGET; launchctl print output=${launchctl_state:-empty}; log=$RAW_DIR/logs/launchd-install-print.txt"
+  # Status-only: the numeric exit status proves the job is live.  Never read
+  # or retain the launchctl text payload.
+  /bin/launchctl print "$INSTALL_SERVICE_TARGET" >/dev/null 2>&1 || {
+    block "installed launchd job is not live: $INSTALL_SERVICE_TARGET (launchctl print exited nonzero)"
   }
 
   local slim_file_sha
@@ -6955,9 +7136,11 @@ try:
 except OSError as err:
     errors.append(f"cannot inspect global core.hooksPath: {err}")
 if service_target:
+    # Absence proof is numeric only: a zero exit status still registers a job.
+    # A nonzero status is absence; no launchctl text is parsed or retained.
     printed = subprocess.run(
         ["/bin/launchctl", "print", service_target],
-        capture_output=True, text=True, check=False,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
     )
     if printed.returncode == 0:
         errors.append(f"owned launchd job is still registered: {service_target}")
@@ -10468,8 +10651,12 @@ PY
 }
 
 # The only scheduler mutation is the product receipt's own
-# `launchctl kickstart gui/<uid>/<label>`.  No direct maintain call, no
-# alternate job, and no fallback exist.
+# `launchctl kickstart gui/<uid>/<label>`, issued exactly once after the
+# internal install receipt proves the GUI UID, label/nonce, definition bytes,
+# argv/inputs and owned log device/inode.  Completion is status-only: numeric
+# domain/target/kickstart exits plus exactly one fresh validated envelope and
+# proof sidecar.  No `launchctl print` state/text is parsed.  No direct
+# maintain call, alternate job, or fallback exists.
 run_maintenance() {
   local target="$1" audit="$2" worktree="$3" index="$4"
   local diagnostic_path="${5:-}"
@@ -10482,14 +10669,12 @@ run_maintenance() {
   [ -n "$stdout_path" ] && [ -n "$stderr_path" ] ||
     block "install receipt did not publish scheduler stdout_path/stderr_path; cannot verify a completed run: stdout_path=${stdout_path:-missing} stderr_path=${stderr_path:-missing}"
   local gc_report="$REPORT_DIR/gc/gc-$index.stdout.json"
-  local before_state="$RAW_DIR/logs/launchd-$index-before.txt"
-  local after_state="$RAW_DIR/logs/launchd-$index-after.txt"
   local slice="$RAW_DIR/logs/maintenance-$index.appended.json"
   local sidecar="$audit.maintenance.jsonl"
   local outcomes_out="$REPORT_DIR/maintenance-outcomes-$index.json"
+  local proof_path="$RAW_DIR/logs/launchd-$index-proof.json"
   local log="$RAW_DIR/logs/maintenance-$index.log"
   local used_before used_after delta validation_rc=0 budget=0 observed
-  local before_size after_size before_runs after_runs before_pid after_pid
   if [ "$PREFLIGHT" = "1" ]; then
     budget="$PREFLIGHT_BUDGET_SECONDS"
     [ "$budget" -gt 0 ] || block "preflight requires a positive whole-job budget: budget=${budget:-unset} PREFLIGHT_BUDGET_SECONDS=${PREFLIGHT_BUDGET_SECONDS:-unset}"
@@ -10505,11 +10690,13 @@ run_maintenance() {
 
   if ! observed="$("$PYTHON" -c "$LAUNCHD_RUN_PY" run "$INSTALL_SERVICE_TARGET" "$index" \
     "$RAW_DIR/logs" "$stdout_path" "$stderr_path" "$LAUNCHD_WAIT_SECONDS" \
-    "$JOB_START_EPOCH" "$budget" "$PREFLIGHT_RESERVE_SECONDS" 2> "$log")"; then
+    "$JOB_START_EPOCH" "$budget" "$PREFLIGHT_RESERVE_SECONDS" \
+    "$INSTALL_RECEIPT" "$INSTALL_DEFINITION" "$MAINTENANCE_INPUTS" \
+    "$audit" "$sidecar" "$worktree" "$target" 2> "$log")"; then
     cat "$log" >&2
-    block "launchd maintenance in wt-$index did not prove a new idle zero-exit run; no direct maintain fallback; service=$INSTALL_SERVICE_TARGET log=$log"
+    block "launchd maintenance in wt-$index did not prove exactly one fresh receipt-owned maintenance envelope; no direct maintain fallback; service=$INSTALL_SERVICE_TARGET log=$log"
   fi
-  read -r before_runs after_runs before_pid after_pid before_size after_size <<< "$observed"
+  printf '%s\n' "$observed" > "$proof_path"
   used_after="$(df_used_stable "$MOUNT" "maintenance-$index-$ARM-after" "$MEASUREMENT_DEVICE" "$MEASUREMENT_ST_DEV")"
   delta=$((used_after - used_before))
   df -kP "$MOUNT" > "$REPORT_DIR/df/gc-$index-after.txt"
@@ -10612,17 +10799,19 @@ PY
       2>> "$log" || validation_rc=$?
   fi
   "$PYTHON" - "$REPORT_DIR/maintenance-$index.json" "$index" "$worktree" \
-    "$INSTALL_SERVICE_TARGET" "$before_runs" "$after_runs" "$before_pid" \
-    "$after_pid" "$before_size" "$after_size" "$validation_rc" \
-    "$before_state" "$after_state" "$outcomes_out" "$sidecar" <<'PY'
+    "$INSTALL_SERVICE_TARGET" "$validation_rc" \
+    "$outcomes_out" "$sidecar" "$proof_path" <<'PY'
 import json, sys
-(out, index, worktree, target, before_runs, after_runs, before_pid,
- after_pid, before_size, after_size, validation_rc, before_state,
- after_state, outcomes_path, sidecar_path) = sys.argv[1:]
+(out, index, worktree, target, validation_rc, outcomes_path, sidecar_path,
+ proof_path) = sys.argv[1:]
 try:
     outcomes = json.load(open(outcomes_path, encoding="utf-8"))
 except Exception:
     outcomes = None
+try:
+    proof = json.load(open(proof_path, encoding="utf-8"))
+except Exception as error:
+    raise SystemExit(f"launchd status proof unreadable: {error}")
 payload = {
     "schema": "ferun.scenario-one.scheduled-maintenance/v1",
     "index": int(index),
@@ -10630,24 +10819,31 @@ payload = {
     "service_target": target,
     "launchctl_argv": ["launchctl", "kickstart", target],
     "direct_maintain_invocation": False,
-    "run_count_before": int(before_runs),
-    "run_count_after": int(after_runs),
-    "run_count_advanced": int(after_runs) == int(before_runs) + 1,
-    "pid_before": None if int(before_pid) < 0 else int(before_pid),
-    "pid_after": None if int(after_pid) < 0 else int(after_pid),
-    "stdout_size_before": int(before_size),
-    "stdout_size_after": int(after_size),
-    "owned_stdout_fresh_bytes": int(after_size) - int(before_size),
-    "kickstart_exit_code": 0,
-    "last_exit_code": 0,
+    "status_only": True,
+    "domain_print_exit_code": proof["domain_print_exit_code"],
+    "target_print_exit_code": proof["target_print_exit_code"],
+    "kickstart_exit_code": proof["kickstart_exit_code"],
+    "kickstart_count": proof["kickstart_count"],
+    "receipt_uid": proof["receipt_uid"],
+    "receipt_label": proof["receipt_label"],
+    "receipt_nonce": proof["receipt_nonce"],
+    "definition_sha256": proof["definition_sha256"],
+    "owned_stdout_dev": proof["log_dev"],
+    "owned_stdout_ino": proof["log_ino"],
+    "stdout_size_before": proof["stdout_bytes_before"],
+    "stdout_size_after": proof["stdout_bytes_after"],
+    "owned_stdout_fresh_bytes": proof["fresh_bytes"],
+    "appended_envelope_sha256": proof["envelope_sha256"],
+    "appended_envelope_worktree": proof["envelope_worktree"],
+    "appended_envelope_target": proof["envelope_target"],
+    "appended_envelope_audit": proof["envelope_audit"],
+    "proof_sidecar_present": proof["proof_sidecar_present"],
     "envelope_validation_rc": int(validation_rc),
     "outcomes": outcomes,
     "outcomes_path": outcomes_path,
     "proof_sidecar_path": sidecar_path,
     "refused_is_not_executed": True,
     "dedupe_executed_accepted": False,
-    "launchctl_state_before_path": before_state,
-    "launchctl_state_after_path": after_state,
 }
 with open(out, "w", encoding="utf-8") as stream:
     json.dump(payload, stream, indent=2, sort_keys=True)
