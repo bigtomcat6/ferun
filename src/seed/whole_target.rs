@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 pub const CACHEDIR_TAG: &str = "CACHEDIR.TAG";
 /// Maximum accepted cache tag size. Real Cargo tags are tiny.
 const MAX_CACHEDIR_TAG_BYTES: u64 = 64 * 1024;
+const EXAMPLE_ALIAS_DIR: &str = "debug/examples";
 /// Stable exclusion label for the basic arm, which drops every local unit.
 pub const REASON_LOCAL_PATH: &str = "local-path";
 
@@ -211,9 +212,14 @@ fn build_plan(
     let mut all_units: BTreeSet<PathBuf> = BTreeSet::new();
     let mut all_aliases: BTreeSet<PathBuf> = BTreeSet::new();
 
+    let example_prefix = Path::new(EXAMPLE_ALIAS_DIR);
     for unit in &units {
+        let top_level_uplift = unit
+            .uplift
+            .iter()
+            .filter(|alias| !alias.starts_with(example_prefix));
         all_units.insert(unit.directory.clone());
-        all_aliases.extend(unit.uplift.iter().cloned());
+        all_aliases.extend(top_level_uplift.clone().cloned());
         if unit.origin != member_trial::PackageOrigin::LocalPath {
             continue;
         }
@@ -225,7 +231,7 @@ fn build_plan(
         if keep {
             local_admitted += 1;
             kept_units.insert(unit.directory.clone());
-            kept_aliases.extend(unit.uplift.iter().cloned());
+            kept_aliases.extend(top_level_uplift.cloned());
             continue;
         }
         local_excluded += 1;
@@ -236,8 +242,9 @@ fn build_plan(
         *reasons.entry(reason).or_insert(0) += 1;
         prune.push(PruneEntry::directory(unit.directory.clone()));
         pruned_units.insert(unit.directory.clone());
-        pruned_aliases.extend(unit.uplift.iter().cloned());
+        pruned_aliases.extend(top_level_uplift.cloned());
     }
+    prune.extend(plan_example_aliases(donor_target, &units, &pruned_units)?);
 
     // Decode every top-level dep-info alias when any local unit is being
     // pruned. Cargo escapes spaces and other make-special bytes with a
@@ -663,6 +670,101 @@ fn io_error(path: &Path, error: std::io::Error) -> member_trial::PlanError {
     member_trial::PlanError::new("io", format!("{}: {error}", path.display()))
 }
 
+/// Only exact Cargo example outputs and their own dep-info sidecars may be
+/// pruned. Inspect this directory even without claims: an unsupported linked
+/// output cannot safely survive the clone.
+fn plan_example_aliases(
+    donor_target: &Path,
+    units: &[UnitFacts],
+    pruned_units: &BTreeSet<PathBuf>,
+) -> Result<Vec<PruneEntry>, member_trial::PlanError> {
+    let prefix = Path::new(EXAMPLE_ALIAS_DIR);
+    let examples = donor_target.join(prefix);
+    let mut claims = BTreeSet::new();
+    for unit in units {
+        for alias in unit.uplift.iter().filter(|alias| alias.starts_with(prefix)) {
+            if alias.parent() != Some(prefix)
+                || unit.origin != member_trial::PackageOrigin::LocalPath
+                || !pruned_units.contains(&unit.directory)
+                || !claims.insert(alias.clone())
+            {
+                return Err(member_trial::PlanError::new(
+                    "path",
+                    format!(
+                        "example alias {} does not have a unique pruned local owner",
+                        alias.display()
+                    ),
+                ));
+            }
+        }
+    }
+    let entries = match fs::symlink_metadata(&examples) {
+        Ok(metadata) if metadata.is_dir() => read_dir_sorted(&examples)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && claims.is_empty() => {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(io_error(&examples, error)),
+        Ok(_) => {
+            return Err(member_trial::PlanError::new(
+                "path",
+                format!(
+                    "example output directory {} is not a real directory",
+                    examples.display()
+                ),
+            ));
+        }
+    };
+    let mut prune = Vec::new();
+    let mut unresolved = claims.clone();
+    for path in entries {
+        let relative = prefix.join(path.file_name().expect("directory entry has a name"));
+        let refuse = |detail: &str| {
+            member_trial::PlanError::new(
+                "path",
+                format!("example output {}: {detail}", path.display()),
+            )
+        };
+        if !fs::symlink_metadata(&path)
+            .map_err(|error| io_error(&path, error))?
+            .is_file()
+        {
+            return Err(refuse("not a regular non-symlink file"));
+        }
+        if !unresolved.remove(&relative) {
+            if path.extension() != Some(OsStr::new("d")) {
+                return Err(refuse("no matching unit output"));
+            }
+            let bytes = fs::read(&path).map_err(|error| io_error(&path, error))?;
+            let target = parse_dep_info_target(&bytes).map_err(refuse)?;
+            let sibling = target.file_name().map(|name| prefix.join(name));
+            // Multi-crate-type examples share one .d keyed by the library
+            // stem. Cargo's first rule names one of those proven outputs.
+            if !sibling.is_some_and(|alias| {
+                claims.contains(&alias) && alias.with_extension("d") == relative
+            }) || !target.is_absolute()
+                || target
+                    .parent()
+                    .and_then(|parent| fs::canonicalize(parent).ok())
+                    .as_deref()
+                    != Some(examples.as_path())
+            {
+                return Err(refuse("dep-info does not name a proven sibling alias"));
+            }
+        }
+        prune.push(PruneEntry::file(relative));
+    }
+    if let Some(path) = unresolved.first() {
+        return Err(member_trial::PlanError::new(
+            "path",
+            format!(
+                "example alias {} disappeared during planning",
+                path.display()
+            ),
+        ));
+    }
+    Ok(prune)
+}
+
 fn incremental_matches(name: &str, target: &str) -> bool {
     let Some(rest) = name.strip_prefix(target) else {
         return false;
@@ -726,6 +828,79 @@ fn preserved_tag(donor_target: &Path) -> Result<PreservedTag, member_trial::Plan
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn duplicate_example_alias_claims_fail_closed() {
+        let target = tempfile::TempDir::new().unwrap();
+        let unit = |package: &str, hash: &str| UnitFacts {
+            package: package.to_owned(),
+            hash: hash.to_owned(),
+            origin: member_trial::PackageOrigin::LocalPath,
+            directory: PathBuf::from(format!("debug/build/{package}/{hash}")),
+            uplift: vec![PathBuf::from("debug/examples/demo")],
+        };
+        let units = [
+            unit("one", "0000000000000000"),
+            unit("two", "1111111111111111"),
+        ];
+        let pruned = units.iter().map(|unit| unit.directory.clone()).collect();
+        let error = plan_example_aliases(target.path(), &units, &pruned)
+            .expect_err("duplicate example alias ownership must fail closed");
+        assert_eq!(error.kind(), "path");
+        assert!(
+            error.to_string().contains("unique pruned local owner"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn unsupported_or_unowned_example_entries_refuse_without_pruning() {
+        for name in ["libdemo.dylib", "demo.d", "demo.dSYM"] {
+            let target = tempfile::TempDir::new().unwrap();
+            let examples = target.path().join(EXAMPLE_ALIAS_DIR);
+            fs::create_dir_all(&examples).unwrap();
+            let path = examples.join(name);
+            if name.ends_with("dSYM") {
+                fs::create_dir(&path).unwrap();
+            } else {
+                fs::write(&path, b"unproven").unwrap();
+            }
+            let error = plan_example_aliases(target.path(), &[], &BTreeSet::new())
+                .expect_err("an entry without an owner must not survive the clone");
+            assert_eq!(error.kind(), "path");
+            assert!(error.to_string().contains(name), "{error}");
+            assert!(path.exists());
+        }
+    }
+
+    #[test]
+    fn example_dep_info_must_name_its_own_proven_sibling() {
+        let target = tempfile::TempDir::new().unwrap();
+        let examples = target.path().join(EXAMPLE_ALIAS_DIR);
+        fs::create_dir_all(&examples).unwrap();
+        let alias = examples.join("libdemo.dylib");
+        let sidecar = examples.join("other.d");
+        fs::write(&alias, b"linked").unwrap();
+        fs::write(&sidecar, format!("{}: source.rs\n", alias.display())).unwrap();
+        let unit = UnitFacts {
+            package: "one".into(),
+            hash: "0000000000000000".into(),
+            origin: member_trial::PackageOrigin::LocalPath,
+            directory: "debug/build/one/0000000000000000".into(),
+            uplift: vec!["debug/examples/libdemo.dylib".into()],
+        };
+        let pruned = BTreeSet::from([unit.directory.clone()]);
+        let error = plan_example_aliases(target.path(), &[unit], &pruned)
+            .expect_err("a .d that points to a different stem must not be pruned");
+        assert_eq!(error.kind(), "path");
+        assert!(
+            error
+                .to_string()
+                .contains("does not name a proven sibling alias"),
+            "{error}"
+        );
+        assert!(alias.exists() && sidecar.exists());
+    }
 
     #[test]
     fn incremental_name_matches_only_the_exact_target_prefix() {
