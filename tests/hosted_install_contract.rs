@@ -240,17 +240,26 @@ fn workflow_runs_both_jobs_on_the_current_pull_request_head() {
     );
     assert!(text.contains("name: hosted-install-linux"));
     assert!(text.contains("name: hosted-install-windows"));
+    assert_eq!(
+        text.matches("rustup toolchain install 1.91.1").count(),
+        1,
+        "the Linux job must build the real legacy Cargo fixture with Cargo 1.91.1"
+    );
+    assert!(text.contains("FERUN_HOSTED_LEGACY_CARGO=%s"));
+    assert!(text.contains("FERUN_HOSTED_LEGACY_RUSTC=%s"));
+    assert!(text.contains("cargo 1.91.1 "));
+    assert_eq!(
+        text.matches("- name: Build ferun").count(),
+        2,
+        "both platform cells still build the ordinary binary"
+    );
 }
 
 #[test]
-fn scripts_use_native_triggers_and_record_non_pass_honestly() {
+fn scripts_prove_native_contracts_without_direct_maintenance() {
     let linux = linux_script();
     let windows = windows_script();
     for (name, text) in [("linux", &linux), ("windows", &windows)] {
-        assert!(
-            text.contains("non-pass") || text.contains("NonPass"),
-            "{name} must have an explicit non-pass outcome"
-        );
         assert!(
             text.contains("GITHUB_ACTIONS"),
             "{name} must refuse a non-hosted run"
@@ -263,26 +272,28 @@ fn scripts_use_native_triggers_and_record_non_pass_honestly() {
             text.to_ascii_lowercase().contains("restor"),
             "{name} must verify pre-install restoration"
         );
-        assert!(
-            text.to_ascii_lowercase().contains("partial"),
-            "{name} must handle the partial-install case"
-        );
         assert_no_direct_scheduler_substitute(name, text);
     }
+    assert!(linux.contains("non-pass"));
+    assert!(linux.contains("partial"));
     assert!(linux.contains("systemctl --user start"));
-    assert!(windows.contains("schtasks.exe /Run"));
+    assert!(
+        !windows.contains("schtasks.exe /Run"),
+        "Windows has no trigger path for this deferred release"
+    );
+    assert!(
+        !windows.contains("schtasks.exe /Delete"),
+        "Windows must never optimistically delete a task"
+    );
     assert!(
         !linux.contains("unvalidated_native_scheduler"),
         "the default Linux backend must register the timer, not report a typed refusal"
     );
-    assert!(windows.contains("unvalidated_native_scheduler"));
     assert!(windows.contains(
         "native Task Scheduler ownership and ancestor trust are deferred to a later version"
     ));
     assert!(windows.contains("presenceAfterRefusal"));
-    assert!(windows.contains("PSIsContainer") && windows.contains("-Recurse -Force"));
-    assert!(windows.contains("<LogonType>InteractiveToken</LogonType>"));
-    assert!(windows.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+    assert!(windows.contains("PSIsContainer"));
 
     // The Linux install and uninstall must use the verified passwd account HOME
     // so the receipt unit path agrees with the live manager UnitPath, while the
@@ -312,6 +323,10 @@ fn scripts_use_native_triggers_and_record_non_pass_honestly() {
         "\"timer_unit\"",
         "\"enable_link\"",
         "\"exact_absent\"",
+        "\"cleanup_uninstall_exit\"",
+        "\"cleanup_uninstall_removed\"",
+        "\"harness_cleanup\"",
+        "\"audit_records\"",
     ] {
         assert!(
             linux.contains(evidence),
@@ -319,9 +334,51 @@ fn scripts_use_native_triggers_and_record_non_pass_honestly() {
         );
     }
 
+    // Every post-install failure must be able to clean up through the product's
+    // own uninstall bound to this run's isolated receipt, never a guessed name.
+    assert!(linux.contains("CLEANUP_ARMED='true'"));
+    assert!(linux.contains("cleanup_product_uninstall"));
+    assert!(linux.contains("RECEIPT_PATH=\"$STATE_DIR/install-receipt.json\""));
+    assert!(linux.contains("no install receipt owned by this run is present"));
+    assert!(linux.contains("the product uninstall was already attempted"));
+    assert!(linux.contains("if [[ \"$status\" != pass ]]"));
+    assert!(linux.contains("cleanup_product_uninstall\n  fi"));
+
+    // Presence must distinguish a missing directory from an empty one, and the
+    // only directory cleanup outside the product is exact rmdir of scaffolding
+    // this run created while it is still empty.
+    assert!(linux.contains("printf 'absent\\t.\\n'"));
+    assert!(linux.contains("printf 'dir\\t.\\n'"));
+    assert!(linux.contains("-type d -o -type f -o -type l"));
+    assert!(linux.contains("HARNESS_CREATED_DIRS"));
+    assert!(linux.contains("cleanup_harness_scaffolding"));
+    assert!(linux.contains("rmdir -- \"$path\""));
+    assert!(linux.contains("retained-nonempty"));
+    assert!(linux.contains("remaining+=(\"$path\")"));
+    assert!(linux.contains("prepare_harness_scaffolding"));
+
+    // The live manager must run the exact binary and argument vector, and the
+    // scheduled child must produce a fresh positive audit record for the real
+    // aged legacy Cargo artifact inside this trigger window.
+    assert!(linux.contains("-p ExecStart --value"));
+    assert!(linux.contains("argv[]="));
+    assert!(linux.contains("FERUN_HOSTED_LEGACY_CARGO"));
+    assert!(linux.contains("CARGO_INCREMENTAL=1"));
+    assert!(linux.contains("expected-artifact-path"));
+    assert!(linux.contains("ferun.audit/v1"));
+    assert!(linux.contains("START_MS=\"$(date +%s%3N)\""));
+    assert!(linux.contains("END_MS=\"$(date +%s%3N)\""));
+    assert!(linux.contains("timeout --signal=TERM"));
+    assert!(linux.contains("--cargo \"$LEGACY_CARGO\""));
+    assert!(
+        !linux.contains(">\"$AUDIT_PATH\"") && !linux.contains(">>\"$AUDIT_PATH\""),
+        "the harness must not write the audit file itself"
+    );
+
     // Windows accepts only the exact deferred-v0.1 refusal as a pass for this
     // release, including its exact exit code, and only after proving no task or
-    // owned file was created.
+    // owned file was created. A native success is always a failure and any
+    // cleanup requires this run's isolated receipt.
     assert!(windows.contains("$script:InstallExit -ne 1"));
     assert!(windows.contains("deferred-v0.1"));
     assert!(windows.contains("$expectedReason"));
@@ -329,7 +386,20 @@ fn scripts_use_native_triggers_and_record_non_pass_honestly() {
         "[string]::Equals($script:InstallReason, $expectedReason, [System.StringComparison]::Ordinal)"
     ));
     assert!(windows.contains("deferred_v0_1"));
-    assert!(windows.contains("Finish 'pass' 0"));
+    assert!(windows.contains("install unexpectedly succeeded with exit code 0"));
+    assert!(windows.contains("Invoke-ProvenCleanup"));
+    assert!(windows.contains("no install receipt owned by this run is present"));
+    assert!(windows.contains("$script:UninstallAttempted"));
+    assert!(
+        !windows.contains("Remove-Item -LiteralPath $script:Root"),
+        "Windows must not recursively delete the isolated evidence root"
+    );
+    assert!(windows.contains("Join-Path $stateDir 'install-receipt.json'"));
+    assert_eq!(
+        windows.matches("Finish 'pass' 0").count(),
+        1,
+        "Windows must have exactly one passing outcome: the exact deferred refusal"
+    );
 
     // Elevated access is limited to the two non-interactive linger calls the
     // user expressly authorized for the verified hosted account; nothing that
@@ -389,6 +459,10 @@ fn linux_script_has_an_inert_check_path() {
     assert_eq!(result["trigger_count"], 0);
     assert_eq!(result["hook_installed"], false);
     assert_eq!(result["scheduler_registered"], false);
+    assert_eq!(result["audit_records"], 0);
+    assert_eq!(result["cleanup_uninstall_exit"], "");
+    assert_eq!(result["cleanup_uninstall_removed"], false);
+    assert_eq!(result["harness_cleanup"], "");
 
     // The inert path must not have produced real install/uninstall evidence.
     for forbidden in [
@@ -397,6 +471,7 @@ fn linux_script_has_an_inert_check_path() {
         "uninstall.stdout",
         "uninstall.stderr",
         "trigger.stdout",
+        "audit.jsonl",
     ] {
         assert!(
             !artifact.join(forbidden).exists(),

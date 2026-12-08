@@ -17,11 +17,13 @@
 # is as visible as a pass.
 #
 # On Linux the validated user systemd timer is registered by the default build,
-# so the Linux script proves the full lifecycle. On Windows the current product
-# intentionally refuses before any owned file or scheduler entry is created;
-# the Windows script passes only when that exact deferred-v0.1 exit code and
-# reason are observed and the task and owned files remain absent. Any other
-# refusal or a missing registration fails closed.
+# so the Linux script proves the full lifecycle with a real legacy Cargo fixture
+# and a positive ferun.audit/v1 record written by the scheduled maintenance
+# child. On Windows the current product intentionally refuses before any owned
+# file or scheduler entry is created; the Windows script has exactly one passing
+# path: that exact deferred-v0.1 exit code and reason observed with the task and
+# owned files still absent. An unexpected successful native install is a
+# failure, not a second lifecycle pass.
 #
 # The Linux and Windows jobs are intentionally separate so a platform-specific
 # product implementation can land in separate scheduler files later without
@@ -87,6 +89,21 @@ jobs:
         run: |
           rustc --version
           cargo --version
+      - name: Install pinned legacy Cargo 1.91.1 for the real target fixture
+        shell: bash
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal
+          legacy_cargo="$(rustup which --toolchain 1.91.1 cargo)"
+          legacy_rustc="$(rustup which --toolchain 1.91.1 rustc)"
+          case "$("$legacy_cargo" --version)" in
+            "cargo 1.91.1 "*) ;;
+            *)
+              printf 'error: expected cargo 1.91.1, got %s\n' "$("$legacy_cargo" --version)" >&2
+              exit 1
+              ;;
+          esac
+          printf 'FERUN_HOSTED_LEGACY_CARGO=%s\n' "$legacy_cargo" >>"$GITHUB_ENV"
+          printf 'FERUN_HOSTED_LEGACY_RUSTC=%s\n' "$legacy_rustc" >>"$GITHUB_ENV"
       - name: Build ferun
         shell: bash
         run: cargo build --locked --bin ferun
