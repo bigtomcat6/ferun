@@ -241,8 +241,9 @@ fn run_hook_seed_with(
             Stdio::null()
         })
         .stderr(Stdio::piped());
-    if no_local_reuse {
-        command.arg("--no-local-reuse");
+    if !no_local_reuse {
+        // Member reuse is an explicit opt-in; the default child seed is cold.
+        command.arg("--reuse-members");
     }
     // Resolve the exact Cargo home this seed child will use before spawn. Only
     // the evidence request observes it; default hook behavior is unchanged.

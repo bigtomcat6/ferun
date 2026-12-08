@@ -14,8 +14,8 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 ferun {du,gc,seed,dedupe} [PATH ...] [--json] [--config FILE]
 ferun gc TARGET --worktree WORKSPACE --cargo CARGO --apply [--audit FILE] [--json] [--config FILE]
-ferun seed DEST --donor SOURCE --cargo CARGO [--no-local-reuse] [--json]
-ferun install --inputs FILE --hook-root DIR --cargo CARGO [--no-local-reuse] [--no-slim-debuginfo] [--json]
+ferun seed DEST --donor SOURCE --cargo CARGO [--reuse-members] [--json]
+ferun install --inputs FILE --hook-root DIR --cargo CARGO [--reuse-members] [--no-slim-debuginfo] [--json]
 ferun uninstall [--json]
 ferun maintain --inputs FILE [--json]
 
@@ -51,9 +51,11 @@ Options:
   --hook-root DIR     install only: absolute hooks directory created and set as
                       global core.hooksPath only when effective config is absent.
   --donor DIR         seed only: donor worktree in the same Git repository.
-  --no-local-reuse    seed/install: drop every local whole unit. Without it,
-                      reviewed local units are kept; registry/git units are
-                      always preserved verbatim.
+  --reuse-members     seed/install: explicitly reuse reviewed local whole
+                      units. Reuse is off by default: without this exact flag
+                      every local unit is dropped and only registry/git units
+                      are preserved verbatim.
+  --no-local-reuse    Explicit legacy spelling for the default (members off).
   --no-slim-debuginfo install only: skip the default Cargo slim-debuginfo block.
   -h, --help          Show this help
   -V, --version       Show the package version
@@ -88,7 +90,9 @@ struct Args {
     cargo: Option<PathBuf>,
     /// seed only: donor worktree.
     donor: Option<PathBuf>,
-    /// seed only: `local_reuse == false`.
+    /// seed/install/hook-seed: explicit opt-in to local member reuse.
+    reuse_members: bool,
+    /// seed/install/hook-seed: explicit legacy opt-out (the default).
     no_local_reuse: bool,
     /// install/hook-seed only: owner-controlled inputs JSON.
     inputs: Option<PathBuf>,
@@ -134,6 +138,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<ParseOutcome, Strin
     let mut worktree = None;
     let mut cargo = None;
     let mut donor = None;
+    let mut reuse_members = false;
     let mut no_local_reuse = false;
     let mut inputs = None;
     let mut hook_root = None;
@@ -201,6 +206,14 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<ParseOutcome, Strin
                 "--donor" => {
                     donor = Some(option_path_value(&mut args, inline, "--donor")?);
                 }
+                "--reuse-members" => {
+                    if inline.is_some() {
+                        return Err(
+                            "--reuse-members takes no value; write the exact flag".to_owned()
+                        );
+                    }
+                    reuse_members = true;
+                }
                 "--no-local-reuse" => {
                     if inline.is_some() {
                         return Err(
@@ -254,6 +267,12 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<ParseOutcome, Strin
     }
 
     let command = command.ok_or_else(|| "missing command".to_owned())?;
+    if reuse_members && no_local_reuse {
+        return Err(
+            "--reuse-members and --no-local-reuse describe opposite member-reuse choices"
+                .to_owned(),
+        );
+    }
 
     match command {
         CommandKind::Seed => {
@@ -286,8 +305,11 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<ParseOutcome, Strin
             if donor.is_some() {
                 return Err("--donor is only valid with seed".to_owned());
             }
-            if no_local_reuse {
-                return Err("--no-local-reuse is only valid with seed or install".to_owned());
+            if reuse_members || no_local_reuse {
+                return Err(
+                    "--reuse-members/--no-local-reuse are only valid with seed or install"
+                        .to_owned(),
+                );
             }
             if inputs.is_some() || hook_root.is_some() || no_slim_debuginfo {
                 return Err("--inputs/--hook-root/--no-slim-debuginfo are install-only".to_owned());
@@ -333,8 +355,11 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<ParseOutcome, Strin
             if donor.is_some() {
                 return Err("--donor is only valid with seed".to_owned());
             }
-            if no_local_reuse {
-                return Err("--no-local-reuse is only valid with seed or install".to_owned());
+            if reuse_members || no_local_reuse {
+                return Err(
+                    "--reuse-members/--no-local-reuse are only valid with seed or install"
+                        .to_owned(),
+                );
             }
             if inputs.is_some() || hook_root.is_some() || no_slim_debuginfo {
                 return Err("--inputs/--hook-root/--no-slim-debuginfo are install-only".to_owned());
@@ -350,7 +375,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<ParseOutcome, Strin
             if worktree.is_some() || cargo.is_some() || hook_root.is_some() {
                 return Err("maintain accepts only --inputs and --json".to_owned());
             }
-            if no_local_reuse || no_slim_debuginfo {
+            if reuse_members || no_local_reuse || no_slim_debuginfo {
                 return Err("maintain accepts only --inputs and --json".to_owned());
             }
             let Some(inputs) = &inputs else {
@@ -401,7 +426,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<ParseOutcome, Strin
             if cargo.is_some() || inputs.is_some() || hook_root.is_some() {
                 return Err("uninstall accepts only --json".to_owned());
             }
-            if no_local_reuse || no_slim_debuginfo {
+            if reuse_members || no_local_reuse || no_slim_debuginfo {
                 return Err("uninstall accepts only --json".to_owned());
             }
         }
@@ -460,6 +485,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<ParseOutcome, Strin
         worktree,
         cargo,
         donor,
+        reuse_members,
         no_local_reuse,
         inputs,
         hook_root,
@@ -651,7 +677,7 @@ fn run_seed(args: &Args) -> ExitCode {
         destination_worktree: destination.clone(),
         donor_worktree: donor,
         cargo,
-        local_reuse: !args.no_local_reuse,
+        local_reuse: args.reuse_members && !args.no_local_reuse,
     };
     match crate::seed::entry::run_seed_command(&options) {
         Ok(report) => {
@@ -691,7 +717,7 @@ fn run_seed(args: &Args) -> ExitCode {
     // The parser already validated the seed bindings. Touch the seed-only
     // fields here so a non-macOS build keeps the complete CLI surface without
     // dead-code warnings, while this refusal still inspects and writes nothing.
-    let _ = (&args.donor, args.no_local_reuse);
+    let _ = (&args.donor, args.reuse_members, args.no_local_reuse);
     // Seed requires one native whole-directory APFS clone. Other platforms
     // have no reviewed directory-clone backend, so refuse before inspecting a
     // destination, running Cargo, creating staging, or writing any path.
@@ -719,7 +745,7 @@ fn run_install(args: &Args) -> ExitCode {
         inputs,
         hook_root,
         cargo,
-        args.no_local_reuse,
+        args.no_local_reuse || !args.reuse_members,
         args.no_slim_debuginfo,
     ) {
         Ok(options) => options,
@@ -836,7 +862,7 @@ fn run_hook_seed(args: &Args) -> ExitCode {
         inputs,
         worktree,
         args.cargo.as_deref(),
-        args.no_local_reuse,
+        !args.reuse_members,
     ) {
         Ok(report) => {
             if args.json {
@@ -1280,6 +1306,7 @@ mod tests {
             worktree: None,
             cargo: None,
             donor: None,
+            reuse_members: false,
             no_local_reuse: false,
             inputs: None,
             hook_root: None,
@@ -1365,6 +1392,7 @@ mod tests {
     fn help_describes_the_ordinary_seed_and_trusted_gc_surface() {
         assert!(USAGE.contains("seed DEST"), "{USAGE}");
         assert!(USAGE.contains("--donor"), "{USAGE}");
+        assert!(USAGE.contains("--reuse-members"), "{USAGE}");
         assert!(USAGE.contains("--no-local-reuse"), "{USAGE}");
         assert!(USAGE.contains("--worktree"), "{USAGE}");
         assert!(USAGE.contains("--cargo"), "{USAGE}");
@@ -1373,7 +1401,6 @@ mod tests {
             "--trial-root",
             "--trial-worktree",
             "--trial-cargo",
-            "--reuse-members",
             "FERUN_HOSTED_TRIAL",
             "hosted trial",
         ] {
@@ -1398,6 +1425,7 @@ mod tests {
         assert_eq!(args.paths, vec![PathBuf::from(&destination)]);
         assert_eq!(args.donor, Some(PathBuf::from(&donor)));
         assert_eq!(args.cargo, Some(PathBuf::from(&cargo)));
+        assert!(!args.reuse_members, "member reuse must default off");
         assert!(!args.no_local_reuse);
 
         let donor_equals = format!("--donor={donor}");
@@ -1417,7 +1445,21 @@ mod tests {
         assert_eq!(args.donor, Some(PathBuf::from(&donor)));
         assert_eq!(args.cargo, Some(PathBuf::from(&cargo)));
         assert!(args.no_local_reuse);
+        assert!(!args.reuse_members);
         assert!(args.json);
+
+        let ParseOutcome::Run(args) = parse_args(&[
+            "seed",
+            &destination,
+            &donor_equals,
+            &cargo_equals,
+            "--reuse-members",
+        ])
+        .unwrap() else {
+            panic!("expected run");
+        };
+        assert!(args.reuse_members);
+        assert!(!args.no_local_reuse);
     }
 
     #[test]
@@ -1552,7 +1594,22 @@ mod tests {
                 "/cargo",
                 "--reuse-members"
             ])
-            .is_err()
+            .is_ok(),
+            "--reuse-members is the explicit member-reuse opt-in"
+        );
+        assert!(
+            parse_args(&[
+                "seed",
+                "/dst",
+                "--donor",
+                "/donor",
+                "--cargo",
+                "/cargo",
+                "--reuse-members",
+                "--no-local-reuse"
+            ])
+            .is_err(),
+            "the two member-reuse choices conflict"
         );
 
         assert!(parse_args(&["gc", "target", "--donor", "/donor"]).is_err());
@@ -1595,12 +1652,7 @@ mod tests {
         assert!(parse_args(&["dedupe", "target", "--cargo", "/cargo"]).is_err());
         assert!(parse_args(&["du", "target", "--donor", "/donor"]).is_err());
 
-        for removed in [
-            "--trial-root",
-            "--trial-worktree",
-            "--trial-cargo",
-            "--reuse-members",
-        ] {
+        for removed in ["--trial-root", "--trial-worktree", "--trial-cargo"] {
             let error = parse_args(&["seed", "/dst", removed, "/x"]).unwrap_err();
             assert!(error.contains("unknown option"), "{removed}: {error}");
         }
@@ -1746,7 +1798,7 @@ mod tests {
             &hook_root,
             "--cargo",
             &cargo,
-            "--no-local-reuse",
+            "--reuse-members",
             "--no-slim-debuginfo",
             "--json",
         ])
@@ -1757,9 +1809,25 @@ mod tests {
         assert_eq!(args.inputs, Some(PathBuf::from(&inputs)));
         assert_eq!(args.hook_root, Some(PathBuf::from(&hook_root)));
         assert_eq!(args.cargo, Some(PathBuf::from(&cargo)));
-        assert!(args.no_local_reuse);
+        assert!(args.reuse_members);
+        assert!(!args.no_local_reuse);
         assert!(args.no_slim_debuginfo);
         assert!(args.json);
+
+        let ParseOutcome::Run(args) = parse_args(&[
+            "install",
+            "--inputs",
+            &inputs,
+            "--hook-root",
+            &hook_root,
+            "--cargo",
+            &cargo,
+        ])
+        .unwrap() else {
+            panic!("expected run");
+        };
+        assert!(!args.reuse_members, "install must default member reuse off");
+        assert!(!args.no_local_reuse);
 
         let ParseOutcome::Run(args) = parse_args(&["uninstall", "--json"]).unwrap() else {
             panic!("expected run");
@@ -1776,7 +1844,7 @@ mod tests {
             &inputs,
             "--worktree",
             &worktree,
-            "--no-local-reuse",
+            "--reuse-members",
         ])
         .unwrap() else {
             panic!("expected run");
@@ -1784,7 +1852,7 @@ mod tests {
         assert_eq!(args.command, CommandKind::HookSeed);
         assert_eq!(args.inputs, Some(PathBuf::from(&inputs)));
         assert_eq!(args.worktree, Some(PathBuf::from(&worktree)));
-        assert!(args.no_local_reuse);
+        assert!(args.reuse_members);
     }
 
     #[test]

@@ -89,7 +89,9 @@ pub struct HookSpec {
     pub inputs: PathBuf,
     /// Absolute pinned Cargo executable passed to the real seed attempt.
     pub cargo: PathBuf,
-    /// Pass `--no-local-reuse` through to the seed attempt.
+    /// Pass `--reuse-members` through to the seed attempt when false.
+    ///
+    /// Member reuse is explicit opt-in; the default hook seed is cold.
     pub no_local_reuse: bool,
     /// Preserved hooks to chain, in order.
     pub chain: Chain,
@@ -262,9 +264,9 @@ fn render_script(
     let inputs = quote_posix(text(inputs, "maintenance inputs"));
     let cargo = quote_posix(text(cargo, "pinned cargo"));
     let reuse_flag = if no_local_reuse {
-        "'--no-local-reuse'"
-    } else {
         "''"
+    } else {
+        "'--reuse-members'"
     };
 
     let mut script = String::new();
@@ -467,7 +469,7 @@ mod tests {
             ferun_executable: PathBuf::from("/opt/ferun's bin/ferun"),
             inputs: PathBuf::from("/home/test/.local/state/ferun/inputs.json"),
             cargo: PathBuf::from("/home/test/.rustup/toolchains/stable/bin/cargo"),
-            no_local_reuse: true,
+            no_local_reuse: false,
             chain,
         }
     }
@@ -490,8 +492,17 @@ mod tests {
             "existing_hook_0='/home/test/.config/git/hooks/post-checkout.ferun-original-v1'"
         ));
         assert!(text.contains(r#""$existing_hook_0" "$@""#));
-        assert!(text.contains("local_reuse_flag='--no-local-reuse'"));
+        assert!(text.contains("local_reuse_flag='--reuse-members'"));
         assert!(text.contains("$local_reuse_flag"));
+
+        let mut cold_spec = spec(Chain::default());
+        cold_spec.no_local_reuse = true;
+        let cold_plan = super::plan(&cold_spec).unwrap();
+        let cold = std::str::from_utf8(&cold_plan.contents).unwrap();
+        assert!(
+            cold.contains("local_reuse_flag=''"),
+            "the default hook seed must not opt into member reuse:\n{cold}"
+        );
     }
 
     #[test]

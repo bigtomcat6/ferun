@@ -17,7 +17,7 @@
 //! root. It invokes the ordinary production interface verbatim:
 //!
 //! ```text
-//! ferun seed DST --donor DONOR --cargo CARGO
+//! ferun seed DST --donor DONOR --cargo CARGO --reuse-members
 //! ```
 //!
 //! `leaf` is a pure workspace member and must be admitted, so recipient Cargo
@@ -39,7 +39,7 @@
 //! directory remains beside the destination.
 //!
 //! Two further cases use the same fixture and `ferun seed DEST --donor DONOR
-//! --cargo CARGO` interface:
+//! --cargo CARGO --reuse-members` interface:
 //!
 //! * A local proc macro expands by reading a consumer-package file that rustc
 //!   never records in dep-info. The consumer's raw `.d` and Cargo's encoded
@@ -581,13 +581,14 @@ impl HostedFixture {
             stdout.contains("seed DEST")
                 && stdout.contains("--donor")
                 && stdout.contains("--cargo")
+                && stdout.contains("--reuse-members")
                 && stdout.contains("--no-local-reuse"),
             "{} does not expose the ordinary member seed surface\nstdout:\n{}",
             self.ferun.display(),
             preview(&output.stdout)
         );
         assert!(
-            !stdout.contains("--trial-") && !stdout.contains("--reuse-members"),
+            !stdout.contains("--trial-"),
             "{} still exposes the removed hosted trial surface\nstdout:\n{}",
             self.ferun.display(),
             preview(&output.stdout)
@@ -733,6 +734,7 @@ impl HostedFixture {
             .arg(&donor)
             .arg("--cargo")
             .arg(&self.cargo)
+            .arg("--reuse-members")
             .output()
             .unwrap_or_else(|error| panic!("run ferun seed: {error}"));
         assert_success(&output, "ferun seed ...");
@@ -907,7 +909,8 @@ impl HostedFixture {
             .arg("--donor")
             .arg(donor)
             .arg("--cargo")
-            .arg(&self.cargo);
+            .arg(&self.cargo)
+            .arg("--reuse-members");
         for (key, value) in extra_env {
             command.env(key, value);
         }

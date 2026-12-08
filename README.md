@@ -22,7 +22,7 @@ ferun du     [PATH ...] [--json] [--config FILE]
 ferun gc     [PATH ...] [--json] [--config FILE]
 ferun gc     TARGET --worktree WORKSPACE --cargo CARGO --apply [--audit FILE] [--json] [--config FILE]
 ferun gc     TARGET ... --apply [--audit FILE] [--json] [--config FILE]
-ferun seed   DEST --donor SOURCE --cargo CARGO [--no-local-reuse] [--json]
+ferun seed   DEST --donor SOURCE --cargo CARGO [--reuse-members] [--json]
 ferun dedupe [PATH ...] [--json] [--config FILE]
 ferun dedupe TARGET ... --apply [--audit FILE] [--json] [--config FILE]
 ```
@@ -56,14 +56,26 @@ ferun dedupe TARGET ... --apply [--audit FILE] [--json] [--config FILE]
 * `seed` clones one donor worktree target into the absent `DEST/target` on
   macOS APFS. The donor and destination must belong to the same Git repository
   and share a volume. The commits need not match: equivalent locked Cargo
-  metadata and matching Cargo/rustc configuration inputs are the gate. By
-  default reviewed local whole units are preserved and every rejected local
-  unit is pruned; `--no-local-reuse` drops every local unit. Registry and git
-  units are preserved verbatim. A seed always writes one JSON object to stdout
+  metadata and matching Cargo/rustc configuration inputs are the gate. Local
+  member reuse is explicitly opt-in: only `--reuse-members` preserves reviewed
+  local whole units, and every rejected local unit is pruned. Without the flag
+  (and with the legacy `--no-local-reuse` spelling) every local unit is
+  dropped. Registry and git units are preserved verbatim. A seed always writes
+  one JSON object to stdout
   (including a structured refusal), creates no target when nothing publishable
   exists, and never claims Cargo freshness; the recipient Cargo invocation is
   the measurement. `seed` is not available on non-macOS platforms and does not
   take `--apply`, `--audit`, or `--config`.
+
+  Reused member DWARF keeps the donor's compilation paths. A user-supplied
+  literal CLI LLDB mapping (`settings append target.source-map <donor>
+  <receiver>`) can render a reused rlib's line and source from the receiver in
+  a scratch test, but Ferun does not install or manage `~/.lldbinit` and makes
+  no automatic per-working-directory mapping claim. Copied executables can
+  also carry Mach-O `N_OSO` debug-map references to donor target object files;
+  a pure source map did not restore those in testing. CodeLLDB's configured
+  `sourceMap` is separate and is not automatic. Automatic debugger source
+  resolution after donor removal is unverified.
 * `dedupe` groups byte-identical regular files that share a volume, are at
   least the configured floor (hard minimum 16 KiB), and are single-link. It
   replaces destinations only with a verified native copy-on-write clone:

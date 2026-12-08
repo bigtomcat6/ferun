@@ -5,7 +5,7 @@
 //! The planned user-facing command is:
 //!
 //! ```text
-//! ferun seed DEST --donor SOURCE --cargo ABSOLUTE_REAL_CARGO [--no-local-reuse]
+//! ferun seed DEST --donor SOURCE --cargo ABSOLUTE_REAL_CARGO [--reuse-members]
 //! ```
 //!
 //! It seeds an absent `<DEST>/target` from a donor worktree of the same Git
@@ -18,11 +18,14 @@
 //! complete whole-package file sets, bytes, `.d` sources, encoded environment,
 //! and the observed closure. Changed or unknown local inputs are omitted.
 //!
-//! By default the seed clones the donor target with one native same-volume
-//! copy-on-write directory clone and prunes every local unit the member
-//! planner rejects. Registry and git units are opaque terminals preserved
-//! verbatim: bytes, extended attributes, ACLs, symlinks and timestamps survive.
-//! `--no-local-reuse` opts out of local reuse and prunes every local unit.
+//! Every seed clones the donor target with one native same-volume
+//! copy-on-write directory clone. With `--reuse-members` it keeps the local
+//! units the member planner admits and prunes the rest. Local member reuse is
+//! off by default: without `--reuse-members` every local unit is pruned and
+//! only registry/git units are preserved. The legacy `--no-local-reuse`
+//! spelling still names the default. Registry and git units are opaque
+//! terminals preserved verbatim: bytes, extended attributes, ACLs, symlinks
+//! and timestamps survive.
 //!
 //! A successful seed always writes one JSON object to stdout with real
 //! `admitted`, `excluded`, `cold_locals` and `external_units` counts, the
@@ -78,7 +81,7 @@ pub const SEED_REPORT_SCHEMA: &str = "ferun.seed/v1";
 ///
 /// The integrator constructs this from the planned CLI
 /// `ferun seed DEST --donor SOURCE --cargo ABSOLUTE_REAL_CARGO
-/// [--no-local-reuse]`; `local_reuse` is `!no_local_reuse`.
+/// [--reuse-members]`; `local_reuse` is true only for the explicit opt-in.
 #[derive(Debug, Clone)]
 pub struct SeedOptions {
     pub destination_worktree: PathBuf,
