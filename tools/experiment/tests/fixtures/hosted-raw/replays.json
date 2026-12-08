@@ -63,12 +63,6 @@
       "required_for_full": false
     },
     {
-      "group": "lldb",
-      "id": "lldb.no-hit",
-      "reason": "Artifact 47845324951 supplies the authentic stopped scenario, stack, and symbol-lookup shapes but no probe that ran, printed the program marker, and missed its breakpoint. The production no-hit branch remains without an authentic replay.",
-      "required_for_full": false
-    },
-    {
       "group": "disk",
       "id": "stat.z-only-stream",
       "reason": "The captures carry `stat -f '%d %i %m %z ...'` identity output but no exact `stat -f '%z'` stream. The shell seam selects the authentic %z field in test code; this is not presented as an exact-command capture.",
@@ -379,6 +373,33 @@
       "kind": "lldb.log",
       "samples": [
         "lldb.rust_symbol_lookup"
+      ]
+    },
+    {
+      "expect": {
+        "argv": [
+          "/usr/bin/lldb",
+          "--batch"
+        ],
+        "caller_completed": true,
+        "displayed_path_marker": false,
+        "diagnostic": "/Users/runner/work/_temp/scenario-one/ferun-members/report/provenance/unit-fresh-hydration_context/diagnostic",
+        "exited_zero": true,
+        "frame_info_present": false,
+        "launched": true,
+        "lldb_error": true,
+        "no_hit": true,
+        "no_locations": true,
+        "ran_and_exited": true,
+        "resolved": false,
+        "status": "ran_no_hit",
+        "stopped": false,
+        "tool_failure": false
+      },
+      "id": "lldb.fresh-hydration-no-hit",
+      "kind": "lldb.log",
+      "samples": [
+        "lldb.fresh_hydration_no_hit"
       ]
     },
     {

@@ -45,6 +45,14 @@ rewrites a byte or flags captured whitespace.
   `st_rdev` identities used by the pure volume-authority decision; `st_dev`
   remains the path/FD accounting value.  No raw stream or measured value is
   rewritten, and replay mutations exist only in memory.
+- `formal/manifest.json` and `formal/raw/` contain the one byte-for-byte
+  `lldb.fresh_hydration_no_hit` stream consumed by the no-hit replay from
+  formal scenario run `47956854960` (head
+  `39528135b3fa31a5f5493b8e199538e53158d890`, `macos-26-intel` x86_64,
+  macOS 26.6.1 / 25G76).  The manifest records the job, exact command,
+  artifact path, status, byte count, and SHA-256.  The stream has a pending
+  breakpoint with no locations, the caller marker, and a clean exit without a
+  stop; it is replayed through `parse_lldb` and `run_lldb`.
 - `replays.json` maps sample IDs to production parser seams and records the
   required groups and honest gaps.
 

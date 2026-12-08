@@ -26,7 +26,8 @@ production behaviour as it is and records the observation here.
 | Source | Location | Provenance | Status |
 | --- | --- | --- | --- |
 | Hosted sample capture run `47840685697` attempt 1 | `fixtures/hosted-raw/manifest.json`, `raw/` | Public GitHub Actions artifact `ferun-hosted-sample-capture-47840685697-1`, head `afe5b2515ebc51b6fea11cab7379ebf7e43a628e`, macOS 26.7.2 (25G332), `macos-26` arm64 | Partial capture, pruned to the 25 streams actually consumed by the replay (75 stdout/stderr/status files). The original 103-sample artifact had disk/git/launchctl/meta/volume; cargo/rustc were unavailable, so cargo/macho/dwarfdump/lldb never ran. Three successful `launchctl print` streams contained host-inherited `SSH_AUTH_SOCK` and were withheld; only safe absence and exit-only streams remain. D added mdutil, stat identity, launchctl absence/exit-only/domain-print streams from the same artifact. Unreferenced streams were pruned. |
-| Secure hosted sample capture run `47845324951` attempt 1 | `fixtures/hosted-raw/secure/manifest.json`, `secure/raw/` | Public GitHub Actions artifact `ferun-hosted-sample-capture-47845324951-1`, head `8b3ce4f270db945ac118d594378b66349a3624f5`, macOS 26.7.2 (25G332), `macos-26` arm64 | Selected 14 byte-for-byte streams for cargo, dwarfdump, lldb, and Mach-O. D added the authentic `lldb.rust_stack` and `lldb.rust_symbol_lookup` streams; no authentic no-hit probe exists. The collector's successful `launchctl print` path is exits-only by design; no inherited environment is captured. The app `otool -L` stream was overwritten by `otool -l` on the case-insensitive runner, so only the lowercase load-command stream is retained and replayed. |
+| Secure hosted sample capture run `47845324951` attempt 1 | `fixtures/hosted-raw/secure/manifest.json`, `secure/raw/` | Public GitHub Actions artifact `ferun-hosted-sample-capture-47845324951-1`, head `8b3ce4f270db945ac118d594378b66349a3624f5`, macOS 26.7.2 (25G332), `macos-26` arm64 | Selected 14 byte-for-byte streams for cargo, dwarfdump, lldb, and Mach-O. D added the authentic `lldb.rust_stack` and `lldb.rust_symbol_lookup` streams. The collector's successful `launchctl print` path is exits-only by design; no inherited environment is captured. The app `otool -L` stream was overwritten by `otool -l` on the case-insensitive runner, so only the lowercase load-command stream is retained and replayed. |
+| Formal scenario run `47956854960` attempt 1 | `fixtures/hosted-raw/formal/manifest.json`, `formal/raw/` | Public GitHub Actions artifact `scenario-one-formal-on-ferun-members-47956854960-1`, head `39528135b3fa31a5f5493b8e199538e53158d890`, macOS 26.6.1 (25G76), `macos-26-intel` x86_64 | One byte-for-byte stream: `lldb.fresh_hydration_no_hit` from `report/provenance/unit-fresh-hydration_context/lldb-phase1-recipient.log`. The recipient breakpoint was pending with no locations, the process launched and printed `PROVENANCE_CALLED`, then exited 0 without stopping. This is the genuine ran-no-hit probe that closes the prior LLDB gap. |
 | Product scenario preflight run `47786309111` attempt 1 | `fixtures/hosted-raw/product/manifest.json` and `product/raw/` | Public GitHub Actions artifact from `experiment`, head `20d9f97cc928f7c8dfce8f5494b68fbf71850312` | Supplemental hosted product outputs pruned to the 6 streams consumed by the replay: raw `ferun.install/v1` report, maintenance envelope/sidecar, GC report/audit, bootstrap-before. The product `launchctl print` before/after streams contained host-inherited `SSH_AUTH_SOCK` and were withheld. |
 | Product install-diagnostics run `47714072262` attempt 1 | `product/raw/product.bootstrap_before.stdout` | Public GitHub Actions artifact from `experiment`, head `2b0321f0396f446715365302f164c7729c1750ed` | Supplemental hosted product launchd diagnostic input actually consumed by the replay; unreferenced diagnostics outputs were pruned. |
 | APFS identity diagnostic run `47952961679` attempt 1 | `fixtures/hosted-raw/apfs-identity/` (`manifest.json`, `report.json`, `commands.json`, `provenance.json`, `raw/`) | Public GitHub Actions artifact `ferun-apfs-identity-47952961679-1`, head `472d408edf2ec1861c64b9a95a0c100c4279b58e`, macOS 26 (25G76), `macos-26-intel` x86_64, `ImageOS=macos26`, `ImageVersion=20260824.0517.1` | Exact `diskutil info -plist`, `hdiutil info/attach -plist`, and `/sbin/mount` streams plus the exact capture `report.json` and `commands.json`. The measured, System, and Data filesystem identities come from the report's `statvfs/fstatvfs f_fsid` and nofollow device-node `st_rdev`; `st_dev` is retained only for path/FD accounting. The report's diagnostic `authority.all_pass` is false only because the pre-B `st_dev`-distinct assumption collides for `/` and `/System/Volumes/Data`; the new decision compares `f_fsid`, which is distinct. `global_streams.full_b_claim_possible=true`. |
@@ -51,7 +52,7 @@ exact reasons, so it cannot be mistaken for a full-capture pass.
 | Test | What it executes | Authentic sample | Status |
 | --- | --- | --- | --- |
 | `HostedReplayManifestTests.test_manifests_and_raw_hashes_are_fail_closed` | Manifest schema, per-file SHA-256/byte count, status file, sample references | all manifests | pass |
-| `HostedReplayManifestTests.test_required_capture_groups_are_present` | Declared group coverage, fail closed under the static gate | all three manifests | pass |
+| `HostedReplayManifestTests.test_required_capture_groups_are_present` | Declared group coverage, fail closed under the static gate | all manifests | pass |
 | `HostedReplayManifestTests.test_declared_gaps_are_mapped_to_missing_groups` | Required gap list equals absent groups | manifest summary + `replays.json` | pass |
 | `HostedReplayManifestTests.test_required_groups_have_replay_bindings` | Every required group is actually referenced by a replay binding (no capture-only green) | all manifests + `replays.json` | pass |
 | `HostedReplayManifestTests.test_withheld_launchctl_streams_are_absent` | Withheld launchctl raw streams cannot be redistributed | withheld metadata | pass |
@@ -75,7 +76,8 @@ exact reasons, so it cannot be mistaken for a full-capture pass.
 | `HostedSecureAdapterTests.test_cargo_scenario_build_json_replay` | Scenario `run_metadata` index parser and `parse_build_json` compiler-artifact classifier | `cargo.metadata_full`, `cargo.build_json_clean` | pass |
 | `HostedSecureAdapterTests.test_dwarfdump_cu_adapter` | Provenance `parse_cus`/`inspect_cu` | `dwarfdump.debug_info_rlib` | pass |
 | `HostedSecureAdapterTests.test_lldb_log_adapter` | Provenance `parse_lldb` | `lldb.rust_scenario` | pass |
-| `HostedSecureAdapterTests.test_lldb_stack_and_symbol_lookup_shapes` | Provenance `parse_lldb` stop/frame detection and `lldb_output_text` echo filtering; authentic no-stop symbol lookup is not a stop | `lldb.rust_stack`, `lldb.rust_symbol_lookup` | pass; genuine no-hit probe gap |
+| `HostedSecureAdapterTests.test_lldb_stack_and_symbol_lookup_shapes` | Provenance `parse_lldb` stop/frame detection and `lldb_output_text` echo filtering; authentic no-stop symbol lookup is not a stop | `lldb.rust_stack`, `lldb.rust_symbol_lookup` | pass |
+| `HostedSecureAdapterTests.test_lldb_authentic_no_hit_replay` | Provenance `parse_lldb` pending/no-location shape and `run_lldb` ran-no-hit decision with the subprocess boundary replaced by the exact captured stream | `lldb.fresh_hydration_no_hit` | pass |
 | `HostedSecureAdapterTests.test_macho_capture_shape_replay` | Captured Mach-O `file`/`otool -l` shapes for the B product surface; no #5 production parser consumes them in this branch | `macho.file_*`, `macho.otool_l_*` | pass (capture integrity, not a parser replay; the `otool -L` app stream was lost to the case-insensitive capture path and is not replayed) |
 
 ## External parser inventory
@@ -108,7 +110,7 @@ exact reasons, so it cannot be mistaken for a full-capture pass.
 | `ferun maintain --help` | `maintain_help_supports` | `test_scenario_one_gc_evidence.MaintainProbeTests` | existing |
 | Donor `git worktree list --porcelain` and removal | Provenance `git_worktree_list`, `donor_registered`, `remove_donor` | `test_provenance_git_worktree_replay_and_donor_exits` | authentic |
 | `dwarfdump --debug-info` CU text | Provenance `parse_cus`, `inspect_cu` | `test_dwarfdump_cu_adapter` | authentic |
-| `lldb --batch` log | Provenance `parse_lldb`, `run_lldb` | `test_lldb_log_adapter`; `test_lldb_stack_and_symbol_lookup_shapes` | authentic scenario/stack/symbol lookup; genuine no-hit probe declared gap |
+| `lldb --batch` log | Provenance `parse_lldb`, `run_lldb` | `test_lldb_log_adapter`; `test_lldb_stack_and_symbol_lookup_shapes`; `test_lldb_authentic_no_hit_replay` | authentic scenario/stack/symbol lookup/no-hit |
 
 ### `tools/experiment/scripts/launchd-diagnostic.sh` and `launchd-evidence.sh`
 
@@ -155,7 +157,7 @@ exact reasons, so it cannot be mistaken for a full-capture pass.
 | Volume authority refusal before mutation | `VOLUME_VERIFY_PY.main` / `volume_operation` | `test_scenario_one_integrity.VolumeVerificationRefusalTests` | existing synthetic; authentic main path gap (requires device files) |
 | Launchd unknown/missing fields / non-idle baseline / no completion | `LAUNCHD_RUN_PY.state`, `baseline`, `completed` | `test_launchctl_absent_shape_rejected`; `test_launchctl_exit_only_and_domain_shapes`; existing launchd test | partial: authentic absence and domain-level rejection; success path withheld |
 | Launchd absence predicate (rc 113 + exact stderr + empty stdout) | Shell `captured_absence` | `test_launchctl_absence_shell_predicate_replay` | authentic user-domain accept; system-domain and extra-stdout reject |
-| LLDB ran-no-hit (launched, marker, exit 0, no stop) | Provenance `run_lldb`/`parse_lldb` | none | gap: no authentic no-hit probe stream |
+| LLDB ran-no-hit (launched, marker, exit 0, no stop) | Provenance `run_lldb`/`parse_lldb` | `test_lldb_authentic_no_hit_replay` | authentic no-hit probe from formal run `47956854960` |
 | Provenance not-applicable / not-run / selection-failed | Provenance `main` | `test_provenance_main_exit_only_statuses` | constructed filesystem |
 | Provenance phase-1/phase-2 tool failure, CU assertion, donor removal, artifact mutation, unexpected error (rc 3/4/5/6) | Provenance `main`, `run_lldb`, `run_dwarfdump`, `remove_donor` | `test_provenance_main_exit_only_statuses` covers early rcs; `test_scenario_one_install_hook` and the authentic dwarfdump/lldb/donor replay cover component parsers | gap: end-to-end rc 4/6/5 replay still needs a complete authentic provenance fixture |
 | Install report missing hook/config/inputs/receipt | `INSTALL_REPORT_PY.main` | `test_scenario_install_report_replay_is_fail_closed` | authentic report + fail-closed exit 3 |
@@ -208,13 +210,17 @@ exact reasons, so it cannot be mistaken for a full-capture pass.
    stdout+stderr and accepts only a zero exit, so the disable stream is
    accepted and the enabled streams are rejected.  No authentic `not indexed`
    or nonzero mdutil stream was captured.
-6. **LLDB stack/symbol shapes are not a no-hit probe.** `lldb.rust_stack`
-   stops at the same breakpoint and carries frame/backtrace output but no
-   `PROVENANCE_DISPLAYED`/source markers because its command file is a
-   different probe.  `lldb.rust_symbol_lookup` exits 0 and resolves the symbol
-   without launching or stopping.  Neither is a ran-no-hit probe, so the
-   production `no_hit` branch remains a declared gap rather than a replay
-   claim.
+6. **LLDB stack/symbol shapes are not a no-hit probe; the formal run now
+   supplies one.** `lldb.rust_stack` stops at the same breakpoint and carries
+   frame/backtrace output but no `PROVENANCE_DISPLAYED`/source markers because
+   its command file is a different probe.  `lldb.rust_symbol_lookup` exits 0
+   and resolves the symbol without launching or stopping.  Neither is a
+   ran-no-hit probe.  `lldb.fresh_hydration_no_hit` from formal run
+   `47956854960` is the genuine shape: `Breakpoint 1: no locations (pending)`,
+   `PROVENANCE_CALLED`, launched, then exit 0 with no stop.  The replay feeds
+   those exact bytes to `parse_lldb` and to `run_lldb` with the subprocess
+   boundary replaced, and asserts the production no-hit status.  This replaces
+   the previous declared gap rather than adding a synthetic pass.
 7. **Domain-level launchctl output is not a job state.** The authentic
    `launchctl print-disabled gui/501` stream starts with a blank line and
    `disabled services = {`; `LAUNCHD_RUN_PY.state` rejects it.  Bootstrap,
@@ -229,7 +235,6 @@ exact reasons, so it cannot be mistaken for a full-capture pass.
 | --- | --- | --- |
 | Mach-O production parser | The secure capture now has authentic Mach-O `file`/`otool` shapes, but this branch's #5 harness has no production Mach-O parser to replay; it is capture integrity only. | B product parser replay (separate slice) |
 | mdutil nonzero/not-indexed branch | Enabled/disabled/disable streams and the zero-exit decision are authentic, but no captured stream contains the `not indexed` text or an authentic nonzero mdutil status. The nonzero gate is exercised only with authentic disabled bytes and a constructed status. | authentic `mdutil -s` nonzero stream and a `not indexed` status sample |
-| LLDB ran-no-hit branch | The authentic stack and symbol-lookup streams are not a ran-no-hit probe; no capture has a launched process that printed the program marker, exited 0, and missed the breakpoint. | authentic `lldb --batch` no-hit log |
 | Exact `stat -f '%z'` stream | The shell seam selects the authentic `%z` field from `stat -f '%d %i %m %z ...'`; the exact single-format command was not captured. | raw `stat -f '%z' <path>` stdout/stderr/status |
 | `du -sk` shell helper | No authentic `du -sk` stream is retained; `du_kib` still has no raw replay. | raw `du -sk <dir>` stream |
 | Product install receipt | `INSTALL_REPORT_PY` full success path needs the durable receipt JSON; the report replay stops at the missing-file exit. | raw `ferun.install.receipt/v1` from a disposable product install (C supplement) |
@@ -240,10 +245,10 @@ exact reasons, so it cannot be mistaken for a full-capture pass.
 | Successful `launchctl print` state/identity | Old capture/product print streams contained host-inherited `SSH_AUTH_SOCK`; they were withheld. The secure collector records present print as exits-only, so successful state/identity is not replayed. | exits-only or sanitized non-inheriting `launchctl print` shape |
 | Generic parser raw outputs | Sibling commit `3b4cf54` supplies byte-exact fixtures for `ferun_cli`, `audit`, and `seed_cases`. | `test_parser_raw_outputs.py` is wired into the static job separately; not duplicated in this replay |
 
-## D follow-up scope (e405d78 basis)
+## D follow-up scope (e405d78 basis; no-hit continuation at 3952813)
 
-The D slice reuses the same two public hosted artifacts and does not add a
-collector or a new capture workflow:
+The D slice reuses the same public hosted artifacts plus one formal-scenario
+stream and does not add a collector or a new capture workflow:
 
 - **mdutil**: `volume.mdutil_status_enabled`, `volume.mdutil_status_disabled`,
   and `volume.mdutil_disable` from `47840685697` drive the pure
@@ -252,7 +257,9 @@ collector or a new capture workflow:
 - **df/stat**: `free_mib` reads the authentic `disk.df_root` stream; `stat_size`
   reads the authentic `%z` field selected from `disk.stat_identity_root`.
 - **LLDB**: `lldb.rust_stack` and `lldb.rust_symbol_lookup` from `47845324951`
-  are replayed through `parse_lldb`/`lldb_output_text`.
+  are replayed through `parse_lldb`/`lldb_output_text`.  The no-hit continuation
+  adds `lldb.fresh_hydration_no_hit` from formal run `47956854960` and replays
+  it through `parse_lldb` and `run_lldb`.
 - **launchctl**: `bootstrap`, `kickstart`, `bootout`,
   `print_absent_after_bootout`, `print_absent_system`, and
   `print_disabled_domain` from `47840685697` drive the exit-only,
@@ -271,7 +278,7 @@ python3 -m unittest discover -s tools/experiment/tests \\
   -p 'test_scenario_one_hosted_replay.py' -v
 ```
 
-Result on this checkout: 26 tests, all passed.  The same command with `FERUN_HOSTED_REPLAY_REQUIRE_FULL=1` also passed.
+Result on this host: 34 tests, all passed.  The same command with `FERUN_HOSTED_REPLAY_REQUIRE_FULL=1` also passed.
 
 ```sh
 python3 -m unittest discover -s tools/experiment/tests \
@@ -286,15 +293,15 @@ FERUN_HOSTED_REPLAY_REQUIRE_FULL=1 python3 -m unittest discover \
   -s tools/experiment/tests -p 'test_scenario_one_hosted_replay.py' -v
 ```
 
-Result: 26 tests, all passed.  The launchctl success/identity replay is
+Result: 34 tests, all passed.  The launchctl success/identity replay is
 withheld rather than fed host-inherited bytes and is listed as a non-gated
-gap, not a green parser claim.  The authentic no-hit LLDB probe, exact
-`stat -f '%z'` stream, `du -sk` stream, and authentic nonzero mdutil stream
-also remain declared gaps rather than synthetic passes.
+gap, not a green parser claim.  The exact `stat -f '%z'` stream, `du -sk`
+stream, and authentic nonzero mdutil stream also remain declared gaps rather
+than synthetic passes.
 
-The full existing harness suite was also run.  It reported 486 tests with 6
-failures in `test_seed_cases.SeedCasesOracleTests` that reproduce on a clean
-`e405d78` worktree (`Ran 16 tests ... FAILED (failures=6)`), so they are
-pre-existing seed-oracle failures on this host, not effects of this work.  The
-D changes add five replay tests (21 -> 26) and do not modify the product
-authority, the collector, or `.github/workflows/experiment.yml`.
+This continuation ran only the targeted replay and parser suites above; the
+full harness suite was not rerun.  Earlier D validation reported six
+pre-existing `test_seed_cases.SeedCasesOracleTests` failures that reproduce on
+a clean `e405d78` worktree, so they are not effects of this work.  The D
+changes add replay tests and do not modify the product authority, the
+collector, or `.github/workflows/experiment.yml`.

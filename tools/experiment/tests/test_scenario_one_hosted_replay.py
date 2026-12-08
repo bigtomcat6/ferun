@@ -39,6 +39,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hosted-raw"
 CAPTURE_MANIFEST = FIXTURES / "manifest.json"
 PRODUCT_MANIFEST = FIXTURES / "product" / "manifest.json"
 SECURE_MANIFEST = FIXTURES / "secure" / "manifest.json"
+FORMAL_MANIFEST = FIXTURES / "formal" / "manifest.json"
 APFS_MANIFEST = FIXTURES / "apfs-identity" / "manifest.json"
 APFS_PROVENANCE = FIXTURES / "apfs-identity" / "provenance.json"
 APFS_REPORT = FIXTURES / "apfs-identity" / "report.json"
@@ -346,6 +347,9 @@ class HostedReplayBase(unittest.TestCase):
         cls.secure_document, cls.secure_samples = _load_manifest(
             SECURE_MANIFEST, FIXTURES / "secure", supplemental=True
         )
+        cls.formal_document, cls.formal_samples = _load_manifest(
+            FORMAL_MANIFEST, FIXTURES / "formal", supplemental=True
+        )
         cls.apfs_document, cls.apfs_samples = _load_manifest(
             APFS_MANIFEST, FIXTURES / "apfs-identity", supplemental=True
         )
@@ -386,16 +390,21 @@ class HostedReplayBase(unittest.TestCase):
             **cls.capture_samples,
             **cls.product_samples,
             **cls.secure_samples,
+            **cls.formal_samples,
             **cls.apfs_samples,
         }
         overlap = (
             set(cls.capture_samples) & set(cls.product_samples)
             | set(cls.capture_samples) & set(cls.secure_samples)
+            | set(cls.capture_samples) & set(cls.formal_samples)
             | set(cls.product_samples) & set(cls.secure_samples)
+            | set(cls.product_samples) & set(cls.formal_samples)
+            | set(cls.secure_samples) & set(cls.formal_samples)
             | set(cls.apfs_samples) & (
                 set(cls.capture_samples)
                 | set(cls.product_samples)
                 | set(cls.secure_samples)
+                | set(cls.formal_samples)
             )
         )
         if overlap:
@@ -413,6 +422,7 @@ class HostedReplayBase(unittest.TestCase):
             self.capture_document,
             self.product_document,
             self.secure_document,
+            self.formal_document,
             self.apfs_document,
         ):
             groups.update((document.get("summary") or {}).get("by_group") or {})
@@ -1605,6 +1615,80 @@ class HostedSecureAdapterTests(HostedReplayBase):
             lookup_parsed["resolved"],
             f"symbol lookup was mistaken for a resolved breakpoint: {lookup_parsed!r}",
         )
+
+    def test_lldb_authentic_no_hit_replay(self) -> None:
+        """Replay the genuine ran-no-hit probe through production ``run_lldb``.
+
+        Formal scenario run 47956854960 left the recipient breakpoint pending
+        with no locations, launched the diagnostic, printed the caller marker,
+        and exited zero without stopping.  The same bytes are fed to
+        ``parse_lldb`` and to ``run_lldb`` (with the subprocess boundary
+        replaced by a writer that emits the captured stream); neither the
+        parser nor the no-hit decision may be reimplemented in the test.
+        """
+
+        record = self.replay("lldb.fresh-hydration-no-hit")
+        sample = self._require_group("lldb", record["samples"][0])
+        module = _module(_provenance_body(), "provenance-lldb-no-hit")
+        parsed = module["parse_lldb"](sample.text, "SerializedDataId(id)")
+        for key in (
+            "no_locations",
+            "resolved",
+            "stopped",
+            "launched",
+            "exited_zero",
+            "caller_completed",
+            "displayed_path_marker",
+            "frame_info_present",
+            "lldb_error",
+        ):
+            self.assertEqual(
+                parsed[key], record["expect"][key],
+                f"{key}: observed {parsed!r} from authentic bytes "
+                f"{sample.text!r}; expected {record['expect'][key]!r}",
+            )
+
+        def fake_run(argv, **kwargs):
+            self.assertEqual(
+                argv[:2], record["expect"]["argv"],
+                f"unexpected LLDB invocation: {argv!r}",
+            )
+            self.assertEqual(
+                argv[4], record["expect"]["diagnostic"],
+                f"run_lldb did not pass the selected diagnostic: {argv!r}",
+            )
+            kwargs["stdout"].write(sample.text)
+            return subprocess.CompletedProcess(argv, sample.status, None, None)
+
+        module["subprocess"] = _fake_subprocess(run=fake_run)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prov = root / "prov"
+            (prov / "unit-fresh-hydration_context").mkdir(parents=True)
+            ctx = {
+                "prov_dir": str(prov),
+                "wt1": str(root / "wt-1"),
+                "donor": str(root / "wt-0"),
+                "lldb_path": record["expect"]["argv"][0],
+            }
+            unit = {
+                "label": "fresh-hydration_context",
+                "line": 50,
+                "source_abs_recipient": str(root / "wt-1" / "source.rs"),
+                "expected_line_text": "SerializedDataId(id)",
+            }
+            result = module["run_lldb"](
+                ctx, unit, record["expect"]["diagnostic"],
+                unit["source_abs_recipient"], 50, "SerializedDataId(id)",
+                "phase1-recipient",
+            )
+        for key in ("status", "no_hit", "tool_failure", "ran_and_exited",
+                    "caller_completed", "resolved", "stopped"):
+            self.assertEqual(
+                result[key], record["expect"][key],
+                f"{key}: observed {result!r} from authentic bytes "
+                f"{sample.text!r}; expected {record['expect'][key]!r}",
+            )
 
 
 if __name__ == "__main__":

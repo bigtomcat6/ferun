@@ -1,0 +1,15 @@
+(lldb) target create "/Users/runner/work/_temp/scenario-one/ferun-members/report/provenance/unit-fresh-hydration_context/diagnostic"
+Current executable set to '/Users/runner/work/_temp/scenario-one/ferun-members/report/provenance/unit-fresh-hydration_context/diagnostic' (x86_64).
+(lldb) command source -s 0 '/Users/runner/work/_temp/scenario-one/ferun-members/report/provenance/unit-fresh-hydration_context/lldb-phase1-recipient.commands'
+Executing commands in '/Users/runner/work/_temp/scenario-one/ferun-members/report/provenance/unit-fresh-hydration_context/lldb-phase1-recipient.commands'.
+(lldb) settings set target.process.stop-on-sharedlibrary-events false
+(lldb) settings set interpreter.prompt-on-quit false
+(lldb) breakpoint set --file "/Users/runner/work/_temp/scenario-one/ferun-members/private-volume-gr_nq9td/apfs/leptos/wt-1/hydration_context/src/lib.rs" --line 50
+Breakpoint 1: no locations (pending).
+WARNING:  Unable to resolve breakpoint to any actual locations.
+(lldb) run
+PROVENANCE_CALLED unit=fresh-hydration_context value=7
+Process 21811 launched: '/Users/runner/work/_temp/scenario-one/ferun-members/report/provenance/unit-fresh-hydration_context/diagnostic' (x86_64)
+Process 21811 exited with status = 0 (0x00000000)
+(lldb) frame info
+error: Command requires a process which is currently stopped.
