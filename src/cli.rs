@@ -1584,6 +1584,7 @@ mod tests {
             "--cargo must be absolute"
         );
         assert!(parse_args(&["seed", "/dst", "--no-local-reuse=1"]).is_err());
+        let cargo = native_absolute("cargo");
         assert!(
             parse_args(&[
                 "seed",
@@ -1591,7 +1592,7 @@ mod tests {
                 "--donor",
                 "/donor",
                 "--cargo",
-                "/cargo",
+                &cargo,
                 "--reuse-members"
             ])
             .is_ok(),
@@ -1604,7 +1605,7 @@ mod tests {
                 "--donor",
                 "/donor",
                 "--cargo",
-                "/cargo",
+                &cargo,
                 "--reuse-members",
                 "--no-local-reuse"
             ])
