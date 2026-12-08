@@ -1709,6 +1709,7 @@ class ScenarioOneSignedAccountingTests(unittest.TestCase):
                         "worktree": f"/wt-{index}",
                         "used_kib_before": before,
                         "used_kib_after": after,
+                        "net_df_delta_kib": after - before,
                         "metadata": {"used_kib_delta": 0},
                     }),
                     encoding="utf-8",
@@ -1801,6 +1802,28 @@ class ScenarioOneSignedAccountingTests(unittest.TestCase):
                 ],
                 [150, 120, 180, 170, 210],
             )
+
+            summary = (report / "summary.md").read_text(encoding="utf-8")
+            self.assertIn("build-only net df KiB", summary)
+            self.assertIn(
+                "signed workspace total (build-only, incl. maintenance) KiB",
+                summary,
+            )
+            self.assertNotIn("| net df KiB |", summary)
+            build_only_totals = [
+                row["build_only_wt_total_kib"]
+                for row in physical["worktrees"]
+            ]
+            net_df_deltas = [200, 130, 190, 180, 220]
+            for index, (net_df, workspace_total) in enumerate(
+                zip(net_df_deltas, build_only_totals)
+            ):
+                self.assertIn(
+                    f"| {net_df} | {workspace_total} |",
+                    summary,
+                    f"row {index} must carry its own build-only net df and "
+                    "signed workspace total",
+                )
 
             final_sample = report / "df" / "sample-final.json"
             unstable = json.loads(final_sample.read_text())

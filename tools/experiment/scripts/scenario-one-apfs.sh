@@ -25,6 +25,17 @@
 #          every hook-seeded recipient omits `--no-local-reuse`, so local reuse
 #          stays on by default.
 #
+# Debug-provenance probe: ferun-members is strict and fork is the matching
+# observational before/after control, both after the benchmark final df.  The
+# probe invokes plain CLI LLDB from the exact receiver worktree cwd with no
+# debugger settings override and no target.source-map, reports caller
+# completion plus the displayed file:line/source, and removes the donor only
+# after measurement.  `FERUN_SCENARIO_A_MAPPING=off|on` is an explicit
+# treatment switch, default off: `on` requires a positive exact phase-2 stop
+# for ferun-members, while a genuine fork no-hit remains observational and is
+# never converted into a pass.  The A6 treatment is reported from the actual
+# arm/install mode and actual probe evidence.
+#
 # Bootstrap/-Z policy: the harness only forbids *adding* RUSTC_BOOTSTRAP or -Z
 # for stock/Ferun.  The factory fork may inject its own bootstrap/-Z into its
 # child; that behavior is left untouched rather than disabled.
@@ -3638,6 +3649,19 @@ case "$INCREMENTAL_MODE" in
     exit 2
     ;;
 esac
+# The debug-provenance A mapping is a separate explicit treatment, default
+# off.  `on` means a positive exact recipient stop after donor removal is
+# required for the ferun-members cell; `off` keeps the existing strict
+# evidence gates but never claims an A6 positive from a no-hit.
+A_MAPPING_MODE="${FERUN_SCENARIO_A_MAPPING:-off}"
+case "$A_MAPPING_MODE" in
+  off|on) ;;
+  *)
+    echo "FERUN_SCENARIO_A_MAPPING must be off or on, got: $A_MAPPING_MODE" >&2
+    exit 2
+    ;;
+esac
+export FERUN_SCENARIO_A_MAPPING="$A_MAPPING_MODE"
 
 FORK_REPO="huacnlee/cargo"
 FORK_TAG="v0.103.0-2"
@@ -8488,13 +8512,24 @@ if fork:
 def kib(value):
     return "missing" if value is None else str(value)
 
+def build_only_workspace_total_cell(index):
+    # The signed workspace total is the per-worktree physical bucket with only
+    # the post-fetch JIT worktree-add delta removed (wt-0 was added before the
+    # post-fetch checkpoint, so its total is not reduced).  It still contains
+    # that worktree's seed, cold build and immediately-scheduled maintenance,
+    # and it reconciles to the build-only headline exactly.  Missing is
+    # reported as `unmeasured`, never as a fabricated zero.
+    row = per_worktree.get(index) or {}
+    value = row.get("build_only_wt_total_kib")
+    return "unmeasured" if value is None else str(value)
+
 builds = payload.get("builds") or []
 if builds:
     lines.extend([
         "",
         "## Five linked worktree builds",
-        "| # | worktree | rc | seed | local cold rebuild | elapsed ms | used KiB before/after | net df KiB | fresh local/registry/git/unknown | compiled local/registry/git/unknown | incremental logical files/B | du incremental KiB |",
-        "|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| # | worktree | rc | seed | local cold rebuild | elapsed ms | used KiB before/after | build-only net df KiB | signed workspace total (build-only, incl. maintenance) KiB | fresh local/registry/git/unknown | compiled local/registry/git/unknown | incremental logical files/B | du incremental KiB |",
+        "|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for item in builds:
         lines.append(
@@ -8502,6 +8537,7 @@ if builds:
             f"{item.get('seed_mode')} | {item.get('local_cold_rebuild')} | {item.get('elapsed_ms')} | "
             f"{item.get('used_kib_before')}/{item.get('used_kib_after')} | "
             f"{item.get('net_df_delta_kib')} | "
+            f"{build_only_workspace_total_cell(item.get('index'))} | "
             f"{item.get('fresh_local')}/{item.get('fresh_registry')}/"
             f"{item.get('fresh_git')}/{item.get('fresh_unknown')} | "
             f"{item.get('compiled_local')}/{item.get('compiled_registry')}/"
@@ -8510,6 +8546,14 @@ if builds:
             f"{(item.get('incremental_logical') or {}).get('logical_bytes') if (item.get('incremental_logical') or {}).get('measured') else 'unmeasured'} | "
             f"{item.get('du_incremental_kib')} |"
         )
+    lines.extend([
+        "- The build-only net df column is the per-build phase delta only "
+        "(`used_after - used_before`); it never includes maintenance.",
+        "- The signed workspace total column is the same row's "
+        "`build_only_wt_total_kib` from the per-worktree physical delta: the "
+        "consecutive-checkpoint bucket minus that worktree's post-fetch JIT "
+        "add, including the immediately-scheduled maintenance (wt-0 included).",
+    ])
 loose_diags = payload.get("loose_object_diagnostics") or []
 if loose_diags:
     lines.extend([
@@ -8593,8 +8637,13 @@ if provenance and provenance.get("status") != "not_applicable":
         )
     lines.extend([
         "",
-        "## Recipient debug provenance (ferun-members, after final df)",
-        f"- Status: **{provenance_status}**",
+        f"## Recipient debug provenance ({provenance.get('arm')}, after final df)",
+        f"- Status: **{provenance_status}**; observational control "
+        f"`{provenance.get('observational_control')}`; A mapping mode "
+        f"`{provenance.get('a_mapping_mode')}`; A6 treatment verified "
+        f"`{(provenance.get('experimental_treatment') or {}).get('verified')}`; "
+        f"positive phase-2 exact hit with source "
+        f"`{(provenance.get('positive_hit') or {}).get('any_phase2_exact_hit_with_source')}`",
         f"- Donor removed after final df: `{(provenance.get('donor_removal') or {}).get('removed')}` "
         f"(donor gone `{(provenance.get('donor_removal') or {}).get('donor_gone')}`, "
         f"still registered "
@@ -12969,7 +13018,10 @@ fi
 # artifact, and never rewrites the original manifests/config/source.
 # ---------------------------------------------------------------------------
 run_recipient_debug_provenance() {
-  if [ "$ARM" != "ferun-members" ]; then
+  # ferun-members is the strict cell; fork is the matching observational
+  # before/after control.  Both use the exact same actual-build selection,
+  # plain CLI LLDB probe and verified donor removal.
+  if [ "$ARM" != "ferun-members" ] && [ "$ARM" != "fork" ]; then
     return 0
   fi
   if [ "$PREFLIGHT" = "1" ]; then
@@ -12977,7 +13029,7 @@ run_recipient_debug_provenance() {
     return 0
   fi
   if [ "$INCREMENTAL_MODE" != "on" ]; then
-    note "recipient debug provenance skipped: the C debugger observation runs only in the real ferun-members 'on' incremental arm (current mode=$INCREMENTAL_MODE)."
+    note "recipient debug provenance skipped: the C debugger observation runs only in the 'on' incremental ferun-members cell and its fork observational control (current mode=$INCREMENTAL_MODE)."
     return 0
   fi
   local out_json="$REPORT_DIR/recipient-debug-provenance.json"
@@ -13199,6 +13251,7 @@ def select_units(ctx):
     jsonl_path = ctx["build_jsonl"]
     index_path = ctx["package_index"]
     wt1 = ctx["wt1"]
+    control = bool(ctx.get("control"))
 
     build = read_json(build_path)
     require(
@@ -13218,14 +13271,23 @@ def select_units(ctx):
         metadata.get("workspace_root_matches") is True,
         "wt-1 locked offline metadata workspace root does not match the worktree",
     )
-    require(
-        int(build.get("fresh_local") or 0) > 0,
-        "wt-1 build record has no local Cargo Fresh unit",
-    )
-    require(
-        int(build.get("compiled_local") or 0) > 0,
-        "wt-1 build record has no local recompiled unit",
-    )
+    if control:
+        # The fork control observes whichever actual fresh/rebuilt unit the
+        # factory build produced; it never fabricates a split.
+        require(
+            int(build.get("fresh_local") or 0) > 0
+            or int(build.get("compiled_local") or 0) > 0,
+            "fork control build record has no local Cargo unit to observe",
+        )
+    else:
+        require(
+            int(build.get("fresh_local") or 0) > 0,
+            "wt-1 build record has no local Cargo Fresh unit",
+        )
+        require(
+            int(build.get("compiled_local") or 0) > 0,
+            "wt-1 build record has no local recompiled unit",
+        )
 
     package_index = read_json(index_path)
     packages = {
@@ -13252,7 +13314,9 @@ def select_units(ctx):
                         search_dirs.add(parent)
 
     units = []
-    for spec in SPECS:
+    skipped_specs = []
+
+    def select_one(spec):
         crate = spec["crate"]
         matches = [
             package_id
@@ -13307,15 +13371,25 @@ def select_units(ctx):
             isinstance(expected_fresh, bool),
             f"{crate}: SPECS entry has no boolean expect_fresh requirement",
         )
-        require(
-            fresh == expected_fresh,
-            f"{crate}: actual wt-1 compiler-artifact fresh={fresh!r} but the "
-            f"required C case is {spec['label']} fresh={expected_fresh!r}",
-        )
-        require(
-            os.path.isabs(rlib) and under(rlib, wt1),
-            f"{crate}: selected rlib is not an absolute recipient-worktree path: {rlib}",
-        )
+        if not control:
+            require(
+                fresh == expected_fresh,
+                f"{crate}: actual wt-1 compiler-artifact fresh={fresh!r} but the "
+                f"required C case is {spec['label']} fresh={expected_fresh!r}",
+            )
+        if control:
+            # The factory fork may place the actual target outside the
+            # worktree (its hard-coded shared target); use the exact absolute
+            # path from the actual JSON instead of pretending it is under wt-1.
+            require(
+                os.path.isabs(rlib),
+                f"{crate}: fork control selected rlib is not absolute: {rlib}",
+            )
+        else:
+            require(
+                os.path.isabs(rlib) and under(rlib, wt1),
+                f"{crate}: selected rlib is not an absolute recipient-worktree path: {rlib}",
+            )
         require(os.path.isfile(rlib), f"{crate}: selected rlib does not exist: {rlib}")
 
         source = os.path.join(wt1, spec["rel"])
@@ -13342,7 +13416,7 @@ def select_units(ctx):
         )
         search_dirs.add(os.path.dirname(rlib))
 
-        units.append(
+        unit = (
             {
                 "label": spec["label"],
                 "kind": "fresh" if fresh else "rebuilt",
@@ -13368,21 +13442,36 @@ def select_units(ctx):
                 "rlib_size_at_selection": os.path.getsize(rlib),
             }
         )
+        return unit
+
+    for spec in SPECS:
+        try:
+            units.append(select_one(spec))
+        except SelectionError as err:
+            if not control:
+                raise
+            skipped_specs.append({
+                "label": spec["label"],
+                "reason": str(err),
+            })
 
     kinds = sorted({unit["kind"] for unit in units})
-    if kinds != ["fresh", "rebuilt"]:
+    if control:
+        require(units, "fork control found no actual fresh/rebuilt local unit")
+    elif kinds != ["fresh", "rebuilt"]:
         raise InsufficientSplit(
             "the actual wt-1 JSON units did not yield exactly one local Fresh "
             f"and one local recompiled callable; observed kinds={kinds!r}",
             kinds,
         )
     by_label = {unit["label"]: unit for unit in units}
-    require(
-        by_label["fresh-hydration_context"]["json_fresh"] is True
-        and by_label["rebuilt-reactive_stores"]["json_fresh"] is False,
-        "the exact C split is not hydration_context=reuse/Fresh and "
-        "reactive_stores=recompiled",
-    )
+    if not control:
+        require(
+            by_label["fresh-hydration_context"]["json_fresh"] is True
+            and by_label["rebuilt-reactive_stores"]["json_fresh"] is False,
+            "the exact C split is not hydration_context=reuse/Fresh and "
+            "reactive_stores=recompiled",
+        )
 
     debug_root = os.path.join(wt1, "target", "debug")
     if os.path.isdir(debug_root):
@@ -13412,12 +13501,19 @@ def select_units(ctx):
         "compiled_local": build.get("compiled_local"),
         "workspace_root_matches": metadata.get("workspace_root_matches"),
         "selected_units": units,
+        "control": control,
+        "skipped_specs": skipped_specs,
         "search_dir_count": len(search_dirs),
         "selection_rule": (
             "exact locked package id + exact compiler-artifact fresh flag "
             "(hydration_context Fresh/reuse, reactive_stores recompiled) + "
             "exact .rlib filename from the actual wt-1 JSON; never path-prefix "
             "guessing"
+            if not control else
+            "fork observational control: exact locked package id + exact "
+            "compiler-artifact fresh flag as actually observed (the factory "
+            "split need not match the ferun-members split) + exact .rlib "
+            "filename from the actual wt-1 JSON; never path-prefix guessing"
         ),
     }
     ctx["selection"] = selection
@@ -13761,9 +13857,11 @@ def run_dwarfdump(ctx, unit, exe, phase):
 
 
 def lldb_command_file(path, source, line):
+    # Plain CLI LLDB: only the absolute source:line breakpoint, run and the
+    # frame/source observation.  No settings override, no target.source-map,
+    # and no debugger-side path rewriting; the diagnostic observes the actual
+    # path the A/Ferun build produced.
     with open(path, "w", encoding="utf-8") as stream:
-        stream.write("settings set target.process.stop-on-sharedlibrary-events false\n")
-        stream.write("settings set interpreter.prompt-on-quit false\n")
         stream.write(f'breakpoint set --file "{source}" --line {line}\n')
         stream.write("run\n")
         stream.write("frame info\n")
@@ -13928,6 +14026,10 @@ def run_lldb(ctx, unit, exe, source, line, expected_line_text, tag):
     rc = None
     timed_out = False
     spawn_error = None
+    # Launch from the exact receiver worktree so LLDB resolves its working
+    # directory the way the actual build did.  No debugger-side override or
+    # target.source-map is supplied; the probe is the plain CLI invocation.
+    lldb_cwd = ctx["wt1"]
     try:
         with open(raw_path, "w", encoding="utf-8") as log:
             proc = subprocess.run(
@@ -13935,6 +14037,7 @@ def run_lldb(ctx, unit, exe, source, line, expected_line_text, tag):
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 env=env,
+                cwd=lldb_cwd,
                 timeout=600,
                 check=False,
             )
@@ -14046,6 +14149,12 @@ def run_lldb(ctx, unit, exe, source, line, expected_line_text, tag):
             "breakpoint_file": source,
             "breakpoint_line": line,
             "absolute_breakpoint": os.path.isabs(source),
+            "cwd": lldb_cwd,
+            "cwd_is_recipient_worktree": bool(
+                os.path.realpath(lldb_cwd) == os.path.realpath(ctx["wt1"])
+            ),
+            "debugger_settings_overrides": None,
+            "target_source_map": None,
             "commands": command_path,
             "raw_log": raw_path,
             "raw_log_tail": tail_text(raw_path, limit=6000),
@@ -14264,6 +14373,14 @@ def main():
         leptos_commit,
         incremental_mode,
     ) = args
+    # The fork arm is the observational before/after control: the same actual
+    # build selection, external caller compile, LLDB probe and verified donor
+    # removal run, but a genuine no-hit (or an unavailable factory unit) is
+    # reported as explicit observational output instead of being converted
+    # into a pass or a fake hit.  The ferun-members cell keeps its strict
+    # evidence gates.
+    control = arm == "fork"
+    a_mapping_mode = os.environ.get("FERUN_SCENARIO_A_MAPPING", "off") or "off"
     os.makedirs(prov_dir, exist_ok=True)
     os.makedirs(os.path.join(prov_dir, "tmp"), exist_ok=True)
     os.makedirs(os.path.join(prov_dir, "home"), exist_ok=True)
@@ -14285,6 +14402,8 @@ def main():
         "base": base,
         "leptos_commit": leptos_commit,
         "incremental_mode": incremental_mode,
+        "control": control,
+        "a_mapping_mode": a_mapping_mode,
         "final_df_kib": int(final_df_kib) if final_df_kib.isdigit() else None,
         "started_ms": now_ms(),
     }
@@ -14294,7 +14413,27 @@ def main():
         "status": "running",
         "reason": None,
         "arm": arm,
-        "applies_to_arm": "ferun-members",
+        "applies_to_arm": "fork (observational control)" if control else "ferun-members",
+        "observational_control": control,
+        "a_mapping_mode": a_mapping_mode,
+        "experimental_treatment": {
+            "id": "A6",
+            "arm": "ferun-members",
+            "enabled": arm == "ferun-members",
+            "install_option": (
+                "local reuse on by default; no extra install flag is added"
+            ),
+            "a_mapping_mode": a_mapping_mode,
+            "positive_hit_required": bool(
+                a_mapping_mode == "on" and not control
+            ),
+            "verified": None,
+            "note": (
+                "A6 is reported from the actual arm/install mode and actual "
+                "probe evidence. A default-off A mapping is never reported as "
+                "a verified positive."
+            ),
+        },
         "incremental_mode": incremental_mode,
         "phase": "after-final-df-and-all-measurement",
         "final_df_recorded_before_diagnostics": True,
@@ -14345,30 +14484,35 @@ def main():
         "summary_path": os.path.join(prov_dir, "summary.md"),
     }
 
+    def status_for(value):
+        # The fork control never claims the ferun-members status literal.
+        return ("observational_" + value) if control else value
+
     try:
-        if arm != "ferun-members" or incremental_mode != "on":
+        if arm not in ("ferun-members", "fork") or incremental_mode != "on":
             result["status"] = "not_applicable"
             result["reason"] = (
-                "recipient debug provenance is scoped to the real ferun-members "
-                f"'on' incremental cell; arm={arm} mode={incremental_mode}"
+                "recipient debug provenance is scoped to the real "
+                "ferun-members 'on' cell and the matching fork observational "
+                f"control; arm={arm} mode={incremental_mode}"
             )
             finish_result(ctx, result)
             return 0
 
         if not ctx["dwarfdump_path"] or not ctx["lldb_path"]:
-            result["status"] = "not_run"
+            result["status"] = status_for("not_run")
             result["reason"] = (
                 "dwarfdump and lldb are both required for the recipient debug "
                 "provenance diagnostic; one or both are unavailable on this runner"
             )
             finish_result(ctx, result)
-            return 7
+            return 0 if control else 7
 
         if not os.path.isdir(wt1):
-            result["status"] = "not_run"
+            result["status"] = status_for("not_run")
             result["reason"] = f"recipient worktree is absent: {wt1}"
             finish_result(ctx, result)
-            return 7
+            return 0 if control else 7
 
         for label, path in (
             ("build record", build_json),
@@ -14376,27 +14520,27 @@ def main():
             ("locked package index", package_index),
         ):
             if not os.path.isfile(path):
-                result["status"] = "not_run"
+                result["status"] = status_for("not_run")
                 result["reason"] = f"{label} is absent: {path}"
                 finish_result(ctx, result)
-                return 7
+                return 0 if control else 7
 
         try:
             selection = select_units(ctx)
         except InsufficientSplit as err:
-            result["status"] = "no_fresh_rebuilt_split"
+            result["status"] = status_for("no_fresh_rebuilt_split")
             result["reason"] = str(err)
             result["observed_unit_kinds"] = err.kinds
             finish_result(ctx, result)
-            return 7
+            return 0 if control else 7
         except SelectionError as err:
-            result["status"] = "selection_failed"
+            result["status"] = status_for("selection_failed")
             result["reason"] = str(err)
             result["integrity_errors"].append(f"selection: {err}")
             finish_result(ctx, result)
             print(f"recipient debug provenance selection failed: {err}",
                   file=sys.stderr)
-            return 3
+            return 0 if control else 3
 
         public_selection = dict(selection)
         public_selection["selected_units"] = [
@@ -14494,7 +14638,7 @@ def main():
             if unit.get("compile", {}).get("status") != "compiled"
         ]
         if compile_failed:
-            result["status"] = "compile_failed"
+            result["status"] = status_for("compile_failed")
             result["reason"] = (
                 "one or more selected C caller probes did not compile; donor "
                 "removal and phase 2 are skipped because an incomplete probe "
@@ -14507,7 +14651,7 @@ def main():
                 ),
             }
             finish_result(ctx, result)
-            return 7
+            return 0 if control else 7
 
         phase1_tool_failure = any(
             (unit.get("phase1", {}).get(key) or {}).get("status") == "tool_failure"
@@ -14516,7 +14660,7 @@ def main():
             for key in ("recipient_breakpoint", "recorded_path_breakpoint")
         )
         if phase1_tool_failure:
-            result["status"] = "tool_failure"
+            result["status"] = status_for("tool_failure")
             result["reason"] = (
                 "a phase-1 lldb probe failed to launch, crashed, timed out, or "
                 "produced no run/exit evidence; donor removal and phase 2 are "
@@ -14527,29 +14671,29 @@ def main():
                 "reason": "skipped because a phase-1 lldb probe was a tool failure",
             }
             finish_result(ctx, result)
-            return 6
+            return 0 if control else 6
 
         if result["integrity_errors"]:
-            result["status"] = "cu_assertion_failed"
+            result["status"] = status_for("cu_assertion_failed")
             result["reason"] = result["integrity_errors"][0]
             result["donor_removal"] = {
                 "attempted": False,
                 "reason": "skipped because the actual-JSON CU assertion failed",
             }
             finish_result(ctx, result)
-            return 3
+            return 0 if control else 3
 
         # 2) Remove the donor only after phase 1 and after the final df.
         result["donor_removal"] = remove_donor(ctx)
         if not result["donor_removal"].get("donor_gone"):
-            result["status"] = "donor_removal_failed"
+            result["status"] = status_for("donor_removal_failed")
             result["reason"] = (
                 "the exact registered disposable wt-0 was not verifiably removed "
                 "by `git worktree remove` with clean before/after lists; phase 2 "
                 "is skipped and no fallback deletion/prune is used"
             )
             finish_result(ctx, result)
-            return 6
+            return 0 if control else 6
 
         # 3) Repeat the exact same diagnostics with the donor gone.
         for unit in result["units"]:
@@ -14661,25 +14805,27 @@ def main():
         )
         if phase2_cu_errors:
             result["integrity_errors"].extend(phase2_cu_errors)
-            result["status"] = "cu_assertion_failed"
+            result["status"] = status_for("cu_assertion_failed")
             result["reason"] = phase2_cu_errors[0]
             finish_result(ctx, result)
-            return 3
+            return 0 if control else 3
         if not unchanged:
+            # A mutated selected artifact is a real integrity failure in either
+            # arm; the diagnostic must never edit measurement output.
             result["status"] = "failed"
             result["reason"] = result["integrity_errors"][0]
             finish_result(ctx, result)
             return 4
         if phase2_tool_failure:
-            result["status"] = "tool_failure"
+            result["status"] = status_for("tool_failure")
             result["reason"] = (
                 "a phase-2 lldb probe failed to launch, crashed, timed out, or "
                 "produced no run/exit evidence; no provenance proof is claimed"
             )
             finish_result(ctx, result)
-            return 6
+            return 0 if control else 6
         if len(compiled) != len(result["units"]):
-            result["status"] = (
+            result["status"] = status_for(
                 "partial" if compiled else "compile_failed"
             )
             result["reason"] = (
@@ -14687,8 +14833,71 @@ def main():
                 "incomplete or missing probe result is not valid provenance output"
             )
             finish_result(ctx, result)
-            return 7
-        result["status"] = "ok"
+            return 0 if control else 7
+
+        def exact_hit(unit, phase):
+            probe = ((unit.get(phase) or {}).get("recipient_breakpoint") or {})
+            caller = probe
+            return {
+                "stopped_at_requested_line": bool(
+                    probe.get("stopped_at_requested_line")
+                ),
+                "source_available": probe.get("source_available"),
+                "expected_line_in_rendered_excerpt": bool(
+                    probe.get("expected_line_in_rendered_excerpt")
+                ),
+                "caller_completed": bool(caller.get("caller_completed")),
+                "caller_marker": caller.get("program_marker"),
+            }
+
+        positive_hit = {
+            unit["label"]: {
+                "phase1_donor_present": exact_hit(unit, "phase1"),
+                "phase2_donor_removed": exact_hit(unit, "phase2"),
+            }
+            for unit in result["units"]
+            if unit.get("compile", {}).get("status") == "compiled"
+        }
+        any_positive = any(
+            value["phase2_donor_removed"]["stopped_at_requested_line"]
+            and bool(value["phase2_donor_removed"]["source_available"])
+            and value["phase2_donor_removed"]["expected_line_in_rendered_excerpt"]
+            for value in positive_hit.values()
+        )
+        result["positive_hit"] = {
+            "any_phase2_exact_hit_with_source": any_positive,
+            "by_unit": positive_hit,
+            "a_mapping_mode": a_mapping_mode,
+            "positive_hit_required": bool(a_mapping_mode == "on" and not control),
+            "note": (
+                "A hit requires the recipient breakpoint to stop at the "
+                "requested file:line with rendered source and the expected line "
+                "text; caller completion is reported separately."
+            ),
+        }
+        result["experimental_treatment"]["verified"] = bool(
+            any_positive and not control
+        )
+        result["experimental_treatment"]["actual_evidence"] = {
+            "positive_phase2_exact_hit_with_source": any_positive,
+            "arm": arm,
+            "a_mapping_mode": a_mapping_mode,
+        }
+        if a_mapping_mode == "on" and not control and not any_positive:
+            result["status"] = "a_mapping_expected_positive_missing"
+            result["reason"] = (
+                "FERUN_SCENARIO_A_MAPPING=on requires a positive exact "
+                "recipient stop with rendered source in phase 2; the actual "
+                "probe produced no such hit, so no A6 positive is claimed"
+            )
+            finish_result(ctx, result)
+            return 6
+        if control:
+            result["status"] = (
+                "observational_hit" if any_positive else "observational_no_hit"
+            )
+        else:
+            result["status"] = "ok"
         finish_result(ctx, result)
         return 0
     except Exception:
@@ -14745,12 +14954,22 @@ def write_summary(ctx, result):
     units = result.get("units") or []
     donor = result.get("donor_removal") or {}
     measurement = result.get("recipient_measurement") or {}
+    positive = result.get("positive_hit") or {}
+    treatment = result.get("experimental_treatment") or {}
     lines = [
-        "# Recipient debug provenance: scenario-one ferun-members (wt-1)",
+        f"# Recipient debug provenance: scenario-one {result.get('arm')} (wt-1)",
         "",
         f"- Status: **{result.get('status')}**; phase `{result.get('phase')}`; "
         f"final df recorded before diagnostics "
-        f"`{result.get('final_df_recorded_before_diagnostics')}`",
+        f"`{result.get('final_df_recorded_before_diagnostics')}`; "
+        f"observational control `{result.get('observational_control')}`",
+        f"- Plain CLI LLDB from the exact receiver worktree cwd, no debugger "
+        f"settings override and no target.source-map; A mapping mode "
+        f"`{result.get('a_mapping_mode')}`; A6 treatment enabled "
+        f"`{treatment.get('enabled')}` verified `{treatment.get('verified')}` "
+        f"(positive required `{positive.get('positive_hit_required')}`)",
+        f"- Positive phase-2 exact hit with rendered source: "
+        f"`{positive.get('any_phase2_exact_hit_with_source')}`",
         f"- Leptos `{LEPTOS_REPO}` tag `{LEPTOS_TAG}` commit "
         f"`{result.get('leptos', {}).get('commit')}`",
         f"- Tools: rustc `{result.get('tools', {}).get('rustc')}`; dwarfdump "
@@ -14844,6 +15063,8 @@ def write_summary(ctx, result):
                 f"source empty `{r1.get('source_empty_render')}` "
                 f"source rendered `{r1.get('source_available')}` "
                 f"expected line in excerpt `{r1.get('expected_line_in_rendered_excerpt')}` "
+                f"caller completed `{r1.get('caller_completed')}` "
+                f"caller marker `{r1.get('program_marker')}` "
                 f"no-source `{r1.get('no_source')}`",
                 f"- Recipient absolute breakpoint phase2: resolved `{r2.get('resolved')}` "
                 f"stopped `{r2.get('stopped')}` resolve-only `{r2.get('resolved_only')}` "
@@ -14856,6 +15077,8 @@ def write_summary(ctx, result):
                 f"source empty `{r2.get('source_empty_render')}` "
                 f"source rendered `{r2.get('source_available')}` "
                 f"expected line in excerpt `{r2.get('expected_line_in_rendered_excerpt')}` "
+                f"caller completed `{r2.get('caller_completed')}` "
+                f"caller marker `{r2.get('program_marker')}` "
                 f"no-source `{r2.get('no_source')}`",
                 f"- Recorded-path breakpoint phase1: file `{c1.get('breakpoint_file')}` "
                 f"requested line `{c1.get('breakpoint_line')}` resolved `{c1.get('resolved')}` "

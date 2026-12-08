@@ -15,6 +15,7 @@ actual-JSON-shaped inputs:
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import types
@@ -138,6 +139,31 @@ class RecipientProvenanceSelectionTests(unittest.TestCase):
             self.assertTrue(units["fresh-hydration_context"]["kind_matches_expected"])
             self.assertTrue(units["rebuilt-reactive_stores"]["kind_matches_expected"])
 
+    def test_fork_control_observes_the_actual_unit_even_without_the_exact_split(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Both actual units are Fresh: the factory split cannot supply the
+            # ferun-members rebuilt case, so the fork control must observe the
+            # actual units instead of inventing a split or failing a no-hit.
+            ctx = _fixture(root, hydration_fresh=True, reactive_fresh=True)
+            ctx["arm"] = "fork"
+            ctx["control"] = True
+            selection = self.provenance.select_units(ctx)
+            self.assertTrue(selection["control"])
+            self.assertEqual(
+                sorted(unit["label"] for unit in selection["selected_units"]),
+                ["fresh-hydration_context", "rebuilt-reactive_stores"],
+            )
+            self.assertEqual(
+                {unit["kind"] for unit in selection["selected_units"]},
+                {"fresh"},
+            )
+            self.assertEqual(
+                [unit["kind_matches_expected"] for unit in selection["selected_units"]],
+                [True, False],
+            )
+            self.assertIn("fork observational control", selection["selection_rule"])
+
     def test_swapped_fresh_flags_are_rejected_even_with_one_fresh_one_rebuilt(self):
         with tempfile.TemporaryDirectory() as tmp:
             ctx = _fixture(
@@ -202,6 +228,37 @@ def _lldb_unit(root: Path) -> dict:
         "source_abs_recipient": str(root / "source.rs"),
         "expected_line_text": "SerializedDataId(id)",
     }
+
+
+class LldbPlainCliTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.provenance = _provenance_namespace()
+
+    def test_plain_cli_runs_from_receiver_cwd_without_debugger_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake = _fake_tool(root / "lldb", """pwd
+cat <<'LOG'
+Process 123 launched: '/tmp/probe' (arm64)
+PROVENANCE_CALLED unit=fresh-hydration_context value=7
+Process 123 exited with status = 0 (0x00000000)
+LOG""")
+            ctx = _lldb_ctx(root, fake)
+            result = self.provenance.run_lldb(
+                ctx, _lldb_unit(root), "/tmp/probe",
+                str(root / "source.rs"), 50, "SerializedDataId(id)", "plain",
+            )
+            self.assertEqual(result["cwd"], ctx["wt1"])
+            self.assertTrue(result["cwd_is_recipient_worktree"])
+            self.assertIsNone(result["debugger_settings_overrides"])
+            self.assertIsNone(result["target_source_map"])
+            commands = Path(result["commands"]).read_text(encoding="utf-8")
+            self.assertNotIn("settings set", commands)
+            self.assertNotIn("target.source-map", commands)
+            self.assertIn("breakpoint set --file", commands)
+            raw = Path(result["raw_log"]).read_text(encoding="utf-8")
+            self.assertIn(os.path.realpath(ctx["wt1"]), raw)
 
 
 class LldbCompletionTests(unittest.TestCase):
@@ -445,6 +502,48 @@ class RecipientProvenanceOutcomeTests(unittest.TestCase):
             payload = json.loads(out.read_text(encoding="utf-8"))
             self.assertEqual(payload["status"], "not_run")
             self.assertIn("required", payload["reason"])
+
+    def test_fork_control_missing_evidence_is_explicit_not_a_fake_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "provenance.json"
+            prov = root / "provenance"
+            wt1 = root / "wt-1"
+            wt1.mkdir()
+            argv = [
+                "provenance",
+                "fork",
+                str(wt1),
+                str(root / "wt-0"),
+                str(root / "git"),
+                "/stock/rustc",
+                str(prov),
+                str(out),
+                str(root / "build-1.json"),
+                str(root / "build-1.jsonl"),
+                str(root / "package-index-1.json"),
+                "",
+                "",
+                str(root / "mount"),
+                str(root),
+                "123",
+                "7f4",
+                "on",
+            ]
+            original = sys.argv
+            try:
+                sys.argv = argv
+                rc = self.provenance.main()
+            finally:
+                sys.argv = original
+            # The fork control does not fail the arm, but it must never claim
+            # a clean pass or a fabricated hit.
+            self.assertEqual(rc, 0)
+            payload = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(payload["status"], "observational_not_run")
+            self.assertTrue(payload["observational_control"])
+            self.assertIn("required", payload["reason"])
+            self.assertNotEqual(payload["status"], "ok")
 
     def test_compile_failure_skips_donor_removal(self):
         with tempfile.TemporaryDirectory() as tmp:
