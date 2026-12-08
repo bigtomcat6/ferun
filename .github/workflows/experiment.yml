@@ -592,6 +592,14 @@ jobs:
             ${{ runner.temp }}/ferun-evidence/shard.json
           if-no-files-found: warn
           retention-days: 30
+      - name: Fail closed on Windows formal paired experiment
+        if: >-
+          always() && matrix.provision == 'windows' &&
+          github.event_name == 'workflow_dispatch' && inputs.mode == 'formal'
+        shell: bash
+        run: |
+          echo "::error::Windows formal paired A/B is NOT RUN: the Task 1 v0.1 trial CLI refuses --apply on Windows, so this formal shard remains failed after uploading the exact refusal and artifact evidence. No Windows metric or pass is claimed."
+          exit 1
       - name: Clean up experiment filesystem (Unix)
         if: always() && matrix.provision != 'windows'
         shell: bash

@@ -236,10 +236,13 @@ automatically on the path-filtered `pull_request` trigger. Each runs 20
 iterations x 1 repeat. The full matrix is not a PR gate, and the xcode smoke
 is not a PR gate either. Windows `--apply` remains blocked by design: the
 Windows job executes the native refusal on an inert ReFS fixture, requires the
-exact exit status/reason and no side effects, and marks the paired space
-experiment NOT RUN. The PR aggregate surfaces that explicit blocked status
-(without a Windows pass); formal dispatch stays strictly blocked because the
-paired experiment was not run.
+exact exit status/reason and no side effects, snapshots the actual
+LocalAppData `ferun/audit.jsonl` known-folder path to prove it is unchanged,
+and marks the paired space experiment NOT RUN. The PR aggregate surfaces that
+explicit blocked status (without a Windows pass); the formal Windows job
+uploads its evidence and artifact and then fails closed after that upload,
+while formal dispatch stays strictly blocked because the paired experiment
+was not run.
 
 ## Local smoke
 

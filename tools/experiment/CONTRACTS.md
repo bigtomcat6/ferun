@@ -99,8 +99,12 @@ The Windows short regression and Windows formal cell never claim a paired
 space pass. The built task-1 CLI is executed against a valid but inert tagged
 ReFS target for both `gc --apply` and `dedupe --apply`. The harness requires
 exit code `2`, empty stdout, the exact native stderr reason, no audit/state
-creation, and a byte-identical fixture tree after each invocation. The
-resulting `shard.json` blocker carries that `native_refusal` evidence and a
+creation, and a byte-identical fixture tree after each invocation. The harness
+also snapshots the actual `LocalAppData\ferun\audit.jsonl` path resolved from
+the Windows known folder (the product ignores `FERUN_STATE_DIR`/
+`XDG_STATE_HOME` there) and requires that path's existence and bytes to be
+unchanged. The resulting `shard.json` blocker carries that `native_refusal`
+evidence and a
 top-level `paired_space_experiment` object with `status: not_run`,
 `supported: false`, and `metrics: []`. The aggregate accepts only that exact
 Windows refusal as an explicit blocker; any missing/mismatched evidence,

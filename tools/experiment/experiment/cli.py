@@ -1056,6 +1056,35 @@ def _is_sha256(value: Any) -> bool:
     return isinstance(value, str) and SHA256_HEX.fullmatch(value) is not None
 
 
+def _is_real_int(value: Any) -> bool:
+    """Reject JSON booleans where the contract requires an integer.
+
+    Python's ``bool`` is an ``int`` subclass, so ``True == 1`` silently accepts
+    a boolean ``repeats``/``repeat`` field.  Every numeric field that affects
+    shard identity or acceptance goes through this predicate.
+    """
+
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _fatal_regressions(regressions: Any) -> List[Any]:
+    """Return fatal metric entries from a regression list.
+
+    Non-list and non-object entries are rejected by the callers; this helper
+    only classifies well-formed entries so a fatal audit_uncertain or identity
+    regression cannot hide at either the summary or paired-comparison level.
+    """
+
+    if not isinstance(regressions, list):
+        return []
+    return [
+        regression
+        for regression in regressions
+        if isinstance(regression, dict)
+        and str(regression.get("metric", "")).startswith(FATAL_REGRESSION_METRICS)
+    ]
+
+
 def _validate_summary(summary: Any, spec: dict) -> Tuple[str, List[str]]:
     issues: List[str] = []
     if not isinstance(summary, dict):
@@ -1076,14 +1105,24 @@ def _validate_summary(summary: Any, spec: dict) -> Tuple[str, List[str]]:
         issues.append(
             f"{spec['platform']}: summary mode {summary.get('mode')!r} is not 'formal'"
         )
-    if summary.get("iterations") != spec["iterations"]:
+    summary_iterations = summary.get("iterations")
+    if not _is_real_int(summary_iterations):
         issues.append(
-            f"{spec['platform']}: iterations {summary.get('iterations')!r} "
+            f"{spec['platform']}: iterations {summary_iterations!r} is not an integer"
+        )
+    elif summary_iterations != spec["iterations"]:
+        issues.append(
+            f"{spec['platform']}: iterations {summary_iterations!r} "
             f"!= expected {spec['iterations']}"
         )
-    if summary.get("repeats") != spec["repeats"]:
+    summary_repeats = summary.get("repeats")
+    if not _is_real_int(summary_repeats):
         issues.append(
-            f"{spec['platform']}: repeats {summary.get('repeats')!r} "
+            f"{spec['platform']}: repeats {summary_repeats!r} is not an integer"
+        )
+    elif summary_repeats != spec["repeats"]:
+        issues.append(
+            f"{spec['platform']}: repeats {summary_repeats!r} "
             f"!= expected {spec['repeats']}"
         )
     status = str(summary.get("status"))
@@ -1178,12 +1217,72 @@ def _validate_summary(summary: Any, spec: dict) -> Tuple[str, List[str]]:
                 issues.append(f"{spec['platform']}: paired comparison is not an object")
                 continue
             repeat = pair.get("repeat")
-            if repeat != index:
+            if not _is_real_int(repeat):
                 issues.append(
                     f"{spec['platform']}: paired comparison repeat {repeat!r} "
-                    f"!= expected {index}"
+                    "is not an integer"
                 )
-            repeat_indices.add(repeat)
+            else:
+                if repeat != index:
+                    issues.append(
+                        f"{spec['platform']}: paired comparison repeat {repeat!r} "
+                        f"!= expected {index}"
+                    )
+                repeat_indices.add(repeat)
+            # Fatal evidence must be absent at both levels.  The summary
+            # builder flattens pair regressions into ``summary.regressions``,
+            # but accepting only the flattened copy lets a forged summary
+            # tuck audit_uncertain exclusively inside a pair.  Reject every
+            # pair-level fatal regression, uncertainty, and blocked cell here
+            # as well as at the summary level below.
+            pair_regressions = pair.get("regressions")
+            if pair_regressions is not None:
+                if not isinstance(pair_regressions, list):
+                    issues.append(
+                        f"{spec['platform']}: paired comparison {repeat!r} "
+                        "regressions are not a list"
+                    )
+                else:
+                    pair_fatal = _fatal_regressions(pair_regressions)
+                    invalid_pair_regressions = [
+                        regression
+                        for regression in pair_regressions
+                        if not isinstance(regression, dict)
+                    ]
+                    if invalid_pair_regressions:
+                        issues.append(
+                            f"{spec['platform']}: paired comparison {repeat!r} has "
+                            "a non-object regression entry"
+                        )
+                    if pair_fatal:
+                        issues.append(
+                            f"{spec['platform']}: paired comparison {repeat!r} lists "
+                            f"{len(pair_fatal)} fatal identity/outcome regression(s)"
+                        )
+            pair_uncertain = pair.get("uncertain")
+            if pair_uncertain is not None:
+                if not isinstance(pair_uncertain, list):
+                    issues.append(
+                        f"{spec['platform']}: paired comparison {repeat!r} uncertain "
+                        "evidence is not a list"
+                    )
+                elif pair_uncertain:
+                    issues.append(
+                        f"{spec['platform']}: paired comparison {repeat!r} lists "
+                        f"{len(pair_uncertain)} uncertain record(s)"
+                    )
+            pair_blocked = pair.get("blocked_cells")
+            if pair_blocked is not None:
+                if not isinstance(pair_blocked, list):
+                    issues.append(
+                        f"{spec['platform']}: paired comparison {repeat!r} blocked "
+                        "cells are not a list"
+                    )
+                elif pair_blocked:
+                    issues.append(
+                        f"{spec['platform']}: paired comparison {repeat!r} lists "
+                        "blocked mutation cell(s)"
+                    )
             if pair.get("available") is not True:
                 issues.append(
                     f"{spec['platform']}: paired comparison {repeat!r} is unavailable"
@@ -1202,14 +1301,26 @@ def _validate_summary(summary: Any, spec: dict) -> Tuple[str, List[str]]:
                     f"{spec['platform']}: paired comparison {repeat!r} arms are "
                     f"{a.get('arm')!r}/{b.get('arm')!r}, not 'a'/'b'"
                 )
-            if a.get("repeat") != repeat or b.get("repeat") != repeat:
+            a_repeat = a.get("repeat")
+            b_repeat = b.get("repeat")
+            if not _is_real_int(a_repeat) or not _is_real_int(b_repeat):
+                issues.append(
+                    f"{spec['platform']}: paired comparison {repeat!r} arm repeat "
+                    f"indices {a_repeat!r}/{b_repeat!r} are not integers"
+                )
+            elif a_repeat != repeat or b_repeat != repeat:
                 issues.append(
                     f"{spec['platform']}: paired comparison {repeat!r} arm repeat "
                     "indices do not match the pair"
                 )
             a_steps = a.get("step_count")
             b_steps = b.get("step_count")
-            if a_steps != spec["iterations"] or b_steps != spec["iterations"]:
+            if not _is_real_int(a_steps) or not _is_real_int(b_steps):
+                issues.append(
+                    f"{spec['platform']}: paired step count {a_steps!r}/{b_steps!r} "
+                    "is not an integer"
+                )
+            elif a_steps != spec["iterations"] or b_steps != spec["iterations"]:
                 issues.append(
                     f"{spec['platform']}: paired step count {a_steps!r}/{b_steps!r} "
                     f"!= expected {spec['iterations']}"
@@ -1270,23 +1381,46 @@ def _validate_summary(summary: Any, spec: dict) -> Tuple[str, List[str]]:
                 f"do not match expected 0..{spec['repeats'] - 1}"
             )
 
-    if summary.get("regressions"):
-        fatal = [
-            regression
-            for regression in summary.get("regressions") or []
-            if str(regression.get("metric", "")).startswith(FATAL_REGRESSION_METRICS)
-        ]
-        if fatal:
+    summary_regressions = summary.get("regressions")
+    if summary_regressions is not None:
+        if not isinstance(summary_regressions, list):
             issues.append(
-                f"{spec['platform']}: report lists {len(fatal)} fatal "
-                "identity/outcome regression(s)"
+                f"{spec['platform']}: report regressions is not a list"
             )
-    if summary.get("uncertain"):
-        issues.append(
-            f"{spec['platform']}: report lists {len(summary['uncertain'])} uncertain record(s)"
-        )
-    if summary.get("blocked_cells"):
-        issues.append(f"{spec['platform']}: report lists blocked mutation cell(s)")
+        else:
+            invalid_regressions = [
+                regression
+                for regression in summary_regressions
+                if not isinstance(regression, dict)
+            ]
+            if invalid_regressions:
+                issues.append(
+                    f"{spec['platform']}: report has a non-object regression entry"
+                )
+            fatal = _fatal_regressions(summary_regressions)
+            if fatal:
+                issues.append(
+                    f"{spec['platform']}: report lists {len(fatal)} fatal "
+                    "identity/outcome regression(s)"
+                )
+    summary_uncertain = summary.get("uncertain")
+    if summary_uncertain is not None:
+        if not isinstance(summary_uncertain, list):
+            issues.append(
+                f"{spec['platform']}: report uncertain is not a list"
+            )
+        elif summary_uncertain:
+            issues.append(
+                f"{spec['platform']}: report lists {len(summary_uncertain)} uncertain record(s)"
+            )
+    summary_blocked = summary.get("blocked_cells")
+    if summary_blocked is not None:
+        if not isinstance(summary_blocked, list):
+            issues.append(
+                f"{spec['platform']}: report blocked_cells is not a list"
+            )
+        elif summary_blocked:
+            issues.append(f"{spec['platform']}: report lists blocked mutation cell(s)")
     if summary.get("dedupe_only_ok") is not True:
         issues.append(f"{spec['platform']}: dedupe-only zero-rebuild evidence is not ok")
     return ("failed" if issues else "ok"), issues
@@ -1311,8 +1445,6 @@ def _validate_blocker(
         "kind": spec["kind"],
         "platform": spec["platform"],
         "fs": spec["fs"],
-        "iterations": spec["iterations"],
-        "repeats": spec["repeats"],
         "status": "blocked",
     }
     for field, expected in checks.items():
@@ -1321,8 +1453,19 @@ def _validate_blocker(
                 f"{spec['platform']}: blocker {field} {blocker.get(field)!r} "
                 f"!= expected {expected!r}"
             )
+    for field in ("iterations", "repeats"):
+        value = blocker.get(field)
+        if not _is_real_int(value):
+            issues.append(
+                f"{spec['platform']}: blocker {field} {value!r} is not an integer"
+            )
+        elif value != spec[field]:
+            issues.append(
+                f"{spec['platform']}: blocker {field} {value!r} "
+                f"!= expected {spec[field]!r}"
+            )
     blocker_seed = blocker.get("seed")
-    if not isinstance(blocker_seed, int) or isinstance(blocker_seed, bool):
+    if not _is_real_int(blocker_seed):
         issues.append(f"{spec['platform']}: blocker lacks an integer seed")
     elif blocker_seed != spec["seed"]:
         issues.append(
@@ -1453,7 +1596,7 @@ def merge_artifact_shards(
                 entry["schedule_sha256"] = summary.get("schedule_sha256")
                 entry["summary"] = summary
                 runs.append(summary)
-                if isinstance(summary.get("seed"), int):
+                if _is_real_int(summary.get("seed")):
                     observed_seeds.append(int(summary["seed"]))
                 if status == "blocked":
                     blockers = (
@@ -1490,7 +1633,7 @@ def merge_artifact_shards(
             if isinstance(blocker, dict):
                 entry["seed"] = blocker.get("seed")
                 entry["blocker"] = blocker
-                if isinstance(blocker.get("seed"), int):
+                if _is_real_int(blocker.get("seed")):
                     observed_seeds.append(int(blocker["seed"]))
             if status == "blocked":
                 blocked.append(
