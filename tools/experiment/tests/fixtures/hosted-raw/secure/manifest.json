@@ -556,6 +556,97 @@
       },
       "timed_out": false,
       "timeout_seconds": 20
+    },
+    {
+      "argv": [
+        "/usr/bin/lldb",
+        "--batch",
+        "--source",
+        "/Users/runner/work/_temp/ferun-capture.w4wQk5GG/artifact/commands/lldb-rust-stack.lldb",
+        "/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/diagnostic-caller"
+      ],
+      "captured_at": "2026-12-07T14:44:34Z",
+      "cwd": "/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust",
+      "duration_ms": 957,
+      "env_overrides": {
+        "CARGO_HOME": "/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/cargo-home",
+        "CARGO_INCREMENTAL": "0",
+        "CARGO_TARGET_DIR": "/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/target",
+        "HOME": "/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/lldb-home",
+        "RUSTC": "/Users/runner/.rustup/toolchains/1.100.1-aarch64-apple-darwin/bin/rustc",
+        "RUSTFLAGS": "",
+        "RUST_BACKTRACE": "0"
+      },
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "lldb",
+      "id": "lldb.rust_stack",
+      "notes": "debug/function/file/stack on the external rustc caller: frame info, image lookup, bt",
+      "published": true,
+      "required": true,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/lldb.rust_stack.status",
+      "stderr": {
+        "bytes": 116,
+        "path": "raw/lldb.rust_stack.stderr",
+        "sha256": "67d01a503cbaeae557c4c7b18fb479b11a3640567681090d0173f62004094543"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 9449,
+        "path": "raw/lldb.rust_stack.stdout",
+        "sha256": "07f76cf4a8ce8efa1eda5ef71e7d21561831e154417a241b28c99c5aefce5932"
+      },
+      "timed_out": false,
+      "timeout_seconds": 45
+    },
+    {
+      "argv": [
+        "/usr/bin/lldb",
+        "--batch",
+        "--no-lldbinit",
+        "-o",
+        "image lookup -n dep::marker",
+        "-o",
+        "quit",
+        "/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/diagnostic-caller"
+      ],
+      "captured_at": "2026-12-07T14:44:35Z",
+      "cwd": "/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust",
+      "duration_ms": 369,
+      "env_overrides": {
+        "CARGO_HOME": "/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/cargo-home",
+        "CARGO_INCREMENTAL": "0",
+        "CARGO_TARGET_DIR": "/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/target",
+        "HOME": "/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/lldb-home",
+        "RUSTC": "/Users/runner/.rustup/toolchains/1.100.1-aarch64-apple-darwin/bin/rustc",
+        "RUSTFLAGS": "",
+        "RUST_BACKTRACE": "0"
+      },
+      "expectation_met": true,
+      "expected": "zero",
+      "group": "lldb",
+      "id": "lldb.rust_symbol_lookup",
+      "notes": "function/symbol lookup shape on the external rustc caller",
+      "published": true,
+      "required": false,
+      "spawn_error": null,
+      "status": 0,
+      "status_path": "raw/lldb.rust_symbol_lookup.status",
+      "stderr": {
+        "bytes": 0,
+        "path": "raw/lldb.rust_symbol_lookup.stderr",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stdin_bytes": 0,
+      "stdout": {
+        "bytes": 508,
+        "path": "raw/lldb.rust_symbol_lookup.stdout",
+        "sha256": "4f370af2f322a21bea014fd0bce6e5053878fc52c45ee0a1d999a2cf0f452271"
+      },
+      "timed_out": false,
+      "timeout_seconds": 45
     }
   ],
   "schema": "ferun.hosted-sample-capture/v1",
@@ -575,15 +666,15 @@
     "by_group": {
       "cargo": 2,
       "dwarfdump": 1,
-      "lldb": 1,
+      "lldb": 3,
       "macho": 8
     },
-    "expectation_met": 12,
-    "required": 5,
+    "expectation_met": 14,
+    "required": 6,
     "required_failures": [],
     "spawn_errors": 0,
     "timed_out": 0,
-    "total": 12
+    "total": 14
   },
   "supplemental": true
 }

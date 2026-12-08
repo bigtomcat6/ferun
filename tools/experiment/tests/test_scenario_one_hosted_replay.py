@@ -21,6 +21,7 @@ import json
 import os
 import plistlib
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -59,6 +60,10 @@ KNOWN_KINDS = {
     "cargo.scenario-build",
     "macho.capture-shape",
     "lldb.log",
+    "mdutil.status",
+    "stat.identity",
+    "launchctl.exit",
+    "launchctl.print-shape",
 }
 
 
@@ -87,6 +92,31 @@ def _body_after(text: str, start_marker: str) -> str:
     start = text.index("\n", start) + 1
     end = text.index("\nPY\n", start)
     return text[start:end]
+
+
+def _shell_function_body(name: str, path: Path = SCRIPT) -> str:
+    """Extract one shell function without reimplementing it in the test.
+
+    The production shell helpers are the parser seams for ``df``/``stat`` and
+    the launchctl absence predicate.  Extracting the exact source lines keeps
+    the test on the production text while letting the test provide a private
+    command shim and the captured bytes.
+    """
+
+    lines = path.read_text(encoding="utf-8").splitlines()
+    try:
+        start = next(
+            index for index, line in enumerate(lines)
+            if line.startswith(f"{name}() {{")
+        )
+    except StopIteration as error:
+        raise AssertionError(f"shell function is missing: {name}") from error
+    end = start
+    while not lines[end].rstrip().endswith("}"):
+        end += 1
+        if end >= len(lines):
+            raise AssertionError(f"shell function is unterminated: {name}")
+    return "\n".join(lines[start:end + 1])
 
 
 def _record_metadata_body() -> str:
@@ -168,6 +198,10 @@ class Sample:
     @property
     def text(self) -> str:
         return self.stdout.decode("utf-8", "strict")
+
+    @property
+    def stderr_text(self) -> str:
+        return self.stderr.decode("utf-8", "replace")
 
 
 class ManifestError(AssertionError):
@@ -486,6 +520,116 @@ class ScenarioEmbeddedParserReplayTests(HostedReplayBase):
                     )
                     self.assertNotEqual(invalid[0], 0)
 
+    def test_df_available_and_stat_size_shell_semantics(self) -> None:
+        """Replay the remaining shell parsers with genuine hosted fields.
+
+        ``free_mib`` consumes a whole authentic ``df -kP`` stream.  The
+        captures do not contain an exact ``stat -f '%z'`` stream, so the test
+        selects the authentic ``%z`` field from the captured identity output
+        (explicitly recorded as a gap in ``replays.json``) and verifies that the
+        production helper passes ``-f %z`` and returns that exact value.
+        """
+
+        df_record = self.replay("df.system-root")
+        df_sample = self.sample(df_record["samples"][0])
+        stat_record = self.replay("stat.root-identity")
+        stat_sample = self.sample(stat_record["samples"][0])
+        free_mib = _shell_function_body("free_mib")
+        stat_size = _shell_function_body("stat_size")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            df_fixture = root / "df.txt"
+            df_fixture.write_bytes(df_sample.stdout)
+            stat_fixture = root / "stat-identity.txt"
+            stat_fixture.write_bytes(stat_sample.stdout)
+            df_log = root / "df.args"
+            stat_log = root / "stat.args"
+            (bin_dir / "df").write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$@\" > {shlex.quote(str(df_log))}\n"
+                f"cat {shlex.quote(str(df_fixture))}\n",
+                encoding="utf-8",
+            )
+            (bin_dir / "stat").write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$@\" > {shlex.quote(str(stat_log))}\n"
+                f"awk '{{print $4}}' {shlex.quote(str(stat_fixture))}\n",
+                encoding="utf-8",
+            )
+            for command in (bin_dir / "df", bin_dir / "stat"):
+                command.chmod(0o755)
+            env = dict(os.environ)
+            env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+
+            df_run = subprocess.run(
+                ["bash", "-c", f"set -euo pipefail\n{free_mib}\nfree_mib /fixture"],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(
+                df_run.returncode, 0,
+                f"free_mib failed: stdout={df_run.stdout!r} stderr={df_run.stderr!r}",
+            )
+            expected_mib = str(df_record["expect"]["available_mib"])
+            self.assertEqual(
+                df_run.stdout.strip(), expected_mib,
+                f"free_mib observed {df_run.stdout!r} from authentic df bytes "
+                f"{df_sample.text!r}; expected {expected_mib!r}",
+            )
+            self.assertEqual(df_log.read_text().splitlines(), ["-kP", "/fixture"])
+
+            stat_run = subprocess.run(
+                ["bash", "-c", f"set -euo pipefail\n{stat_size}\nstat_size /fixture"],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(
+                stat_run.returncode, 0,
+                f"stat_size failed: stdout={stat_run.stdout!r} stderr={stat_run.stderr!r}",
+            )
+            expected_size = str(stat_record["expect"]["size_bytes"])
+            self.assertEqual(
+                stat_run.stdout.strip(), expected_size,
+                f"stat_size observed {stat_run.stdout!r} from the selected authentic "
+                f"%z field {stat_sample.text!r}; expected {expected_size!r}",
+            )
+            self.assertEqual(stat_log.read_text().splitlines(), ["-f", "%z", "/fixture"])
+
+    def test_mdutil_decision_replay_and_nonzero_gate(self) -> None:
+        record = self.replay("mdutil.decision")
+        module = _module(_embedded("VOLUME_VERIFY_PY"), "volume-verify-mdutil")
+        expected = record["expect"]["disabled"]
+        self.assertEqual(len(record["samples"]), len(expected))
+        for sample_id, want in zip(record["samples"], expected):
+            sample = self.sample(sample_id)
+            observed = module["mdutil_reports_disabled"]({
+                "returncode": sample.status,
+                "stdout": sample.text,
+                "stderr": sample.stderr_text,
+            })
+            self.assertEqual(
+                observed, want,
+                f"{sample_id}: observed stdout={sample.text!r} "
+                f"stderr={sample.stderr_text!r} returncode={sample.status} "
+                f"-> disabled={observed!r}; expected {want!r}",
+            )
+
+        # Exit-only boundary: the authentic disabled bytes are not accepted
+        # when mdutil reports a non-zero status.  This is the production gate,
+        # not a fabricated success sample; the status case is listed as a gap.
+        disabled = self.sample("volume.mdutil_status_disabled")
+        observed = module["mdutil_reports_disabled"]({
+            "returncode": 1,
+            "stdout": disabled.text,
+            "stderr": disabled.stderr_text,
+        })
+        self.assertFalse(
+            observed,
+            "non-zero mdutil exit with disabled text was accepted: "
+            f"stdout={disabled.text!r} stderr={disabled.stderr_text!r}",
+        )
+
     def test_diskutil_parser_replay_and_nonzero_exit(self) -> None:
         module = _module(_embedded("VOLUME_VERIFY_PY"), "volume-verify")
         for replay_id in ("diskutil.root", "diskutil.data", "diskutil.volume"):
@@ -584,6 +728,108 @@ class ScenarioEmbeddedParserReplayTests(HostedReplayBase):
             empty.write_bytes(absent.stdout)
             with self.assertRaises(ValueError):
                 module["state"](empty, "gui/501/io.github.ferun.absent")
+
+    def test_launchctl_absence_shell_predicate_replay(self) -> None:
+        """Exercise the production shell absence predicate with real stderr.
+
+        ``captured_absence`` is a shell function, so the test extracts its exact
+        source and runs it under bash with the captured streams and status.
+        The user-domain absence must pass; the captured system-domain absence
+        must fail under the same GUI predicate, and an extra stdout byte must
+        fail closed.
+        """
+
+        body = _shell_function_body("captured_absence", LAUNCHD_SCRIPT)
+        cases = (
+            ("launchctl.print_absent_before_bootstrap", "gui/501", True),
+            ("launchctl.print_absent_after_bootout", "gui/501", True),
+            ("launchctl.print_absent_system", "gui/501", False),
+        )
+        for sample_id, domain, want in cases:
+            sample = self.sample(sample_id)
+            match = re.search(r'Could not find service "([^"]+)"', sample.stderr_text)
+            self.assertIsNotNone(
+                match,
+                f"{sample_id}: authentic absence stderr shape is missing: "
+                f"{sample.stderr_text!r}",
+            )
+            label = match.group(1)
+            with tempfile.TemporaryDirectory() as tmp:
+                capture = Path(tmp)
+                (capture / "stdout").write_bytes(sample.stdout)
+                (capture / "stderr").write_bytes(sample.stderr)
+                script = (
+                    "set -euo pipefail\n"
+                    f"DOMAIN={shlex.quote(domain)}\n"
+                    f"CAPTURE_RC={sample.status}\n"
+                    f"CAPTURE={shlex.quote(str(capture))}\n"
+                    f"{body}\n"
+                    f"if captured_absence {shlex.quote(label)}; then echo true; "
+                    "else echo false; fi\n"
+                )
+                completed = subprocess.run(
+                    ["bash", "-c", script], capture_output=True, text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    completed.returncode, 0,
+                    f"{sample_id}: predicate shell failed: {completed.stderr!r}",
+                )
+                observed = completed.stdout.strip() == "true"
+                self.assertEqual(
+                    observed, want,
+                    f"{sample_id}: observed stderr={sample.stderr_text!r} "
+                    f"domain={domain!r} label={label!r} -> {observed!r}; "
+                    f"expected {want!r}",
+                )
+                if want:
+                    (capture / "stdout").write_bytes(b"x")
+                    completed = subprocess.run(
+                        ["bash", "-c", script], capture_output=True, text=True,
+                        check=False,
+                    )
+                    self.assertEqual(
+                        completed.stdout.strip(), "false",
+                        f"{sample_id}: non-empty stdout must fail the absence "
+                        f"predicate; observed stderr={sample.stderr_text!r}",
+                    )
+
+    def test_launchctl_exit_only_and_domain_shapes(self) -> None:
+        record = self.replay("launchctl.exit-only")
+        expect = record["expect"]
+        for sample_id in record["samples"]:
+            sample = self.sample(sample_id)
+            self.assertEqual(
+                sample.status, expect["status"],
+                f"{sample_id}: observed status={sample.status}; "
+                f"expected {expect['status']}",
+            )
+            self.assertEqual(
+                len(sample.stdout), expect["stdout_bytes"],
+                f"{sample_id}: observed stdout={sample.stdout!r}; expected empty",
+            )
+            self.assertEqual(
+                len(sample.stderr), expect["stderr_bytes"],
+                f"{sample_id}: observed stderr={sample.stderr!r}; expected empty",
+            )
+            self.assertEqual(
+                sample.record["argv"][:2],
+                ["/bin/launchctl", sample_id.split(".", 1)[1]],
+                f"{sample_id}: unexpected authentic argv {sample.record['argv']!r}",
+            )
+
+        module = _module(_embedded("LAUNCHD_RUN_PY").split(
+            "\ntry:\n    mode, service, *args = sys.argv[1:]", 1
+        )[0], "launchd-run-domain")
+        domain_print = self.sample("launchctl.print_disabled_domain")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "domain.txt"
+            path.write_bytes(domain_print.stdout)
+            with self.assertRaises(ValueError) as caught:
+                module["state"](
+                    path, "gui/501/io.github.ferun.capture.47840685697.a287d81e"
+                )
+            self.assertIn("did not identify", str(caught.exception))
 
     def test_trusted_ancestry_acl_replay_keeps_current_policy(self) -> None:
         module = _module(_embedded("VOLUME_VERIFY_PY"), "volume-verify-acl")
@@ -1037,6 +1283,54 @@ class HostedSecureAdapterTests(HostedReplayBase):
         self.assertTrue(parsed["resolved"], parsed)
         self.assertTrue(parsed["stopped"], parsed)
         self.assertTrue(parsed["displayed_path_marker"], parsed)
+
+    def test_lldb_stack_and_symbol_lookup_shapes(self) -> None:
+        """Replay the authentic stack and no-stop lookup streams.
+
+        Artifact 47845324951 retained the stopped scenario log, a stack/backtrace
+        probe, and a symbol lookup.  The stack stream proves frame-info parsing
+        and command-echo filtering; the lookup stream is an authentic no-stop
+        shape that must not be mistaken for a breakpoint stop.  A genuine
+        no-hit probe (ran, printed the caller marker, exited zero, no stop) was
+        not captured and remains a declared gap.
+        """
+
+        module = _module(_provenance_body(), "provenance-lldb-stack")
+        stack = self._require_group("lldb", "lldb.rust_stack")
+        stack_parsed = module["parse_lldb"](stack.text, "")
+        self.assertTrue(
+            stack_parsed["stopped"],
+            f"stack stream was not parsed as a stop: {stack_parsed!r}",
+        )
+        self.assertTrue(
+            stack_parsed["frame_info_present"],
+            f"stack stream lost frame info: {stack_parsed!r}",
+        )
+        self.assertFalse(
+            stack_parsed["displayed_path_marker"],
+            f"stack command file unexpectedly carries a displayed-path marker: "
+            f"{stack_parsed!r}",
+        )
+        visible = module["lldb_output_text"](stack.text)
+        self.assertFalse(
+            any(line.startswith("(lldb)") for line in visible.splitlines()),
+            "authentic stack command echoes were not discarded",
+        )
+
+        lookup = self._require_group("lldb", "lldb.rust_symbol_lookup")
+        lookup_parsed = module["parse_lldb"](lookup.text, "")
+        self.assertFalse(
+            lookup_parsed["stopped"],
+            f"symbol lookup was mistaken for a stop: {lookup_parsed!r}",
+        )
+        self.assertFalse(
+            lookup_parsed["launched"],
+            f"symbol lookup was mistaken for a launched process: {lookup_parsed!r}",
+        )
+        self.assertFalse(
+            lookup_parsed["resolved"],
+            f"symbol lookup was mistaken for a resolved breakpoint: {lookup_parsed!r}",
+        )
 
 
 if __name__ == "__main__":

@@ -4789,6 +4789,18 @@ def run(argv):
     }
 
 
+# Pure mdutil decision seam.  This is deliberately independent of the volume
+# authority (which a separate slice rewrites): it only interprets the documented
+# `/usr/bin/mdutil -s` output contract.  A zero exit plus "disabled" or
+# "not indexed" in stdout+stderr is the only accepted disabled evidence; a
+# non-zero exit is never accepted, even when the text claims success.
+def mdutil_reports_disabled(result):
+    combined = (result.get("stdout", "") + result.get("stderr", "")).lower()
+    return result.get("returncode") == 0 and (
+        "disabled" in combined or "not indexed" in combined
+    )
+
+
 def diskutil(path):
     try:
         completed = subprocess.run(
@@ -5553,13 +5565,7 @@ def main(argv):
             payload["binding_revalidated_before_mdutil"] = True
             mdutil_before = mdutil("/usr/bin/mdutil", "-s")
             payload["mdutil_before"] = mdutil_before
-            combined_before = (
-                mdutil_before["stdout"] + mdutil_before["stderr"]
-            ).lower()
-            already_disabled = (
-                mdutil_before["returncode"] == 0
-                and ("disabled" in combined_before or "not indexed" in combined_before)
-            )
+            already_disabled = mdutil_reports_disabled(mdutil_before)
             mdutil_off = None
             mdutil_after = mdutil_before
             if not already_disabled:
@@ -5572,13 +5578,7 @@ def main(argv):
                 )
             payload["mdutil_off"] = mdutil_off
             payload["mdutil_after"] = mdutil_after
-            combined_after = (
-                mdutil_after["stdout"] + mdutil_after["stderr"]
-            ).lower()
-            mdutil_disabled = (
-                mdutil_after["returncode"] == 0
-                and ("disabled" in combined_after or "not indexed" in combined_after)
-            )
+            mdutil_disabled = mdutil_reports_disabled(mdutil_after)
             payload["mdutil_disabled"] = mdutil_disabled
             if not mdutil_disabled:
                 errors.append(

@@ -1,0 +1,7 @@
+(lldb) target create "/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/diagnostic-caller"
+Current executable set to '/Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/diagnostic-caller' (arm64).
+(lldb) image lookup -n dep::marker
+1 match found in /Users/runner/work/_temp/ferun-capture-work-qdwet5c4/rust/diagnostic-caller:
+        Address: diagnostic-caller[0x0000000100000da4] (diagnostic-caller.__TEXT.__text + 1252)
+        Summary: diagnostic-caller`dep::marker at lib.rs:2
+(lldb) quit
