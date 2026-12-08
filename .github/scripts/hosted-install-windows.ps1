@@ -1,37 +1,39 @@
 # Explicit hosted validation for a real, user-level Ferun install lifecycle on
 # Windows.
 #
-# This script is for an approved GitHub-hosted verification run, not a
-# developer workstation. A real run requires GITHUB_ACTIONS=true and refuses to
-# proceed without the built Ferun binary. `-Mode check` is inert: it validates
+# This script is for a GitHub-hosted verification run, not a developer
+# workstation. A real run requires GITHUB_ACTIONS=true and refuses to proceed
+# without the built Ferun binary. `-Mode check` is inert: it validates
 # local command availability and prints the planned phases; it never runs
 # `ferun install`, `ferun maintain`, a scheduler command, or any apply
 # operation.
 #
 # Lifecycle:
-#   real ferun install -> query the registered current-user/hourly task ->
-#   run that task exactly once through Task Scheduler -> verify the task's last
-#   result completed successfully -> ferun uninstall -> verify task
-#   disappearance and exact restoration of the pre-install hook, Cargo config,
-#   Git config, Ferun state, and scheduler definition directory.
+#   real ferun install -> expect the exact deferred-v0.1 refusal (exit code 1
+#   and exact reason) -> verify no owned file or directory changed and the
+#   current-user/hourly task is still absent. There is no second passing path:
+#   a native install success is an unexpected regression and fails this run.
 #
 # The scheduled command is the product's fixed `ferun maintain` contract. This
-# script never invokes `ferun maintain`, `ferun gc`, or `ferun dedupe` directly;
-# the only trigger is `schtasks.exe /Run` for the registered task.
+# script never invokes `ferun maintain`, `ferun gc`, or `ferun dedupe` directly
+# and never triggers Task Scheduler for this release.
 #
 # Current product behavior is an explicit deferred-v0.1 refusal before any
 # install input is loaded or any owned file/directory is written. This script
-# requires that exact reason, re-queries task absence, rejects any file or
-# directory change, and records the outcome as `non-pass`. It never converts
-# the refusal into a scheduler pass and never runs a partial-install guess. A
-# future scheduler implementation is a new validation contract, not an inferred
-# pass from this script.
+# treats only that exact contract as the expected pass outcome for this
+# release: install exit code 1, the exact deferred-v0.1 reason, no owned file or
+# directory change, and the task still absent. Any other exit code, reason, or
+# side effect fails closed. An unexpected successful install is always a
+# failure, never a scheduler pass. A future scheduler implementation is a new
+# validation contract, not an inferred pass from this script.
 #
 # Task Scheduler is per-user but its task database is machine-local. This script
 # therefore uses only the current interactive user, never SYSTEM, never
-# HIGHEST, and verifies the product XML's InteractiveToken/LeastPrivilege
-# principal. It refuses to start if the fixed owned task name already exists.
-# Cleanup fallback is reported separately and never converts a run into a pass.
+# HIGHEST, and refuses to start if the fixed owned task name already exists.
+# If an unexpected success needs cleanup, only the product uninstall bound to
+# this run's isolated receipt may run; there is no optimistic task deletion and
+# no guessed path. Cleanup evidence is reported separately and never converts a
+# run into a pass.
 #
 # Environment for a real run:
 #   GITHUB_ACTIONS=true
@@ -47,8 +49,9 @@
 # mac-owned dispatcher owners land those later; this validation consumes only
 # the public install/uninstall contract and native Task Scheduler.
 #
-# Exit codes: 0 pass, 1 contract/harness failure, 2 environment refusal,
-# 3 non-pass because the product refused or a capability is unavailable.
+# Exit codes: 0 pass (the exact deferred-v0.1 refusal), 1 contract/harness
+# failure, 2 environment refusal. An unexpected native success is exit 1, never
+# a lifecycle result.
 
 param(
   [ValidateSet('run', 'check')]
@@ -76,13 +79,17 @@ $script:TriggerCount = 0
 $script:Completion = 'not-attempted'
 $script:UninstallExit = ''
 $script:UninstallRemoved = $false
+$script:UninstallAttempted = $false
+$script:CleanupUninstallExit = ''
+$script:CleanupUninstallRemoved = $false
+$script:CleanupNote = ''
 $script:Restoration = 'not-checked'
 $script:TaskAbsent = 'not-checked'
-$script:CleanupFallback = $false
-$script:TaskObserved = $false
-$script:InstallSucceeded = $false
+$script:InstallAttempted = $false
+$script:DeferredV01 = $false
 $script:Finished = $false
 $script:Root = ''
+$script:ReceiptPath = ''
 $script:Elevated = $false
 $script:PreHookTree = ''
 $script:PreCargoHash = ''
@@ -90,8 +97,6 @@ $script:PreStateTree = ''
 $script:PreSchedTree = ''
 $script:PreGitconfigHash = ''
 $script:PreHooksPath = ''
-$script:FerunPath = ''
-$script:InputsPath = ''
 
 function Log([string]$Message) {
   Write-Host $Message
@@ -133,41 +138,58 @@ function Write-Result([string]$Status, [string]$Reason) {
     completion = $script:Completion
     uninstall_exit = [string]$script:UninstallExit
     uninstall_removed = [bool]$script:UninstallRemoved
+    cleanup_uninstall_exit = [string]$script:CleanupUninstallExit
+    cleanup_uninstall_removed = [bool]$script:CleanupUninstallRemoved
+    cleanup_note = $script:CleanupNote
     restoration = $script:Restoration
     task_absent = [string]$script:TaskAbsent
-    cleanup_fallback = [bool]$script:CleanupFallback
+    deferred_v0_1 = [bool]$script:DeferredV01
     elevated_token = [bool]$script:Elevated
   }
   Write-Utf8NoBom $script:ResultFile ($document | ConvertTo-Json -Depth 4)
 }
 
-function Cleanup {
-  if ($script:TaskObserved -and $script:InstallSucceeded -and
-    -not $script:UninstallRemoved -and $Mode -eq 'run') {
-    # Safety only. The product uninstall is the sole proof of task
-    # disappearance; this best-effort fallback prevents an ephemeral runner
-    # from leaving an hourly task behind, and is reported as such.
-    & schtasks.exe /Delete /TN $script:TaskName /F *> $null
-    if ($LASTEXITCODE -eq 0) {
-      $script:CleanupFallback = $true
-    }
+# The only cleanup this harness may perform is the product's own uninstall,
+# bound to the isolated receipt written by this run's install command. There is
+# no optimistic task deletion and no guessed path: without that exact receipt
+# the harness leaves the ephemeral runner to teardown and reports why.
+function Invoke-ProvenCleanup {
+  if ($script:UninstallAttempted) {
+    return
   }
-  if (-not [string]::IsNullOrWhiteSpace($script:Root) -and
-    (Test-Path -LiteralPath $script:Root)) {
-    Remove-Item -LiteralPath $script:Root -Recurse -Force -ErrorAction SilentlyContinue
+  if ([string]::IsNullOrWhiteSpace($script:ReceiptPath) -or
+    -not (Test-Path -LiteralPath $script:ReceiptPath -PathType Leaf)) {
+    $script:CleanupNote = 'no install receipt owned by this run is present; no uninstall was attempted'
+    return
+  }
+  $item = Get-Item -LiteralPath $script:ReceiptPath -Force
+  if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+    $script:CleanupNote = 'the isolated receipt is a reparse point; no uninstall was attempted'
+    return
+  }
+  $savedPhase = $script:Phase
+  Run-Uninstall
+  $script:Phase = $savedPhase
+  $script:CleanupUninstallExit = [string]$script:UninstallExit
+  $script:CleanupUninstallRemoved = [bool]$script:UninstallRemoved
+  if ($script:UninstallExit -eq 0 -and $script:UninstallRemoved) {
+    $script:CleanupNote = 'the product uninstall removed the receipt-owned install'
+  } else {
+    $script:CleanupNote = "the product uninstall did not prove removal (exit=$($script:UninstallExit), removed=$($script:UninstallRemoved))"
   }
 }
 
 function Finish([string]$Status, [int]$Code, [string]$Reason) {
   $script:Finished = $true
-  Cleanup
+  if ($script:InstallAttempted -and $Status -ne 'pass') {
+    Invoke-ProvenCleanup
+  }
+  if ($script:CleanupNote -and $Status -ne 'pass') {
+    $Reason = "$Reason; cleanup: $($script:CleanupNote)"
+  }
   Write-Result $Status $Reason
   Log "$Status`: $Reason"
   exit $Code
-}
-
-function NonPass([string]$Reason) {
-  Finish 'non-pass' 3 $Reason
 }
 
 function Fail([string]$Reason) {
@@ -248,14 +270,6 @@ function StateMatchesPre {
   )
 }
 
-function Get-TaskXml {
-  $xml = & schtasks.exe /Query /TN $script:TaskName /XML 2>$null
-  if ($LASTEXITCODE -ne 0) {
-    return $null
-  }
-  return ($xml -join "`n")
-}
-
 function Get-TaskPresence {
   $output = (& schtasks.exe /Query /TN $script:TaskName /FO LIST 2>&1 | Out-String)
   if ($LASTEXITCODE -eq 0) {
@@ -271,63 +285,9 @@ function Test-TaskPresent {
   return ((Get-TaskPresence) -eq 'present')
 }
 
-function Get-TaskInfo {
-  if (-not (Test-TaskPresent)) {
-    return $null
-  }
-  $lines = & schtasks.exe /Query /TN $script:TaskName /V /FO LIST 2>$null
-  if ($LASTEXITCODE -ne 0) {
-    return $null
-  }
-  $fields = @{}
-  foreach ($line in $lines) {
-    if ($line -match '^\s*([^:]+):\s*(.*)$') {
-      $fields[$Matches[1].Trim()] = $Matches[2].Trim()
-    }
-  }
-  $lastResult = -1
-  if ($fields.ContainsKey('Last Result')) {
-    $rawResult = $fields['Last Result']
-    if ($rawResult -eq '0') {
-      $lastResult = 0
-    } elseif ($rawResult -match '^0x([0-9a-fA-F]+)$') {
-      $lastResult = [Convert]::ToInt32($Matches[1], 16)
-    } else {
-      [void][int]::TryParse($rawResult, [ref]$lastResult)
-    }
-  }
-  $lastRun = [datetime]::MinValue
-  if ($fields.ContainsKey('Last Run Time')) {
-    [void][datetime]::TryParse($fields['Last Run Time'], [ref]$lastRun)
-  }
-  return [pscustomobject]@{
-    LastResult = $lastResult
-    LastRun = $lastRun
-    Status = $fields['Status']
-    RunAsUser = $fields['Run As User']
-  }
-}
-
-function Test-TaskHourly {
-  $xml = Get-TaskXml
-  if ($null -eq $xml) {
-    return $false
-  }
-  if ($xml -notmatch '<Interval>PT1H</Interval>') { return $false }
-  if ($xml -notmatch '<LogonType>InteractiveToken</LogonType>') { return $false }
-  if ($xml -notmatch '<RunLevel>LeastPrivilege</RunLevel>') { return $false }
-  if ($xml -match 'S-1-5-18|<UserId>SYSTEM</UserId>') { return $false }
-  if ($xml -notmatch 'maintain') { return $false }
-  if ($xml -notmatch '--inputs') { return $false }
-  if ($xml -notmatch [regex]::Escape($script:FerunPath)) { return $false }
-  if ($xml -notmatch [regex]::Escape($script:InputsPath)) { return $false }
-  $info = Get-TaskInfo
-  if ($null -eq $info -or $info.Status -match 'Disabled') { return $false }
-  return $true
-}
-
 function Run-Uninstall {
   $script:Phase = 'uninstall'
+  $script:UninstallAttempted = $true
   $script:UninstallRemoved = $false
   $stdout = Join-Path $script:ArtifactDir 'uninstall.stdout'
   $stderr = Join-Path $script:ArtifactDir 'uninstall.stderr'
@@ -338,26 +298,6 @@ function Run-Uninstall {
     if ($text -match '"removed"\s*:\s*true') {
       $script:UninstallRemoved = $true
     }
-  }
-}
-
-function Require-UninstallRemoved([string]$Context) {
-  if (-not $script:UninstallRemoved) {
-    Fail "uninstall exited 0 without removed:true during $Context; refusing to treat the receipt as removed"
-  }
-}
-
-function Verify-Restoration {
-  ManifestNow | Set-Content -LiteralPath (Join-Path $script:ArtifactDir 'post-uninstall.manifest') -Encoding ascii
-  if (-not (StateMatchesPre)) {
-    $script:Restoration = 'drift'
-    Fail 'uninstall did not restore the pre-install state exactly'
-  }
-  $script:Restoration = 'exact'
-  $presence = Get-TaskPresence
-  $script:TaskAbsent = if ($presence -eq 'absent') { 'true' } else { 'false' }
-  if ($presence -ne 'absent') {
-    Fail "cannot verify owned task disappearance after uninstall (presence=$presence)"
   }
 }
 
@@ -421,7 +361,6 @@ try {
   $worktree = Join-Path $script:Root 'repo'
   $target = Join-Path $worktree 'target'
   $inputs = Join-Path $script:Root 'inputs.json'
-  $script:InputsPath = $inputs
   $audit = Join-Path $script:Root 'audit.jsonl'
   $schedulerDir = Join-Path $homeDir 'AppData\Local\ferun\scheduler'
   $stateDir = Join-Path $localAppData 'ferun'
@@ -451,7 +390,6 @@ try {
   }
   $cargo = (Resolve-Path -LiteralPath $cargo).Path
   $ferun = (Resolve-Path -LiteralPath $env:FERUN_HOSTED_BIN).Path
-  $script:FerunPath = $ferun
   $inputsDocument = [ordered]@{
     schema = 'ferun.maintenance.inputs/v1'
     targets = @(
@@ -497,7 +435,10 @@ try {
   $preFixtureTree = Get-TreeManifest $script:Root
   ManifestNow | Set-Content -LiteralPath (Join-Path $script:ArtifactDir 'pre-install.manifest') -Encoding ascii
 
+  $script:ReceiptPath = Join-Path $stateDir 'install-receipt.json'
+
   $script:Phase = 'install'
+  $script:InstallAttempted = $true
   $installStdout = Join-Path $script:ArtifactDir 'install.stdout'
   $installStderr = Join-Path $script:ArtifactDir 'install.stderr'
   & $ferun install --inputs $inputs --hook-root $hookRoot --cargo $cargo --json `
@@ -506,9 +447,13 @@ try {
 
   if ($script:InstallExit -ne 0) {
     $script:InstallReason = ((Get-Content -Raw -LiteralPath $installStderr) -replace '\s+', ' ').Trim()
-    $deferredReason = 'native Task Scheduler ownership and ancestor trust are deferred to a later version'
-    if (-not $script:InstallReason.Contains($deferredReason)) {
-      Fail "install refused without the required deferred-v0.1 Windows reason: $($script:InstallReason)"
+    $deferredReason = 'ferun install is not available on Windows in this release: native Task Scheduler ownership and ancestor trust are deferred to a later version. No files or scheduler entries were created; use a supported host for a real install.'
+    $expectedReason = "ferun install: $deferredReason"
+    if ($script:InstallExit -ne 1) {
+      Fail "install refused with exit code $($script:InstallExit); deferred-v0.1 requires exactly exit code 1: $($script:InstallReason)"
+    }
+    if (-not [string]::Equals($script:InstallReason, $expectedReason, [System.StringComparison]::Ordinal)) {
+      Fail "install refused with an inexact deferred-v0.1 reason; expected '$expectedReason', got '$($script:InstallReason)'"
     }
     if ((Get-TreeManifest $script:Root) -cne $preFixtureTree -or
       (Get-HooksPath) -cne $script:PreHooksPath) {
@@ -523,117 +468,31 @@ try {
     $script:SchedulerRegistered = $false
     $script:TaskAbsent = 'true'
     $script:Restoration = 'exact'
-    NonPass "install refused with the required deferred-v0.1 reason, changed no owned file or directory, and left the task absent: $($script:InstallReason)"
+    $script:DeferredV01 = $true
+    Finish 'pass' 0 "deferred-v0.1: install refused with exact exit code 1 and the exact deferred reason, changed no owned file or directory, and left the task absent: $($script:InstallReason)"
   }
 
-  $script:InstallSucceeded = $true
-  $report = Get-Content -Raw -LiteralPath $installStdout | ConvertFrom-Json
-  if ($report.schema -ne 'ferun.install/v1') {
-    Fail 'ferun install exited successfully but its report schema is unexpected'
-  }
-  $reportedHook = [string]$report.hook.hook_path
-  if (-not (Test-Path -LiteralPath $reportedHook -PathType Leaf)) {
-    Fail "install reported hook evidence at a path that does not exist: $reportedHook"
-  }
-  if ((Get-FileSha $reportedHook) -ne ([string]$report.hook.sha256).ToLowerInvariant()) {
-    Fail 'installed hook bytes do not match the reported SHA-256'
-  }
-  $script:HookInstalled = $true
-  if ($null -ne $report.profile) {
-    if (-not (Test-Path -LiteralPath ([string]$report.profile.path) -PathType Leaf)) {
-      Fail 'install reported a profile but the Cargo config file does not exist'
-    }
-    $script:ProfileInstalled = $true
-  }
-  $applySupported = [bool]$report.maintenance_apply_supported
-
-  $script:Phase = 'query'
-  $taskXml = Get-TaskXml
-  if ($null -eq $taskXml) {
-    $taskXml = ''
-  }
-  Write-Utf8NoBom (Join-Path $script:ArtifactDir 'task-query.xml') $taskXml
-  $info = Get-TaskInfo
-  $info | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $script:ArtifactDir 'task-query.json') -Encoding ascii
-  $script:TaskObserved = Test-TaskPresent
-  if (-not (Test-TaskPresent) -or -not (Test-TaskHourly)) {
-    $script:SchedulerRegistered = $false
-    $nonRegistration = [string]$report.scheduler.non_registration
-    if ($nonRegistration -ne 'unvalidated_native_scheduler') {
-      Fail "install succeeded without a current-user/hourly task but did not report the typed unvalidated_native_scheduler reason (got '$nonRegistration')"
-    }
-    Log "install completed hook/profile changes but no current-user/hourly task was observed ($nonRegistration)"
-    Run-Uninstall
-    if ($script:UninstallExit -ne 0) {
-      Fail "partial install could not be uninstalled: $((Get-Content -Raw -LiteralPath (Join-Path $script:ArtifactDir 'uninstall.stderr')).Trim())"
-    }
-    Require-UninstallRemoved 'typed partial install'
-    Verify-Restoration
-    NonPass "install succeeded for hook/profile but intentionally did not register the current-user/hourly task ($nonRegistration); partial artifacts were asserted and uninstall restored the pre-install state exactly"
-  }
-  $script:SchedulerRegistered = $true
-
-  $script:Phase = 'trigger'
-  $before = Get-TaskInfo
-  $beforeTime = if ($null -ne $before) { $before.LastRun } else { [datetime]::MinValue }
-  $triggerLog = Join-Path $script:ArtifactDir 'trigger.log'
-  & schtasks.exe /Run /TN $script:TaskName *> $triggerLog
-  $triggerStatus = $LASTEXITCODE
-  $script:TriggerCount = 1
-  $after = $null
-  $deadline = (Get-Date).AddSeconds(120)
-  do {
-    Start-Sleep -Milliseconds 500
-    $after = Get-TaskInfo
-    if ($null -ne $after -and $after.LastRun -gt $beforeTime -and
-      $after.LastResult -ne 267009 -and $after.Status -notmatch 'Running') {
-      break
-    }
-  } while ((Get-Date) -lt $deadline)
-
-  $triggerDetails = Join-Path $script:ArtifactDir 'trigger.stdout'
-  & schtasks.exe /Query /TN $script:TaskName /V /FO LIST *> $triggerDetails
-  $completionVerified = $false
-  if ($null -ne $after -and $triggerStatus -eq 0 -and $after.LastResult -eq 0 -and
-    $after.LastRun -gt $beforeTime) {
-    $completionVerified = $true
-    $script:Completion = 'verified'
-  } else {
-    $script:Completion = 'failed'
-  }
-  @{
-    trigger_status = $triggerStatus
-    before_last_run = $beforeTime.ToString('o')
-    after_last_run = if ($null -ne $after) { $after.LastRun.ToString('o') } else { '' }
-    last_result = if ($null -ne $after) { $after.LastResult } else { 'unknown' }
-    status = if ($null -ne $after) { $after.Status } else { 'unknown' }
-    completion = $script:Completion
-  } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $script:ArtifactDir 'trigger-verification.json') -Encoding ascii
-
-  Run-Uninstall
-  if ($script:UninstallExit -ne 0) {
-    Fail "uninstall failed after the task ran: $((Get-Content -Raw -LiteralPath (Join-Path $script:ArtifactDir 'uninstall.stderr')).Trim())"
-  }
-  Require-UninstallRemoved 'complete lifecycle'
-  Verify-Restoration
-
-  if (-not $completionVerified) {
-    NonPass "the registered hourly task was triggered once but did not complete successfully; uninstall removed the task and restored the pre-install state"
-  }
-  if (-not $applySupported) {
-    NonPass 'the scheduled task completed, but the install report says GC/dedupe apply is unsupported on this target; no full lifecycle pass is claimed'
-  }
-
-  $script:Phase = 'complete'
-  Finish 'pass' 0 'real install, current-user/hourly task query, one native trigger, verified completion, uninstall, task disappearance, and exact pre-install restoration all passed'
+  # A zero exit is an unexpected native success for this release, not a second
+  # passing path. There is no task query, trigger, or lifecycle pass here. If
+  # the isolated receipt exists, the product uninstall may clean up; otherwise
+  # the run fails without deleting or guessing anything.
+  Invoke-ProvenCleanup
+  ManifestNow | Set-Content -LiteralPath (Join-Path $script:ArtifactDir 'post-unexpected-install-success.manifest') -Encoding ascii
+  $script:Restoration = if (StateMatchesPre) { 'exact' } else { 'drift' }
+  $presenceAfterSuccess = Get-TaskPresence
+  $script:TaskAbsent = if ($presenceAfterSuccess -eq 'absent') { 'true' } else { 'false' }
+  Fail "install unexpectedly succeeded with exit code 0 on Windows; this release's only contract is the exact deferred-v0.1 refusal, and the regressed install must be fixed rather than accepted (task presence=$presenceAfterSuccess, restoration=$($script:Restoration))"
 } catch {
-  if ($script:InstallSucceeded) {
-    Run-Uninstall
+  if ($script:InstallAttempted) {
+    Invoke-ProvenCleanup
   }
   if (-not $script:Finished) {
-    Write-Result 'fail' ("unexpected: " + $_.Exception.Message)
+    $reason = "unexpected: " + $_.Exception.Message
+    if ($script:CleanupNote) {
+      $reason = "$reason; cleanup: $($script:CleanupNote)"
+    }
+    Write-Result 'fail' $reason
   }
   Log ("fail: " + $_.Exception.Message)
-  Cleanup
   exit 1
 }
