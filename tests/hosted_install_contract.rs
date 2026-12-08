@@ -5,9 +5,9 @@
 //! only child process it may start is the Linux script's `--check` mode, which
 //! is explicitly inert and writes a `check` result.
 //!
-//! These checks keep the new workflow from becoming an accidental push
-//! activation, an unpinned action consumer, a secret/pull_request_target
-//! surface, or a direct `maintain` substitute.
+//! These checks keep the new workflow from becoming an accidental branch
+//! widening or push broadening, an unpinned action consumer, a
+//! secret/pull_request_target surface, or a direct `maintain` substitute.
 
 use std::fs;
 use std::path::PathBuf;
@@ -154,16 +154,29 @@ fn assert_uses_are_sha_pinned(text: &str) {
 }
 
 #[test]
-fn workflow_activates_only_manually_or_on_the_owned_pull_request() {
+fn workflow_activates_for_dispatch_owned_pull_requests_and_merged_main() {
     let text = workflow();
     assert!(
-        !text.contains("\n  push:"),
-        "the temporary exact-branch push trigger must stay removed"
+        text.contains("\n  push:"),
+        "the merged main commit must be validated after merge"
+    );
+    let push = text
+        .split("\n  push:")
+        .nth(1)
+        .expect("the main push trigger must be present");
+    let push = push.split("\npermissions:").next().unwrap_or(push);
+    assert!(
+        push.contains("branches:") && push.contains("- main"),
+        "the push trigger must be limited to the merged main branch: {push}"
+    );
+    assert!(
+        !push.contains('*'),
+        "the push trigger must not be a wildcard: {push}"
     );
     assert_eq!(
         text.matches("branches:").count(),
-        1,
-        "only the pull_request trigger may declare a branch filter"
+        2,
+        "the pull_request filter and the merged-main push filter are the only branch filters"
     );
     assert!(!text.contains("pull_request_target"));
     assert!(!text.contains("secrets."));
@@ -176,15 +189,40 @@ fn workflow_activates_only_manually_or_on_the_owned_pull_request() {
 }
 
 #[test]
-fn workflow_is_gated_to_the_owned_pull_request_and_uploads_both_outcomes() {
+fn workflow_runs_both_jobs_on_the_current_pull_request_head() {
     let text = workflow();
-    assert!(!text.contains("github.event_name == 'push'"));
-    assert!(!text.contains("refs/heads/feat/v0.1-compression-parity"));
+    assert!(
+        text.contains("      - synchronize"),
+        "a new or advanced pull-request head must trigger the jobs"
+    );
+    assert!(
+        !text.contains("github.event.pull_request.head.ref =="),
+        "the workflow must not pin the old feature branch; every same-repository head is eligible"
+    );
+    assert!(
+        !text.contains("refs/heads/feat/v0.1-compression-parity"),
+        "the old feature branch must not remain a trigger condition"
+    );
+    assert!(
+        !text.contains("github.event.pull_request.draft"),
+        "draft coverage must not be skipped and reported as a pass"
+    );
     assert!(text.contains("github.repository == 'bigtomcat6/ferun'"));
     assert!(text.contains("github.event.inputs.confirm == 'yes'"));
     assert!(text.contains("github.event.pull_request.head.repo.full_name == github.repository"));
-    assert!(text.contains("github.event.pull_request.head.ref == 'feat/v0.1-compression-parity'"));
-    assert!(text.contains("github.event.pull_request.draft == false"));
+    assert!(text.contains("github.event_name == 'push'"));
+    assert!(text.contains("github.ref == 'refs/heads/main'"));
+    assert_eq!(
+        text.matches("github.event.pull_request.head.repo.full_name == github.repository")
+            .count(),
+        2,
+        "both hosted cells must accept the current same-repository pull-request head"
+    );
+    assert_eq!(
+        text.matches("github.event_name == 'push'").count(),
+        2,
+        "both hosted cells must run on the merged main commit"
+    );
     assert!(text.contains("actions/upload-artifact@"));
     assert!(text.contains("if-no-files-found: warn"));
     assert!(text.contains("path: hosted-artifacts/linux"));
@@ -245,6 +283,53 @@ fn scripts_use_native_triggers_and_record_non_pass_honestly() {
     assert!(windows.contains("PSIsContainer") && windows.contains("-Recurse -Force"));
     assert!(windows.contains("<LogonType>InteractiveToken</LogonType>"));
     assert!(windows.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+
+    // The Linux install and uninstall must use the verified passwd account HOME
+    // so the receipt unit path agrees with the live manager UnitPath, while the
+    // harness keeps Cargo, Git, XDG config/state, and the fixture isolated.
+    assert!(linux.contains("getent passwd"));
+    assert!(linux.contains("ACCOUNT_HOME"));
+    assert!(linux.contains("SCHEDULER_DIR=\"$ACCOUNT_HOME/.config/systemd/user\""));
+    assert!(linux.contains("verify_live_unit_path"));
+    assert!(linux.contains("HOME=\"$ACCOUNT_HOME\" \"$FERUN_HOSTED_BIN\" install"));
+    assert!(linux.contains("HOME=\"$ACCOUNT_HOME\" \"$FERUN_HOSTED_BIN\" uninstall"));
+    assert!(
+        !linux.contains("SCHEDULER_DIR=\"$HOME_DIR/.config/systemd/user\""),
+        "the scheduler directory must not be derived from the harness's isolated HOME"
+    );
+    assert!(
+        !linux.contains("SERVICE_NAME='ferun-maintenance.service'")
+            && !linux.contains("TIMER_NAME='ferun-maintenance.timer'"),
+        "the fixed pre-validation unit names must not substitute for the reported receipt units"
+    );
+    assert!(
+        linux.contains("scheduler.get(\"files\")"),
+        "the Linux harness must consume the exact receipt-owned scheduler files"
+    );
+    for evidence in [
+        "\"definition_dir\"",
+        "\"service_unit\"",
+        "\"timer_unit\"",
+        "\"enable_link\"",
+        "\"exact_absent\"",
+    ] {
+        assert!(
+            linux.contains(evidence),
+            "the Linux result.json must record {evidence}"
+        );
+    }
+
+    // Windows accepts only the exact deferred-v0.1 refusal as a pass for this
+    // release, including its exact exit code, and only after proving no task or
+    // owned file was created.
+    assert!(windows.contains("$script:InstallExit -ne 1"));
+    assert!(windows.contains("deferred-v0.1"));
+    assert!(windows.contains("$expectedReason"));
+    assert!(windows.contains(
+        "[string]::Equals($script:InstallReason, $expectedReason, [System.StringComparison]::Ordinal)"
+    ));
+    assert!(windows.contains("deferred_v0_1"));
+    assert!(windows.contains("Finish 'pass' 0"));
 
     // Elevated access is limited to the two non-interactive linger calls the
     // user expressly authorized for the verified hosted account; nothing that

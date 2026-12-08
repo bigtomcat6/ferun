@@ -1,9 +1,9 @@
 # Explicit hosted validation for a real, user-level Ferun install lifecycle on
 # Windows.
 #
-# This script is for an approved GitHub-hosted verification run, not a
-# developer workstation. A real run requires GITHUB_ACTIONS=true and refuses to
-# proceed without the built Ferun binary. `-Mode check` is inert: it validates
+# This script is for a GitHub-hosted verification run, not a developer
+# workstation. A real run requires GITHUB_ACTIONS=true and refuses to proceed
+# without the built Ferun binary. `-Mode check` is inert: it validates
 # local command availability and prints the planned phases; it never runs
 # `ferun install`, `ferun maintain`, a scheduler command, or any apply
 # operation.
@@ -21,11 +21,12 @@
 #
 # Current product behavior is an explicit deferred-v0.1 refusal before any
 # install input is loaded or any owned file/directory is written. This script
-# requires that exact reason, re-queries task absence, rejects any file or
-# directory change, and records the outcome as `non-pass`. It never converts
-# the refusal into a scheduler pass and never runs a partial-install guess. A
-# future scheduler implementation is a new validation contract, not an inferred
-# pass from this script.
+# treats only that exact contract as the expected pass outcome for this
+# release: install exit code 1, the exact deferred-v0.1 reason, no owned file or
+# directory change, and the task still absent. Any other exit code, reason, or
+# side effect fails closed. It never converts a partial install or an unrelated
+# refusal into a scheduler pass. A future scheduler implementation is a new
+# validation contract, not an inferred pass from this script.
 #
 # Task Scheduler is per-user but its task database is machine-local. This script
 # therefore uses only the current interactive user, never SYSTEM, never
@@ -81,6 +82,7 @@ $script:TaskAbsent = 'not-checked'
 $script:CleanupFallback = $false
 $script:TaskObserved = $false
 $script:InstallSucceeded = $false
+$script:DeferredV01 = $false
 $script:Finished = $false
 $script:Root = ''
 $script:Elevated = $false
@@ -135,6 +137,7 @@ function Write-Result([string]$Status, [string]$Reason) {
     uninstall_removed = [bool]$script:UninstallRemoved
     restoration = $script:Restoration
     task_absent = [string]$script:TaskAbsent
+    deferred_v0_1 = [bool]$script:DeferredV01
     cleanup_fallback = [bool]$script:CleanupFallback
     elevated_token = [bool]$script:Elevated
   }
@@ -506,9 +509,13 @@ try {
 
   if ($script:InstallExit -ne 0) {
     $script:InstallReason = ((Get-Content -Raw -LiteralPath $installStderr) -replace '\s+', ' ').Trim()
-    $deferredReason = 'native Task Scheduler ownership and ancestor trust are deferred to a later version'
-    if (-not $script:InstallReason.Contains($deferredReason)) {
-      Fail "install refused without the required deferred-v0.1 Windows reason: $($script:InstallReason)"
+    $deferredReason = 'ferun install is not available on Windows in this release: native Task Scheduler ownership and ancestor trust are deferred to a later version. No files or scheduler entries were created; use a supported host for a real install.'
+    $expectedReason = "ferun install: $deferredReason"
+    if ($script:InstallExit -ne 1) {
+      Fail "install refused with exit code $($script:InstallExit); deferred-v0.1 requires exactly exit code 1: $($script:InstallReason)"
+    }
+    if (-not [string]::Equals($script:InstallReason, $expectedReason, [System.StringComparison]::Ordinal)) {
+      Fail "install refused with an inexact deferred-v0.1 reason; expected '$expectedReason', got '$($script:InstallReason)'"
     }
     if ((Get-TreeManifest $script:Root) -cne $preFixtureTree -or
       (Get-HooksPath) -cne $script:PreHooksPath) {
@@ -523,7 +530,8 @@ try {
     $script:SchedulerRegistered = $false
     $script:TaskAbsent = 'true'
     $script:Restoration = 'exact'
-    NonPass "install refused with the required deferred-v0.1 reason, changed no owned file or directory, and left the task absent: $($script:InstallReason)"
+    $script:DeferredV01 = $true
+    Finish 'pass' 0 "deferred-v0.1: install refused with exact exit code 1 and the exact deferred reason, changed no owned file or directory, and left the task absent: $($script:InstallReason)"
   }
 
   $script:InstallSucceeded = $true

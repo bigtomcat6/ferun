@@ -6,7 +6,8 @@
 # not for a developer workstation. It refuses to execute the lifecycle unless
 # GITHUB_ACTIONS=true, RUNNER_ENVIRONMENT=github-hosted, it is running on
 # GitHub-hosted Ubuntu, and it is not root. The workflow gate separately limits
-# this to an explicitly approved same-repository run. A `--check` invocation is
+# this to a same-repository pull request, a merged main push, or an explicitly
+# confirmed manual dispatch. A `--check` invocation is
 # inert: it validates only local command availability and prints the planned
 # phases; it never runs `ferun install`, `ferun maintain`, a scheduler command,
 # a linger command, or any `--apply` operation.
@@ -32,12 +33,17 @@
 # fails closed rather than converting the missing registration into a pass.
 #
 # The user manager is the real GitHub-hosted runner account, not a private
-# manager. This script may invoke the explicitly authorized non-interactive
-# linger request for the verified actual user:
-# `sudo -n loginctl enable-linger "$ACTUAL_USER"`. If that changes an originally
-# disabled setting, it restores it with `sudo -n loginctl disable-linger
-# "$ACTUAL_USER"`. It never stops or signals the ambient runner user manager or
-# session bus.
+# manager. Ferun's install and uninstall processes inherit the verified passwd
+# account HOME so the receipt unit path is the same directory the live manager
+# reports in its UnitPath. Cargo, Git, XDG config/state, and the fixture stay
+# isolated under the runner temp directory. The harness snapshots the
+# account-owned scheduler directory before the install and requires uninstall to
+# restore every pre-existing unit and file exactly. This script may invoke the
+# explicitly authorized non-interactive linger request for the verified actual
+# user: `sudo -n loginctl enable-linger "$ACTUAL_USER"`. If that changes an
+# originally disabled setting, it restores it with
+# `sudo -n loginctl disable-linger "$ACTUAL_USER"`. It never stops or signals
+# the ambient runner user manager or session bus.
 #
 # Required environment for a real run:
 #   GITHUB_ACTIONS=true
@@ -66,8 +72,7 @@ IFS=$'\n\t'
 
 readonly SCHEMA='ferun.hosted-install-result/v1'
 readonly PLATFORM='linux'
-readonly SERVICE_NAME='ferun-maintenance.service'
-readonly TIMER_NAME='ferun-maintenance.timer'
+readonly SYSTEMD_WANTS_DIR='timers.target.wants'
 
 MODE="${1:-run}"
 case "$MODE" in
@@ -87,6 +92,10 @@ INSTALL_REASON=''
 HOOK_INSTALLED='false'
 PROFILE_INSTALLED='false'
 SCHEDULER_REGISTERED='false'
+DEFINITION_DIR=''
+SERVICE_NAME=''
+TIMER_NAME=''
+ENABLE_LINK=''
 TRIGGER_COUNT='0'
 COMPLETION='not-attempted'
 UNINSTALL_EXIT=''
@@ -94,11 +103,13 @@ UNINSTALL_REMOVED='false'
 RESTORATION='not-checked'
 TASK_ABSENT='not-checked'
 TASK_ABSENT_REASON=''
+EXACT_ABSENT='not-checked'
 CLEANUP_FALLBACK='false'
 USER_MANAGER_READY='false'
 USER_MANAGER_REASON=''
 ACTUAL_UID=''
 ACTUAL_USER=''
+ACCOUNT_HOME=''
 RUNTIME_DIR=''
 LINGER_ORIGINAL='unknown'
 LINGER_CHANGED='false'
@@ -145,11 +156,16 @@ write_result() {
   "hook_installed": $HOOK_INSTALLED,
   "profile_installed": $PROFILE_INSTALLED,
   "scheduler_registered": $SCHEDULER_REGISTERED,
+  "definition_dir": $(json_escape "$DEFINITION_DIR"),
+  "service_unit": $(json_escape "$SERVICE_NAME"),
+  "timer_unit": $(json_escape "$TIMER_NAME"),
+  "enable_link": $(json_escape "$ENABLE_LINK"),
   "trigger_count": $TRIGGER_COUNT,
   "completion": $(json_escape "$COMPLETION"),
   "uninstall_exit": $(json_escape "$UNINSTALL_EXIT"),
   "uninstall_removed": $UNINSTALL_REMOVED,
   "restoration": $(json_escape "$RESTORATION"),
+  "exact_absent": $(json_escape "$EXACT_ABSENT"),
   "task_absent": $(json_escape "$TASK_ABSENT"),
   "task_absent_reason": $(json_escape "$TASK_ABSENT_REASON"),
   "cleanup_fallback": $CLEANUP_FALLBACK,
@@ -255,7 +271,7 @@ require_real_run_environment() {
   [[ -x "$FERUN_HOSTED_BIN" ]] ||
     usage_fail "FERUN_HOSTED_BIN is not executable: $FERUN_HOSTED_BIN"
   local command
-  for command in git python3 sha256sum realpath mktemp; do
+  for command in git python3 sha256sum realpath mktemp find readlink getent; do
     command -v "$command" >/dev/null 2>&1 ||
       usage_fail "required command is unavailable: $command"
   done
@@ -268,9 +284,13 @@ hash_file() {
 snapshot_tree() {
   local root="$1"
   [[ -e "$root" ]] || return 0
-  find "$root" -type f -print0 2>/dev/null | sort -z |
+  find "$root" \( -type f -o -type l \) -print0 2>/dev/null | sort -z |
     while IFS= read -r -d '' path; do
-      printf '%s\t%s\n' "${path#"$root"/}" "$(hash_file "$path")"
+      if [[ -L "$path" ]]; then
+        printf 'link\t%s\t%s\n' "${path#"$root"/}" "$(readlink "$path")"
+      else
+        printf 'file\t%s\t%s\n' "${path#"$root"/}" "$(hash_file "$path")"
+      fi
     done
 }
 
@@ -350,10 +370,12 @@ prepare_linux_user_manager() {
     USER_MANAGER_REASON="cannot establish a user manager for uid '$ACTUAL_UID'"
     return 0
   fi
-  local passwd_uid
-  passwd_uid="$(getent passwd "$ACTUAL_USER" 2>/dev/null | cut -d: -f3 || true)"
-  if [[ "$passwd_uid" != "$ACTUAL_UID" ]]; then
-    USER_MANAGER_REASON="id -un '$ACTUAL_USER' does not match uid $ACTUAL_UID in the password database"
+  local passwd_entry passwd_name passwd_uid
+  passwd_entry="$(getent passwd "$ACTUAL_USER" 2>/dev/null || true)"
+  IFS=: read -r passwd_name _ passwd_uid _ _ ACCOUNT_HOME _ <<<"$passwd_entry" || true
+  if [[ "$passwd_name" != "$ACTUAL_USER" || "$passwd_uid" != "$ACTUAL_UID" ||
+    ! "$ACCOUNT_HOME" =~ ^/home/[A-Za-z0-9_.-]+$ || ! -d "$ACCOUNT_HOME" ]]; then
+    USER_MANAGER_REASON="password database does not report a verified hosted home under /home for $ACTUAL_USER (uid $ACTUAL_UID)"
     return 0
   fi
   if [[ -n "${USER:-}" && "${USER}" != "$ACTUAL_USER" ]]; then
@@ -446,6 +468,45 @@ prepare_linux_user_manager() {
   return 0
 }
 
+# Confirm the live user manager reports the persistent account unit path and
+# that every existing component is an owned, non-world-writable directory.
+verify_live_unit_path() {
+  local definition_dir="$1"
+  local unit_path
+  if ! unit_path="$(systemctl --user show --no-pager -p UnitPath --value 2>/dev/null)"; then
+    printf '%s\n' 'cannot read the running user manager UnitPath' >&2
+    return 1
+  fi
+  python3 - "$unit_path" "$definition_dir" "$ACCOUNT_HOME" "$ACTUAL_UID" <<'PY'
+import pathlib
+import shlex
+import stat
+import sys
+
+raw, definition_dir, account_home, uid = sys.argv[1:]
+home = pathlib.Path(account_home)
+expected = home / '.config/systemd/user'
+if definition_dir != str(expected):
+    raise SystemExit(f'refusing a unit path outside the verified account location: {definition_dir}')
+try:
+    paths = shlex.split(raw.removeprefix('UnitPath='))
+except ValueError as error:
+    raise SystemExit(f'cannot parse live manager UnitPath: {error}')
+if definition_dir not in paths:
+    raise SystemExit(f'live manager UnitPath does not contain {definition_dir} (UnitPath={raw})')
+for path in [*reversed(expected.parents), expected]:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if home in path.parents:
+            break  # A verified account ancestor anchors the missing suffix.
+        raise
+    owners = {int(uid)} if path == home or home in path.parents else {0, int(uid)}
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid not in owners or info.st_mode & 0o022:
+        raise SystemExit(f'refusing unsafe unit directory or ancestor: {path}')
+PY
+}
+
 scheduler_query() {
   local out="$ARTIFACT_DIR/scheduler-query.txt"
   {
@@ -484,40 +545,54 @@ timer_is_registered_and_hourly() {
     grep -qx 'loaded' || return 1
   systemctl --user show "$TIMER_NAME" -p ActiveState --value 2>/dev/null |
     grep -qx 'active' || return 1
+  systemctl --user show "$SERVICE_NAME" -p LoadState --value 2>/dev/null |
+    grep -qx 'loaded' || return 1
   local fragment
   fragment="$(systemctl --user show "$TIMER_NAME" -p FragmentPath --value 2>/dev/null || true)"
   [[ "$fragment" == "$timer_path" ]] || return 1
+  fragment="$(systemctl --user show "$SERVICE_NAME" -p FragmentPath --value 2>/dev/null || true)"
+  [[ "$fragment" == "$service_path" ]] || return 1
   local next_elapse
   next_elapse="$(systemctl --user show "$TIMER_NAME" -p NextElapseUSecRealtime --value 2>/dev/null || true)"
   [[ -n "$next_elapse" && "$next_elapse" != n/a && "$next_elapse" != 0 ]] || return 1
 }
 
-# Report absence only when the manager answered. A nonzero systemctl result is
-# recorded as `unavailable`, never as absence or presence.
+# Report absence only when the manager answered for both receipt-scoped units
+# and the exact enable link is gone. A nonzero systemctl result is recorded as
+# `unavailable`, never as absence or presence.
 query_task_absence() {
-  local load_state status
+  local unit load_state status
   TASK_ABSENT='unavailable'
   TASK_ABSENT_REASON=''
-  set +e
-  load_state="$(systemctl --user show "$TIMER_NAME" -p LoadState --value 2>&1)"
-  status=$?
-  set -e
-  if [[ "$status" -ne 0 ]]; then
-    TASK_ABSENT_REASON="systemctl --user show $TIMER_NAME exited $status: $(printf '%s' "$load_state" | tr '\n' ' ')"
+  for unit in "$SERVICE_NAME" "$TIMER_NAME"; do
+    [[ -n "$unit" ]] || continue
+    set +e
+    load_state="$(systemctl --user show "$unit" -p LoadState --value 2>&1)"
+    status=$?
+    set -e
+    if [[ "$status" -ne 0 ]]; then
+      TASK_ABSENT_REASON="systemctl --user show $unit exited $status: $(printf '%s' "$load_state" | tr '\n' ' ')"
+      return 0
+    fi
+    if [[ -n "$load_state" && "$load_state" != 'not-found' ]]; then
+      TASK_ABSENT='false'
+      TASK_ABSENT_REASON="systemd unit $unit still reports LoadState=$load_state"
+      return 0
+    fi
+  done
+  if [[ -n "$ENABLE_LINK" && (-e "$ENABLE_LINK" || -L "$ENABLE_LINK") ]]; then
+    TASK_ABSENT='false'
+    TASK_ABSENT_REASON="systemd enable link $ENABLE_LINK still exists"
     return 0
   fi
-  if [[ -z "$load_state" || "$load_state" == 'not-found' ]]; then
-    TASK_ABSENT='true'
-  else
-    TASK_ABSENT='false'
-  fi
+  TASK_ABSENT='true'
 }
 
 run_uninstall() {
   PHASE='uninstall'
   UNINSTALL_REMOVED='false'
   set +e
-  "$FERUN_HOSTED_BIN" uninstall --json \
+  HOME="$ACCOUNT_HOME" "$FERUN_HOSTED_BIN" uninstall --json \
     >"$ARTIFACT_DIR/uninstall.stdout" 2>"$ARTIFACT_DIR/uninstall.stderr"
   UNINSTALL_EXIT=$?
   set -e
@@ -569,11 +644,22 @@ verify_restoration() {
     fail "uninstall did not restore the pre-install state exactly; see post-uninstall.mismatch"
   fi
   query_task_absence
+  {
+    printf 'service_unit=%s\n' "$SERVICE_NAME"
+    systemctl --user show "$SERVICE_NAME" -p LoadState -p UnitFileState \
+      -p FragmentPath --no-pager 2>&1 || true
+    printf 'timer_unit=%s\n' "$TIMER_NAME"
+    systemctl --user show "$TIMER_NAME" -p LoadState -p UnitFileState \
+      -p FragmentPath --no-pager 2>&1 || true
+    printf 'enable_link=%s present=%s\n' "$ENABLE_LINK" \
+      "$(if [[ -e "$ENABLE_LINK" || -L "$ENABLE_LINK" ]]; then printf true; else printf false; fi)"
+  } >"$ARTIFACT_DIR/post-uninstall-scheduler.txt"
+  EXACT_ABSENT='false'
   case "$TASK_ABSENT" in
-    true) ;;
-    false) fail "the owned hourly timer is still present after uninstall" ;;
+    true) EXACT_ABSENT='true' ;;
+    false) fail "an owned scheduler unit or enable link is still present after uninstall: $TASK_ABSENT_REASON" ;;
     unavailable)
-      log "diagnostic: cannot verify $TIMER_NAME absence: $TASK_ABSENT_REASON; not claiming absence"
+      log "diagnostic: cannot verify scheduler unit absence: $TASK_ABSENT_REASON; not claiming absence"
       ;;
   esac
 }
@@ -596,10 +682,9 @@ XDG_STATE_DIR="$ROOT/xdg-state"
 HOOK_ROOT="$ROOT/git-hooks"
 GITCONFIG="$ROOT/gitconfig"
 GITCONFIG_SYSTEM="$ROOT/gitconfig-system"
-SCHEDULER_DIR="$HOME_DIR/.config/systemd/user"
 STATE_DIR="$XDG_STATE_DIR/ferun"
-SERVICE_PATH="$SCHEDULER_DIR/$SERVICE_NAME"
-TIMER_PATH="$SCHEDULER_DIR/$TIMER_NAME"
+SERVICE_PATH=''
+TIMER_PATH=''
 CARGO_BIN="${FERUN_HOSTED_CARGO:-}"
 if [[ -z "$CARGO_BIN" ]]; then
   if command -v rustup >/dev/null 2>&1; then
@@ -644,13 +729,15 @@ fi
 PHASE='user-manager'
 prepare_linux_user_manager
 if [[ "$USER_MANAGER_READY" != true ]]; then
-  # Keep going: the current product's typed non-registration can still be
-  # asserted and cleaned up, but no manager-dependent claim will be made.
-  log "warning: $USER_MANAGER_REASON"
+  nonpass "$USER_MANAGER_REASON; no install was attempted"
 fi
-if [[ "$USER_MANAGER_READY" == true ]] &&
-  systemctl --user show "$TIMER_NAME" -p LoadState --value 2>/dev/null | grep -qx 'loaded'; then
-  usage_fail "refusing to adopt a pre-existing $TIMER_NAME registration"
+# Ferun selects this directory from the HOME of its own process. The manager's
+# UnitPath is anchored in the passwd account home, so install and uninstall use
+# that same account HOME; the harness process keeps its isolated HOME for Cargo,
+# Git, XDG config/state, and the fixture.
+SCHEDULER_DIR="$ACCOUNT_HOME/.config/systemd/user"
+if ! path_check="$(verify_live_unit_path "$SCHEDULER_DIR" 2>&1)"; then
+  nonpass "$path_check; no install was attempted"
 fi
 
 write_fixture "$ROOT" "$CARGO_BIN"
@@ -674,7 +761,7 @@ cp "$ARTIFACT_DIR/pre-install.manifest" "$ARTIFACT_DIR/pre-install.baseline"
 
 PHASE='install'
 set +e
-"$FERUN_HOSTED_BIN" install \
+HOME="$ACCOUNT_HOME" "$FERUN_HOSTED_BIN" install \
   --inputs "$ROOT/inputs.json" \
   --hook-root "$HOOK_ROOT" \
   --cargo "$CARGO_BIN" \
@@ -724,12 +811,25 @@ if report.get("schema") != "ferun.install/v1":
     raise SystemExit("unexpected install schema")
 if not isinstance(report.get("hook", {}).get("hook_path"), str):
     raise SystemExit("install report has no hook path")
-if not isinstance(report.get("scheduler", {}).get("files"), list):
-    raise SystemExit("install report has no scheduler files")
+scheduler = report.get("scheduler", {})
+if scheduler.get("registered") is not True:
+    raise SystemExit("install report says the scheduler is not registered")
+if scheduler.get("non_registration"):
+    raise SystemExit("registered scheduler still claims a typed non-registration")
+files = scheduler.get("files")
+if not isinstance(files, list) or len(files) != 2:
+    raise SystemExit("install report does not contain exactly two owned scheduler files")
+services = [path for path in files if isinstance(path, str) and path.endswith(".service")]
+timers = [path for path in files if isinstance(path, str) and path.endswith(".timer")]
+if len(services) != 1 or len(timers) != 1:
+    raise SystemExit("install report does not contain one owned service and one owned timer")
 print("hook_path\t" + report["hook"]["hook_path"])
 print("hook_sha256\t" + report["hook"]["sha256"])
-print("registered\t" + str(bool(report["scheduler"].get("registered"))).lower())
-print("non_registration\t" + str(report["scheduler"].get("non_registration") or ""))
+print("registered\t" + str(bool(scheduler.get("registered"))).lower())
+print("non_registration\t" + str(scheduler.get("non_registration") or ""))
+print("definition_dir\t" + str(scheduler.get("definition_dir", "")))
+print("service_path\t" + services[0])
+print("timer_path\t" + timers[0])
 print("apply_supported\t" + str(bool(report.get("maintenance_apply_supported", False))).lower())
 profile = report.get("profile")
 if profile is None:
@@ -740,7 +840,7 @@ else:
     print("profile_path\t" + str(profile.get("path", "")))
 PY
 then
-  fail 'ferun install exited successfully but its JSON report is not the expected contract'
+  fail 'ferun install exited successfully but its JSON report is not the expected registered systemd contract'
 fi
 
 field() {
@@ -753,6 +853,37 @@ REPORT_PROFILE_INSTALLED="$(field profile_installed)"
 REPORT_PROFILE_PATH="$(field profile_path)"
 REPORT_APPLY_SUPPORTED="$(field apply_supported)"
 REPORT_NON_REGISTRATION="$(field non_registration)"
+REPORT_DEFINITION_DIR="$(field definition_dir)"
+REPORT_SERVICE_PATH="$(field service_path)"
+REPORT_TIMER_PATH="$(field timer_path)"
+
+DEFINITION_DIR="$REPORT_DEFINITION_DIR"
+SERVICE_PATH="$REPORT_SERVICE_PATH"
+TIMER_PATH="$REPORT_TIMER_PATH"
+SERVICE_NAME="$(basename "$SERVICE_PATH")"
+TIMER_NAME="$(basename "$TIMER_PATH")"
+ENABLE_LINK="$DEFINITION_DIR/$SYSTEMD_WANTS_DIR/$TIMER_NAME"
+SCHEDULER_REGISTERED='true'
+if [[ "$DEFINITION_DIR" != "$SCHEDULER_DIR" || ! -d "$DEFINITION_DIR" ]]; then
+  fail "install reported an unverified scheduler definition directory: $DEFINITION_DIR (expected $SCHEDULER_DIR)"
+fi
+if ! path_check="$(verify_live_unit_path "$DEFINITION_DIR" 2>&1)"; then
+  fail "$path_check"
+fi
+if [[ "$(dirname "$SERVICE_PATH")" != "$DEFINITION_DIR" ||
+  "$(dirname "$TIMER_PATH")" != "$DEFINITION_DIR" ]]; then
+  fail 'reported systemd units are not in the reported definition directory'
+fi
+if [[ ! -f "$SERVICE_PATH" || ! -f "$TIMER_PATH" ]]; then
+  fail 'reported systemd unit files do not exist'
+fi
+if ! grep -q '^Type=oneshot$' "$SERVICE_PATH" ||
+  ! grep -q 'maintain' "$SERVICE_PATH" ||
+  ! grep -q -- '--inputs' "$SERVICE_PATH" ||
+  ! grep -qF "$FERUN_HOSTED_BIN" "$SERVICE_PATH" ||
+  ! grep -qF "$ROOT/inputs.json" "$SERVICE_PATH"; then
+  fail 'installed service does not carry the fixed ferun maintain --inputs argv'
+fi
 
 if [[ ! -f "$REPORT_HOOK_PATH" ]]; then
   fail "install reported hook evidence at a path that does not exist: $REPORT_HOOK_PATH"
