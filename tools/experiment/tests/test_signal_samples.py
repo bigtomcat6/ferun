@@ -1,12 +1,22 @@
-"""Authentic replay of the run 47977579704 signal capture.
+"""Authentic replay of the run 47977579704 and 47978735621 signal captures.
 
-The raw bytes under ``fixtures/signal-samples-47977579704-1`` are exact
-public hosted artifact content.  They are never rewritten.  The manifest keeps
-the historical, failed ``nonzero`` expectation for the known-missing mdutil
-path; ``replays.json`` records the corrected status-zero interpretation.
+The raw bytes under ``fixtures/signal-samples-47977579704-1`` and
+``fixtures/signal-samples-47978735621-1`` are exact public hosted artifact
+content.  They are never rewritten.
+
+Run 47977579704 is kept as the historical, failed capture: its manifest keeps
+the wrong ``nonzero`` expectation for the known-missing mdutil path, and
+``replays.json`` records the corrected status-zero interpretation.
+
+Run 47978735621 is the corrected collector's green capture.  It is the first
+artifact with the ``mdutil.usage_no_argv`` streams; that sample is explicitly
+usage-only (exit 64, usage text), so it exercises the non-zero status branch
+without pretending to be a normal ``mdutil -s path`` non-zero.  A normal
+``mdutil -s <missing>`` still exits zero, and no normal-path non-zero stream is
+fabricated.
 
 The stat stream is replayed through the production ``stat_size`` shell helper.
-The mdutil stream is replayed through the production
+The mdutil streams are replayed through the production
 ``mdutil_reports_disabled`` parser.  No Ferun install, service mutation,
 preflight, or benchmark runs here.
 """
@@ -33,6 +43,11 @@ FIXTURE = (
 )
 MANIFEST = FIXTURE / "manifest.json"
 REPLAYS = FIXTURE / "replays.json"
+USAGE_FIXTURE = (
+    Path(__file__).resolve().parent
+    / "fixtures"
+    / "signal-samples-47978735621-1"
+)
 
 sys.path.insert(0, str(CAPTURE))
 import capture_signal_samples as collector  # noqa: E402
@@ -322,6 +337,141 @@ class SignalSampleReplayTests(unittest.TestCase):
         gaps = {gap["id"]: gap for gap in self.replays["gaps"]}
         self.assertIn("mdutil.nonzero_status_path", gaps)
         self.assertIn("usage probe", gaps["mdutil.nonzero_status_path"]["reason"])
+
+
+class UsageOnlyCaptureReplayTests(unittest.TestCase):
+    """Replay run 47978735621, whose usage probe is explicitly usage-only.
+
+    The no-argv usage sample is not a normal ``mdutil -s path`` observation: it
+    exits 64 with usage text, so it only exercises the non-zero status branch.
+    A normal ``mdutil -s <missing>`` still exits zero, and no normal-path
+    non-zero stream is fabricated.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.manifest = json.loads(
+            _read_exact(USAGE_FIXTURE, Path("manifest.json"))
+        )
+        cls.replays = json.loads(
+            _read_exact(USAGE_FIXTURE, Path("replays.json"))
+        )
+        cls.samples = {
+            record["id"]: record for record in cls.manifest["samples"]
+        }
+        cls.raw = {}
+        for sample_id, record in cls.samples.items():
+            for stream in ("stdout", "stderr"):
+                cls.raw[(sample_id, stream)] = _read_exact(
+                    USAGE_FIXTURE, Path(record[stream]["path"])
+                )
+            cls.raw[(sample_id, "status")] = _read_exact(
+                USAGE_FIXTURE, Path(record["status_path"])
+            )
+
+    def test_green_corrected_capture_manifest_and_provenance(self) -> None:
+        self.assertEqual(self.manifest["schema"], collector.SCHEMA)
+        self.assertEqual(self.manifest["status"], "complete")
+        self.assertTrue(self.manifest["ok"])
+        self.assertEqual(self.manifest["errors"], [])
+        provenance = self.manifest["provenance"]
+        github = provenance["github"]
+        self.assertEqual(provenance["runner"]["environment"], "github-hosted")
+        self.assertEqual(provenance["image"]["ImageOS"], "macos26")
+        self.assertEqual(provenance["machine_assertion"]["observed"], "x86_64")
+        self.assertTrue(provenance["machine_assertion"]["ok"])
+        self.assertEqual(github["run_id"], "47978735621")
+        self.assertEqual(github["run_attempt"], "1")
+        self.assertEqual(github["workflow"], "experiment-capture")
+        self.assertEqual(github["job"], "capture-signals")
+        self.assertEqual(github["ref_name"], "trial/b4-signals")
+        self.assertEqual(
+            github["sha"], "c006a71c0e4fd9387cde4425b650e5615f3674df"
+        )
+        self.assertEqual(
+            set(self.samples),
+            {"mdutil.usage_no_argv", "mdutil.missing_path", "stat.size_exact"},
+        )
+
+        for sample_id, record in self.samples.items():
+            with self.subTest(sample=sample_id):
+                self.assertTrue(record["published"])
+                self.assertTrue(record["required"])
+                self.assertTrue(record["expectation_met"])
+                self.assertIsNone(record["spawn_error"])
+                self.assertFalse(record["timed_out"])
+                status_file = self.raw[(sample_id, "status")]
+                self.assertEqual(
+                    status_file, f"{record['status']}\n".encode("ascii")
+                )
+                for stream in ("stdout", "stderr"):
+                    data = self.raw[(sample_id, stream)]
+                    self.assertEqual(len(data), record[stream]["bytes"])
+                    self.assertEqual(_sha256(data), record[stream]["sha256"])
+
+    def test_usage_no_argv_is_status_64_and_labelled_usage_only(self) -> None:
+        record = self.samples["mdutil.usage_no_argv"]
+        self.assertEqual(record["argv"], [collector.MDUTIL])
+        self.assertEqual(record["expected"], "nonzero")
+        self.assertEqual(record["status"], 64)
+        self.assertEqual(
+            self.raw[("mdutil.usage_no_argv", "status")], b"64\n"
+        )
+        self.assertEqual(self.raw[("mdutil.usage_no_argv", "stderr")], b"")
+        stdout = self.raw[("mdutil.usage_no_argv", "stdout")]
+        self.assertEqual(len(stdout), 1280)
+        self.assertIn(b"Usage: mdutil", stdout)
+        self.assertEqual(record["subject"]["kind"], "usage_error")
+        self.assertIsNone(record["expected_stdout"])
+        self.assertIn("not a normal", record["notes"])
+
+        replay = {
+            item["id"]: item for item in self.replays["replays"]
+        }["mdutil.usage_no_argv"]
+        self.assertEqual(replay["scope"], "usage-only")
+        self.assertEqual(replay["expected"], "refused")
+        self.assertEqual(replay["captured_status"], 64)
+        self.assertFalse(replay["normal_path_nonzero"])
+        self.assertEqual(replay["normal_path_missing_status"], 0)
+        self.assertEqual(
+            replay["expected_stdout_sha256"], record["stdout"]["sha256"]
+        )
+
+        gaps = {gap["id"]: gap for gap in self.replays["gaps"]}
+        self.assertIn("mdutil.nonzero_status_path", gaps)
+
+    def test_production_status_gate_refuses_usage_only_stream(self) -> None:
+        record = self.samples["mdutil.usage_no_argv"]
+        stdout = self.raw[("mdutil.usage_no_argv", "stdout")]
+        module = _module(_embedded("VOLUME_VERIFY_PY"), "mdutil-usage-only")
+        captured = {
+            "returncode": record["status"],
+            "stdout": stdout.decode("utf-8"),
+            "stderr": "",
+        }
+        self.assertFalse(module["mdutil_reports_disabled"](captured))
+        # The usage text never claims "disabled"/"not indexed"; even a zero
+        # status must not turn it into disabled evidence.
+        self.assertFalse(
+            module["mdutil_reports_disabled"](dict(captured, returncode=0))
+        )
+        # The only accepted shape is exit zero plus explicit disabled text.
+        self.assertTrue(
+            module["mdutil_reports_disabled"](
+                {"returncode": 0, "stdout": "Indexing disabled.\n", "stderr": ""}
+            )
+        )
+
+    def test_normal_missing_path_stays_status_zero(self) -> None:
+        record = self.samples["mdutil.missing_path"]
+        self.assertEqual(record["status"], 0)
+        self.assertEqual(
+            self.raw[("mdutil.missing_path", "status")], b"0\n"
+        )
+        path = Path(record["subject"]["path"])
+        stdout = self.raw[("mdutil.missing_path", "stdout")]
+        self.assertEqual(stdout, collector.invalid_path_stdout(path))
+        self.assertFalse(record["subject"]["exists_before"])
 
 
 if __name__ == "__main__":

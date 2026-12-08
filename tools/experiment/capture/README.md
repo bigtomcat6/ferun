@@ -78,9 +78,12 @@ replay. The known-missing path is expected to exit zero with an exact
 `Error: invalid path` stdout; it is a useful negative, never the non-zero gate.
 The no-argv usage probe is expected to exit non-zero but is not a normal
 `mdutil -s path` invocation. The separate static replay module
-`tests/test_signal_samples.py` reads the authentic run 47977579704 artifact
-fixture and runs its bytes through the production `stat_size` helper and
-`mdutil_reports_disabled` parser.
+`tests/test_signal_samples.py` reads the authentic run 47977579704 and
+47978735621 artifact fixtures and runs their bytes through the production
+`stat_size` helper and `mdutil_reports_disabled` parser. Run 47978735621 is
+the first artifact with the usage probe; it is labeled usage-only, and the
+replay proves the production status gate refuses its exit-64 stream instead of
+treating it as a normal-path non-zero.
 
 ## Artifact layout
 
