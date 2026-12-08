@@ -2,3 +2,4 @@
 # Never apply EOL conversion or whitespace normalization to them.
 tools/experiment/tests/fixtures/hosted-raw/** -text -whitespace
 tools/experiment/tests/fixtures/raw-outputs/** -text -whitespace
+tools/experiment/tests/fixtures/signal-samples-47977579704-1/** -text -whitespace

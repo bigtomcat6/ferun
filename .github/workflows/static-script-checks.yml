@@ -136,6 +136,14 @@ jobs:
           mkdir -p "$out"
           python3 -m unittest discover -s tools/experiment/tests \
             -p 'test_apfs_identity_capture.py' -v 2>&1 | tee "$out/apfs-identity.txt"
+      - name: Replay signal capture samples
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/hosted-replay"
+          mkdir -p "$out"
+          python3 -m unittest discover -s tools/experiment/tests \
+            -p 'test_signal_samples.py' -v 2>&1 | tee "$out/signal-samples.txt"
       - name: Upload hosted replay evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
