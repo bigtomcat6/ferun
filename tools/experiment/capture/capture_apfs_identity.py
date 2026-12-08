@@ -14,9 +14,9 @@ attaches it at a private mountpoint, and records:
   * x86_64/macOS/runner provenance.
 
 The raw global hdiutil/mount inventories are staged outside the upload
-directory.  They are copied byte-for-byte into the artifact only when they
-contain no credential-bearing URL and no unrelated non-system mount path.  A
-failed safety gate withholds the whole stdout/stderr stream; it never edits it.
+directory.  They are copied byte-for-byte only when all entries are known
+stock entries or this run's exact fixture and no credential pattern matches.
+A failed safety gate withholds the whole stdout/stderr stream; it never edits it.
 
 The only disk mutation is the disposable image attach and its exact detach.
 The image and mountpoint are removed with exact, guarded paths.  No service-manager invocation,
@@ -77,15 +77,38 @@ SENSITIVE_PATTERNS = (
     re.compile(rb"(?i)\b(?:token|secret|password)=[^&\s]+"),
     re.compile(rb"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{12,}"),
 )
-ALLOWED_PATH_PREFIXES = (
-    "/System/",
-    "/Library/",
-    "/Applications/",
-    "/private/var/",
-    "/usr/",
-    "/opt/",
-    "/dev/",
+# Exact stock paths observed in the hosted-raw inventory samples (47840685697).
+SIRI_ASSET = (
+    "/System/Library/AssetsV2/com_apple_MobileAsset_UAF_Siri_Understanding/"
+    "purpose_auto/c10eb90af2d4996616c3cd0f6bac0833eb4925fa.asset"
 )
+PKI_ASSET = (
+    "/System/Library/AssetsV2/com_apple_MobileAsset_PKITrustStore/"
+    "purpose_auto/6dd55b0d06633a00de6f57ccb910a66a5ba2409a.asset"
+)
+STOCK_IMAGE_MOUNTS = {
+    SIRI_ASSET + "/AssetData/Restore/UC_SIRI_ASR_ASSISTANT_EN_US_EN_US_MACVM_Cryptex.dmg": (
+        SIRI_ASSET + "/.AssetData"
+    ),
+    PKI_ASSET + "/AssetData/Restore/SECUREPKITRUSTSTOREASSETS_SECUREPKITRUSTSTORE_Cryptex.dmg": (
+        PKI_ASSET + "/.AssetData"
+    ),
+}
+STOCK_DISK_MOUNTS = {
+    "/",
+    "/System/Volumes/VM",
+    "/System/Volumes/Preboot",
+    "/System/Volumes/Update",
+    "/System/Volumes/xarts",
+    "/System/Volumes/iSCPreboot",
+    "/System/Volumes/Hardware",
+    "/System/Volumes/Data",
+    *STOCK_IMAGE_MOUNTS.values(),
+}
+STOCK_PSEUDO_MOUNTS = {
+    "devfs": "/dev",
+    "map auto_home": "/System/Volumes/Data/home",
+}
 
 
 def now_utc() -> str:
@@ -422,17 +445,6 @@ def prepare_work() -> str:
     return path
 
 
-def path_allowed(path: str, work: str) -> bool:
-    if not path:
-        return True
-    if path == work or path.startswith(work + "/"):
-        return True
-    if path == "/" or path == "/dev":
-        return True
-    return any(path == prefix.rstrip("/") or path.startswith(prefix)
-               for prefix in ALLOWED_PATH_PREFIXES)
-
-
 def has_sensitive_bytes(data: bytes) -> str | None:
     for pattern in SENSITIVE_PATTERNS:
         match = pattern.search(data)
@@ -457,14 +469,14 @@ def sw_vers_fields(data: bytes) -> dict:
 
 def parse_mount_rows(data: bytes) -> list[dict]:
     rows = []
-    for line in data.decode("utf-8", "replace").splitlines():
-        if " on " not in line:
+    for line in data.decode("utf-8", "replace").split("\n"):
+        if not line:
             continue
-        source, rest = line.split(" on ", 1)
-        if " (" in rest:
-            target = rest.rsplit(" (", 1)[0]
-        else:
-            target = rest
+        source, sep, rest = line.partition(" on ")
+        target, options, _ = rest.rpartition(" (")
+        if not (sep and options and line.endswith(")")):
+            # Unrecognized lines must fail the publication gate.
+            source = target = ""
         rows.append({"line": line, "source": source, "target": target})
     return rows
 
@@ -720,49 +732,40 @@ REASON_ABSENT = "global_stream_absent"
 REASON_STDERR = "global_stderr_present"
 
 
-def is_path_like(value: str) -> bool:
-    return value.startswith(("/", "//"))
-
-
-def mount_source_safe(source: str) -> bool:
-    # mount(8) emits pseudo-sources for stock system mounts.  Known stock
-    # pseudo-sources are safe; an unknown non-path source is unrelated.
-    return source in {"devfs", "none"} or source.startswith("map ")
-
-
-def mount_row_safe(row: dict, work: str) -> bool:
+def mount_row_safe(row: dict, mount: str) -> bool:
     if not isinstance(row, dict):
         return False
     target = row.get("target")
     source = row.get("source")
-    if not isinstance(target, str) or not path_allowed(target, work):
+    if not isinstance(target, str) or not target or not isinstance(source, str):
         return False
-    if not isinstance(source, str) or not source:
-        return False
-    if is_path_like(source):
-        return path_allowed(source, work)
-    return mount_source_safe(source)
+    if DISK_RE.fullmatch(source):
+        return target == mount or target in STOCK_DISK_MOUNTS
+    return STOCK_PSEUDO_MOUNTS.get(source) == target
 
 
-def hdiutil_image_row_safe(row: dict, work: str) -> bool:
+def hdiutil_image_row_safe(row: dict, image: str, mount: str) -> bool:
     if not isinstance(row, dict):
         return False
     image_path = row.get("image-path")
-    if isinstance(image_path, str) and image_path:
-        if not path_allowed(image_path, work):
-            return False
+    if not isinstance(image_path, str) or not image_path:
+        return False
+    expected_mount = (
+        mount if image_path == image else STOCK_IMAGE_MOUNTS.get(image_path)
+    )
+    if not expected_mount:
+        return False
     entities = row.get("system-entities")
-    if isinstance(entities, list):
-        for entity in entities:
-            if isinstance(entity, dict):
-                mount_point = entity.get("mount-point")
-                if isinstance(mount_point, str) and mount_point:
-                    if not path_allowed(mount_point, work):
-                        return False
-    return True
+    return isinstance(entities, list) and all(
+        isinstance(entity, dict)
+        and isinstance(entity.get("dev-entry"), str)
+        and DISK_RE.fullmatch(entity["dev-entry"])
+        and entity.get("mount-point") in (None, expected_mount)
+        for entity in entities
+    )
 
 
-def global_stream_gate(capture: Capture, work: str) -> dict:
+def global_stream_gate(capture: Capture, image: str, mount: str) -> dict:
     """Classify the global hdiutil/mount streams without leaking their rows.
 
     full:     every row is stock-system or this run's disposable fixture.
@@ -817,13 +820,13 @@ def global_stream_gate(capture: Capture, work: str) -> dict:
                 "global_command_ids": global_ids,
             }
         for row in parsed["images"]:
-            if not isinstance(row, dict) or not hdiutil_image_row_safe(row, work):
+            if not hdiutil_image_row_safe(row, image, mount):
                 unrelated = True
     for record in capture.records:
         if not record["id"].startswith("mount"):
             continue
         for row in parse_mount_rows(read_private(record, "stdout")):
-            if not mount_row_safe(row, work):
+            if not mount_row_safe(row, mount):
                 unrelated = True
     if unrelated:
         return {
@@ -840,8 +843,8 @@ def global_stream_gate(capture: Capture, work: str) -> dict:
     }
 
 
-def publish_evidence(capture: Capture, work: str) -> dict:
-    gate = global_stream_gate(capture, work)
+def publish_evidence(capture: Capture, image: str, mount: str) -> dict:
+    gate = global_stream_gate(capture, image, mount)
     for record in capture.records:
         if record["id"] in gate["global_command_ids"]:
             if gate["published"]:
@@ -1305,7 +1308,7 @@ def build_authority(report: dict, mount_path: str, measurements: dict,
 
 
 
-def filter_global_report(report: dict, work: str, mode: str,
+def filter_global_report(report: dict, mount: str, mode: str,
                          reason_code: str | None) -> None:
     """Keep unrelated global rows out of the published report."""
     table = report.get("mount_table_attached")
@@ -1317,13 +1320,16 @@ def filter_global_report(report: dict, work: str, mode: str,
                 "reason_code": reason_code,
             }
         elif isinstance(rows, list):
-            safe = [row for row in rows if mount_row_safe(row, work)]
+            safe = [row for row in rows if mount_row_safe(row, mount)]
             table["rows"] = safe
+            table["mount_source"] = next(
+                (row["source"] for row in safe if row["target"] == mount), None
+            )
             table["withheld_row_count"] = len(rows) - len(safe)
             if mode == "filtered":
                 table["reason_code"] = reason_code
     info = report.get("hdiutil_info_attached")
-    if isinstance(info, dict) and mode == "withheld":
+    if isinstance(info, dict) and mode in {"filtered", "withheld"}:
         report["hdiutil_info_attached"] = {
             "withheld": True,
             "reason_code": reason_code,
@@ -1690,7 +1696,7 @@ def main(argv: list[str]) -> int:
                         f"cleanup: {type(error).__name__}: {error}"
                     )
             try:
-                report["global_streams"] = publish_evidence(capture, work)
+                report["global_streams"] = publish_evidence(capture, image, mount)
             except Exception:
                 # The fixed code is intentionally path-free.
                 report["global_streams"] = {
@@ -1707,7 +1713,7 @@ def main(argv: list[str]) -> int:
                 }
             try:
                 filter_global_report(
-                    report, work,
+                    report, mount,
                     report["global_streams"].get("mode", "withheld"),
                     report["global_streams"].get("reason_code"),
                 )
