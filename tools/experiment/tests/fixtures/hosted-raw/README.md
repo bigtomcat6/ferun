@@ -34,6 +34,17 @@ rewrites a byte or flags captured whitespace.
   artifact path, command, byte count, and SHA-256.  The product
   `launchctl print` before/after streams also contained host-inherited
   `SSH_AUTH_SOCK`; they were withheld and are not redistributed.
+- `apfs-identity/` contains the exact `diskutil info -plist`,
+  `hdiutil info/attach -plist`, and `/sbin/mount` streams plus the exact
+  capture `report.json` and `commands.json` from the dispatch-only APFS
+  identity diagnostic run `47952961679` (head
+  `472d408edf2ec1861c64b9a95a0c100c4279b58e`, `macos-26-intel` x86_64).
+  `provenance.json` records the run, platform/image, artifact name, and the
+  SHA-256/byte count of every exact byte file.  The report supplies the
+  evidence-supported `statvfs`/`fstatvfs` `f_fsid` and nofollow device-node
+  `st_rdev` identities used by the pure volume-authority decision; `st_dev`
+  remains the path/FD accounting value.  No raw stream or measured value is
+  rewritten, and replay mutations exist only in memory.
 - `replays.json` maps sample IDs to production parser seams and records the
   required groups and honest gaps.
 

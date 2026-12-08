@@ -1,0 +1,129 @@
+{
+  "artifact": "ferun-apfs-identity-47952961679-1",
+  "authority_checks": {
+    "attach_mounted_entity_exact": true,
+    "backing_image_regular_private": true,
+    "device_node_block:/": true,
+    "device_node_block:/System/Volumes/Data": true,
+    "device_node_block:/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt": true,
+    "device_node_rdev_equals_f_fsid:/": true,
+    "device_node_rdev_equals_f_fsid:/System/Volumes/Data": true,
+    "device_node_rdev_equals_f_fsid:/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt": true,
+    "device_node_rdev_equals_st_dev:/": false,
+    "device_node_rdev_equals_st_dev:/System/Volumes/Data": true,
+    "device_node_rdev_equals_st_dev:/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt": true,
+    "device_node_rdevs_distinct": true,
+    "diskutil_device_node_exact:/": true,
+    "diskutil_device_node_exact:/System/Volumes/Data": true,
+    "diskutil_device_node_exact:/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt": true,
+    "diskutil_mountpoint_exact:/": true,
+    "diskutil_mountpoint_exact:/System/Volumes/Data": true,
+    "diskutil_mountpoint_exact:/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt": true,
+    "diskutil_node_regex:/": true,
+    "diskutil_node_regex:/System/Volumes/Data": true,
+    "diskutil_node_regex:/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt": true,
+    "diskutil_nodes_distinct": true,
+    "filesystem_st_devs_distinct": false,
+    "filesystem_type_apfs:/": true,
+    "filesystem_type_apfs:/System/Volumes/Data": true,
+    "filesystem_type_apfs:/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt": true,
+    "image_identity_stable": true,
+    "image_inventory_exact_mount": true,
+    "image_inventory_no_extra_mounts": true,
+    "image_inventory_unique": true,
+    "mount_source_matches_device": true,
+    "mount_whole_not_system_or_data": true,
+    "mountpoint_restored_after_detach": true,
+    "private_work_directory": true,
+    "saved_dup_fd_matches": true,
+    "saved_mount_fd_matches_path": true,
+    "saved_mount_fd_owner_is_euid": true
+  },
+  "authority_failed_checks": [
+    "device_node_rdev_equals_st_dev:/",
+    "filesystem_st_devs_distinct"
+  ],
+  "device": "/dev/disk3s1",
+  "global_streams": {
+    "full_b_claim_possible": true,
+    "mode": "full",
+    "published": true,
+    "reason_code": null,
+    "scope": "hdiutil info -plist and mount stdout/stderr (all stages)",
+    "withheld_command_ids": []
+  },
+  "identities": {
+    "/": {
+      "device_node": "/dev/disk1s5s1",
+      "device_node_block": true,
+      "device_node_st_rdev": 16777226,
+      "filesystem_f_fsid": 16777226,
+      "filesystem_st_dev": 16777220,
+      "whole_from_device_node": "/dev/disk1"
+    },
+    "/System/Volumes/Data": {
+      "device_node": "/dev/disk1s1",
+      "device_node_block": true,
+      "device_node_st_rdev": 16777220,
+      "filesystem_f_fsid": 16777220,
+      "filesystem_st_dev": 16777220,
+      "whole_from_device_node": "/dev/disk1"
+    },
+    "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt": {
+      "device_node": "/dev/disk3s1",
+      "device_node_block": true,
+      "device_node_st_rdev": 16777230,
+      "filesystem_f_fsid": 16777230,
+      "filesystem_st_dev": 16777230,
+      "whole_from_device_node": "/dev/disk3"
+    }
+  },
+  "identity_basis": "statvfs f_fsid is the filesystem identity; st_dev is the path/FD identity and accounting value",
+  "image": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+  "image_id_after": "16777220:12887831620",
+  "image_id_before": "16777220:12887831620",
+  "mount": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt",
+  "notes": "Exact raw command streams and the exact capture report/commands are copied byte-for-byte. No raw stream or measured value is rewritten; replay mutations happen only in memory.",
+  "platform": {
+    "ImageOS": "macos26",
+    "ImageVersion": "20260824.0517.1",
+    "machine": "x86_64",
+    "python": {
+      "executable": "/usr/local/opt/python@3.14/bin/python3.14",
+      "machine": "x86_64",
+      "platform": "macOS-26.6.1-x86_64-i386-64bit-Mach-O",
+      "version": "Python 3.14.7"
+    },
+    "runner": "macos-26-intel",
+    "sw_vers": {
+      "BuildVersion": "25G76",
+      "ProductName": "macOS",
+      "ProductVersion": "26.6.1"
+    }
+  },
+  "run": {
+    "event_name": "workflow_dispatch",
+    "job": "capture-apfs-identity",
+    "ref": "refs/heads/trial/apfs-authority-intel-sample",
+    "run_attempt": "1",
+    "run_id": "47952961679",
+    "sha": "472d408edf2ec1861c64b9a95a0c100c4279b58e",
+    "workflow": "experiment-capture"
+  },
+  "saved_mount": {
+    "dev": 16777230,
+    "ino": 2,
+    "uid": 501
+  },
+  "schema": "ferun.hosted-apfs-identity-provenance/v1",
+  "source_commands": {
+    "bytes": 19811,
+    "path": "commands.json",
+    "sha256": "75ae4258350a090f06fee2f8ac4f3993847370e99e334b3b3ff7f3f2909a8551"
+  },
+  "source_report": {
+    "bytes": 70809,
+    "path": "report.json",
+    "sha256": "6ba6ed9b8b23aa64df91decda407f260835947ffe778a5cda2160b33bb791386"
+  }
+}

@@ -15,6 +15,7 @@ modified, or undeclared sample.
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import io
 import json
@@ -38,9 +39,13 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hosted-raw"
 CAPTURE_MANIFEST = FIXTURES / "manifest.json"
 PRODUCT_MANIFEST = FIXTURES / "product" / "manifest.json"
 SECURE_MANIFEST = FIXTURES / "secure" / "manifest.json"
+APFS_MANIFEST = FIXTURES / "apfs-identity" / "manifest.json"
+APFS_PROVENANCE = FIXTURES / "apfs-identity" / "provenance.json"
+APFS_REPORT = FIXTURES / "apfs-identity" / "report.json"
 REPLAY_MANIFEST = FIXTURES / "replays.json"
 CAPTURE_SCHEMA = "ferun.hosted-sample-capture/v1"
 REPLAY_SCHEMA = "ferun.scenario-one.hosted-replay/v1"
+APFS_PROVENANCE_SCHEMA = "ferun.hosted-apfs-identity-provenance/v1"
 RUNNER_PREFIX = "/Users/runner/work/_temp/scenario-one/ferun-members"
 
 KNOWN_KINDS = {
@@ -62,6 +67,7 @@ KNOWN_KINDS = {
     "lldb.log",
     "mdutil.status",
     "stat.identity",
+    "volume.authority",
     "launchctl.exit",
     "launchctl.print-shape",
 }
@@ -340,16 +346,57 @@ class HostedReplayBase(unittest.TestCase):
         cls.secure_document, cls.secure_samples = _load_manifest(
             SECURE_MANIFEST, FIXTURES / "secure", supplemental=True
         )
+        cls.apfs_document, cls.apfs_samples = _load_manifest(
+            APFS_MANIFEST, FIXTURES / "apfs-identity", supplemental=True
+        )
+        cls.apfs_provenance = json.loads(APFS_PROVENANCE.read_text(encoding="utf-8"))
+        if cls.apfs_provenance.get("schema") != APFS_PROVENANCE_SCHEMA:
+            raise ManifestError(
+                f"{APFS_PROVENANCE}: schema {cls.apfs_provenance.get('schema')!r} "
+                f"!= {APFS_PROVENANCE_SCHEMA!r}"
+            )
+        report_bytes = APFS_REPORT.read_bytes()
+        source_report = cls.apfs_provenance.get("source_report") or {}
+        if _sha256(report_bytes) != source_report.get("sha256"):
+            raise ManifestError(
+                f"{APFS_REPORT}: exact report sha256 changed: "
+                f"{_sha256(report_bytes)} != {source_report.get('sha256')!r}"
+            )
+        if len(report_bytes) != source_report.get("bytes"):
+            raise ManifestError(
+                f"{APFS_REPORT}: exact report byte count changed: "
+                f"{len(report_bytes)} != {source_report.get('bytes')!r}"
+            )
+        commands_path = FIXTURES / "apfs-identity" / "commands.json"
+        commands_bytes = commands_path.read_bytes()
+        source_commands = cls.apfs_provenance.get("source_commands") or {}
+        if _sha256(commands_bytes) != source_commands.get("sha256"):
+            raise ManifestError(
+                f"{commands_path}: exact commands sha256 changed: "
+                f"{_sha256(commands_bytes)} != {source_commands.get('sha256')!r}"
+            )
+        if len(commands_bytes) != source_commands.get("bytes"):
+            raise ManifestError(
+                f"{commands_path}: exact commands byte count changed: "
+                f"{len(commands_bytes)} != {source_commands.get('bytes')!r}"
+            )
+        cls.apfs_report = json.loads(report_bytes)
         cls.replay_document, cls.replays = _load_replays()
         cls.samples: dict[str, Sample] = {
             **cls.capture_samples,
             **cls.product_samples,
             **cls.secure_samples,
+            **cls.apfs_samples,
         }
         overlap = (
             set(cls.capture_samples) & set(cls.product_samples)
             | set(cls.capture_samples) & set(cls.secure_samples)
             | set(cls.product_samples) & set(cls.secure_samples)
+            | set(cls.apfs_samples) & (
+                set(cls.capture_samples)
+                | set(cls.product_samples)
+                | set(cls.secure_samples)
+            )
         )
         if overlap:
             raise ManifestError(f"duplicate sample ids across manifests: {sorted(overlap)}")
@@ -362,7 +409,12 @@ class HostedReplayBase(unittest.TestCase):
 
     def observed_groups(self) -> set[str]:
         groups = set()
-        for document in (self.capture_document, self.product_document, self.secure_document):
+        for document in (
+            self.capture_document,
+            self.product_document,
+            self.secure_document,
+            self.apfs_document,
+        ):
             groups.update((document.get("summary") or {}).get("by_group") or {})
         return groups
 
@@ -979,6 +1031,228 @@ class ScenarioEmbeddedParserReplayTests(HostedReplayBase):
         self.assertTrue(refused["attempted"])
         self.assertFalse(refused["donor_gone"])
         self.assertTrue(refused["errors"])
+
+
+class HostedVolumeAuthorityReplayTests(HostedReplayBase):
+    """Replay the production volume authority decision from real Intel evidence.
+
+    The diskutil/hdiutil/mount bytes are the exact artifact streams; the fsid,
+    st_dev and device-node rdev values come from the exact capture report.  The
+    decision seam performs no I/O, so mutations for the negative cases exist
+    only in this process's memory.
+    """
+
+    def _module(self) -> dict:
+        return _module(_embedded("VOLUME_VERIFY_PY"), "volume-authority")
+
+    def _observation(self, module: dict) -> dict:
+        report = self.apfs_report
+        provenance = self.apfs_provenance
+        mount = provenance["mount"]
+        image = provenance["image"]
+        device = provenance["device"]
+        data_path = "/System/Volumes/Data"
+        by_argv = {
+            tuple(sample.record["argv"]): sample
+            for sample in self.apfs_samples.values()
+        }
+
+        def fake_run(argv, **kwargs):
+            sample = by_argv.get(tuple(argv))
+            if sample is None:
+                raise AssertionError(f"no captured stream for {argv!r}")
+            if kwargs.get("text"):
+                return subprocess.CompletedProcess(
+                    argv, sample.status, sample.text, sample.stderr_text
+                )
+            return subprocess.CompletedProcess(
+                argv, sample.status, sample.stdout, sample.stderr
+            )
+
+        def fake_check_output(argv, **_kwargs):
+            sample = by_argv.get(tuple(argv))
+            if sample is None:
+                raise AssertionError(f"no captured stream for {argv!r}")
+            return sample.stdout
+
+        module["subprocess"] = _fake_subprocess(
+            run=fake_run, check_output=fake_check_output
+        )
+        info, info_raw = module["diskutil"](mount)
+        root, root_raw = module["diskutil"]("/")
+        data, data_raw = module["diskutil"](data_path)
+        source, mount_line = module["mount_source"](mount)
+        rows = module["image_rows"]()
+        images = [row for row in rows if row.get("image-path") == image]
+        claims = [row for row in rows if any(
+            item.get("dev-entry") == device or item.get("mount-point") == mount
+            for item in row.get("system-entities", [])
+        )]
+        details = report["authority"]["details"]
+        nodes = {}
+        fsids = {}
+        st_devs = {}
+        for path in (mount, "/", data_path):
+            detail = details[f"path:{path}"]
+            nodes[path] = {
+                "node": detail["device_node"],
+                "DeviceNode": detail["device_node"],
+                "block": detail["device_node_block"],
+                "rdev": detail["device_node_st_rdev"],
+            }
+            fsids[path] = detail["filesystem_f_fsid"]
+            st_devs[path] = detail["filesystem_st_dev"]
+        saved = dict(provenance["saved_mount"])
+        euid = saved["uid"]
+        binding = f"{saved['dev']}:{saved['ino']}"
+        return {
+            "mount": mount,
+            "image": image,
+            "image_id": provenance["image_id_before"],
+            "device": device,
+            "saved": saved,
+            "euid": euid,
+            "actual_image_id": provenance["image_id_before"],
+            "actual_image_id_after": provenance["image_id_after"],
+            "images": images,
+            "claims": claims,
+            "source": source,
+            "mount_line": mount_line,
+            "reports": [
+                (mount, info, info_raw),
+                ("/", root, root_raw),
+                (data_path, data, data_raw),
+            ],
+            "fsids": fsids,
+            "st_devs": st_devs,
+            "nodes": nodes,
+            "mount_fd_matches": True,
+            "current": {
+                "binding": binding,
+                "matches": True,
+                "uid": euid,
+                "writable": True,
+            },
+        }
+
+    def test_apfs_identity_provenance_is_known_and_consistent(self) -> None:
+        provenance = self.apfs_provenance
+        run = provenance["run"]
+        self.assertEqual(run["run_id"], "47952961679")
+        self.assertEqual(run["run_attempt"], "1")
+        self.assertEqual(run["workflow"], "experiment-capture")
+        self.assertEqual(run["event_name"], "workflow_dispatch")
+        self.assertEqual(run["sha"], "472d408edf2ec1861c64b9a95a0c100c4279b58e")
+        self.assertEqual(provenance["artifact"], "ferun-apfs-identity-47952961679-1")
+        self.assertEqual(provenance["platform"]["runner"], "macos-26-intel")
+        self.assertEqual(provenance["platform"]["ImageOS"], "macos26")
+        self.assertEqual(provenance["platform"]["machine"], "x86_64")
+        self.assertTrue(provenance["global_streams"]["full_b_claim_possible"])
+        self.assertEqual(provenance["identity_basis"].split(";")[0], "statvfs f_fsid is the filesystem identity")
+
+        details = self.apfs_report["authority"]["details"]
+        for path, identity in provenance["identities"].items():
+            detail = details[f"path:{path}"]
+            self.assertEqual(identity["filesystem_f_fsid"], detail["filesystem_f_fsid"])
+            self.assertEqual(identity["filesystem_st_dev"], detail["filesystem_st_dev"])
+            self.assertEqual(identity["device_node_st_rdev"], detail["device_node_st_rdev"])
+        self.assertEqual(
+            self.apfs_report["provenance"]["github"]["sha"], run["sha"]
+        )
+
+    def test_real_intel_evidence_passes_with_distinct_f_fsid(self) -> None:
+        module = self._module()
+        record = self.replay("volume.authority-intel")
+        expect = record["expect"]
+        result = module["volume_authority_decision"](self._observation(module))
+        self.assertEqual(set(record["samples"]), set(self.apfs_samples))
+        for sample_id in record["samples"]:
+            self.assertIn(sample_id, self.apfs_samples)
+        self.assertEqual(result["source"], expect["source"])
+        self.assertEqual(result["source"], expect["device"])
+        # st_dev is retained for path/FD accounting only; System and Data
+        # legitimately share it on this Intel image.
+        self.assertEqual([dev for _, dev in result["nodes"]], expect["st_devs"])
+        # f_fsid is the compared filesystem identity and is distinct.
+        self.assertEqual(result["fsids"], expect["fsids"])
+        self.assertEqual(len(set(result["fsids"])), 3)
+        self.assertEqual(result["wholes"], expect["wholes"])
+        self.assertNotIn(result["wholes"][0], result["wholes"][1:])
+
+    def test_rejects_mount_outside_the_saved_image(self) -> None:
+        module = self._module()
+        observations = self._observation(module)
+        observations["mount"] = "/Users/runner/work/_temp/not-the-image-mount"
+        with self.assertRaises(ValueError) as caught:
+            module["volume_authority_decision"](observations)
+        self.assertIn("not-the-image-mount", str(caught.exception))
+
+    def test_rejects_image_identity_changed_before_and_after(self) -> None:
+        module = self._module()
+        before = self._observation(module)
+        before["actual_image_id"] = "1:2"
+        with self.assertRaises(ValueError) as caught:
+            module["volume_authority_decision"](before)
+        self.assertIn("saved backing image identity changed", str(caught.exception))
+
+        after = self._observation(module)
+        after["actual_image_id_after"] = "3:4"
+        with self.assertRaises(ValueError) as caught:
+            module["volume_authority_decision"](after)
+        self.assertIn("actual_image_id='3:4'", str(caught.exception))
+
+    def test_rejects_same_whole_disk_as_system_or_data(self) -> None:
+        module = self._module()
+        expected = {
+            "/": ["disk3", "disk3", "disk1"],
+            "/System/Volumes/Data": ["disk3", "disk1", "disk3"],
+        }
+        for path, wholes in expected.items():
+            observations = self._observation(module)
+            reports = observations["reports"]
+            for index, (item_path, report, raw) in enumerate(reports):
+                if item_path != path:
+                    continue
+                moved = copy.deepcopy(report)
+                moved["DeviceIdentifier"] = "disk3s9"
+                moved["DeviceNode"] = "/dev/disk3s9"
+                reports[index] = (item_path, moved, raw)
+            with self.subTest(path=path), self.assertRaises(ValueError) as caught:
+                module["volume_authority_decision"](observations)
+            self.assertIn("not distinct from System and Data", str(caught.exception))
+            self.assertIn(f"whole_disks={wholes}", str(caught.exception))
+
+    def test_rejects_colliding_volume_f_fsid(self) -> None:
+        module = self._module()
+        paths = ("/", "/System/Volumes/Data")
+        pairs = []
+        for index, left in enumerate(paths):
+            pairs.append((self.apfs_provenance["mount"], left))
+            for right in paths[index + 1:]:
+                pairs.append((left, right))
+        for left, right in pairs:
+            observations = self._observation(module)
+            observations["fsids"][right] = observations["fsids"][left]
+            observations["nodes"][right]["rdev"] = observations["fsids"][right]
+            with self.subTest(left=left, right=right), self.assertRaises(ValueError) as caught:
+                module["volume_authority_decision"](observations)
+            self.assertIn("not distinct from System and Data", str(caught.exception))
+            self.assertIn("fsids=", str(caught.exception))
+
+    def test_fails_on_fsid_mismatch_or_missing(self) -> None:
+        module = self._module()
+        mismatch = self._observation(module)
+        mount = mismatch["mount"]
+        mismatch["nodes"][mount]["rdev"] = mismatch["fsids"][mount] + 1
+        with self.assertRaises(ValueError) as caught:
+            module["volume_authority_decision"](mismatch)
+        self.assertIn("does not match the filesystem f_fsid", str(caught.exception))
+
+        missing = self._observation(module)
+        missing["fsids"]["/System/Volumes/Data"] = None
+        with self.assertRaises(ValueError) as caught:
+            module["volume_authority_decision"](missing)
+        self.assertIn("statvfs f_fsid is missing", str(caught.exception))
 
 
 class HarnessExternalOutputReplayTests(HostedReplayBase):

@@ -5,12 +5,15 @@ parsers. It records the exact raw output of the external commands those parsers
 consume on a disposable GitHub-hosted macOS runner. It is not part of the
 experiment matrix, the scenario preflight, or the replay-test suite.
 
-The immediate path is the branch-scoped `experiment-capture` workflow on a push
-to `feat/v0.1-experiment-harness` (the PR #5 head) that changes this directory
-or the workflow. `workflow_dispatch` is declared too, but GitHub only offers a
-manual dispatch for a workflow file that exists on the default branch; the push
-trigger is the authoritative path for Draft #5. The job only runs when
-`github.ref` is exactly that PR branch.
+The registered `experiment-capture` workflow is now a dispatch-only APFS
+identity diagnostic (`capture_apfs_identity.py`). It has no push, pull-request,
+schedule, or gate trigger; an operator runs it manually from the reviewed
+branch. It creates one disposable sparse APFS image, records the exact
+`diskutil`/`hdiutil`/`mount` streams and the Python `st_dev`/`statvfs f_fsid`/
+nofollow device-node `st_rdev` identity around the attach lifecycle, then
+detaches and removes only that image and mountpoint. The older generic
+sample-capture script remains available for a deliberate manual run but is not
+wired to a trigger.
 
 ## Safety boundary
 

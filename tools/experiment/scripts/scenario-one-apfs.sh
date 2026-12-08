@@ -5104,135 +5104,283 @@ def volume_operation(args):
         os.close(parent_fd)
 
 
-def volume_authority(args, device, mount_fd, saved):
+def fsid_int(value):
+    if isinstance(value, int):
+        return value
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def statvfs_fsid(path, fd=None):
+    """Return the statvfs f_fsid for a verified directory.
+
+    The measured volume reuses the already-open mount FD (os.fstatvfs).  System
+    and Data are opened through the same canonical no-follow directory bracket
+    before fstatvfs, so the identity comes from the same kernel object that the
+    path resolves to now.  There is no st_dev fallback: an unavailable
+    fstatvfs or a missing/unparseable f_fsid fails closed.
+    """
+    close = fd is None
+    if close:
+        fd, _ = open_dir_nofollow(path)
+    try:
+        try:
+            info = os.fstatvfs(fd)
+        except (AttributeError, OSError) as error:
+            raise ValueError(
+                f"cannot read statvfs f_fsid for {path}: "
+                f"{type(error).__name__}: {error}"
+            ) from error
+        fsid = fsid_int(getattr(info, "f_fsid", None))
+        if fsid is None:
+            raise ValueError(
+                f"statvfs f_fsid is missing for {path}: "
+                f"observed={getattr(info, 'f_fsid', None)!r}"
+            )
+        return fsid
+    finally:
+        if close:
+            os.close(fd)
+
+
+def collect_volume_authority(args, device, mount_fd, saved):
+    """Collect the live volume observations for the pure decision seam.
+
+    Every filesystem, process and FD read lives here.  The returned mapping is
+    plain data: the decision below performs no I/O and can be replayed from
+    captured evidence without mounting anything.
+    """
     parent_fd = private_parent(args)
     try:
         actual_image_id = backing_identity(args, parent_fd)
-        if actual_image_id != args.image_id:
-            raise ValueError(
-                "saved backing image identity changed: "
-                f"expected_image_id={args.image_id!r} "
-                f"actual_image_id={actual_image_id!r}"
-            )
         rows = image_rows()
         images = [row for row in rows if row.get("image-path") == args.image]
         claims = [row for row in rows if any(
             item.get("dev-entry") == device or item.get("mount-point") == args.mount
             for item in row.get("system-entities", []))]
-        image_matches = len(images)
-        claim_matches = len(claims)
-        if (len(images) != 1 or claims != images or mounted_entity(
-                images[0].get("system-entities"), args.mount) != device):
-            raise ValueError(
-                "live mounted entity does not belong uniquely to the saved backing image: "
-                f"device={device!r} mount={args.mount!r} "
-                f"image_matches={image_matches} claim_matches={claim_matches} "
-                f"images={images!r} claims={claims!r}"
-            )
-        unexpected_mounts = [
-            (row.get("dev-entry"), row.get("mount-point"))
-            for row in images[0]["system-entities"]
-            if row.get("mount-point") not in (None, args.mount)
-        ]
-        if unexpected_mounts:
-            raise ValueError(
-                "private image has an unexpected additional mounted volume: "
-                f"observed {unexpected_mounts!r}"
-            )
         source, mount_line = mount_source(args.mount)
         info, info_raw = diskutil(args.mount)
         root, root_raw = diskutil("/")
         data, data_raw = diskutil("/System/Volumes/Data")
-        checks = (
-            (info, info_raw, args.mount),
-            (root, root_raw, "/"),
-            (data, data_raw, "/System/Volumes/Data"),
+        reports = (
+            (args.mount, info, info_raw),
+            ("/", root, root_raw),
+            ("/System/Volumes/Data", data, data_raw),
         )
-        nodes = []
-        wholes = []
-        for report, report_raw, path in checks:
-            observed = observed_diskutil(report)
-            if not isinstance(report, dict) or report.get("MountPoint") != path:
-                raise ValueError(
-                    f"no exact diskutil mount identity for {path}: "
-                    f"observed {json.dumps(observed, sort_keys=True, default=repr)} "
-                    f"raw {json.dumps(report_raw, sort_keys=True, default=repr)}"
-                )
-            node = f'/dev/{report.get("DeviceIdentifier")}'
-            if not DISK.fullmatch(node) or report.get("DeviceNode") != node:
-                raise ValueError(
-                    f"no diskutil device identity for {path}: "
-                    f"expected_node={node!r} "
-                    f"observed DeviceIdentifier={report.get('DeviceIdentifier')!r} "
-                    f"DeviceNode={report.get('DeviceNode')!r}"
-                )
-            # macOS 26 omits FileSystemPersonality from `diskutil info
-            # -plist`; FilesystemType is the authoritative APFS key. Missing,
-            # differently-cased, or otherwise wrong values fail closed.
-            filesystem_type = report.get("FilesystemType")
-            if filesystem_type != "apfs":
-                raise ValueError(
-                    f"not an APFS volume: {path}; "
-                    f"FilesystemType={filesystem_type!r}; "
-                    f"observed {json.dumps(observed, sort_keys=True, default=repr)}"
-                )
-            device_info = os.stat(node, follow_symlinks=False)
-            volume_dev = saved["dev"] if path == args.mount else os.stat(path).st_dev
-            if not stat.S_ISBLK(device_info.st_mode) or device_info.st_rdev != volume_dev:
-                raise ValueError(
-                    f"diskutil device does not match the filesystem device for {path}: "
-                    f"node={node!r} block={stat.S_ISBLK(device_info.st_mode)!r} "
-                    f"st_rdev={device_info.st_rdev!r} "
-                    f"filesystem_st_dev={volume_dev!r}"
-                )
-            nodes.append((node, volume_dev))
-            wholes.append(whole_disk(node))
-        if (source != device or nodes[0][0] != device or len({node for node, _ in nodes}) != 3
-                or len({dev for _, dev in nodes}) != 3 or wholes[0] in wholes[1:]):
-            raise ValueError(
-                "disposable mount is not distinct from System and Data: "
-                f"mount_source={source!r} device={device!r} "
-                f"nodes={nodes!r} whole_disks={wholes!r}"
-            )
+        # The measured volume shares the saved mount FD.  System and Data use
+        # the same nofollow-verified path bracket.  f_fsid is the filesystem
+        # identity; st_dev stays the path/FD identity and accounting value.
+        fsids = {args.mount: statvfs_fsid(args.mount, mount_fd)}
+        for path in ("/", "/System/Volumes/Data"):
+            fsids[path] = statvfs_fsid(path)
+        st_devs = {args.mount: int(saved["dev"])}
+        for path in ("/", "/System/Volumes/Data"):
+            st_devs[path] = int(os.stat(path).st_dev)
+        node_observations = {}
+        for path, report, _ in reports:
+            node = None
+            if isinstance(report, dict):
+                identifier = report.get("DeviceIdentifier")
+                if isinstance(identifier, str):
+                    node = f"/dev/{identifier}"
+            blocked = False
+            rdev = None
+            if isinstance(node, str) and DISK.fullmatch(node):
+                try:
+                    device_info = os.stat(node, follow_symlinks=False)
+                except OSError:
+                    device_info = None
+                if device_info is not None:
+                    blocked = stat.S_ISBLK(device_info.st_mode)
+                    rdev = int(device_info.st_rdev)
+            node_observations[path] = {
+                "node": node,
+                "DeviceNode": report.get("DeviceNode") if isinstance(report, dict) else None,
+                "block": blocked,
+                "rdev": rdev,
+            }
         # A lookup relative to the old parent FD alone misses pathname replacement.
         current, _ = open_dir_nofollow(args.mount)
         try:
-            actual_image_id = backing_identity(args, parent_fd)
-            if actual_image_id != args.image_id:
-                raise ValueError(
-                    "mount path does not match the saved writable nofollow directory: "
-                    f"expected_image_id={args.image_id!r} "
-                    f"actual_image_id={actual_image_id!r}"
-                )
-            if not binding_matches(mount_fd, saved):
-                raise ValueError(
-                    "mount path does not match the saved writable nofollow directory: "
-                    f"saved_binding={key(saved)!r} mount_fd_matches=False"
-                )
+            actual_image_id_after = backing_identity(args, parent_fd)
             current_info = os.fstat(current)
             current_binding = key(identity(current_info))
-            if not binding_matches(current, saved):
-                raise ValueError(
-                    "mount path does not match the saved writable nofollow directory: "
-                    f"saved_binding={key(saved)!r} "
-                    f"actual_binding={current_binding!r}"
-                )
-            if current_info.st_uid != os.geteuid():
-                raise ValueError(
-                    "mount path does not match the saved writable nofollow directory: "
-                    f"actual_uid={current_info.st_uid!r} euid={os.geteuid()!r}"
-                )
-            if not os.access(args.mount, os.W_OK):
-                raise ValueError(
-                    "mount path does not match the saved writable nofollow directory: "
-                    f"path={args.mount!r} writable=False "
-                    f"uid={current_info.st_uid!r} euid={os.geteuid()!r}"
-                )
+            current_matches = binding_matches(current, saved)
+            current_uid = int(current_info.st_uid)
+            writable = os.access(args.mount, os.W_OK)
+            mount_fd_matches = binding_matches(mount_fd, saved)
         finally:
             os.close(current)
-        return source, mount_line, info, info_raw, nodes, wholes
+        return {
+            "mount": args.mount,
+            "image": args.image,
+            "image_id": args.image_id,
+            "device": device,
+            "saved": saved,
+            "euid": os.geteuid(),
+            "actual_image_id": actual_image_id,
+            "actual_image_id_after": actual_image_id_after,
+            "images": images,
+            "claims": claims,
+            "source": source,
+            "mount_line": mount_line,
+            "reports": reports,
+            "fsids": fsids,
+            "st_devs": st_devs,
+            "nodes": node_observations,
+            "mount_fd_matches": mount_fd_matches,
+            "current": {
+                "binding": current_binding,
+                "matches": current_matches,
+                "uid": current_uid,
+                "writable": writable,
+            },
+        }
     finally:
         os.close(parent_fd)
+
+
+def volume_authority_decision(observations):
+    """Pure, fail-closed decision over collected volume observations.
+
+    This is the production authority comparison.  It never opens a path, calls
+    a subprocess or reads a device; the hosted replay feeds it the same plain
+    mapping built from captured evidence.  Three filesystem identities are
+    compared by their statvfs f_fsid; st_dev is retained only for the path/FD
+    binding and accounting returned to the caller.
+    """
+    mount = observations["mount"]
+    device = observations["device"]
+    if observations["actual_image_id"] != observations["image_id"]:
+        raise ValueError(
+            "saved backing image identity changed: "
+            f"expected_image_id={observations['image_id']!r} "
+            f"actual_image_id={observations['actual_image_id']!r}"
+        )
+    images = observations["images"]
+    claims = observations["claims"]
+    image_matches = len(images)
+    claim_matches = len(claims)
+    if (len(images) != 1 or claims != images or mounted_entity(
+            images[0].get("system-entities"), mount) != device):
+        raise ValueError(
+            "live mounted entity does not belong uniquely to the saved backing image: "
+            f"device={device!r} mount={mount!r} "
+            f"image_matches={image_matches} claim_matches={claim_matches} "
+            f"images={images!r} claims={claims!r}"
+        )
+    unexpected_mounts = [
+        (row.get("dev-entry"), row.get("mount-point"))
+        for row in images[0]["system-entities"]
+        if row.get("mount-point") not in (None, mount)
+    ]
+    if unexpected_mounts:
+        raise ValueError(
+            "private image has an unexpected additional mounted volume: "
+            f"observed {unexpected_mounts!r}"
+        )
+    source = observations["source"]
+    mount_line = observations["mount_line"]
+    nodes = []
+    fsids = []
+    wholes = []
+    for path, report, report_raw in observations["reports"]:
+        observed = observed_diskutil(report)
+        if not isinstance(report, dict) or report.get("MountPoint") != path:
+            raise ValueError(
+                f"no exact diskutil mount identity for {path}: "
+                f"observed {json.dumps(observed, sort_keys=True, default=repr)} "
+                f"raw {json.dumps(report_raw, sort_keys=True, default=repr)}"
+            )
+        node = f'/dev/{report.get("DeviceIdentifier")}'
+        if not DISK.fullmatch(node) or report.get("DeviceNode") != node:
+            raise ValueError(
+                f"no diskutil device identity for {path}: "
+                f"expected_node={node!r} "
+                f"observed DeviceIdentifier={report.get('DeviceIdentifier')!r} "
+                f"DeviceNode={report.get('DeviceNode')!r}"
+            )
+        # macOS 26 omits FileSystemPersonality from `diskutil info
+        # -plist`; FilesystemType is the authoritative APFS key. Missing,
+        # differently-cased, or otherwise wrong values fail closed.
+        filesystem_type = report.get("FilesystemType")
+        if filesystem_type != "apfs":
+            raise ValueError(
+                f"not an APFS volume: {path}; "
+                f"FilesystemType={filesystem_type!r}; "
+                f"observed {json.dumps(observed, sort_keys=True, default=repr)}"
+            )
+        fsid = observations["fsids"].get(path)
+        node_observation = observations["nodes"].get(path, {})
+        if fsid is None:
+            raise ValueError(
+                f"filesystem statvfs f_fsid is missing for {path}: "
+                f"observed {observations['fsids'].get(path)!r}"
+            )
+        if not node_observation.get("block") or node_observation.get("rdev") != fsid:
+            raise ValueError(
+                f"diskutil device does not match the filesystem f_fsid for {path}: "
+                f"node={node!r} block={node_observation.get('block')!r} "
+                f"st_rdev={node_observation.get('rdev')!r} "
+                f"filesystem_f_fsid={fsid!r}"
+            )
+        nodes.append((node, observations["st_devs"][path]))
+        fsids.append(fsid)
+        wholes.append(whole_disk(node))
+    if (source != device or nodes[0][0] != device or len({node for node, _ in nodes}) != 3
+            or len(set(fsids)) != 3 or wholes[0] in wholes[1:]):
+        raise ValueError(
+            "disposable mount is not distinct from System and Data: "
+            f"mount_source={source!r} device={device!r} "
+            f"nodes={nodes!r} fsids={fsids!r} whole_disks={wholes!r}"
+        )
+    if observations["actual_image_id_after"] != observations["image_id"]:
+        raise ValueError(
+            "mount path does not match the saved writable nofollow directory: "
+            f"expected_image_id={observations['image_id']!r} "
+            f"actual_image_id={observations['actual_image_id_after']!r}"
+        )
+    if not observations["mount_fd_matches"]:
+        raise ValueError(
+            "mount path does not match the saved writable nofollow directory: "
+            f"saved_binding={key(observations['saved'])!r} mount_fd_matches=False"
+        )
+    current = observations["current"]
+    if not current["matches"]:
+        raise ValueError(
+            "mount path does not match the saved writable nofollow directory: "
+            f"saved_binding={key(observations['saved'])!r} "
+            f"actual_binding={current['binding']!r}"
+        )
+    if current["uid"] != observations["euid"]:
+        raise ValueError(
+            "mount path does not match the saved writable nofollow directory: "
+            f"actual_uid={current['uid']!r} euid={observations['euid']!r}"
+        )
+    if not current["writable"]:
+        raise ValueError(
+            "mount path does not match the saved writable nofollow directory: "
+            f"path={mount!r} writable=False "
+            f"uid={current['uid']!r} euid={observations['euid']!r}"
+        )
+    _mount, info, info_raw = observations["reports"][0]
+    return {
+        "source": source,
+        "mount_line": mount_line,
+        "info": info,
+        "info_raw": info_raw,
+        "nodes": nodes,
+        "fsids": fsids,
+        "wholes": wholes,
+    }
+
+
+def volume_authority(args, device, mount_fd, saved):
+    return volume_authority_decision(
+        collect_volume_authority(args, device, mount_fd, saved)
+    )
 
 
 def fixture_directories(measured_dev, exclusions, requests, create=False):
@@ -5453,6 +5601,7 @@ def main(argv):
     mount_fd = None
     saved = info = diskutil_raw = {}
     device = source = mount_line = st_dev = root_st_dev = data_st_dev = None
+    fsid = root_fsid = data_fsid = None
     root_device = data_device = mount_whole = owner_uid = None
     excluded_wholes = []
     try:
@@ -5462,9 +5611,16 @@ def main(argv):
         device = mounted_entity(entities, mount)
         attach_devices = sorted({row["dev-entry"] for row in entities if "dev-entry" in row})
         mount_fd, saved = open_dir_nofollow(mount)
-        source, mount_line, info, diskutil_raw, nodes, groups = volume_authority(
-            args, device, mount_fd, saved)
+        authority = volume_authority(args, device, mount_fd, saved)
+        source = authority["source"]
+        mount_line = authority["mount_line"]
+        info = authority["info"]
+        diskutil_raw = authority["info_raw"]
+        nodes = authority["nodes"]
+        fsids = authority["fsids"]
+        groups = authority["wholes"]
         (_, st_dev), (root_device, root_st_dev), (data_device, data_st_dev) = nodes
+        fsid, root_fsid, data_fsid = fsids
         mount_whole, *excluded_wholes = groups
         owner_uid = os.fstat(mount_fd).st_uid
     except authority_errors as error:
@@ -5484,6 +5640,10 @@ def main(argv):
         "st_dev": st_dev,
         "system_st_dev": root_st_dev,
         "data_st_dev": data_st_dev,
+        "fsid": fsid,
+        "system_fsid": root_fsid,
+        "data_fsid": data_fsid,
+        "filesystem_identity_basis": "statvfs f_fsid",
         "non_system_identity": not errors,
         "owner_uid": owner_uid,
         "euid": os.geteuid(),

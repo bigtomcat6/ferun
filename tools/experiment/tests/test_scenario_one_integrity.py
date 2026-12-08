@@ -217,6 +217,7 @@ class VolumeVerificationRefusalTests(unittest.TestCase):
             system, data = "/", "/System/Volumes/Data"
             paths = {str(point): ("disk8s1", saved_dev), system: ("disk3s1s1", saved_dev + 1),
                      data: ("disk3s5", saved_dev + 2)}
+            fsids = {str(point): saved_dev, system: saved_dev + 1, data: saved_dev + 2}
             devices = {f"/dev/{node}": dev for node, dev in paths.values()}
             entities = self._entities(str(point))
             attach.write_bytes(plistlib.dumps({"system-entities": entities}))
@@ -231,6 +232,13 @@ class VolumeVerificationRefusalTests(unittest.TestCase):
             elif case == "mount-link":
                 point.rmdir()
                 point.symlink_to(outside)
+            elif case == "fsid-mismatch":
+                fsids[str(point)] = saved_dev + 99
+            elif case == "fsid-missing":
+                fsids[data] = None
+            elif case == "fsid-collision":
+                fsids[data] = fsids[str(point)]
+                devices[f"/dev/{paths[data][0]}"] = fsids[data]
 
             def check_output(argv, **kwargs):
                 if argv == ["/usr/bin/hdiutil", "info", "-plist"]:
@@ -306,6 +314,9 @@ class VolumeVerificationRefusalTests(unittest.TestCase):
 
             helper["os"] = SimpleNamespace(**vars(os))
             helper["os"].stat = volume_stat
+            helper["statvfs_fsid"] = (
+                lambda path, fd=None: fsids[path] if path in fsids else None
+            )
             helper["subprocess"] = SimpleNamespace(**vars(subprocess))
             helper["subprocess"].run = run
             helper["subprocess"].check_output = check_output
@@ -378,6 +389,20 @@ class VolumeVerificationRefusalTests(unittest.TestCase):
                 elif case == "wrong-device":
                     self.assertIn("/dev/disk19s1", error)
                     self.assertIn("/dev/disk8s1", error)
+                elif case == "fsid-mismatch":
+                    self.assertIn("does not match the filesystem f_fsid", error)
+                    self.assertIn(f"filesystem_f_fsid={saved_dev + 99}", error)
+                elif case == "fsid-missing":
+                    self.assertIn(
+                        "statvfs f_fsid is missing for /System/Volumes/Data", error
+                    )
+                elif case == "fsid-collision":
+                    self.assertIn("not distinct from System and Data", error)
+                    self.assertIn("fsids=", error)
+                    self.assertIn(
+                        f"[{fsids[str(point)]}, {fsids[system]}, {fsids[data]}]",
+                        error,
+                    )
                 elif case == "wrong-path":
                     self.assertIn(str(outside), error)
                 elif case == "replaced-backing":
@@ -393,7 +418,8 @@ class VolumeVerificationRefusalTests(unittest.TestCase):
                      "system-wrong-filesystem-type", "data-wrong-filesystem-type",
                      "system-missing-filesystem-type", "data-missing-filesystem-type",
                      "malformed-bytes-filesystem-type", "malformed-bytes-mount-point",
-                     "wrong-diskutil-mount-point", "wrong-diskutil-device-node"):
+                     "wrong-diskutil-mount-point", "wrong-diskutil-device-node",
+                     "fsid-mismatch", "fsid-missing", "fsid-collision"):
             with self.subTest(case=case):
                 self._exercise_authority(case)
 
@@ -419,6 +445,21 @@ class VolumeVerificationRefusalTests(unittest.TestCase):
             self.assertIsNone(payload["mdutil_before"])
             self.assertFalse((root / ".metadata_never_index").exists())
             self.assertFalse((root / ".fseventsd").exists())
+
+    def test_statvfs_fsid_uses_verified_fd_and_fails_closed(self):
+        helper = {"__name__": "helper"}
+        exec(_embedded("VOLUME_VERIFY_PY"), helper)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            observed = helper["statvfs_fsid"](str(root))
+            self.assertIsInstance(observed, int)
+            self.assertEqual(observed, int(os.statvfs(root).f_fsid))
+
+            helper["os"] = SimpleNamespace(**vars(os))
+            helper["os"].fstatvfs = lambda fd: SimpleNamespace(f_fsid=None)
+            with self.assertRaises(ValueError) as caught:
+                helper["statvfs_fsid"](str(root))
+            self.assertIn("statvfs f_fsid is missing", str(caught.exception))
 
 
 class FixtureWritePathTests(unittest.TestCase):
@@ -629,6 +670,18 @@ class VolumeVerificationContractTests(unittest.TestCase):
             self.assertIn(required, text)
         self.assertNotIn("mdutil -E", text)
         self.assertNotIn("diskutil erase", text)
+
+    def test_volume_authority_decision_is_pure_and_compares_f_fsid(self):
+        code = _embedded("VOLUME_VERIFY_PY")
+        decision = code[code.index("def volume_authority_decision("):]
+        decision = decision[:decision.index("def volume_authority(")]
+        for forbidden in ("os.", "subprocess.", "open(", "fstatvfs"):
+            self.assertNotIn(forbidden, decision)
+        self.assertIn('observations["fsids"]', decision)
+        self.assertIn("len(set(fsids)) != 3", decision)
+        self.assertIn('"filesystem_identity_basis": "statvfs f_fsid"', code)
+        self.assertIn("def statvfs_fsid(path, fd=None):", code)
+        self.assertIn("os.fstatvfs(fd)", code)
 
     def test_fixture_integrity_checks_both_df_and_manifest(self):
         text = SCRIPT.read_text(encoding="utf-8")

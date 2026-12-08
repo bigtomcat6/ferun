@@ -1,0 +1,2369 @@
+{
+  "argv": [
+    "tools/experiment/capture/capture_apfs_identity.py",
+    "--out",
+    "/Users/runner/work/_temp/ferun-apfs-identity.nBMcNr6Y"
+  ],
+  "attach": {
+    "all_dev_entries": [
+      "/dev/disk2",
+      "/dev/disk2s1",
+      "/dev/disk3",
+      "/dev/disk3s1"
+    ],
+    "device": "/dev/disk3s1",
+    "entities": [
+      {
+        "content-hint": "GUID_partition_scheme",
+        "dev-entry": "/dev/disk2",
+        "potentially-mountable": false,
+        "unmapped-content-hint": "GUID_partition_scheme"
+      },
+      {
+        "content-hint": "Apple_APFS",
+        "dev-entry": "/dev/disk2s1",
+        "potentially-mountable": false,
+        "unmapped-content-hint": "7C3457EF-0000-11AA-AA11-00306543ECAC"
+      },
+      {
+        "content-hint": "41504653-0000-11AA-AA11-00306543ECAC",
+        "dev-entry": "/dev/disk3s1",
+        "mount-point": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt",
+        "potentially-mountable": true,
+        "unmapped-content-hint": "41504653-0000-11AA-AA11-00306543ECAC",
+        "volume-kind": "apfs"
+      },
+      {
+        "content-hint": "EF57347C-0000-11AA-AA11-00306543ECAC",
+        "dev-entry": "/dev/disk3",
+        "potentially-mountable": false,
+        "unmapped-content-hint": "EF57347C-0000-11AA-AA11-00306543ECAC"
+      }
+    ],
+    "error": null,
+    "mount": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt",
+    "mounted_entity": {
+      "content-hint": "41504653-0000-11AA-AA11-00306543ECAC",
+      "dev-entry": "/dev/disk3s1",
+      "mount-point": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt",
+      "potentially-mountable": true,
+      "unmapped-content-hint": "41504653-0000-11AA-AA11-00306543ECAC",
+      "volume-kind": "apfs"
+    },
+    "ok": true,
+    "status": 0
+  },
+  "authority": {
+    "all_pass": false,
+    "checks": {
+      "attach_mounted_entity_exact": true,
+      "backing_image_regular_private": true,
+      "device_node_block:/": true,
+      "device_node_block:/System/Volumes/Data": true,
+      "device_node_block:/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt": true,
+      "device_node_rdev_equals_f_fsid:/": true,
+      "device_node_rdev_equals_f_fsid:/System/Volumes/Data": true,
+      "device_node_rdev_equals_f_fsid:/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt": true,
+      "device_node_rdev_equals_st_dev:/": false,
+      "device_node_rdev_equals_st_dev:/System/Volumes/Data": true,
+      "device_node_rdev_equals_st_dev:/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt": true,
+      "device_node_rdevs_distinct": true,
+      "diskutil_device_node_exact:/": true,
+      "diskutil_device_node_exact:/System/Volumes/Data": true,
+      "diskutil_device_node_exact:/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt": true,
+      "diskutil_mountpoint_exact:/": true,
+      "diskutil_mountpoint_exact:/System/Volumes/Data": true,
+      "diskutil_mountpoint_exact:/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt": true,
+      "diskutil_node_regex:/": true,
+      "diskutil_node_regex:/System/Volumes/Data": true,
+      "diskutil_node_regex:/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt": true,
+      "diskutil_nodes_distinct": true,
+      "filesystem_st_devs_distinct": false,
+      "filesystem_type_apfs:/": true,
+      "filesystem_type_apfs:/System/Volumes/Data": true,
+      "filesystem_type_apfs:/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt": true,
+      "image_identity_stable": true,
+      "image_inventory_exact_mount": true,
+      "image_inventory_no_extra_mounts": true,
+      "image_inventory_unique": true,
+      "mount_source_matches_device": true,
+      "mount_whole_not_system_or_data": true,
+      "mountpoint_restored_after_detach": true,
+      "private_work_directory": true,
+      "saved_dup_fd_matches": true,
+      "saved_mount_fd_matches_path": true,
+      "saved_mount_fd_owner_is_euid": true
+    },
+    "details": {
+      "path:/": {
+        "APFSContainerReference": "disk1",
+        "APFSPhysicalStores": [
+          {
+            "APFSPhysicalStore": "disk0s2"
+          }
+        ],
+        "ParentWholeDisk": "disk1",
+        "device_node": "/dev/disk1s5s1",
+        "device_node_block": true,
+        "device_node_st_dev": 1061171695,
+        "device_node_st_rdev": 16777226,
+        "f_fsid_equals_st_dev": false,
+        "filesystem_f_fsid": 16777226,
+        "filesystem_st_dev": 16777220,
+        "rdev_equals_f_fsid": true,
+        "rdev_equals_st_dev": false,
+        "whole_from_device_node": "/dev/disk1"
+      },
+      "path:/System/Volumes/Data": {
+        "APFSContainerReference": "disk1",
+        "APFSPhysicalStores": [
+          {
+            "APFSPhysicalStore": "disk0s2"
+          }
+        ],
+        "ParentWholeDisk": "disk1",
+        "device_node": "/dev/disk1s1",
+        "device_node_block": true,
+        "device_node_st_dev": 1061171695,
+        "device_node_st_rdev": 16777220,
+        "f_fsid_equals_st_dev": true,
+        "filesystem_f_fsid": 16777220,
+        "filesystem_st_dev": 16777220,
+        "rdev_equals_f_fsid": true,
+        "rdev_equals_st_dev": true,
+        "whole_from_device_node": "/dev/disk1"
+      },
+      "path:/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt": {
+        "APFSContainerReference": "disk3",
+        "APFSPhysicalStores": [
+          {
+            "APFSPhysicalStore": "disk2s1"
+          }
+        ],
+        "ParentWholeDisk": "disk3",
+        "device_node": "/dev/disk3s1",
+        "device_node_block": true,
+        "device_node_st_dev": 1061171695,
+        "device_node_st_rdev": 16777230,
+        "f_fsid_equals_st_dev": true,
+        "filesystem_f_fsid": 16777230,
+        "filesystem_st_dev": 16777230,
+        "rdev_equals_f_fsid": true,
+        "rdev_equals_st_dev": true,
+        "whole_from_device_node": "/dev/disk3"
+      }
+    },
+    "failed_checks": [
+      "device_node_rdev_equals_st_dev:/",
+      "filesystem_st_devs_distinct"
+    ]
+  },
+  "cleanup": {
+    "attachment_cleared": true,
+    "detach": {
+      "status": 0,
+      "timed_out": false
+    },
+    "detach_target": "/dev/disk3s1",
+    "errors": [],
+    "hdiutil_info_after": {
+      "error": null,
+      "image_absent": true,
+      "ok": true
+    },
+    "hdiutil_info_before_detach": {
+      "error": null,
+      "image_present": true,
+      "ok": true
+    },
+    "image_after": {
+      "label": "after_detach",
+      "lstat": {
+        "follow": false,
+        "ok": true,
+        "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+        "stat": {
+          "file_type": "regular",
+          "is_block": false,
+          "is_char": false,
+          "is_dir": false,
+          "is_regular": true,
+          "is_symlink": false,
+          "mode_octal": "100644",
+          "rdev_major": 0,
+          "rdev_minor": 0,
+          "st_blocks": 8760,
+          "st_dev": 16777220,
+          "st_flags": 0,
+          "st_gid": 20,
+          "st_ino": 12887831620,
+          "st_mode": 33188,
+          "st_mtime_ns": 1796689319639267233,
+          "st_nlink": 1,
+          "st_rdev": 0,
+          "st_size": 9441280,
+          "st_uid": 501
+        }
+      },
+      "parent_fd_lstat": {
+        "ok": true,
+        "stat": {
+          "file_type": "regular",
+          "is_block": false,
+          "is_char": false,
+          "is_dir": false,
+          "is_regular": true,
+          "is_symlink": false,
+          "mode_octal": "100644",
+          "rdev_major": 0,
+          "rdev_minor": 0,
+          "st_blocks": 8760,
+          "st_dev": 16777220,
+          "st_flags": 0,
+          "st_gid": 20,
+          "st_ino": 12887831620,
+          "st_mode": 33188,
+          "st_mtime_ns": 1796689319639267233,
+          "st_nlink": 1,
+          "st_rdev": 0,
+          "st_size": 9441280,
+          "st_uid": 501
+        }
+      },
+      "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+      "sha256": {
+        "ok": true,
+        "sha256": "1509c1bb69527fef0a9aec27d87810473ec9c09bb9d85a630fdc27e8f03ee58b"
+      },
+      "stat": {
+        "follow": true,
+        "ok": true,
+        "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+        "stat": {
+          "file_type": "regular",
+          "is_block": false,
+          "is_char": false,
+          "is_dir": false,
+          "is_regular": true,
+          "is_symlink": false,
+          "mode_octal": "100644",
+          "rdev_major": 0,
+          "rdev_minor": 0,
+          "st_blocks": 8760,
+          "st_dev": 16777220,
+          "st_flags": 0,
+          "st_gid": 20,
+          "st_ino": 12887831620,
+          "st_mode": 33188,
+          "st_mtime_ns": 1796689319639267233,
+          "st_nlink": 1,
+          "st_rdev": 0,
+          "st_size": 9441280,
+          "st_uid": 501
+        }
+      }
+    },
+    "image_identity_after": {
+      "st_dev": 16777220,
+      "st_gid": 20,
+      "st_ino": 12887831620,
+      "st_mode": 33188,
+      "st_nlink": 1,
+      "st_uid": 501
+    },
+    "image_identity_before": {
+      "st_dev": 16777220,
+      "st_gid": 20,
+      "st_ino": 12887831620,
+      "st_mode": 33188,
+      "st_nlink": 1,
+      "st_uid": 501
+    },
+    "image_identity_stable": true,
+    "image_unlinked": true,
+    "imageinfo_after_status": 0,
+    "mount_after": {
+      "mount_absent": true,
+      "rows": 7
+    },
+    "mount_dir_removed": true,
+    "mountpoint_after": {
+      "follow": false,
+      "ok": true,
+      "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt",
+      "stat": {
+        "file_type": "directory",
+        "is_block": false,
+        "is_char": false,
+        "is_dir": true,
+        "is_regular": false,
+        "is_symlink": false,
+        "mode_octal": "40700",
+        "rdev_major": 0,
+        "rdev_minor": 0,
+        "st_blocks": 0,
+        "st_dev": 16777220,
+        "st_flags": 0,
+        "st_gid": 20,
+        "st_ino": 12887831589,
+        "st_mode": 16832,
+        "st_mtime_ns": 1796689311807024157,
+        "st_nlink": 2,
+        "st_rdev": 0,
+        "st_size": 64,
+        "st_uid": 501
+      }
+    },
+    "mountpoint_restored": true,
+    "work_dir_removed": true
+  },
+  "device_nodes": {
+    "/dev/disk0": {
+      "path": "/dev/disk0",
+      "sources": "{'derived.parent-node', 'derived.whole-disk'}",
+      "stat_nofollow": {
+        "follow": false,
+        "ok": true,
+        "path": "/dev/disk0",
+        "stat": {
+          "file_type": "block",
+          "is_block": true,
+          "is_char": false,
+          "is_dir": false,
+          "is_regular": false,
+          "is_symlink": false,
+          "mode_octal": "60640",
+          "rdev_major": 1,
+          "rdev_minor": 0,
+          "st_blocks": 0,
+          "st_dev": 1061171695,
+          "st_flags": 0,
+          "st_gid": 5,
+          "st_ino": 600,
+          "st_mode": 24992,
+          "st_mtime_ns": 1796685867000000000,
+          "st_nlink": 1,
+          "st_rdev": 16777216,
+          "st_size": 0,
+          "st_uid": 0
+        }
+      }
+    },
+    "/dev/disk0s2": {
+      "path": "/dev/disk0s2",
+      "sources": "{'diskutil.APFSPhysicalStores'}",
+      "stat_nofollow": {
+        "follow": false,
+        "ok": true,
+        "path": "/dev/disk0s2",
+        "stat": {
+          "file_type": "block",
+          "is_block": true,
+          "is_char": false,
+          "is_dir": false,
+          "is_regular": false,
+          "is_symlink": false,
+          "mode_octal": "60640",
+          "rdev_major": 1,
+          "rdev_minor": 2,
+          "st_blocks": 0,
+          "st_dev": 1061171695,
+          "st_flags": 0,
+          "st_gid": 5,
+          "st_ino": 604,
+          "st_mode": 24992,
+          "st_mtime_ns": 1796685867000000000,
+          "st_nlink": 1,
+          "st_rdev": 16777218,
+          "st_size": 0,
+          "st_uid": 0
+        }
+      }
+    },
+    "/dev/disk1": {
+      "path": "/dev/disk1",
+      "sources": "{'diskutil.APFSContainerReference', 'diskutil.ParentWholeDisk', 'derived.parent-node', 'derived.whole-disk'}",
+      "stat_nofollow": {
+        "follow": false,
+        "ok": true,
+        "path": "/dev/disk1",
+        "stat": {
+          "file_type": "block",
+          "is_block": true,
+          "is_char": false,
+          "is_dir": false,
+          "is_regular": false,
+          "is_symlink": false,
+          "mode_octal": "60640",
+          "rdev_major": 1,
+          "rdev_minor": 3,
+          "st_blocks": 0,
+          "st_dev": 1061171695,
+          "st_flags": 0,
+          "st_gid": 5,
+          "st_ino": 606,
+          "st_mode": 24992,
+          "st_mtime_ns": 1796685867000000000,
+          "st_nlink": 1,
+          "st_rdev": 16777219,
+          "st_size": 0,
+          "st_uid": 0
+        }
+      }
+    },
+    "/dev/disk1s1": {
+      "path": "/dev/disk1s1",
+      "sources": "{'diskutil.DeviceIdentifier', 'diskutil.DeviceNode'}",
+      "stat_nofollow": {
+        "follow": false,
+        "ok": true,
+        "path": "/dev/disk1s1",
+        "stat": {
+          "file_type": "block",
+          "is_block": true,
+          "is_char": false,
+          "is_dir": false,
+          "is_regular": false,
+          "is_symlink": false,
+          "mode_octal": "60640",
+          "rdev_major": 1,
+          "rdev_minor": 4,
+          "st_blocks": 0,
+          "st_dev": 1061171695,
+          "st_flags": 0,
+          "st_gid": 5,
+          "st_ino": 608,
+          "st_mode": 24992,
+          "st_mtime_ns": 1796685867000000000,
+          "st_nlink": 1,
+          "st_rdev": 16777220,
+          "st_size": 0,
+          "st_uid": 0
+        }
+      }
+    },
+    "/dev/disk1s5": {
+      "path": "/dev/disk1s5",
+      "sources": "{'derived.parent-node'}",
+      "stat_nofollow": {
+        "follow": false,
+        "ok": true,
+        "path": "/dev/disk1s5",
+        "stat": {
+          "file_type": "block",
+          "is_block": true,
+          "is_char": false,
+          "is_dir": false,
+          "is_regular": false,
+          "is_symlink": false,
+          "mode_octal": "60640",
+          "rdev_major": 1,
+          "rdev_minor": 8,
+          "st_blocks": 0,
+          "st_dev": 1061171695,
+          "st_flags": 0,
+          "st_gid": 5,
+          "st_ino": 616,
+          "st_mode": 24992,
+          "st_mtime_ns": 1796685867000000000,
+          "st_nlink": 1,
+          "st_rdev": 16777224,
+          "st_size": 0,
+          "st_uid": 0
+        }
+      }
+    },
+    "/dev/disk1s5s1": {
+      "path": "/dev/disk1s5s1",
+      "sources": "{'diskutil.DeviceIdentifier', 'diskutil.DeviceNode'}",
+      "stat_nofollow": {
+        "follow": false,
+        "ok": true,
+        "path": "/dev/disk1s5s1",
+        "stat": {
+          "file_type": "block",
+          "is_block": true,
+          "is_char": false,
+          "is_dir": false,
+          "is_regular": false,
+          "is_symlink": false,
+          "mode_octal": "60440",
+          "rdev_major": 1,
+          "rdev_minor": 10,
+          "st_blocks": 0,
+          "st_dev": 1061171695,
+          "st_flags": 0,
+          "st_gid": 5,
+          "st_ino": 620,
+          "st_mode": 24864,
+          "st_mtime_ns": 1796685867000000000,
+          "st_nlink": 1,
+          "st_rdev": 16777226,
+          "st_size": 0,
+          "st_uid": 0
+        }
+      }
+    },
+    "/dev/disk2": {
+      "path": "/dev/disk2",
+      "sources": "{'derived.parent-node', 'hdiutil.attach.system-entities', 'derived.whole-disk'}",
+      "stat_nofollow": {
+        "follow": false,
+        "ok": true,
+        "path": "/dev/disk2",
+        "stat": {
+          "file_type": "block",
+          "is_block": true,
+          "is_char": false,
+          "is_dir": false,
+          "is_regular": false,
+          "is_symlink": false,
+          "mode_octal": "60640",
+          "rdev_major": 1,
+          "rdev_minor": 11,
+          "st_blocks": 0,
+          "st_dev": 1061171695,
+          "st_flags": 0,
+          "st_gid": 20,
+          "st_ino": 667,
+          "st_mode": 24992,
+          "st_mtime_ns": 1796689316000000000,
+          "st_nlink": 1,
+          "st_rdev": 16777227,
+          "st_size": 0,
+          "st_uid": 501
+        }
+      }
+    },
+    "/dev/disk2s1": {
+      "path": "/dev/disk2s1",
+      "sources": "{'diskutil.APFSPhysicalStores', 'hdiutil.attach.system-entities'}",
+      "stat_nofollow": {
+        "follow": false,
+        "ok": true,
+        "path": "/dev/disk2s1",
+        "stat": {
+          "file_type": "block",
+          "is_block": true,
+          "is_char": false,
+          "is_dir": false,
+          "is_regular": false,
+          "is_symlink": false,
+          "mode_octal": "60640",
+          "rdev_major": 1,
+          "rdev_minor": 12,
+          "st_blocks": 0,
+          "st_dev": 1061171695,
+          "st_flags": 0,
+          "st_gid": 20,
+          "st_ino": 671,
+          "st_mode": 24992,
+          "st_mtime_ns": 1796689316000000000,
+          "st_nlink": 1,
+          "st_rdev": 16777228,
+          "st_size": 0,
+          "st_uid": 501
+        }
+      }
+    },
+    "/dev/disk3": {
+      "path": "/dev/disk3",
+      "sources": "{'diskutil.APFSContainerReference', 'derived.parent-node', 'diskutil.ParentWholeDisk', 'derived.whole-disk', 'hdiutil.attach.system-entities'}",
+      "stat_nofollow": {
+        "follow": false,
+        "ok": true,
+        "path": "/dev/disk3",
+        "stat": {
+          "file_type": "block",
+          "is_block": true,
+          "is_char": false,
+          "is_dir": false,
+          "is_regular": false,
+          "is_symlink": false,
+          "mode_octal": "60640",
+          "rdev_major": 1,
+          "rdev_minor": 13,
+          "st_blocks": 0,
+          "st_dev": 1061171695,
+          "st_flags": 0,
+          "st_gid": 20,
+          "st_ino": 675,
+          "st_mode": 24992,
+          "st_mtime_ns": 1796689316000000000,
+          "st_nlink": 1,
+          "st_rdev": 16777229,
+          "st_size": 0,
+          "st_uid": 501
+        }
+      }
+    },
+    "/dev/disk3s1": {
+      "path": "/dev/disk3s1",
+      "sources": "{'diskutil.DeviceIdentifier', 'diskutil.DeviceNode', 'hdiutil.attach.system-entities'}",
+      "stat_nofollow": {
+        "follow": false,
+        "ok": true,
+        "path": "/dev/disk3s1",
+        "stat": {
+          "file_type": "block",
+          "is_block": true,
+          "is_char": false,
+          "is_dir": false,
+          "is_regular": false,
+          "is_symlink": false,
+          "mode_octal": "60640",
+          "rdev_major": 1,
+          "rdev_minor": 14,
+          "st_blocks": 0,
+          "st_dev": 1061171695,
+          "st_flags": 0,
+          "st_gid": 20,
+          "st_ino": 679,
+          "st_mode": 24992,
+          "st_mtime_ns": 1796689316000000000,
+          "st_nlink": 1,
+          "st_rdev": 16777230,
+          "st_size": 0,
+          "st_uid": 501
+        }
+      }
+    }
+  },
+  "errors": [],
+  "generated_at": "2026-12-08T00:21:51Z",
+  "global_streams": {
+    "full_b_claim_possible": true,
+    "mode": "full",
+    "published": true,
+    "reason_code": null,
+    "scope": "hdiutil info -plist and mount stdout/stderr (all stages)",
+    "withheld_command_ids": []
+  },
+  "hdiutil_info_attached": {
+    "error": null,
+    "match_count": 1,
+    "matches": [
+      {
+        "blockcount": 2097152,
+        "blocksize": 512,
+        "image_path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+        "owner_uid": 501,
+        "system_entities": [
+          {
+            "content_hint": "GUID_partition_scheme",
+            "dev_entry": "/dev/disk2",
+            "mount_point": null,
+            "volume_kind": null
+          },
+          {
+            "content_hint": "7C3457EF-0000-11AA-AA11-00306543ECAC",
+            "dev_entry": "/dev/disk2s1",
+            "mount_point": null,
+            "volume_kind": null
+          },
+          {
+            "content_hint": "EF57347C-0000-11AA-AA11-00306543ECAC",
+            "dev_entry": "/dev/disk3",
+            "mount_point": null,
+            "volume_kind": null
+          },
+          {
+            "content_hint": "41504653-0000-11AA-AA11-00306543ECAC",
+            "dev_entry": "/dev/disk3s1",
+            "mount_point": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt",
+            "volume_kind": null
+          }
+        ],
+        "writeable": true
+      }
+    ],
+    "ok": true
+  },
+  "image": {
+    "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+    "requested_size": "1g",
+    "sha256": {
+      "after_create": "49dbc27bba6799f219aa062ae86cb3ca9cf4d63ecee0910850a0219373eb44a0",
+      "after_detach": "1509c1bb69527fef0a9aec27d87810473ec9c09bb9d85a630fdc27e8f03ee58b",
+      "attached": "74e401260105389bf73ee1750a526b05278a9f70be57033dfd2d44f01f184ef3"
+    },
+    "snapshots": {
+      "after_create": {
+        "label": "after_create",
+        "lstat": {
+          "follow": false,
+          "ok": true,
+          "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+          "stat": {
+            "file_type": "regular",
+            "is_block": false,
+            "is_char": false,
+            "is_dir": false,
+            "is_regular": true,
+            "is_symlink": false,
+            "mode_octal": "100644",
+            "rdev_major": 0,
+            "rdev_minor": 0,
+            "st_blocks": 8536,
+            "st_dev": 16777220,
+            "st_flags": 0,
+            "st_gid": 20,
+            "st_ino": 12887831620,
+            "st_mode": 33188,
+            "st_mtime_ns": 1796689314013440751,
+            "st_nlink": 1,
+            "st_rdev": 0,
+            "st_size": 9441280,
+            "st_uid": 501
+          }
+        },
+        "parent_fd_lstat": {
+          "ok": true,
+          "stat": {
+            "file_type": "regular",
+            "is_block": false,
+            "is_char": false,
+            "is_dir": false,
+            "is_regular": true,
+            "is_symlink": false,
+            "mode_octal": "100644",
+            "rdev_major": 0,
+            "rdev_minor": 0,
+            "st_blocks": 8536,
+            "st_dev": 16777220,
+            "st_flags": 0,
+            "st_gid": 20,
+            "st_ino": 12887831620,
+            "st_mode": 33188,
+            "st_mtime_ns": 1796689314013440751,
+            "st_nlink": 1,
+            "st_rdev": 0,
+            "st_size": 9441280,
+            "st_uid": 501
+          }
+        },
+        "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+        "sha256": {
+          "ok": true,
+          "sha256": "49dbc27bba6799f219aa062ae86cb3ca9cf4d63ecee0910850a0219373eb44a0"
+        },
+        "stat": {
+          "follow": true,
+          "ok": true,
+          "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+          "stat": {
+            "file_type": "regular",
+            "is_block": false,
+            "is_char": false,
+            "is_dir": false,
+            "is_regular": true,
+            "is_symlink": false,
+            "mode_octal": "100644",
+            "rdev_major": 0,
+            "rdev_minor": 0,
+            "st_blocks": 8536,
+            "st_dev": 16777220,
+            "st_flags": 0,
+            "st_gid": 20,
+            "st_ino": 12887831620,
+            "st_mode": 33188,
+            "st_mtime_ns": 1796689314013440751,
+            "st_nlink": 1,
+            "st_rdev": 0,
+            "st_size": 9441280,
+            "st_uid": 501
+          }
+        }
+      },
+      "after_detach": {
+        "label": "after_detach",
+        "lstat": {
+          "follow": false,
+          "ok": true,
+          "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+          "stat": {
+            "file_type": "regular",
+            "is_block": false,
+            "is_char": false,
+            "is_dir": false,
+            "is_regular": true,
+            "is_symlink": false,
+            "mode_octal": "100644",
+            "rdev_major": 0,
+            "rdev_minor": 0,
+            "st_blocks": 8760,
+            "st_dev": 16777220,
+            "st_flags": 0,
+            "st_gid": 20,
+            "st_ino": 12887831620,
+            "st_mode": 33188,
+            "st_mtime_ns": 1796689319639267233,
+            "st_nlink": 1,
+            "st_rdev": 0,
+            "st_size": 9441280,
+            "st_uid": 501
+          }
+        },
+        "parent_fd_lstat": {
+          "ok": true,
+          "stat": {
+            "file_type": "regular",
+            "is_block": false,
+            "is_char": false,
+            "is_dir": false,
+            "is_regular": true,
+            "is_symlink": false,
+            "mode_octal": "100644",
+            "rdev_major": 0,
+            "rdev_minor": 0,
+            "st_blocks": 8760,
+            "st_dev": 16777220,
+            "st_flags": 0,
+            "st_gid": 20,
+            "st_ino": 12887831620,
+            "st_mode": 33188,
+            "st_mtime_ns": 1796689319639267233,
+            "st_nlink": 1,
+            "st_rdev": 0,
+            "st_size": 9441280,
+            "st_uid": 501
+          }
+        },
+        "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+        "sha256": {
+          "ok": true,
+          "sha256": "1509c1bb69527fef0a9aec27d87810473ec9c09bb9d85a630fdc27e8f03ee58b"
+        },
+        "stat": {
+          "follow": true,
+          "ok": true,
+          "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+          "stat": {
+            "file_type": "regular",
+            "is_block": false,
+            "is_char": false,
+            "is_dir": false,
+            "is_regular": true,
+            "is_symlink": false,
+            "mode_octal": "100644",
+            "rdev_major": 0,
+            "rdev_minor": 0,
+            "st_blocks": 8760,
+            "st_dev": 16777220,
+            "st_flags": 0,
+            "st_gid": 20,
+            "st_ino": 12887831620,
+            "st_mode": 33188,
+            "st_mtime_ns": 1796689319639267233,
+            "st_nlink": 1,
+            "st_rdev": 0,
+            "st_size": 9441280,
+            "st_uid": 501
+          }
+        }
+      },
+      "attached": {
+        "label": "attached",
+        "lstat": {
+          "follow": false,
+          "ok": true,
+          "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+          "stat": {
+            "file_type": "regular",
+            "is_block": false,
+            "is_char": false,
+            "is_dir": false,
+            "is_regular": true,
+            "is_symlink": false,
+            "mode_octal": "100644",
+            "rdev_major": 0,
+            "rdev_minor": 0,
+            "st_blocks": 8544,
+            "st_dev": 16777220,
+            "st_flags": 0,
+            "st_gid": 20,
+            "st_ino": 12887831620,
+            "st_mode": 33188,
+            "st_mtime_ns": 1796689316945137476,
+            "st_nlink": 1,
+            "st_rdev": 0,
+            "st_size": 9441280,
+            "st_uid": 501
+          }
+        },
+        "parent_fd_lstat": {
+          "ok": true,
+          "stat": {
+            "file_type": "regular",
+            "is_block": false,
+            "is_char": false,
+            "is_dir": false,
+            "is_regular": true,
+            "is_symlink": false,
+            "mode_octal": "100644",
+            "rdev_major": 0,
+            "rdev_minor": 0,
+            "st_blocks": 8544,
+            "st_dev": 16777220,
+            "st_flags": 0,
+            "st_gid": 20,
+            "st_ino": 12887831620,
+            "st_mode": 33188,
+            "st_mtime_ns": 1796689316945137476,
+            "st_nlink": 1,
+            "st_rdev": 0,
+            "st_size": 9441280,
+            "st_uid": 501
+          }
+        },
+        "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+        "sha256": {
+          "ok": true,
+          "sha256": "74e401260105389bf73ee1750a526b05278a9f70be57033dfd2d44f01f184ef3"
+        },
+        "stat": {
+          "follow": true,
+          "ok": true,
+          "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+          "stat": {
+            "file_type": "regular",
+            "is_block": false,
+            "is_char": false,
+            "is_dir": false,
+            "is_regular": true,
+            "is_symlink": false,
+            "mode_octal": "100644",
+            "rdev_major": 0,
+            "rdev_minor": 0,
+            "st_blocks": 8544,
+            "st_dev": 16777220,
+            "st_flags": 0,
+            "st_gid": 20,
+            "st_ino": 12887831620,
+            "st_mode": 33188,
+            "st_mtime_ns": 1796689316945137476,
+            "st_nlink": 1,
+            "st_rdev": 0,
+            "st_size": 9441280,
+            "st_uid": 501
+          }
+        }
+      }
+    },
+    "volume_name": "FerunApfsIdentity"
+  },
+  "measurements": {
+    "/": {
+      "access": {
+        "execute": true,
+        "read": true,
+        "write": false
+      },
+      "diskutil": {
+        "fields": {
+          "APFSContainerReference": "disk1",
+          "APFSPhysicalStores": [
+            {
+              "APFSPhysicalStore": "disk0s2"
+            }
+          ],
+          "BusProtocol": "SATA",
+          "DeviceIdentifier": "disk1s5s1",
+          "DeviceNode": "/dev/disk1s5s1",
+          "DiskUUID": "0ACACAD0-B1C9-4591-BC2E-CE85AA157C1F",
+          "FileSystemPersonality": null,
+          "FilesystemName": "APFS",
+          "FilesystemType": "apfs",
+          "FilesystemUserVisibleName": "APFS",
+          "Internal": true,
+          "MountPoint": "/",
+          "ParentWholeDisk": "disk1",
+          "Removable": false,
+          "VolumeUUID": "0ACACAD0-B1C9-4591-BC2E-CE85AA157C1F",
+          "WholeDisk": false,
+          "Writable": false
+        },
+        "ok": true,
+        "report": {
+          "AESHardware": false,
+          "APFSContainerFree": 146520645632,
+          "APFSContainerReference": "disk1",
+          "APFSContainerSize": 348622118912,
+          "APFSPhysicalStores": [
+            {
+              "APFSPhysicalStore": "disk0s2"
+            }
+          ],
+          "APFSSnapshot": true,
+          "APFSSnapshotName": "com.apple.os.update-AAD61DF03944D7ECCF4925A8608C939B82777C3FD7B744DAE9A7F5E4CDF32B72",
+          "APFSSnapshotUUID": "0ACACAD0-B1C9-4591-BC2E-CE85AA157C1F",
+          "APFSVolumeGroupID": "0F9D8E91-834F-3213-9298-BA3FF72476FE",
+          "Bootable": true,
+          "BooterDeviceIdentifier": "disk1s2",
+          "BusProtocol": "SATA",
+          "CanBeMadeBootable": false,
+          "CanBeMadeBootableRequiresDestroy": false,
+          "CapacityInUse": 12634894336,
+          "Content": "41504653-0000-11AA-AA11-00306543ECAC",
+          "DeviceBlockSize": 4096,
+          "DeviceIdentifier": "disk1s5s1",
+          "DeviceNode": "/dev/disk1s5s1",
+          "DeviceTreePath": "IODeviceTree:/PC00@0/pci8086,2821@4/PRT0@0/PMP@0",
+          "DiskUUID": "0ACACAD0-B1C9-4591-BC2E-CE85AA157C1F",
+          "Ejectable": false,
+          "EjectableMediaAutomaticUnderSoftwareControl": false,
+          "EjectableOnly": false,
+          "Encryption": false,
+          "EncryptionThisVolumeProper": false,
+          "FileVault": false,
+          "FilesystemName": "APFS",
+          "FilesystemType": "apfs",
+          "FilesystemUserVisibleName": "APFS",
+          "FreeSpace": 0,
+          "GlobalPermissionsEnabled": true,
+          "IOKitSize": 348622118912,
+          "IORegistryEntryName": "com.apple.os.update-AAD61DF03944D7ECCF4925A8608C939B82777C3FD7B744DAE9A7F5E4CDF32B72",
+          "Internal": true,
+          "Locked": false,
+          "MacOSSystemAPFSEFIDriverVersion": 2811160007000004,
+          "MediaName": "",
+          "MediaType": "Generic",
+          "MountPoint": "/",
+          "OSInternalMedia": false,
+          "ParentWholeDisk": "disk1",
+          "PartitionMapPartition": false,
+          "RAIDMaster": false,
+          "RAIDSlice": false,
+          "RecoveryDeviceIdentifier": "disk1s3",
+          "Removable": false,
+          "RemovableMedia": false,
+          "RemovableMediaOrExternalDevice": false,
+          "SMARTDeviceSpecificKeysMayVaryNotGuaranteed": {},
+          "SMARTStatus": "Not Supported",
+          "Sealed": "Yes",
+          "Size": 348622118912,
+          "SolidState": false,
+          "SupportsGlobalPermissionsDisable": true,
+          "SystemImage": false,
+          "TotalSize": 348622118912,
+          "VolumeAllocationBlockSize": 4096,
+          "VolumeName": "Macintosh HD",
+          "VolumeSize": 0,
+          "VolumeUUID": "0ACACAD0-B1C9-4591-BC2E-CE85AA157C1F",
+          "WholeDisk": false,
+          "Writable": false,
+          "WritableMedia": false,
+          "WritableVolume": false
+        }
+      },
+      "diskutil_fields": {
+        "APFSContainerReference": "disk1",
+        "APFSPhysicalStores": [
+          {
+            "APFSPhysicalStore": "disk0s2"
+          }
+        ],
+        "BusProtocol": "SATA",
+        "DeviceIdentifier": "disk1s5s1",
+        "DeviceNode": "/dev/disk1s5s1",
+        "DiskUUID": "0ACACAD0-B1C9-4591-BC2E-CE85AA157C1F",
+        "FileSystemPersonality": null,
+        "FilesystemName": "APFS",
+        "FilesystemType": "apfs",
+        "FilesystemUserVisibleName": "APFS",
+        "Internal": true,
+        "MountPoint": "/",
+        "ParentWholeDisk": "disk1",
+        "Removable": false,
+        "VolumeUUID": "0ACACAD0-B1C9-4591-BC2E-CE85AA157C1F",
+        "WholeDisk": false,
+        "Writable": false
+      },
+      "lstat": {
+        "follow": false,
+        "ok": true,
+        "path": "/",
+        "stat": {
+          "file_type": "directory",
+          "is_block": false,
+          "is_char": false,
+          "is_dir": true,
+          "is_regular": false,
+          "is_symlink": false,
+          "mode_octal": "40755",
+          "rdev_major": 0,
+          "rdev_minor": 0,
+          "st_blocks": 0,
+          "st_dev": 16777220,
+          "st_flags": 1048576,
+          "st_gid": 0,
+          "st_ino": 2,
+          "st_mode": 16877,
+          "st_mtime_ns": 1785626131000000000,
+          "st_nlink": 22,
+          "st_rdev": 0,
+          "st_size": 704,
+          "st_uid": 0
+        }
+      },
+      "node_derivation": {
+        "/dev/disk0": [
+          "derived.parent-node",
+          "derived.whole-disk"
+        ],
+        "/dev/disk0s2": [
+          "diskutil.APFSPhysicalStores"
+        ],
+        "/dev/disk1": [
+          "derived.whole-disk",
+          "diskutil.APFSContainerReference",
+          "diskutil.ParentWholeDisk"
+        ],
+        "/dev/disk1s5": [
+          "derived.parent-node"
+        ],
+        "/dev/disk1s5s1": [
+          "diskutil.DeviceIdentifier",
+          "diskutil.DeviceNode"
+        ]
+      },
+      "open_fd": {
+        "fd": 6,
+        "fstat": {
+          "file_type": "directory",
+          "is_block": false,
+          "is_char": false,
+          "is_dir": true,
+          "is_regular": false,
+          "is_symlink": false,
+          "mode_octal": "40755",
+          "rdev_major": 0,
+          "rdev_minor": 0,
+          "st_blocks": 0,
+          "st_dev": 16777220,
+          "st_flags": 1048576,
+          "st_gid": 0,
+          "st_ino": 2,
+          "st_mode": 16877,
+          "st_mtime_ns": 1785626131000000000,
+          "st_nlink": 22,
+          "st_rdev": 0,
+          "st_size": 704,
+          "st_uid": 0
+        },
+        "fstatvfs": {
+          "f_bavail": 35771637,
+          "f_bfree": 35771637,
+          "f_blocks": 85112822,
+          "f_bsize": 1048576,
+          "f_favail": 1430865480,
+          "f_ffree": 1430865480,
+          "f_files": 1431324214,
+          "f_flag": 1,
+          "f_frsize": 4096,
+          "f_fsid": 16777226,
+          "f_fsid_raw": null,
+          "f_namemax": 255,
+          "ok": true
+        },
+        "ok": true
+      },
+      "path": "/",
+      "stat": {
+        "follow": true,
+        "ok": true,
+        "path": "/",
+        "stat": {
+          "file_type": "directory",
+          "is_block": false,
+          "is_char": false,
+          "is_dir": true,
+          "is_regular": false,
+          "is_symlink": false,
+          "mode_octal": "40755",
+          "rdev_major": 0,
+          "rdev_minor": 0,
+          "st_blocks": 0,
+          "st_dev": 16777220,
+          "st_flags": 1048576,
+          "st_gid": 0,
+          "st_ino": 2,
+          "st_mode": 16877,
+          "st_mtime_ns": 1785626131000000000,
+          "st_nlink": 22,
+          "st_rdev": 0,
+          "st_size": 704,
+          "st_uid": 0
+        }
+      },
+      "statvfs": {
+        "f_bavail": 35771637,
+        "f_bfree": 35771637,
+        "f_blocks": 85112822,
+        "f_bsize": 1048576,
+        "f_favail": 1430865480,
+        "f_ffree": 1430865480,
+        "f_files": 1431324214,
+        "f_flag": 1,
+        "f_frsize": 4096,
+        "f_fsid": 16777226,
+        "f_fsid_raw": null,
+        "f_namemax": 255,
+        "ok": true
+      }
+    },
+    "/System/Volumes/Data": {
+      "access": {
+        "execute": true,
+        "read": true,
+        "write": false
+      },
+      "diskutil": {
+        "fields": {
+          "APFSContainerReference": "disk1",
+          "APFSPhysicalStores": [
+            {
+              "APFSPhysicalStore": "disk0s2"
+            }
+          ],
+          "BusProtocol": "SATA",
+          "DeviceIdentifier": "disk1s1",
+          "DeviceNode": "/dev/disk1s1",
+          "DiskUUID": "0F9D8E91-834F-3213-9298-BA3FF72476FE",
+          "FileSystemPersonality": null,
+          "FilesystemName": "APFS",
+          "FilesystemType": "apfs",
+          "FilesystemUserVisibleName": "APFS",
+          "Internal": true,
+          "MountPoint": "/System/Volumes/Data",
+          "ParentWholeDisk": "disk1",
+          "Removable": false,
+          "VolumeUUID": "0F9D8E91-834F-3213-9298-BA3FF72476FE",
+          "WholeDisk": false,
+          "Writable": true
+        },
+        "ok": true,
+        "report": {
+          "AESHardware": false,
+          "APFSContainerFree": 146520637440,
+          "APFSContainerReference": "disk1",
+          "APFSContainerSize": 348622118912,
+          "APFSPhysicalStores": [
+            {
+              "APFSPhysicalStore": "disk0s2"
+            }
+          ],
+          "APFSSnapshot": false,
+          "APFSVolumeGroupID": "0F9D8E91-834F-3213-9298-BA3FF72476FE",
+          "Bootable": true,
+          "BooterDeviceIdentifier": "disk1s2",
+          "BusProtocol": "SATA",
+          "CanBeMadeBootable": false,
+          "CanBeMadeBootableRequiresDestroy": false,
+          "CapacityInUse": 185047076864,
+          "Content": "41504653-0000-11AA-AA11-00306543ECAC",
+          "DeviceBlockSize": 4096,
+          "DeviceIdentifier": "disk1s1",
+          "DeviceNode": "/dev/disk1s1",
+          "DeviceTreePath": "IODeviceTree:/PC00@0/pci8086,2821@4/PRT0@0/PMP@0",
+          "DiskUUID": "0F9D8E91-834F-3213-9298-BA3FF72476FE",
+          "Ejectable": false,
+          "EjectableMediaAutomaticUnderSoftwareControl": false,
+          "EjectableOnly": false,
+          "Encryption": false,
+          "EncryptionThisVolumeProper": false,
+          "FileVault": false,
+          "FilesystemName": "APFS",
+          "FilesystemType": "apfs",
+          "FilesystemUserVisibleName": "APFS",
+          "FreeSpace": 0,
+          "GlobalPermissionsEnabled": true,
+          "IOKitSize": 348622118912,
+          "IORegistryEntryName": "Macintosh HD - Data",
+          "Internal": true,
+          "Locked": false,
+          "MediaName": "",
+          "MediaType": "Generic",
+          "MountPoint": "/System/Volumes/Data",
+          "OSInternalMedia": false,
+          "ParentWholeDisk": "disk1",
+          "PartitionMapPartition": false,
+          "RAIDMaster": false,
+          "RAIDSlice": false,
+          "RecoveryDeviceIdentifier": "disk1s3",
+          "Removable": false,
+          "RemovableMedia": false,
+          "RemovableMediaOrExternalDevice": false,
+          "SMARTDeviceSpecificKeysMayVaryNotGuaranteed": {},
+          "SMARTStatus": "Not Supported",
+          "Sealed": "No",
+          "Size": 348622118912,
+          "SolidState": false,
+          "SupportsGlobalPermissionsDisable": true,
+          "SystemImage": false,
+          "TotalSize": 348622118912,
+          "VolumeAllocationBlockSize": 4096,
+          "VolumeName": "Macintosh HD - Data",
+          "VolumeSize": 0,
+          "VolumeUUID": "0F9D8E91-834F-3213-9298-BA3FF72476FE",
+          "WholeDisk": false,
+          "Writable": true,
+          "WritableMedia": true,
+          "WritableVolume": true
+        }
+      },
+      "diskutil_fields": {
+        "APFSContainerReference": "disk1",
+        "APFSPhysicalStores": [
+          {
+            "APFSPhysicalStore": "disk0s2"
+          }
+        ],
+        "BusProtocol": "SATA",
+        "DeviceIdentifier": "disk1s1",
+        "DeviceNode": "/dev/disk1s1",
+        "DiskUUID": "0F9D8E91-834F-3213-9298-BA3FF72476FE",
+        "FileSystemPersonality": null,
+        "FilesystemName": "APFS",
+        "FilesystemType": "apfs",
+        "FilesystemUserVisibleName": "APFS",
+        "Internal": true,
+        "MountPoint": "/System/Volumes/Data",
+        "ParentWholeDisk": "disk1",
+        "Removable": false,
+        "VolumeUUID": "0F9D8E91-834F-3213-9298-BA3FF72476FE",
+        "WholeDisk": false,
+        "Writable": true
+      },
+      "lstat": {
+        "follow": false,
+        "ok": true,
+        "path": "/System/Volumes/Data",
+        "stat": {
+          "file_type": "directory",
+          "is_block": false,
+          "is_char": false,
+          "is_dir": true,
+          "is_regular": false,
+          "is_symlink": false,
+          "mode_octal": "40775",
+          "rdev_major": 0,
+          "rdev_minor": 0,
+          "st_blocks": 0,
+          "st_dev": 16777220,
+          "st_flags": 0,
+          "st_gid": 0,
+          "st_ino": 1152921500311879682,
+          "st_mode": 16893,
+          "st_mtime_ns": 1786560681988856200,
+          "st_nlink": 21,
+          "st_rdev": 0,
+          "st_size": 672,
+          "st_uid": 0
+        }
+      },
+      "node_derivation": {
+        "/dev/disk0": [
+          "derived.parent-node",
+          "derived.whole-disk"
+        ],
+        "/dev/disk0s2": [
+          "diskutil.APFSPhysicalStores"
+        ],
+        "/dev/disk1": [
+          "derived.parent-node",
+          "derived.whole-disk",
+          "diskutil.APFSContainerReference",
+          "diskutil.ParentWholeDisk"
+        ],
+        "/dev/disk1s1": [
+          "diskutil.DeviceIdentifier",
+          "diskutil.DeviceNode"
+        ]
+      },
+      "open_fd": {
+        "fd": 6,
+        "fstat": {
+          "file_type": "directory",
+          "is_block": false,
+          "is_char": false,
+          "is_dir": true,
+          "is_regular": false,
+          "is_symlink": false,
+          "mode_octal": "40775",
+          "rdev_major": 0,
+          "rdev_minor": 0,
+          "st_blocks": 0,
+          "st_dev": 16777220,
+          "st_flags": 0,
+          "st_gid": 0,
+          "st_ino": 1152921500311879682,
+          "st_mode": 16893,
+          "st_mtime_ns": 1786560681988856200,
+          "st_nlink": 21,
+          "st_rdev": 0,
+          "st_size": 672,
+          "st_uid": 0
+        },
+        "fstatvfs": {
+          "f_bavail": 35771637,
+          "f_bfree": 35771637,
+          "f_blocks": 85112822,
+          "f_bsize": 1048576,
+          "f_favail": 1430865480,
+          "f_ffree": 1430865480,
+          "f_files": 1432732836,
+          "f_flag": 0,
+          "f_frsize": 4096,
+          "f_fsid": 16777220,
+          "f_fsid_raw": null,
+          "f_namemax": 255,
+          "ok": true
+        },
+        "ok": true
+      },
+      "path": "/System/Volumes/Data",
+      "stat": {
+        "follow": true,
+        "ok": true,
+        "path": "/System/Volumes/Data",
+        "stat": {
+          "file_type": "directory",
+          "is_block": false,
+          "is_char": false,
+          "is_dir": true,
+          "is_regular": false,
+          "is_symlink": false,
+          "mode_octal": "40775",
+          "rdev_major": 0,
+          "rdev_minor": 0,
+          "st_blocks": 0,
+          "st_dev": 16777220,
+          "st_flags": 0,
+          "st_gid": 0,
+          "st_ino": 1152921500311879682,
+          "st_mode": 16893,
+          "st_mtime_ns": 1786560681988856200,
+          "st_nlink": 21,
+          "st_rdev": 0,
+          "st_size": 672,
+          "st_uid": 0
+        }
+      },
+      "statvfs": {
+        "f_bavail": 35771637,
+        "f_bfree": 35771637,
+        "f_blocks": 85112822,
+        "f_bsize": 1048576,
+        "f_favail": 1430865480,
+        "f_ffree": 1430865480,
+        "f_files": 1432732836,
+        "f_flag": 0,
+        "f_frsize": 4096,
+        "f_fsid": 16777220,
+        "f_fsid_raw": null,
+        "f_namemax": 255,
+        "ok": true
+      }
+    },
+    "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt": {
+      "access": {
+        "execute": true,
+        "read": true,
+        "write": true
+      },
+      "diskutil": {
+        "fields": {
+          "APFSContainerReference": "disk3",
+          "APFSPhysicalStores": [
+            {
+              "APFSPhysicalStore": "disk2s1"
+            }
+          ],
+          "BusProtocol": "Disk Image",
+          "DeviceIdentifier": "disk3s1",
+          "DeviceNode": "/dev/disk3s1",
+          "DiskUUID": "8DFA2A7E-FDF0-4621-B185-36C0141B02C7",
+          "FileSystemPersonality": null,
+          "FilesystemName": "APFS",
+          "FilesystemType": "apfs",
+          "FilesystemUserVisibleName": "APFS",
+          "Internal": false,
+          "MountPoint": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt",
+          "ParentWholeDisk": "disk3",
+          "Removable": true,
+          "VolumeUUID": "8DFA2A7E-FDF0-4621-B185-36C0141B02C7",
+          "WholeDisk": false,
+          "Writable": true
+        },
+        "ok": true,
+        "report": {
+          "APFSContainerFree": 1070313472,
+          "APFSContainerReference": "disk3",
+          "APFSContainerSize": 1073700864,
+          "APFSPhysicalStores": [
+            {
+              "APFSPhysicalStore": "disk2s1"
+            }
+          ],
+          "APFSSnapshot": false,
+          "Bootable": true,
+          "BusProtocol": "Disk Image",
+          "CanBeMadeBootable": false,
+          "CanBeMadeBootableRequiresDestroy": false,
+          "CapacityInUse": 28672,
+          "Content": "41504653-0000-11AA-AA11-00306543ECAC",
+          "DeviceBlockSize": 4096,
+          "DeviceIdentifier": "disk3s1",
+          "DeviceNode": "/dev/disk3s1",
+          "DeviceTreePath": "IODeviceTree:/",
+          "DiskUUID": "8DFA2A7E-FDF0-4621-B185-36C0141B02C7",
+          "Ejectable": true,
+          "EjectableMediaAutomaticUnderSoftwareControl": true,
+          "EjectableOnly": true,
+          "Encryption": false,
+          "EncryptionThisVolumeProper": false,
+          "FileVault": false,
+          "FilesystemName": "APFS",
+          "FilesystemType": "apfs",
+          "FilesystemUserVisibleName": "APFS",
+          "FreeSpace": 0,
+          "GlobalPermissionsEnabled": false,
+          "IOKitSize": 1073700864,
+          "IORegistryEntryName": "FerunApfsIdentity",
+          "Internal": false,
+          "Locked": false,
+          "MediaName": "",
+          "MediaType": "Generic",
+          "MountPoint": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt",
+          "OSInternalMedia": false,
+          "ParentWholeDisk": "disk3",
+          "PartitionMapPartition": false,
+          "RAIDMaster": false,
+          "RAIDSlice": false,
+          "Removable": true,
+          "RemovableMedia": true,
+          "RemovableMediaOrExternalDevice": true,
+          "SMARTDeviceSpecificKeysMayVaryNotGuaranteed": {},
+          "SMARTStatus": "Not Supported",
+          "Sealed": "No",
+          "Size": 1073700864,
+          "SupportsGlobalPermissionsDisable": true,
+          "SystemImage": false,
+          "TotalSize": 1073700864,
+          "VolumeAllocationBlockSize": 4096,
+          "VolumeName": "FerunApfsIdentity",
+          "VolumeSize": 0,
+          "VolumeUUID": "8DFA2A7E-FDF0-4621-B185-36C0141B02C7",
+          "WholeDisk": false,
+          "Writable": true,
+          "WritableMedia": true,
+          "WritableVolume": true
+        }
+      },
+      "diskutil_fields": {
+        "APFSContainerReference": "disk3",
+        "APFSPhysicalStores": [
+          {
+            "APFSPhysicalStore": "disk2s1"
+          }
+        ],
+        "BusProtocol": "Disk Image",
+        "DeviceIdentifier": "disk3s1",
+        "DeviceNode": "/dev/disk3s1",
+        "DiskUUID": "8DFA2A7E-FDF0-4621-B185-36C0141B02C7",
+        "FileSystemPersonality": null,
+        "FilesystemName": "APFS",
+        "FilesystemType": "apfs",
+        "FilesystemUserVisibleName": "APFS",
+        "Internal": false,
+        "MountPoint": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt",
+        "ParentWholeDisk": "disk3",
+        "Removable": true,
+        "VolumeUUID": "8DFA2A7E-FDF0-4621-B185-36C0141B02C7",
+        "WholeDisk": false,
+        "Writable": true
+      },
+      "lstat": {
+        "follow": false,
+        "ok": true,
+        "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt",
+        "stat": {
+          "file_type": "directory",
+          "is_block": false,
+          "is_char": false,
+          "is_dir": true,
+          "is_regular": false,
+          "is_symlink": false,
+          "mode_octal": "40755",
+          "rdev_major": 0,
+          "rdev_minor": 0,
+          "st_blocks": 0,
+          "st_dev": 16777230,
+          "st_flags": 0,
+          "st_gid": 20,
+          "st_ino": 2,
+          "st_mode": 16877,
+          "st_mtime_ns": 1796689316935604418,
+          "st_nlink": 3,
+          "st_rdev": 0,
+          "st_size": 96,
+          "st_uid": 501
+        }
+      },
+      "node_derivation": {
+        "/dev/disk2": [
+          "derived.parent-node",
+          "derived.whole-disk",
+          "hdiutil.attach.system-entities"
+        ],
+        "/dev/disk2s1": [
+          "diskutil.APFSPhysicalStores",
+          "hdiutil.attach.system-entities"
+        ],
+        "/dev/disk3": [
+          "derived.parent-node",
+          "derived.whole-disk",
+          "diskutil.APFSContainerReference",
+          "diskutil.ParentWholeDisk",
+          "hdiutil.attach.system-entities"
+        ],
+        "/dev/disk3s1": [
+          "diskutil.DeviceIdentifier",
+          "diskutil.DeviceNode",
+          "hdiutil.attach.system-entities"
+        ]
+      },
+      "open_fd": {
+        "fd": 6,
+        "fstat": {
+          "file_type": "directory",
+          "is_block": false,
+          "is_char": false,
+          "is_dir": true,
+          "is_regular": false,
+          "is_symlink": false,
+          "mode_octal": "40755",
+          "rdev_major": 0,
+          "rdev_minor": 0,
+          "st_blocks": 0,
+          "st_dev": 16777230,
+          "st_flags": 0,
+          "st_gid": 20,
+          "st_ino": 2,
+          "st_mode": 16877,
+          "st_mtime_ns": 1796689316935604418,
+          "st_nlink": 3,
+          "st_rdev": 0,
+          "st_size": 96,
+          "st_uid": 501
+        },
+        "fstatvfs": {
+          "f_bavail": 261307,
+          "f_bfree": 261307,
+          "f_blocks": 262134,
+          "f_bsize": 2097152,
+          "f_favail": 10452280,
+          "f_ffree": 10452280,
+          "f_files": 10452282,
+          "f_flag": 2,
+          "f_frsize": 4096,
+          "f_fsid": 16777230,
+          "f_fsid_raw": null,
+          "f_namemax": 255,
+          "ok": true
+        },
+        "ok": true
+      },
+      "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt",
+      "stat": {
+        "follow": true,
+        "ok": true,
+        "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt",
+        "stat": {
+          "file_type": "directory",
+          "is_block": false,
+          "is_char": false,
+          "is_dir": true,
+          "is_regular": false,
+          "is_symlink": false,
+          "mode_octal": "40755",
+          "rdev_major": 0,
+          "rdev_minor": 0,
+          "st_blocks": 0,
+          "st_dev": 16777230,
+          "st_flags": 0,
+          "st_gid": 20,
+          "st_ino": 2,
+          "st_mode": 16877,
+          "st_mtime_ns": 1796689316935604418,
+          "st_nlink": 3,
+          "st_rdev": 0,
+          "st_size": 96,
+          "st_uid": 501
+        }
+      },
+      "statvfs": {
+        "f_bavail": 261307,
+        "f_bfree": 261307,
+        "f_blocks": 262134,
+        "f_bsize": 2097152,
+        "f_favail": 10452280,
+        "f_ffree": 10452280,
+        "f_files": 10452282,
+        "f_flag": 2,
+        "f_frsize": 4096,
+        "f_fsid": 16777230,
+        "f_fsid_raw": null,
+        "f_namemax": 255,
+        "ok": true
+      }
+    }
+  },
+  "mount_fd": {
+    "final": {
+      "file_type": "directory",
+      "is_block": false,
+      "is_char": false,
+      "is_dir": true,
+      "is_regular": false,
+      "is_symlink": false,
+      "mode_octal": "40755",
+      "rdev_major": 0,
+      "rdev_minor": 0,
+      "st_blocks": 0,
+      "st_dev": 16777230,
+      "st_flags": 0,
+      "st_gid": 20,
+      "st_ino": 2,
+      "st_mode": 16877,
+      "st_mtime_ns": 1796689316935604418,
+      "st_nlink": 3,
+      "st_rdev": 0,
+      "st_size": 96,
+      "st_uid": 501
+    },
+    "final_matches_path": true,
+    "initial": {
+      "file_type": "directory",
+      "is_block": false,
+      "is_char": false,
+      "is_dir": true,
+      "is_regular": false,
+      "is_symlink": false,
+      "mode_octal": "40755",
+      "rdev_major": 0,
+      "rdev_minor": 0,
+      "st_blocks": 0,
+      "st_dev": 16777230,
+      "st_flags": 0,
+      "st_gid": 20,
+      "st_ino": 2,
+      "st_mode": 16877,
+      "st_mtime_ns": 1796689316935604418,
+      "st_nlink": 3,
+      "st_rdev": 0,
+      "st_size": 96,
+      "st_uid": 501
+    },
+    "initial_matches_path": true,
+    "listing": [
+      ".fseventsd"
+    ],
+    "listing_count": 1,
+    "saved_dup": {
+      "file_type": "directory",
+      "is_block": false,
+      "is_char": false,
+      "is_dir": true,
+      "is_regular": false,
+      "is_symlink": false,
+      "mode_octal": "40755",
+      "rdev_major": 0,
+      "rdev_minor": 0,
+      "st_blocks": 0,
+      "st_dev": 16777230,
+      "st_flags": 0,
+      "st_gid": 20,
+      "st_ino": 2,
+      "st_mode": 16877,
+      "st_mtime_ns": 1796689316935604418,
+      "st_nlink": 3,
+      "st_rdev": 0,
+      "st_size": 96,
+      "st_uid": 501
+    }
+  },
+  "mount_table_attached": {
+    "mount_source": "/dev/disk3s1",
+    "rows": [
+      {
+        "line": "/dev/disk1s5s1 on / (apfs, sealed, local, read-only, journaled)",
+        "source": "/dev/disk1s5s1",
+        "target": "/"
+      },
+      {
+        "line": "devfs on /dev (devfs, local, nobrowse)",
+        "source": "devfs",
+        "target": "/dev"
+      },
+      {
+        "line": "/dev/disk1s2 on /System/Volumes/Preboot (apfs, local, journaled, nobrowse)",
+        "source": "/dev/disk1s2",
+        "target": "/System/Volumes/Preboot"
+      },
+      {
+        "line": "/dev/disk1s4 on /System/Volumes/VM (apfs, local, noexec, journaled, noatime, nobrowse)",
+        "source": "/dev/disk1s4",
+        "target": "/System/Volumes/VM"
+      },
+      {
+        "line": "/dev/disk1s6 on /System/Volumes/Update (apfs, local, journaled, nobrowse)",
+        "source": "/dev/disk1s6",
+        "target": "/System/Volumes/Update"
+      },
+      {
+        "line": "/dev/disk1s1 on /System/Volumes/Data (apfs, local, journaled, nobrowse, root data)",
+        "source": "/dev/disk1s1",
+        "target": "/System/Volumes/Data"
+      },
+      {
+        "line": "map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)",
+        "source": "map auto_home",
+        "target": "/System/Volumes/Data/home"
+      },
+      {
+        "line": "/dev/disk3s1 on /Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt (apfs, local, nodev, nosuid, journaled, noowners, nobrowse, mounted by runner)",
+        "source": "/dev/disk3s1",
+        "target": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt"
+      }
+    ],
+    "withheld_row_count": 0
+  },
+  "mountpoint_before_attach": {
+    "access": {
+      "execute": true,
+      "read": true,
+      "write": true
+    },
+    "lstat": {
+      "follow": false,
+      "ok": true,
+      "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt",
+      "stat": {
+        "file_type": "directory",
+        "is_block": false,
+        "is_char": false,
+        "is_dir": true,
+        "is_regular": false,
+        "is_symlink": false,
+        "mode_octal": "40700",
+        "rdev_major": 0,
+        "rdev_minor": 0,
+        "st_blocks": 0,
+        "st_dev": 16777220,
+        "st_flags": 0,
+        "st_gid": 20,
+        "st_ino": 12887831589,
+        "st_mode": 16832,
+        "st_mtime_ns": 1796689311807024157,
+        "st_nlink": 2,
+        "st_rdev": 0,
+        "st_size": 64,
+        "st_uid": 501
+      }
+    },
+    "open_fd": {
+      "fd": 3,
+      "fstat": {
+        "file_type": "directory",
+        "is_block": false,
+        "is_char": false,
+        "is_dir": true,
+        "is_regular": false,
+        "is_symlink": false,
+        "mode_octal": "40700",
+        "rdev_major": 0,
+        "rdev_minor": 0,
+        "st_blocks": 0,
+        "st_dev": 16777220,
+        "st_flags": 0,
+        "st_gid": 20,
+        "st_ino": 12887831589,
+        "st_mode": 16832,
+        "st_mtime_ns": 1796689311807024157,
+        "st_nlink": 2,
+        "st_rdev": 0,
+        "st_size": 64,
+        "st_uid": 501
+      },
+      "fstatvfs": {
+        "f_bavail": 35772882,
+        "f_bfree": 35772882,
+        "f_blocks": 85112822,
+        "f_bsize": 1048576,
+        "f_favail": 1430915280,
+        "f_ffree": 1430915280,
+        "f_files": 1432782521,
+        "f_flag": 0,
+        "f_frsize": 4096,
+        "f_fsid": 16777220,
+        "f_fsid_raw": null,
+        "f_namemax": 255,
+        "ok": true
+      },
+      "ok": true
+    },
+    "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt",
+    "stat": {
+      "follow": true,
+      "ok": true,
+      "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt",
+      "stat": {
+        "file_type": "directory",
+        "is_block": false,
+        "is_char": false,
+        "is_dir": true,
+        "is_regular": false,
+        "is_symlink": false,
+        "mode_octal": "40700",
+        "rdev_major": 0,
+        "rdev_minor": 0,
+        "st_blocks": 0,
+        "st_dev": 16777220,
+        "st_flags": 0,
+        "st_gid": 20,
+        "st_ino": 12887831589,
+        "st_mode": 16832,
+        "st_mtime_ns": 1796689311807024157,
+        "st_nlink": 2,
+        "st_rdev": 0,
+        "st_size": 64,
+        "st_uid": 501
+      }
+    },
+    "statvfs": {
+      "f_bavail": 35772882,
+      "f_bfree": 35772882,
+      "f_blocks": 85112822,
+      "f_bsize": 1048576,
+      "f_favail": 1430915280,
+      "f_ffree": 1430915280,
+      "f_files": 1432782521,
+      "f_flag": 0,
+      "f_frsize": 4096,
+      "f_fsid": 16777220,
+      "f_fsid_raw": null,
+      "f_namemax": 255,
+      "ok": true
+    }
+  },
+  "ok": true,
+  "out": "/Users/runner/work/_temp/ferun-apfs-identity.nBMcNr6Y",
+  "provenance": {
+    "command": [
+      "/usr/local/opt/python@3.14/bin/python3.14",
+      "tools/experiment/capture/capture_apfs_identity.py",
+      "--out",
+      "/Users/runner/work/_temp/ferun-apfs-identity.nBMcNr6Y"
+    ],
+    "cwd": "/Users/runner/work/ferun/ferun",
+    "euid": 501,
+    "github": {
+      "event_name": "workflow_dispatch",
+      "job": "capture-apfs-identity",
+      "ref": "refs/heads/trial/apfs-authority-intel-sample",
+      "run_attempt": "1",
+      "run_id": "47952961679",
+      "sha": "472d408edf2ec1861c64b9a95a0c100c4279b58e",
+      "workflow": "experiment-capture"
+    },
+    "image": {
+      "ImageOS": "macos26",
+      "ImageVersion": "20260824.0517.1"
+    },
+    "machine_assertion": {
+      "expected": "x86_64",
+      "observed": "x86_64",
+      "ok": true,
+      "runner_arch": "X64"
+    },
+    "macos": {
+      "arch": "i386",
+      "sw_vers": {
+        "BuildVersion": "25G76",
+        "ProductName": "macOS",
+        "ProductVersion": "26.6.1"
+      },
+      "uname_all": "Darwin iad01-ar509-4e425350-cc8c-4d58-a12b-9cd1b5065c48-2A647A5AD29C.local 25.6.0 Darwin Kernel Version 25.6.0: Sat Jul 11 15:22:40 PDT 2026; root:xnu-12377.161.13~4/RELEASE_X86_64 x86_64",
+      "uname_machine": "x86_64"
+    },
+    "python": {
+      "executable": "/usr/local/opt/python@3.14/bin/python3.14",
+      "machine": "x86_64",
+      "platform": "macOS-26.6.1-x86_64-i386-64bit-Mach-O",
+      "version": "Python 3.14.7"
+    },
+    "runner": {
+      "arch": "X64",
+      "name": "GitHub Actions 1000008181",
+      "os": "macOS",
+      "temp": "/Users/runner/work/_temp"
+    },
+    "uid": 501
+  },
+  "schema": "ferun.apfs-identity-capture/v1",
+  "stages": {
+    "after_attach": {
+      "diskutil_statuses": {
+        "/": 0,
+        "/System/Volumes/Data": 0,
+        "mount": 0
+      },
+      "hdiutil_info_status": 0,
+      "image": {
+        "label": "attached",
+        "lstat": {
+          "follow": false,
+          "ok": true,
+          "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+          "stat": {
+            "file_type": "regular",
+            "is_block": false,
+            "is_char": false,
+            "is_dir": false,
+            "is_regular": true,
+            "is_symlink": false,
+            "mode_octal": "100644",
+            "rdev_major": 0,
+            "rdev_minor": 0,
+            "st_blocks": 8544,
+            "st_dev": 16777220,
+            "st_flags": 0,
+            "st_gid": 20,
+            "st_ino": 12887831620,
+            "st_mode": 33188,
+            "st_mtime_ns": 1796689316945137476,
+            "st_nlink": 1,
+            "st_rdev": 0,
+            "st_size": 9441280,
+            "st_uid": 501
+          }
+        },
+        "parent_fd_lstat": {
+          "ok": true,
+          "stat": {
+            "file_type": "regular",
+            "is_block": false,
+            "is_char": false,
+            "is_dir": false,
+            "is_regular": true,
+            "is_symlink": false,
+            "mode_octal": "100644",
+            "rdev_major": 0,
+            "rdev_minor": 0,
+            "st_blocks": 8544,
+            "st_dev": 16777220,
+            "st_flags": 0,
+            "st_gid": 20,
+            "st_ino": 12887831620,
+            "st_mode": 33188,
+            "st_mtime_ns": 1796689316945137476,
+            "st_nlink": 1,
+            "st_rdev": 0,
+            "st_size": 9441280,
+            "st_uid": 501
+          }
+        },
+        "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+        "sha256": {
+          "ok": true,
+          "sha256": "74e401260105389bf73ee1750a526b05278a9f70be57033dfd2d44f01f184ef3"
+        },
+        "stat": {
+          "follow": true,
+          "ok": true,
+          "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+          "stat": {
+            "file_type": "regular",
+            "is_block": false,
+            "is_char": false,
+            "is_dir": false,
+            "is_regular": true,
+            "is_symlink": false,
+            "mode_octal": "100644",
+            "rdev_major": 0,
+            "rdev_minor": 0,
+            "st_blocks": 8544,
+            "st_dev": 16777220,
+            "st_flags": 0,
+            "st_gid": 20,
+            "st_ino": 12887831620,
+            "st_mode": 33188,
+            "st_mtime_ns": 1796689316945137476,
+            "st_nlink": 1,
+            "st_rdev": 0,
+            "st_size": 9441280,
+            "st_uid": 501
+          }
+        }
+      },
+      "imageinfo_status": 0,
+      "mount_status": 0
+    },
+    "after_detach": {
+      "hdiutil_info": {
+        "error": null,
+        "image_absent": true,
+        "ok": true
+      },
+      "image": {
+        "label": "after_detach",
+        "lstat": {
+          "follow": false,
+          "ok": true,
+          "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+          "stat": {
+            "file_type": "regular",
+            "is_block": false,
+            "is_char": false,
+            "is_dir": false,
+            "is_regular": true,
+            "is_symlink": false,
+            "mode_octal": "100644",
+            "rdev_major": 0,
+            "rdev_minor": 0,
+            "st_blocks": 8760,
+            "st_dev": 16777220,
+            "st_flags": 0,
+            "st_gid": 20,
+            "st_ino": 12887831620,
+            "st_mode": 33188,
+            "st_mtime_ns": 1796689319639267233,
+            "st_nlink": 1,
+            "st_rdev": 0,
+            "st_size": 9441280,
+            "st_uid": 501
+          }
+        },
+        "parent_fd_lstat": {
+          "ok": true,
+          "stat": {
+            "file_type": "regular",
+            "is_block": false,
+            "is_char": false,
+            "is_dir": false,
+            "is_regular": true,
+            "is_symlink": false,
+            "mode_octal": "100644",
+            "rdev_major": 0,
+            "rdev_minor": 0,
+            "st_blocks": 8760,
+            "st_dev": 16777220,
+            "st_flags": 0,
+            "st_gid": 20,
+            "st_ino": 12887831620,
+            "st_mode": 33188,
+            "st_mtime_ns": 1796689319639267233,
+            "st_nlink": 1,
+            "st_rdev": 0,
+            "st_size": 9441280,
+            "st_uid": 501
+          }
+        },
+        "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+        "sha256": {
+          "ok": true,
+          "sha256": "1509c1bb69527fef0a9aec27d87810473ec9c09bb9d85a630fdc27e8f03ee58b"
+        },
+        "stat": {
+          "follow": true,
+          "ok": true,
+          "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+          "stat": {
+            "file_type": "regular",
+            "is_block": false,
+            "is_char": false,
+            "is_dir": false,
+            "is_regular": true,
+            "is_symlink": false,
+            "mode_octal": "100644",
+            "rdev_major": 0,
+            "rdev_minor": 0,
+            "st_blocks": 8760,
+            "st_dev": 16777220,
+            "st_flags": 0,
+            "st_gid": 20,
+            "st_ino": 12887831620,
+            "st_mode": 33188,
+            "st_mtime_ns": 1796689319639267233,
+            "st_nlink": 1,
+            "st_rdev": 0,
+            "st_size": 9441280,
+            "st_uid": 501
+          }
+        }
+      },
+      "image_identity_stable": true,
+      "imageinfo_status": 0,
+      "mount": {
+        "mount_absent": true,
+        "rows": 7
+      },
+      "mountpoint_restored": true
+    },
+    "before_attach": {
+      "hdiutil_info_status": 0,
+      "image": {
+        "label": "after_create",
+        "lstat": {
+          "follow": false,
+          "ok": true,
+          "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+          "stat": {
+            "file_type": "regular",
+            "is_block": false,
+            "is_char": false,
+            "is_dir": false,
+            "is_regular": true,
+            "is_symlink": false,
+            "mode_octal": "100644",
+            "rdev_major": 0,
+            "rdev_minor": 0,
+            "st_blocks": 8536,
+            "st_dev": 16777220,
+            "st_flags": 0,
+            "st_gid": 20,
+            "st_ino": 12887831620,
+            "st_mode": 33188,
+            "st_mtime_ns": 1796689314013440751,
+            "st_nlink": 1,
+            "st_rdev": 0,
+            "st_size": 9441280,
+            "st_uid": 501
+          }
+        },
+        "parent_fd_lstat": {
+          "ok": true,
+          "stat": {
+            "file_type": "regular",
+            "is_block": false,
+            "is_char": false,
+            "is_dir": false,
+            "is_regular": true,
+            "is_symlink": false,
+            "mode_octal": "100644",
+            "rdev_major": 0,
+            "rdev_minor": 0,
+            "st_blocks": 8536,
+            "st_dev": 16777220,
+            "st_flags": 0,
+            "st_gid": 20,
+            "st_ino": 12887831620,
+            "st_mode": 33188,
+            "st_mtime_ns": 1796689314013440751,
+            "st_nlink": 1,
+            "st_rdev": 0,
+            "st_size": 9441280,
+            "st_uid": 501
+          }
+        },
+        "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+        "sha256": {
+          "ok": true,
+          "sha256": "49dbc27bba6799f219aa062ae86cb3ca9cf4d63ecee0910850a0219373eb44a0"
+        },
+        "stat": {
+          "follow": true,
+          "ok": true,
+          "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+          "stat": {
+            "file_type": "regular",
+            "is_block": false,
+            "is_char": false,
+            "is_dir": false,
+            "is_regular": true,
+            "is_symlink": false,
+            "mode_octal": "100644",
+            "rdev_major": 0,
+            "rdev_minor": 0,
+            "st_blocks": 8536,
+            "st_dev": 16777220,
+            "st_flags": 0,
+            "st_gid": 20,
+            "st_ino": 12887831620,
+            "st_mode": 33188,
+            "st_mtime_ns": 1796689314013440751,
+            "st_nlink": 1,
+            "st_rdev": 0,
+            "st_size": 9441280,
+            "st_uid": 501
+          }
+        }
+      },
+      "imageinfo_status": 0,
+      "mount_status": 0
+    }
+  },
+  "status": "complete",
+  "warnings": [],
+  "work": {
+    "image": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/identity.sparseimage",
+    "mount": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w/mnt",
+    "open_fd_stat": {
+      "fd": 3,
+      "ok": true,
+      "stat": {
+        "file_type": "directory",
+        "is_block": false,
+        "is_char": false,
+        "is_dir": true,
+        "is_regular": false,
+        "is_symlink": false,
+        "mode_octal": "40700",
+        "rdev_major": 0,
+        "rdev_minor": 0,
+        "st_blocks": 0,
+        "st_dev": 16777220,
+        "st_flags": 0,
+        "st_gid": 20,
+        "st_ino": 12887831585,
+        "st_mode": 16832,
+        "st_mtime_ns": 1796689311807051012,
+        "st_nlink": 4,
+        "st_rdev": 0,
+        "st_size": 128,
+        "st_uid": 501
+      }
+    },
+    "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w",
+    "realpath": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w",
+    "stat": {
+      "follow": false,
+      "ok": true,
+      "path": "/Users/runner/work/_temp/ferun-apfs-work.j24sqg8w",
+      "stat": {
+        "file_type": "directory",
+        "is_block": false,
+        "is_char": false,
+        "is_dir": true,
+        "is_regular": false,
+        "is_symlink": false,
+        "mode_octal": "40700",
+        "rdev_major": 0,
+        "rdev_minor": 0,
+        "st_blocks": 0,
+        "st_dev": 16777220,
+        "st_flags": 0,
+        "st_gid": 20,
+        "st_ino": 12887831585,
+        "st_mode": 16832,
+        "st_mtime_ns": 1796689311807051012,
+        "st_nlink": 4,
+        "st_rdev": 0,
+        "st_size": 128,
+        "st_uid": 501
+      }
+    }
+  }
+}
