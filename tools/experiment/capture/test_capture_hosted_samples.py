@@ -21,25 +21,24 @@ class CaptureBoundaryTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.collector = Collector(self.root / "artifact", self.root / "work")
 
-    def test_print_samples_publish_only_exact_gui_absence_and_keep_status(self):
+    def test_print_samples_record_only_numeric_status(self):
         label = "io.github.ferun.capture." + "a" * 32
         gui = f"gui/501/{label}"
         system = f"system/{label}"
         absent = f'Bad request.\r\nCould not find service "{label}" in domain for user gui: 501\r\n'.encode()
         marker = b"untrusted-field-name = untrusted-value"
         rows = [
-            (gui, "nonzero", 113, b"", absent, True),
-            (gui, "nonzero", 0, marker, b"", False),
-            (gui, "zero", 0, marker, b"", False),
-            (gui, "nonzero", 113, marker, absent, False),
-            (gui, "nonzero", 113, b"", absent + marker, False),
-            (gui, "nonzero", 113, b"", absent.replace(b"501", b"502"), False),
-            (gui, "nonzero", 1, b"", absent, False),
-            (system, "nonzero", 113, b"", marker, False),
+            (gui, "nonzero", 113, b"", absent),
+            (gui, "nonzero", 0, marker, b""),
+            (gui, "zero", 0, marker, b""),
+            (gui, "nonzero", 113, marker, absent),
+            (gui, "nonzero", 113, b"", absent + marker),
+            (gui, "nonzero", 1, b"", absent),
+            (system, "nonzero", 113, b"", marker),
         ]
         log = io.StringIO()
         with contextlib.redirect_stdout(log):
-            for n, (target, expected, status, stdout, stderr, published) in enumerate(rows):
+            for n, (target, expected, status, stdout, stderr) in enumerate(rows):
                 with self.subTest(n=n):
                     sample_id = f"launchctl.print_{n}"
                     argv = ("/bin/launchctl", "print", target)
@@ -48,16 +47,19 @@ class CaptureBoundaryTests(unittest.TestCase):
                         record = self.collector.capture(SampleSpec(
                             sample_id, "launchctl", argv, str(self.root), expected=expected,
                         ))
-                    self.assertEqual(record["published"], published)
+                    self.assertFalse(record["published"])
+                    self.assertEqual(record["status"], status)
+                    self.assertEqual(
+                        record["withheld_reason"],
+                        "launchctl print streams are never published",
+                    )
                     self.assertEqual((self.collector.out / record["status_path"]).read_bytes(), f"{status}\n".encode())
-                    for suffix, data in (("stdout", stdout), ("stderr", stderr)):
+                    for suffix in ("stdout", "stderr"):
                         path = self.collector.raw / f"{sample_id}.{suffix}"
-                        if published:
-                            self.assertEqual(path.read_bytes(), data)
-                        else:
-                            self.assertFalse(path.exists())
-                            self.assertNotIn(suffix, record)
+                        self.assertFalse(path.exists())
+                        self.assertNotIn(suffix, record)
         manifest = self.collector.write_artifacts()
+        self.assertEqual(manifest["summary"]["withheld"], len(rows))
         self.assertNotIn("untrusted-", json.dumps(manifest) + log.getvalue())
 
     def test_collision_does_not_mutate_the_target(self):

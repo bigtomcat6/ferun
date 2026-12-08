@@ -11,13 +11,14 @@ mutation is confined to a fresh directory under the runner's temporary root:
   ``launchctl print`` before/while/after a completed run, and booted out;
 * tiny Git, Rust workspace, and C fixtures are built under the temporary root.
 
-Raw stdout, stderr, and exit status are stored byte-for-byte.  A separate
+Raw stdout and stderr for published samples, plus every exit status, are
+stored byte-for-byte.  A separate
 ``manifest.json`` records the exact argv, cwd, environment overrides, runner
 image, macOS build, GitHub run identity, hashes, and per-sample expectations.
 No ambient environment dump and no secret is recorded.
 
-``launchctl print`` publishes only status unless both streams exactly match
-the known GUI missing-service diagnostic. No job body is ever published.
+``launchctl print`` streams are never published; only the numeric status is
+recorded. No job body is ever published.
 
 The tool requires GitHub-hosted macOS and an absolute ``RUNNER_TEMP``. It
 allocates its own fresh private work directory under ``RUNNER_TEMP`` and
@@ -37,7 +38,6 @@ import json
 import os
 import platform
 import plistlib
-import re
 import shutil
 import subprocess
 import sys
@@ -52,7 +52,7 @@ from typing import Callable, Iterable
 
 SCHEMA = "ferun.hosted-sample-capture/v1"
 CATALOG_SCHEMA = "ferun.hosted-sample-catalog/v1"
-CATALOG_VERSION = "2026-12-08.2"
+CATALOG_VERSION = "2026-12-08.3"
 DEFAULT_TIMEOUT = 20
 MAX_SAMPLE_TIMEOUT = 45
 CAPTURE_BUDGET = 240
@@ -155,17 +155,6 @@ class SampleSpec:
     env: dict[str, str] = field(default_factory=dict)
     stdin: bytes | None = None
     timeout_seconds: int = DEFAULT_TIMEOUT
-
-
-def is_exact_gui_absence(argv: list[str], status: int, stdout: bytes, stderr: bytes) -> bool:
-    if len(argv) != 3 or status != 113 or stdout:
-        return False
-    target = re.fullmatch(r"gui/([0-9]+)/(io\.github\.ferun\.capture\.[0-9a-f]{32})", argv[2])
-    if target is None:
-        return False
-    uid, label = target.groups()
-    expected = f'Bad request.\nCould not find service "{label}" in domain for user gui: {uid}'.encode("ascii")
-    return stderr.replace(b"\r\n", b"\n").removesuffix(b"\n") == expected
 
 
 class Collector:
@@ -315,9 +304,7 @@ class Collector:
         else:
             expectation_met = not timed_out and spawn_error is None
 
-        published = not launchctl_print or (
-            spec.expected == "nonzero" and is_exact_gui_absence(argv, status, stdout, stderr)
-        )
+        published = not launchctl_print
 
         status_path = f"raw/{spec.id}.status"
         (self.out / status_path).write_text(f"{status}\n", encoding="ascii")
@@ -353,7 +340,7 @@ class Collector:
                     "sha256": sha256_bytes(data),
                 }
         else:
-            record["withheld_reason"] = "launchctl print output outside the exact GUI absence allowlist"
+            record["withheld_reason"] = "launchctl print streams are never published"
         self.records.append(record)
         print(
             f"[{spec.group}] {spec.id}: status={status} "
@@ -906,8 +893,11 @@ def capture_launchctl(collector: Collector, work: Path) -> None:
             required=True,
             notes=f"unique transient target {target}",
         )
-        if not before["published"]:
-            raise RuntimeError("could not verify fixture target absence; refusing to bootstrap")
+        if before["status"] != 113:
+            raise RuntimeError(
+                "could not verify fixture target absence (expected status 113); "
+                "refusing to bootstrap"
+            )
         cap("launchctl.plutil_lint", ("/usr/bin/plutil", "-lint", str(plist)), required=True)
         bootstrap = cap(
             "launchctl.bootstrap",

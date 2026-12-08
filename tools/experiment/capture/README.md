@@ -44,11 +44,10 @@ manual run but is not wired to a trigger.
   build, runner image, and GitHub run identity. The manifest does not dump the
   ambient environment or a secret.
 * Any `launchctl print` may return a live job and its environment, even for
-  a target expected to be absent. Only the exact GUI missing-service diagnostic
-  for the requested fixture, with empty stdout and exit 113, is eligible for
-  raw publication. Newlines are normalized only for comparison. All other
-  print results retain status but never expose raw streams, keys, values, or
-  stream hashes/lengths.
+  a target expected to be absent. Every `launchctl print` sample therefore
+  records only its numeric exit status; stdout and stderr are never published,
+  including the absence shape. No print result exposes raw streams, keys,
+  values, or stream hashes/lengths.
 * The capture script requires GitHub-hosted macOS and an absolute `RUNNER_TEMP`.
   It creates its own private work directory there and requires a fresh `--out`
   strictly below `RUNNER_TEMP`. The workflow creates a fresh upload root each
@@ -165,18 +164,18 @@ runner temporary root.
 One uniquely named transient job in `gui/<uid>`, with `RunAtLoad=false` and a
 two-second `/bin/sleep` program. No product job, receipt, or plist is touched.
 
-* `launchctl.print_absent_before_bootstrap` — missing target shape.
+* `launchctl.print_absent_before_bootstrap` — numeric absence status only.
 * `launchctl.plutil_lint`, `launchctl.bootstrap`.
-* `launchctl.print_present_idle` — registered, never exited.
+* `launchctl.print_present_idle` — numeric status only.
 * `launchctl.kickstart`, `launchctl.print_running`.
-* `launchctl.print_completed` — `state = not running`, one run, exit zero.
+* `launchctl.print_completed` — numeric status only.
 * `launchctl.bootout`, `launchctl.print_absent_after_bootout`,
-  `launchctl.print_absent_system` — absent shapes in both domains.
+  `launchctl.print_absent_system` — numeric status in both domains.
 
-The idle, running, completed, and system-domain print probes are exit-only.
-The GUI absence streams are replayable only when the exact diagnostic matches;
-if it does not match before bootstrap, the job is not bootstrapped. There is no
-host-wide `print-disabled` sample in this capture.
+Every `print` probe is status-only: stdout and stderr are never published,
+including the absence shapes. The bootstrap precondition requires status 113;
+any other status refuses to bootstrap. There is no host-wide `print-disabled`
+sample in this capture.
 
 ### git
 
@@ -287,7 +286,8 @@ prints `PROVENANCE_CALLED` after the stopped dependency frame continues.
 1. Read `manifest.json`; select the sample by `id`.
 2. Require `published: true` before reading `raw/<id>.stdout` and
    `raw/<id>.stderr`. Exit-only replay can read `raw/<id>.status` even when
-   both streams are withheld.
+   both streams are withheld. A `launchctl print` sample is status-only and
+   never publishes streams, including the absence shapes.
 3. Use the manifest `argv`, `cwd`, `env_overrides`, and `notes` to bind the
    sample to the parser seam under test.
 4. Treat dynamic values (device names, UUIDs, pids, run ids, absolute temporary
