@@ -39,9 +39,13 @@ the metadata/output evidence is missing or ambiguous):
 
 Exclusions still propagate through the observed reverse dependency graph. The
 whole-target members arm still prunes every rejected local unit and every
-uplift alias owned by it. Registry/git terminal handling, GC/dedupe behavior,
-configuration/install/tool selection, and the default-off CLI contract are
-unchanged.
+uplift alias owned by it. A rejected example also leaves Cargo's linked copy at
+`debug/examples/<name>` and its sibling `.d`; the planner records that alias
+only after proving it matches the rejected unit's `out/<name>` output, prunes
+it in both the member and no-reuse arms, and fails closed for non-regular,
+mismatched, or multiply claimed example aliases. Registry/git terminal
+handling, GC/dedupe behavior, configuration/install/tool selection, and the
+default-off CLI contract are unchanged.
 
 ## D6: debugger source maps are manual and limited
 
