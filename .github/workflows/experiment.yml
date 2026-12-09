@@ -608,6 +608,14 @@ jobs:
             ${{ runner.temp }}/ferun-evidence/shard.json
           if-no-files-found: warn
           retention-days: 30
+      - name: Upload formal XFS fault witness evidence
+        if: always() && matrix.platform == 'linux-xfs'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ferun-fault-witness-${{ matrix.platform }}-${{ matrix.fs }}-${{ matrix.seed }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/ferun-invocation-evidence/session-*/fault-dedupe/**
+          if-no-files-found: warn
+          retention-days: 30
       - name: Fail closed on Windows formal paired experiment
         if: >-
           always() && matrix.provision == 'windows' &&

@@ -57,6 +57,7 @@ from .materialize import (
     tree_usage,
 )
 from .repos import PinSet, clone_and_worktrees, git, load_pins, resolve_update_plan
+from .report import validate_artifact_destination
 from .schedule import (
     SMOKE_ITERATIONS,
     generate_schedule,
@@ -702,6 +703,7 @@ class FaultFixture:
         source_snapshot: Path,
         cargo_home_source: Optional[Path] = None,
         cargo_factory: Optional[Callable[[Path, Path], CargoRunner]] = None,
+        registry: Optional[ProcessRegistry] = None,
     ) -> None:
         paths = fault_fixture_paths(root)
         self.base = paths["base"]
@@ -717,6 +719,8 @@ class FaultFixture:
         )
         self.cargo_home = self.base / "cargo-home"
         self._cargo_factory = cargo_factory
+        self._registry = registry
+        self._owns_base = False
         self.cargo: Optional[CargoRunner] = None
         self.selected: List[int] = list(range(FAULT_FIXTURE_WORKTREES))
         self._prepared = False
@@ -763,7 +767,7 @@ class FaultFixture:
         if self._error is not None:
             raise ExperimentError(self._error)
         state = self._state()
-        if state is not None and self.snapshot.is_dir():
+        if self._owns_base and state is not None and self.snapshot.is_dir():
             self._prepared = True
             return state
         try:
@@ -781,8 +785,9 @@ class FaultFixture:
         step_index: int,
         selector: Optional[Any],
     ) -> dict:
-        remove_tree(self.base)
-        self.base.mkdir(parents=True, exist_ok=True)
+        self._require_idle()
+        self.base.mkdir(parents=True, exist_ok=False)
+        self._owns_base = True
         try:
             if os.stat(self.base).st_dev != os.stat(self.source_snapshot).st_dev:
                 raise ExperimentError(
@@ -857,6 +862,7 @@ class FaultFixture:
                 log_label=f"fault-fixture-warm-{index}",
                 fingerprint=False,
             )
+            self._require_idle()
             messages = result.get("cargo_messages") or {}
             ok = bool(
                 result.get("exit_code") == 0
@@ -946,9 +952,10 @@ class FaultFixture:
         return state
 
     def restore(self) -> dict:
+        self._require_idle()
         state = self._state()
-        if state is None or not self.snapshot.is_dir():
-            raise ExperimentError("isolated fault fixture has no warm snapshot")
+        if not self._owns_base or state is None or not self.snapshot.is_dir():
+            raise ExperimentError("isolated fault fixture has no owned warm snapshot")
         remove_tree(self.run)
         manifest = snapshot_tree(self.snapshot, self.run, method="auto")
         actual = structural_manifest(self.run)
@@ -993,11 +1000,20 @@ class FaultFixture:
             )
         return detail
 
+    def _require_idle(self) -> None:
+        if self._registry is not None and self._registry.active():
+            raise ExperimentError(
+                f"fault calibration shutdown unproven; retaining {self.base}"
+            )
+
     def reclaim(self) -> dict:
         """Remove only the owned fixture tree and isolated Cargo home."""
 
+        self._require_idle()
         existed = self.base.exists()
-        remove_tree(self.base)
+        if self._owns_base:
+            remove_tree(self.base)
+            self._owns_base = False
         self.cargo = None
         self._prepared = False
         return {
@@ -1263,12 +1279,7 @@ class DiskSampler(threading.Thread):
         self.error: Optional[str] = None
 
     def pause(self) -> None:
-        """Exclude native fault-fixture allocation from the measured `df` window.
-
-        The caller pauses before creating the temporary fixture and resumes
-        only after reclaiming every owned path.  Waiting for an in-flight
-        sample prevents a late sample from observing a half-created fixture.
-        """
+        """Pause sampling and wait for any in-flight sample to finish."""
         with self._condition:
             self._paused = True
             while self._sampling:
@@ -1737,6 +1748,9 @@ def load_context(root: os.PathLike) -> Dict[str, Any]:
 
 
 def reset_run(context: Dict[str, Any]) -> Dict[str, Any]:
+    fixture_base = fault_fixture_paths(Path(context["root"]))["base"]
+    if os.path.lexists(fixture_base):
+        raise ExperimentError(f"retained fault calibration at {fixture_base}; refusing restore")
     run = Path(context["run"])
     snapshot = Path(context["snapshot"])
     expected = context.get("snapshot_structural_sha256")
@@ -2283,17 +2297,23 @@ def run_arm(
         # stable distinct path, and restored for every attempt.  The fixture
         # uses a private Cargo home seeded from the prepared registry cache,
         # never the measured CARGO_HOME.
-        def make_fault_cargo(home: Path, logs: Path) -> CargoRunner:
-            # Logs are diagnostic evidence and stay under the arm results
-            # directory; only the private Cargo home and fixture tree are
-            # reclaimed with the owned calibration path.
+        def make_fault_cargo(home: Path, _logs: Path) -> CargoRunner:
+            if fingerprint_arm_root is None:
+                raise ExperimentError(
+                    f"off-volume calibration Cargo logs unavailable: {fingerprint_reason}"
+                )
+            # Reuse the off-volume staging tree already copied into the bundle.
+            fault_logs = validate_artifact_destination(
+                fingerprint_arm_root / "fault-cargo-logs", root
+            )
             return CargoRunner(
                 pins,
                 context["cargo_bin"],
                 home,
-                results_dir / "fault-cargo-logs",
+                fault_logs,
                 offline=True,
                 jobs=int(context.get("jobs") or 4),
+                registry=registry,
             )
 
         fault_fixture = FaultFixture(
@@ -2301,6 +2321,7 @@ def run_arm(
             source_snapshot=Path(snapshot_root),
             cargo_home_source=Path(context["cargo_home"]),
             cargo_factory=make_fault_cargo,
+            registry=registry,
         )
         resolved_fixture = (
             fault_fixture.base.resolve()
@@ -2884,86 +2905,6 @@ def run_arm(
             steps_out.append(result)
             append_jsonl(results_dir / "steps.jsonl", result)
 
-        # Native fault calibration runs after every measured step.  Its
-        # private Cargo home, fixture worktrees, warm snapshot, and recovery
-        # builds are owned temporary state, so disk sampling is paused for the
-        # whole block and a clean final sample is taken only after reclaim.
-        if deferred_faults:
-            calibration: Dict[str, Any] = {
-                "sampler_paused": True,
-                "owned_paths": (
-                    [str(fault_fixture.base)]
-                    if fault_fixture is not None
-                    else []
-                ),
-                "deferred_steps": [step for _, _, step in deferred_faults],
-            }
-            attempt_start = len(dedupe_attempts)
-            sampler.pause()
-            try:
-                calibration["df_before"] = disk_usage(run)
-                if concurrent_thread is not None:
-                    concurrent_thread.pause()
-                try:
-                    for run_fault, fault_isolation, fault_step in deferred_faults:
-                        if ptrace_state.get("blocked") or dedupe_landed >= dedupe_required:
-                            break
-                        if concurrent_thread is not None:
-                            fault_isolation["background_paused"] = True
-                        drain = registry.drain(timeout=30.0)
-                        fault_isolation["drain"] = drain
-                        fault_isolation["drained"] = bool(
-                            drain.get("idle")
-                            and drain.get("cancelled") == 0
-                            and drain.get("remaining") == 0
-                        )
-                        if fault_isolation["drained"]:
-                            run_fault()
-                            if concurrent is not None:
-                                add_audit(concurrent.get("audit") or {})
-                        else:
-                            dedupe_attempts.append(
-                                {
-                                    "step": fault_step,
-                                    "landed": False,
-                                    "error": (
-                                        "competing processes did not drain before "
-                                        "the fault target"
-                                    ),
-                                    "isolation": dict(fault_isolation),
-                                }
-                            )
-                finally:
-                    if concurrent_thread is not None:
-                        concurrent_thread.resume()
-            finally:
-                if fault_fixture is not None and fault_fixture.snapshot.is_dir():
-                    try:
-                        calibration["warm_after"] = fault_fixture.verify_warm()
-                    except Exception as err:  # noqa: BLE001
-                        calibration["warm_after"] = {
-                            "ok": False,
-                            "error": str(err),
-                        }
-                if fault_fixture is not None:
-                    calibration["reclaim"] = fault_fixture.reclaim()
-                calibration["df_after"] = disk_usage(run)
-                sampler.resume()
-            for attempt in dedupe_attempts[attempt_start:]:
-                attempt["calibration"] = calibration
-                attempt.setdefault("isolation", {})["calibration"] = calibration
-            warm_after = calibration.get("warm_after") or {}
-            if "warm_after" in calibration and warm_after.get("ok") is not True:
-                for attempt in dedupe_attempts[attempt_start:]:
-                    if attempt.get("landed"):
-                        attempt["landed"] = False
-                        attempt["error"] = (
-                            "the warm fixture changed during the fault attempt: "
-                            f"{warm_after.get('error') or warm_after}"
-                        )
-                dedupe_landed = sum(
-                    1 for attempt in dedupe_attempts if attempt.get("landed")
-                )
     finally:
         try:
             if concurrent_thread is not None:
@@ -2976,15 +2917,76 @@ def run_arm(
             ):
                 raise ExperimentError("arm process shutdown unproven; refusing another restore")
         finally:
-            try:
-                # Reclaim only the owned calibration tree and take the final
-                # `df` sample without any fault fixture allocation present,
-                # on success and on failure.
-                if fault_fixture is not None:
-                    fault_fixture.reclaim()
-                sampler.sample_once()
-            finally:
-                sampler.stop()
+            sampler.stop()
+        if sampler.is_alive():
+            raise ExperimentError("measured disk sampler did not stop; refusing calibration")
+        sampler.sample_once()
+
+    # Measured maintenance and the final `df` sample are complete. None of
+    # the private Cargo home, fixture worktrees, or recovery builds are sampled.
+    if deferred_faults:
+        calibration: Dict[str, Any] = {
+            "sampler_paused": True,
+            "owned_paths": [str(fault_fixture.base)] if fault_fixture is not None else [],
+            "deferred_steps": [step for _, _, step in deferred_faults],
+            "df_before": disk_usage(run),
+        }
+        attempt_start = len(dedupe_attempts)
+        try:
+            for run_fault, fault_isolation, fault_step in deferred_faults:
+                if ptrace_state.get("blocked") or dedupe_landed >= dedupe_required:
+                    break
+                if concurrent_thread is not None:
+                    fault_isolation["background_paused"] = True
+                drain = registry.drain(timeout=30.0)
+                fault_isolation["drain"] = drain
+                fault_isolation["drained"] = bool(
+                    drain.get("idle")
+                    and drain.get("cancelled") == 0
+                    and drain.get("remaining") == 0
+                )
+                if fault_isolation["drained"]:
+                    run_fault()
+                    if registry.active():
+                        break  # The shutdown guard below refuses cleanup and another restore.
+                    if concurrent is not None:
+                        add_audit(concurrent.get("audit") or {})
+                else:
+                    if drain.get("remaining"):
+                        break
+                    dedupe_attempts.append(
+                        {
+                            "step": fault_step,
+                            "landed": False,
+                            "error": "competing processes did not drain before the fault target",
+                            "isolation": dict(fault_isolation),
+                        }
+                    )
+        finally:
+            if registry.active():
+                retained = f"; retaining {fault_fixture.base}" if fault_fixture is not None else ""
+                raise ExperimentError(f"fault calibration process shutdown unproven{retained}")
+            if fault_fixture is not None and fault_fixture.snapshot.is_dir():
+                try:
+                    calibration["warm_after"] = fault_fixture.verify_warm()
+                except Exception as err:  # noqa: BLE001
+                    calibration["warm_after"] = {"ok": False, "error": str(err)}
+            if fault_fixture is not None:
+                calibration["reclaim"] = fault_fixture.reclaim()
+            calibration["df_after"] = disk_usage(run)
+        for attempt in dedupe_attempts[attempt_start:]:
+            attempt["calibration"] = calibration
+            attempt.setdefault("isolation", {})["calibration"] = calibration
+        warm_after = calibration.get("warm_after") or {}
+        if "warm_after" in calibration and warm_after.get("ok") is not True:
+            for attempt in dedupe_attempts[attempt_start:]:
+                if attempt.get("landed"):
+                    attempt["landed"] = False
+                    attempt["error"] = (
+                        "the warm fixture changed during the fault attempt: "
+                        f"{warm_after.get('error') or warm_after}"
+                    )
+            dedupe_landed = sum(1 for attempt in dedupe_attempts if attempt.get("landed"))
 
     background_measurements: List[dict] = []
     if concurrent_thread is not None:

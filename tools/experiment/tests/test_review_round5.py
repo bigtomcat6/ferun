@@ -24,6 +24,7 @@ from experiment.arms import (
     ExperimentError,
     FaultFixture,
     fault_landed,
+    reset_run,
     select_fault_fixture_worktrees,
 )
 from experiment.cargo import (
@@ -39,6 +40,7 @@ from experiment.ferun_cli import (
 )
 from experiment.materialize import structural_manifest
 from experiment.process import (
+    ProcessRegistry,
     process_stopped_state,
     run_process,
     start_process,
@@ -410,6 +412,54 @@ class FreezeTests(unittest.TestCase):
             self.assertIsInstance(seen[0], float)
             self.assertGreater(seen[0], time.monotonic() - 5)
 
+    def test_activity_delay_past_deadline_resumes_before_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = run_process(
+                [sys.executable, "-c", "import time; time.sleep(10)"],
+                root, os.environ.copy(), root / "out", root / "err",
+                timeout_s=5, kill_after_activity_ms=1500,
+                freeze_probe=lambda pid, started: {"path": "test"},
+                freeze_verify=lambda sighting: sighting,
+                kill_activity_timeout_s=0.5,
+            )
+            self.assertEqual(result.kill_trigger, "activity-freeze-lost")
+            self.assertFalse(result.freeze_evidence["verified"])
+            self.assertFalse(result.termination["frozen_at_kill"])
+            self.assertEqual(result.exit_code, -signal.SIGKILL)
+
+    def test_late_status_result_never_credits_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            seen_deadlines = []
+            post_verify_checks = 0
+
+            def verify(sighting, *, deadline):
+                seen_deadlines.append(deadline)
+                return sighting
+
+            def stopped_state(pid, **kwargs):
+                nonlocal post_verify_checks
+                state = process_stopped_state(pid, **kwargs)
+                if seen_deadlines:
+                    post_verify_checks += 1
+                    if post_verify_checks == 2:  # Final pre-signal status check.
+                        time.sleep(max(0, seen_deadlines[0] - time.monotonic()) + 0.01)
+                return state
+
+            with patch("experiment.process.process_stopped_state", side_effect=stopped_state):
+                result = run_process(
+                    [sys.executable, "-c", "import time; time.sleep(10)"],
+                    root, os.environ.copy(), root / "out", root / "err",
+                    timeout_s=5, kill_after_activity_ms=0,
+                    freeze_probe=lambda pid, started: {"path": "test"},
+                    freeze_verify=verify, kill_activity_timeout_s=0.5,
+                )
+            self.assertEqual(post_verify_checks, 2)
+            self.assertEqual(result.kill_trigger, "activity-freeze-lost")
+            self.assertFalse(result.freeze_evidence["verified"])
+            self.assertFalse(result.termination["frozen_at_kill"])
+
     def test_unobserved_freeze_is_recorded_as_not_performed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -594,7 +644,7 @@ class CargoFingerprintTests(unittest.TestCase):
                 self.assertEqual(resolved, cargo_fingerprint_staging_root(artifact).resolve())
                 self.assertFalse(resolved.is_relative_to(measured.resolve()))
 
-    def test_report_bundle_copies_the_genuine_fingerprint_files(self):
+    def test_report_bundle_copies_off_volume_cargo_logs_on_failure(self):
         from experiment.report import publish_failed_bundle
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -606,6 +656,9 @@ class CargoFingerprintTests(unittest.TestCase):
             target = staging / "repeat-000" / "a" / "step-001.stderr"
             target.parent.mkdir(parents=True)
             target.write_text("real fingerprint stderr\n")
+            calibration_log = staging / "repeat-000" / "b" / "fault-cargo-logs" / "b" / "warm.stdout"
+            calibration_log.parent.mkdir(parents=True)
+            calibration_log.write_text("calibration stdout\n")
             context = {"root": str(measured)}
             with patch(
                 "experiment.report._device",
@@ -614,6 +667,8 @@ class CargoFingerprintTests(unittest.TestCase):
                 bundle = publish_failed_bundle(context, RuntimeError("stop"), artifact)
             copied = Path(bundle["root"]) / "cargo-fingerprint" / "repeat-000" / "a" / "step-001.stderr"
             self.assertEqual(copied.read_text(), "real fingerprint stderr\n")
+            copied_calibration = Path(bundle["root"]) / "cargo-fingerprint" / calibration_log.relative_to(staging)
+            self.assertEqual(copied_calibration.read_text(), "calibration stdout\n")
 
 
 class FaultFixtureTests(unittest.TestCase):
@@ -757,6 +812,37 @@ class FaultFixtureTests(unittest.TestCase):
             with self.assertRaises(ExperimentError):
                 fixture.ensure(self.FakeCargo(), 7, lambda run, roots: [0])
             self.assertFalse(fixture.base.exists())
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
+    def test_fixture_retains_owned_tree_until_registered_child_stops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "snapshot-initial"
+            deps = source / "worktrees" / "wt-00" / "target" / "debug" / "deps"
+            deps.mkdir(parents=True)
+            registry = ProcessRegistry()
+            cargo = self.FakeCargo()
+            fixture = FaultFixture(root, source_snapshot=source, registry=registry)
+            fixture.ensure(cargo, 7)
+            residue = fixture.run / "owned-residue"
+            residue.write_text("keep while shutdown is unproven")
+            child = start_process(
+                [sys.executable, "-c", "import time; time.sleep(10)"],
+                fixture.run, os.environ.copy(), root / "out", root / "err",
+            )
+            registry.add(child)
+            try:
+                with self.assertRaisesRegex(ExperimentError, "shutdown unproven"):
+                    fixture.restore()
+                with self.assertRaisesRegex(ExperimentError, "shutdown unproven"):
+                    fixture.reclaim()
+                with self.assertRaisesRegex(ExperimentError, "retained fault calibration"):
+                    reset_run({"root": root, "run": fixture.run, "snapshot": source})
+                self.assertTrue(residue.is_file())
+            finally:
+                child.finish()
+                registry.remove(child)
+            self.assertTrue(fixture.reclaim()["reclaimed"])
 
     def test_fixture_warm_snapshot_restores_same_paths_and_never_measured(self):
         with tempfile.TemporaryDirectory() as tmp:

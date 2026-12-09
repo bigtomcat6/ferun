@@ -154,7 +154,7 @@ def find_progress(
     return found
 
 
-def process_stopped_state(pid: int) -> Optional[str]:
+def process_stopped_state(pid: int, *, deadline: Optional[float] = None) -> Optional[str]:
     """Return the kernel job-control state for an unreaped exact PID.
 
     ``/bin/ps`` takes a kernel snapshot and does not reap the child, so it can
@@ -164,11 +164,14 @@ def process_stopped_state(pid: int) -> Optional[str]:
     """
     if os.name != "posix" or not isinstance(pid, int) or pid <= 0:
         return None
+    timeout = 5.0 if deadline is None else min(5.0, deadline - time.monotonic())
+    if timeout <= 0:
+        return None
     try:
         output = subprocess.check_output(
             ["/bin/ps", "-o", "stat=", "-p", str(pid)],
             text=True,
-            timeout=5,
+            timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -680,7 +683,7 @@ class RunningProcess:
         self.activity_observed = False
         return False
 
-    def freeze(self, *, timeout_s: Optional[float] = None) -> Dict[str, object]:
+    def freeze(self, *, deadline: Optional[float] = None) -> Dict[str, object]:
         """SIGSTOP the exact unreaped child PID and confirm the stop.
 
         The PID must stay unreaped (the process-group identity is reserved),
@@ -690,11 +693,13 @@ class RunningProcess:
         before returning: a caller may abandon a failed freeze, never a
         stopped child.
 
-        ``timeout_s`` is the caller's remaining activity budget; the stop
+        ``deadline`` is the caller's absolute activity deadline; the stop
         confirmation must finish inside it.  An already-expired budget returns
         without signalling, and a stop that cannot be confirmed in time is
         resumed exactly like any other failed freeze.
         """
+        if deadline is None:
+            deadline = time.monotonic() + 5.0
         with self._kill_lock:
             if self.stopped:
                 return {"stopped": False, "pid": self.pid, "reason": "process already reaped"}
@@ -702,8 +707,7 @@ class RunningProcess:
                 return {"stopped": False, "pid": self.pid, "reason": "process exited before freeze"}
             if os.name != "posix":
                 return {"stopped": False, "pid": self.pid, "reason": "SIGSTOP requires POSIX"}
-            remaining = 5.0 if timeout_s is None else max(0.0, float(timeout_s))
-            if remaining <= 0.0:
+            if time.monotonic() >= deadline:
                 return {
                     "stopped": False,
                     "pid": self.pid,
@@ -715,11 +719,12 @@ class RunningProcess:
                 return {"stopped": False, "pid": self.pid, "reason": "process exited before SIGSTOP"}
             except OSError as err:
                 return {"stopped": False, "pid": self.pid, "reason": f"SIGSTOP failed: {err}"}
-            deadline = time.monotonic() + remaining
             state: Optional[str] = None
             while time.monotonic() < deadline:
-                state = process_stopped_state(self.pid)
-                if state is not None and state.startswith("T") and not state.startswith("Z"):
+                state = process_stopped_state(self.pid, deadline=deadline)
+                if time.monotonic() >= deadline:
+                    break
+                if state is not None and state.startswith("T"):
                     self.frozen = True
                     return {
                         "stopped": True,
@@ -734,7 +739,7 @@ class RunningProcess:
                         "state": state,
                         "reason": "process exited before the stop was confirmed",
                     }
-                time.sleep(0.005)
+                time.sleep(min(0.005, max(0.0, deadline - time.monotonic())))
             self._resume_locked()
             return {
                 "stopped": False,
@@ -743,7 +748,7 @@ class RunningProcess:
                 "reason": "SIGSTOP was not confirmed; the exact PID was resumed",
             }
 
-    def freeze_still_valid(self) -> bool:
+    def _freeze_still_valid_locked(self, deadline: float) -> bool:
         """Recheck the exact owned PID immediately before credit is signalled.
 
         ``finalize_staged_checkpoint`` hashes while the child is stopped; this
@@ -752,14 +757,13 @@ class RunningProcess:
         kill can therefore never inherit checkpoint credit.
         """
 
-        if not self.frozen or self.exited():
+        if (
+            not self.frozen or self.stopped
+            or time.monotonic() >= deadline or self.exited()
+        ):
             return False
-        state = process_stopped_state(self.pid)
-        return bool(
-            state is not None
-            and state.startswith("T")
-            and not state.startswith("Z")
-        )
+        state = process_stopped_state(self.pid, deadline=deadline)
+        return bool(state and state.startswith("T") and time.monotonic() < deadline)
 
     def resume(self) -> Dict[str, object]:
         with self._kill_lock:
@@ -784,6 +788,7 @@ class RunningProcess:
         self,
         probe: Any,
         *,
+        deadline: float,
         timeout_s: float,
         poll_s: float,
         max_attempts: int,
@@ -799,7 +804,10 @@ class RunningProcess:
         caller's activity deadline.  Only a verified freeze returns
         ``verified: True``; cleanup and late kills never do.
         """
-        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        def poll() -> None:
+            remaining = max(0.0, deadline - time.monotonic())
+            time.sleep(min(max(0.001, float(poll_s)), remaining))
+
         attempts: List[dict] = []
         losses: List[dict] = []
         sightings: List[dict] = []
@@ -824,7 +832,7 @@ class RunningProcess:
                 sighted = True
                 self.activity_observed = True
                 if sighting in sightings:
-                    time.sleep(max(0.001, float(poll_s)))
+                    poll()
                     continue
                 sightings.append(sighting)
                 if len(attempts) >= max_attempts:
@@ -834,7 +842,7 @@ class RunningProcess:
                 if remaining <= 0.0:
                     reason = "the activity deadline expired before the stop"
                     break
-                freeze = self.freeze(timeout_s=remaining)
+                freeze = self.freeze(deadline=deadline)
                 attempt: Dict[str, Any] = {
                     "attempt": len(attempts) + 1,
                     "sighting": {
@@ -856,14 +864,15 @@ class RunningProcess:
                     # The verifier hashes content while the child is stopped.
                     # Recheck the remaining activity budget and the exact
                     # stopped PID immediately before accepting the checkpoint.
-                    remaining = deadline - time.monotonic()
+                    with self._kill_lock:
+                        valid = bool(
+                            isinstance(candidate, dict)
+                            and candidate
+                            and self._freeze_still_valid_locked(deadline)
+                        )
+                        remaining = deadline - time.monotonic()
                     attempt["deadline_remaining_s"] = max(0.0, remaining)
-                    if (
-                        isinstance(candidate, dict)
-                        and candidate
-                        and remaining > 0.0
-                        and self.freeze_still_valid()
-                    ):
+                    if valid and remaining > 0.0:
                         attempt["verification"] = "performed"
                         attempt["verified"] = True
                         evidence = candidate
@@ -906,7 +915,7 @@ class RunningProcess:
                             "reason": freeze.get("reason") or "freeze was not confirmed",
                         }
                     )
-            time.sleep(max(0.001, float(poll_s)))
+            poll()
         if evidence is not None:
             self._capture_progress([evidence])
         self.freeze_evidence = {
@@ -969,7 +978,7 @@ class RunningProcess:
             self._exit_queue = None
         return code
 
-    def kill(self, *, cancel: bool = False) -> bool:
+    def kill(self, *, cancel: bool = False, freeze_deadline: Optional[float] = None) -> bool:
         """Stop the pinned group even if its leader already exited."""
         with self._kill_lock:
             if cancel:
@@ -977,6 +986,9 @@ class RunningProcess:
                 # a verified forced terminal outcome below; a natural exit
                 # that races the signal remains a normal terminal run.
                 self.cancel_requested = True
+            if freeze_deadline is not None:
+                # Default to cleanup unless the final check at the signal succeeds.
+                self.kill_trigger = "activity-freeze-lost"
             if self.stopped:
                 return False  # Never signal a PGID after releasing its identity.
             if self._group_stopped():
@@ -989,8 +1001,20 @@ class RunningProcess:
                 if os.name == "nt":
                     self.popen.kill()
                     self.kill_method = "popen-kill"
-                elif self._signal_group():
-                    self.kill_method = "SIGKILL-process-group"
+                else:
+                    if freeze_deadline is not None:
+                        if self._freeze_still_valid_locked(freeze_deadline):
+                            self.kill_trigger = "activity"
+                        else:
+                            self.freeze_evidence.update(
+                                verified=False,
+                                method="SIGSTOP-exact-pid",
+                                reason="activity deadline or exact stopped child lost before SIGKILL",
+                            )
+                            if self.frozen:
+                                self.freeze_evidence["resume_before_cleanup"] = self._resume_locked()
+                    if self._signal_group():
+                        self.kill_method = "SIGKILL-process-group"
             except ProcessLookupError:
                 pass  # Exit raced the signal; still verify the group below.
             except OSError as err:
@@ -1162,19 +1186,21 @@ def run_process(
         observed = False
         if freeze_probe is not None:
             try:
+                deadline = time.monotonic() + max(0.0, float(kill_activity_timeout_s))
                 outcome = proc.wait_for_freeze(
                     freeze_probe,
+                    deadline=deadline,
                     timeout_s=kill_activity_timeout_s,
                     poll_s=activity_poll_s,
                     max_attempts=max(1, int(freeze_max_attempts)),
                     verify=freeze_verify,
                 )
                 observed = outcome.get("sighted") is True
-                if outcome.get("verified") is True and proc.freeze_still_valid():
-                    # Final exact-PID recheck after hashing; only this state may
-                    # become the credit-bearing "activity" trigger.
-                    proc.kill_trigger = "activity"
-                    time.sleep(max(0.0, (kill_after_activity_ms or 0) / 1000.0))
+                if outcome.get("verified") is True:
+                    delay = max(0.0, (kill_after_activity_ms or 0) / 1000.0)
+                    if delay:
+                        time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+                    proc.kill(freeze_deadline=deadline)
                 else:
                     # A sighting that could not be frozen/verified, or whose
                     # exact stopped identity was lost after hashing, is not the
@@ -1186,7 +1212,7 @@ def run_process(
                     )
                     if proc.frozen:
                         proc.resume()
-                proc.kill()
+                    proc.kill()
             finally:
                 # Never leave a stopped exact PID for an unexpected failure.
                 if proc.frozen:

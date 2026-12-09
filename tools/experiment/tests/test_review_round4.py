@@ -576,7 +576,8 @@ class DedupeKillRecoveryTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "requires POSIX kill evidence")
     def test_arm_isolates_native_fault_on_fresh_warm_fixture_and_keeps_control(self):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
-            root = Path(tmp).resolve()
+            temp = Path(tmp).resolve()
+            root = temp / "measured"
             run = root / "run"
             measured = run / "worktrees" / "wt-01"
             measured_parent = measured / "target" / "debug" / "deps"
@@ -600,6 +601,15 @@ class DedupeKillRecoveryTests(unittest.TestCase):
             fixture_base = root / "fault-fixture"
             fixture_dest_paths = []
             fixture_worktrees = []
+            measurement_events = []
+            calibration_logs = []
+            staging = temp / "artifact-cargo-fingerprint"
+            stack.enter_context(patch.dict(os.environ, {
+                "FERUN_EXPERIMENT_ARTIFACT_ROOT": str(temp / "artifact"),
+            }))
+            stack.enter_context(patch(
+                "experiment.report._device", side_effect=lambda path: 7 if path == root else 8,
+            ))
 
             class FakeFixture:
                 def __init__(
@@ -609,12 +619,17 @@ class DedupeKillRecoveryTests(unittest.TestCase):
                     source_snapshot,
                     cargo_home_source=None,
                     cargo_factory=None,
+                    registry=None,
                 ):
                     self.base = fixture_base
                     self.run = fixture_base / "run"
                     self.snapshot = fixture_base / "snapshot-warm"
-                    self.snapshot.mkdir(parents=True, exist_ok=True)
+                    self.cargo_factory = cargo_factory
                     self.cargo = None
+
+                def materialize(self):
+                    measurement_events.append("allocate fixture")
+                    self.snapshot.mkdir(parents=True, exist_ok=True)
                     self._worktrees = []
                     for index in range(2):
                         worktree = self.run / "worktrees" / f"wt-{index:02d}"
@@ -639,6 +654,8 @@ class DedupeKillRecoveryTests(unittest.TestCase):
                     return [worktree / "target" for worktree in self._worktrees]
 
                 def ensure(self, cargo, step_index, selector=None):
+                    self.materialize()
+                    self.cargo = self.cargo_factory(self.base / "cargo-home", self.base / "logs")
                     self.ensure_calls += 1
                     return {"warm": "fake"}
 
@@ -650,18 +667,24 @@ class DedupeKillRecoveryTests(unittest.TestCase):
                     return {"ok": True}
 
                 def reclaim(self):
+                    measurement_events.append("reclaim fixture")
                     return {"path": str(self.base), "reclaimed": True}
 
             events = []
             builds = []
             cargo_calls = [0]
             fixture_calls = [0]
+            measured_registry = []
 
             def cargo_process(argv, cwd, env, stdout, stderr, **kwargs):
                 cargo_calls[0] += 1
+                if not measured_registry:
+                    measured_registry.append(kwargs["registry"])
                 stdout.touch()
                 stderr.touch()
                 if str(fixture_base) in str(cwd):
+                    calibration_logs.extend((stdout, stderr))
+                    self.assertIs(kwargs["registry"], measured_registry[0])
                     fixture_calls[0] += 1
                     if fixture_calls[0] == 1:
                         window = dict(started_unix_ms=10, ended_unix_ms=90)
@@ -678,6 +701,15 @@ class DedupeKillRecoveryTests(unittest.TestCase):
                                      window["ended_unix_ms"], 10, 0,
                                      str(stdout), str(stderr), pid=2345,
                                      process_window=window)
+
+            def disk_usage(_):
+                measurement_events.append("df")
+                used = 80 if fixture_base.exists() else 30
+                return dict(total_bytes=100, used_bytes=used, free_bytes=100 - used)
+
+            def stop_maintenance():
+                measurement_events.append("stop maintenance")
+                return {"stopped": True}
 
             def mutate(command, roots, audit, **kwargs):
                 call_site = kwargs["call_site"]
@@ -720,13 +752,13 @@ class DedupeKillRecoveryTests(unittest.TestCase):
                 "verify_staged_checkpoint": {"ok": True, "unchanged": True},
                 "git": {"stdout": ""}, "tree_usage": {},
                 "BackgroundMaintenance.start": None,
-                "BackgroundMaintenance.stop": {"stopped": True},
                 "DiskSampler.start": None, "DiskSampler.stop": None,
                 "InvocationEvidence.from_context": None,
-                "cargo_fingerprint_root": (None, "test"),
             }
             for name, value in values.items():
                 stack.enter_context(patch(f"experiment.arms.{name}", return_value=value))
+            stack.enter_context(patch("experiment.arms.disk_usage", side_effect=disk_usage))
+            stack.enter_context(patch("experiment.arms.BackgroundMaintenance.stop", side_effect=stop_maintenance))
             stack.enter_context(patch("experiment.arms.FaultFixture", FakeFixture))
             ferun = stack.enter_context(patch("experiment.arms.FerunRunner")).return_value
             ferun.evidence = None
@@ -751,6 +783,11 @@ class DedupeKillRecoveryTests(unittest.TestCase):
             self.assertIn("df_after", calibration)
             self.assertTrue(calibration["warm_after"]["ok"])
             self.assertTrue(calibration["reclaim"]["reclaimed"])
+            self.assertEqual(result["df"]["final_used_bytes"], 30, measurement_events)
+            self.assertLess(measurement_events.index("stop maintenance"), measurement_events.index("df"))
+            self.assertLess(measurement_events.index("df"), measurement_events.index("allocate fixture"))
+            self.assertTrue(calibration_logs)
+            self.assertTrue(all(path.is_relative_to(staging) and path.is_file() for path in calibration_logs))
             argv = ("fake-cargo", "build", "--message-format", "json-render-diagnostics")
             # Baselines and the recovery build all run inside the isolated
             # fixture after the measured steps; no measured worktree is built

@@ -1107,9 +1107,8 @@ def _populate_artifact(
                     dest.write_bytes(data)
                 else:
                     shutil.copy2(path, dest)
-    # Genuine Cargo stderr files (CARGO_LOG fingerprint trace) were written
-    # directly off the measured volume during the run.  Copy them into the
-    # bundle after its destination has been prepared.
+    # Measured Cargo fingerprint traces and calibration Cargo logs were
+    # written off-volume. Copy that staging tree into the prepared bundle.
     if fingerprint_staging is not None and fingerprint_staging.is_dir():
         shutil.copytree(
             fingerprint_staging,

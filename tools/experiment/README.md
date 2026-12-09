@@ -156,11 +156,12 @@ Fault injection is driven by schedule candidates, not ad-hoc timing:
   counted as operations, and only a native ptrace permission/availability
   errno is a blocked gate, not a retry. A lost child or ownership/ABI failure
   remains a hard evidence failure.
-  The fixture's private Cargo home, worktree tree, warm snapshot, and logs are
-  owned calibration state: disk sampling pauses before allocation, records
-  explicit before/after boundaries, proves the same warm snapshot after the
-  attempt, and reclaims only those paths on success or failure. The final `df`
-  sample is taken after reclaim.
+  The final measured `df` sample is taken after measured maintenance stops and
+  before the fixture's private Cargo home, worktrees, or warm snapshot are
+  allocated. Calibration records separate before/after disk diagnostics and
+  reclaims its owned tree only after confirmed process shutdown. If shutdown
+  is unproven, the harness retains the tree and refuses another restore.
+  Calibration Cargo logs are written directly off-volume and bundled.
 - **Build kill** — at the same build/release candidate index, both arms
   start the build and kill it after observed activity. Both arms use the
   same candidate order; the landed step indices are recorded. Measured Cargo
