@@ -13,8 +13,8 @@
 # permissions, and actions are pinned to full commit SHAs. Raw measurement
 # output is uploaded with `if: always()` so partial records survive a failed or
 # timed-out benchmark. The supervisor caps the measurement (including TERM
-# grace) at 64 minutes inside the 80-minute job hard cap, keeping the
-# 12-minute post-step/setup reserve for summary and upload.
+# grace) at 104 minutes inside the 120-minute job hard cap, keeping the
+# 12-minute post-step/setup reserve for the graceful stop, summary, and upload.
 
 name: cargo-maintenance-wait
 
@@ -39,14 +39,17 @@ jobs:
       github.event.pull_request.head.ref == 'measure/cargo-maintenance-wait' &&
       github.event.pull_request.draft == true
     runs-on: macos-26-intel
-    timeout-minutes: 80
+    timeout-minutes: 120
     steps:
       - name: Runner info (first step)
         timeout-minutes: 2
         shell: bash
         run: |
           set -euo pipefail
-          printf 'MEASURE_JOB_DEADLINE_EPOCH=%s\n' "$(( $(date +%s) + 76 * 60 ))" >>"$GITHUB_ENV"
+          # Deadline estimate = 120-minute job hard cap - 4-minute setup
+          # offset.  The measurement ends 12 minutes before this estimate, so
+          # summary and upload keep the 12-minute reserve plus that offset.
+          printf 'MEASURE_JOB_DEADLINE_EPOCH=%s\n' "$(( $(date +%s) + 116 * 60 ))" >>"$GITHUB_ENV"
           echo "runner=${RUNNER_NAME:-unknown} os=${RUNNER_OS:-unknown} arch=${RUNNER_ARCH:-unknown} image=${ImageOS:-unknown}"
           uname -a
           sw_vers || true
@@ -91,11 +94,40 @@ jobs:
           fi
 
       - name: Check out the pull-request head
+        id: checkout
         timeout-minutes: 3
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+
+      - name: Record the checked-out commit
+        timeout-minutes: 2
+        shell: bash
+        env:
+          # The existing checkout action was pinned to the event's exact
+          # head SHA above; its own output plus the worktree HEAD make the
+          # measured commit attributable in the job log.
+          CHECKED_OUT_SHA: ${{ steps.checkout.outputs.commit }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          worktree_sha="$(git rev-parse HEAD)"
+          printf 'checked_out_commit=%s\n' "$CHECKED_OUT_SHA"
+          printf 'worktree_head=%s\n' "$worktree_sha"
+          printf 'event_head_sha=%s\n' "$EVENT_HEAD_SHA"
+          if ! [[ "$CHECKED_OUT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::checkout reported no full commit SHA: '$CHECKED_OUT_SHA'"
+            exit 1
+          fi
+          if [[ "$CHECKED_OUT_SHA" != "$EVENT_HEAD_SHA" ]]; then
+            echo "::error::checked-out commit $CHECKED_OUT_SHA is not the event head $EVENT_HEAD_SHA"
+            exit 1
+          fi
+          if [[ "$worktree_sha" != "$EVENT_HEAD_SHA" ]]; then
+            echo "::error::worktree HEAD $worktree_sha is not the event head $EVENT_HEAD_SHA"
+            exit 1
+          fi
 
       - name: Install exact Rust 1.100.1
         timeout-minutes: 7
@@ -187,16 +219,16 @@ jobs:
 
       - name: Measure the Cargo maintenance wait
         id: measure
-        timeout-minutes: 66
+        timeout-minutes: 106
         shell: bash
         env:
           MEASURE_FERUN: ${{ github.workspace }}/target/release/ferun
           MEASURE_ROOT: ${{ runner.temp }}/cargo-maintenance-wait
           MEASURE_OUT: ${{ runner.temp }}/cargo-maintenance-wait-results
-          # Raise the harness working budget from its 40-minute default
-          # (2400 s) to 60 minutes; the internal 150 s reserve leaves 57.5
-          # minutes of measured work, about 20 minutes more than the first run.
-          MEASURE_STEP_BUDGET_SECONDS: "3600"
+          # The harness budget stays 4 minutes below the wrapper's 104-minute
+          # cap: 6000 s (100 minutes) minus the internal 150 s reserve leaves
+          # 97.5 minutes of measured work before the wrapper's TERM deadline.
+          MEASURE_STEP_BUDGET_SECONDS: "6000"
         run: |
           set -euo pipefail
           : "${MEASURE_CARGO:?MEASURE_CARGO is missing}"
@@ -221,14 +253,15 @@ jobs:
           export RUSTC="$MEASURE_RUSTC"
           export RUSTDOC="$toolchain_bin/rustdoc"
           mkdir -p "$MEASURE_OUT"
-          # The job deadline is 76 minutes after the first step: the 64-minute
-          # measurement cap plus the 12-minute reserve for summary, upload, and
-          # setup offset inside the 80-minute job hard cap.
+          # The job deadline is 116 minutes after the first step: the
+          # 104-minute measurement cap plus the 12-minute reserve for summary,
+          # upload, and graceful stop, with 4 minutes of setup offset remaining
+          # inside the 120-minute job hard cap.
           deadline="${MEASURE_JOB_DEADLINE_EPOCH:?MEASURE_JOB_DEADLINE_EPOCH is missing}"
           now="$(date +%s)"
           reserve_seconds=$((12 * 60))
           term_grace_seconds=30
-          max_measure_seconds=$((64 * 60))
+          max_measure_seconds=$((104 * 60))
           remaining=$((deadline - now - reserve_seconds))
           if [ "$remaining" -lt "$((60 + term_grace_seconds))" ]; then
             echo "::error::only $((deadline - now))s remain before the estimated job deadline; need ${reserve_seconds}s for post-steps plus measurement and TERM grace"
