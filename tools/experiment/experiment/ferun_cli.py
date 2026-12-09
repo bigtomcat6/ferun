@@ -28,6 +28,7 @@ import platform
 import re
 import stat
 import subprocess
+import time
 import tomllib
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
@@ -42,8 +43,20 @@ def _identity_of(stat_result: os.stat_result) -> List[int]:
     return [stat_result.st_dev, stat_result.st_ino, stat_result.st_size]
 
 
-def _hash_regular_nofollow(path: Path, expected: Sequence[int]) -> Optional[str]:
-    """Hash exactly the captured regular-file identity, never a replacement."""
+def _hash_regular_nofollow(
+    path: Path,
+    expected: Sequence[int],
+    *,
+    deadline: Optional[float] = None,
+) -> Optional[str]:
+    """Hash exactly the captured regular-file identity, never a replacement.
+
+    When the caller supplies its remaining activity deadline, hashing stops
+    as soon as that budget expires rather than crediting a checkpoint that
+    verified too late.
+    """
+    if deadline is not None and time.monotonic() >= deadline:
+        return None
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
@@ -55,10 +68,14 @@ def _hash_regular_nofollow(path: Path, expected: Sequence[int]) -> Optional[str]
                 return None
             digest = hashlib.sha256()
             while True:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None
                 chunk = handle.read(1024 * 1024)
                 if not chunk:
                     break
                 digest.update(chunk)
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
             after = os.fstat(handle.fileno())
             if _identity_of(after) != list(expected):
                 return None
@@ -223,13 +240,18 @@ def staged_clone_sighting(
 
 
 def finalize_staged_checkpoint(
-    evidence: Any, *, roots: Iterable[Path] = ()
+    evidence: Any,
+    *,
+    roots: Iterable[Path] = (),
+    deadline: Optional[float] = None,
 ) -> Optional[dict]:
     """Revalidate a sighting and hash its staged bytes while the child is stopped.
 
     No rescan is allowed: the exact marker, transaction, staged inode, owner
     record bytes, and staged content must be unchanged from the sighting that
     triggered the freeze.  A mismatch is a lost checkpoint, never a kill.
+    ``deadline`` is the caller's remaining activity budget; an expired budget
+    yields no checkpoint instead of a late credit.
     """
     if (
         not isinstance(evidence, dict)
@@ -285,8 +307,12 @@ def finalize_staged_checkpoint(
             or _identity_of(staged_after) != staged_id
         ):
             return None
-        staged_hash = _hash_regular_nofollow(staged_path, staged_id)
+        staged_hash = _hash_regular_nofollow(
+            staged_path, staged_id, deadline=deadline
+        )
         if staged_hash is None:
+            return None
+        if deadline is not None and time.monotonic() >= deadline:
             return None
         with os.fdopen(
             os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
@@ -298,6 +324,8 @@ def finalize_staged_checkpoint(
             or owner_now.st_mtime_ns != marker_mtime_ns
             or hashlib.sha256(record).hexdigest() != owner_sha256
         ):
+            return None
+        if deadline is not None and time.monotonic() >= deadline:
             return None
     except OSError:
         return None
@@ -928,8 +956,8 @@ class FerunRunner:
             freeze_probe = lambda pid, started: staged_clone_sighting(
                 staging_dirs, pid, started
             )
-            freeze_verify = lambda evidence: finalize_staged_checkpoint(
-                evidence, roots=staging_dirs
+            freeze_verify = lambda evidence, deadline=None: finalize_staged_checkpoint(
+                evidence, roots=staging_dirs, deadline=deadline
             )
             activity_recheck: Any = False
         else:

@@ -584,6 +584,22 @@ class CreditTests(unittest.TestCase):
         self.assertIsNone(
             ptrace_gate(LinuxDedupeFaultError("audit_missing", "no record"))
         )
+        # A lost child or ABI failure is a hard evidence failure, not a
+        # permission/availability gate that could be reported as blocked-success.
+        self.assertIsNone(
+            ptrace_gate(
+                LinuxDedupeFaultError(
+                    "ptrace_child_lost", "waitpid lost child", errno=errno.ECHILD
+                )
+            )
+        )
+        self.assertIsNone(
+            ptrace_gate(
+                LinuxDedupeFaultError(
+                    "ptrace_syscall_info_invalid", "bad info", errno=errno.EINVAL
+                )
+            )
+        )
 
     def test_wiring_uses_one_exact_absolute_apply_argv_and_same_fixture(self) -> None:
         import experiment.arms as arms

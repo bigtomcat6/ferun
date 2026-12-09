@@ -123,11 +123,13 @@ again after the witness returns.
 The Linux witness is limited to unprivileged x86_64 XFS, its own direct child,
 one destination range per `FIDEDUPERANGE` request, and the plan order returned
 by the product's read-only dry run. It never attaches to a foreign process,
-never elevates, and never retries to pass. A `PTRACE_TRACEME`/ptrace
-permission or availability failure (`EPERM`, `EACCES`, `ENOSYS`, or a lost
-child) is reported as an explicit blocked gate with the kernel errno, separate
-from ordinary audit/ioctl/build failures; the blocked cell keeps that errno and
-never becomes a pass. The ordinary scheduled overlap, build-kill cell,
+never elevates, and never retries to pass. A native `PTRACE_TRACEME`/ptrace
+permission or availability failure (`EPERM`, `EACCES`, or `ENOSYS`) is reported
+as an explicit blocked gate with the kernel errno, separate from ordinary
+audit/ioctl/build failures; the blocked cell keeps that errno and never becomes
+a pass. A lost child (`ECHILD`/`ESRCH`), ownership failure, invalid syscall
+ABI, or test failure remains a hard fault-evidence failure, not a permission
+gate. The ordinary scheduled overlap, build-kill cell,
 dedupe-only comparison, and Windows NOT RUN behavior are unchanged.
 
 Both measured arms write the scheduled Cargo stderr with

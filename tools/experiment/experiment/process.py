@@ -16,6 +16,7 @@ holds the filesystem evidence that was observed before the signal, and
 from __future__ import annotations
 
 import contextlib
+import inspect
 import os
 import select
 import signal
@@ -29,6 +30,22 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence
 
 from .util import monotonic_ms, now_unix_ms
+
+
+def _call_checkpoint_verify(
+    verify: Any, sighting: Any, deadline: float
+) -> Any:
+    """Call a verifier with its remaining budget when it accepts one."""
+
+    if verify is None:
+        return None
+    try:
+        parameters = inspect.signature(verify).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    if "deadline" in parameters:
+        return verify(sighting, deadline=deadline)
+    return verify(sighting)
 
 
 def confirmed_interruption(invocation: dict) -> bool:
@@ -663,7 +680,7 @@ class RunningProcess:
         self.activity_observed = False
         return False
 
-    def freeze(self) -> Dict[str, object]:
+    def freeze(self, *, timeout_s: Optional[float] = None) -> Dict[str, object]:
         """SIGSTOP the exact unreaped child PID and confirm the stop.
 
         The PID must stay unreaped (the process-group identity is reserved),
@@ -672,6 +689,11 @@ class RunningProcess:
         members are not frozen.  A stop that cannot be confirmed is resumed
         before returning: a caller may abandon a failed freeze, never a
         stopped child.
+
+        ``timeout_s`` is the caller's remaining activity budget; the stop
+        confirmation must finish inside it.  An already-expired budget returns
+        without signalling, and a stop that cannot be confirmed in time is
+        resumed exactly like any other failed freeze.
         """
         with self._kill_lock:
             if self.stopped:
@@ -680,13 +702,20 @@ class RunningProcess:
                 return {"stopped": False, "pid": self.pid, "reason": "process exited before freeze"}
             if os.name != "posix":
                 return {"stopped": False, "pid": self.pid, "reason": "SIGSTOP requires POSIX"}
+            remaining = 5.0 if timeout_s is None else max(0.0, float(timeout_s))
+            if remaining <= 0.0:
+                return {
+                    "stopped": False,
+                    "pid": self.pid,
+                    "reason": "freeze deadline expired before SIGSTOP",
+                }
             try:
                 os.kill(self.pid, signal.SIGSTOP)
             except ProcessLookupError:
                 return {"stopped": False, "pid": self.pid, "reason": "process exited before SIGSTOP"}
             except OSError as err:
                 return {"stopped": False, "pid": self.pid, "reason": f"SIGSTOP failed: {err}"}
-            deadline = time.monotonic() + 5.0
+            deadline = time.monotonic() + remaining
             state: Optional[str] = None
             while time.monotonic() < deadline:
                 state = process_stopped_state(self.pid)
@@ -713,6 +742,24 @@ class RunningProcess:
                 "state": state,
                 "reason": "SIGSTOP was not confirmed; the exact PID was resumed",
             }
+
+    def freeze_still_valid(self) -> bool:
+        """Recheck the exact owned PID immediately before credit is signalled.
+
+        ``finalize_staged_checkpoint`` hashes while the child is stopped; this
+        check proves the same unreaped PID is still stopped (not a zombie or a
+        reused/exited process) after that hashing work.  A cleanup or late
+        kill can therefore never inherit checkpoint credit.
+        """
+
+        if not self.frozen or self.exited():
+            return False
+        state = process_stopped_state(self.pid)
+        return bool(
+            state is not None
+            and state.startswith("T")
+            and not state.startswith("Z")
+        )
 
     def resume(self) -> Dict[str, object]:
         with self._kill_lock:
@@ -783,7 +830,11 @@ class RunningProcess:
                 if len(attempts) >= max_attempts:
                     reason = "the freeze attempt budget was exhausted"
                     break
-                freeze = self.freeze()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    reason = "the activity deadline expired before the stop"
+                    break
+                freeze = self.freeze(timeout_s=remaining)
                 attempt: Dict[str, Any] = {
                     "attempt": len(attempts) + 1,
                     "sighting": {
@@ -796,11 +847,23 @@ class RunningProcess:
                 attempts.append(attempt)
                 if freeze.get("stopped") is True:
                     try:
-                        candidate = verify(sighting) if verify is not None else None
+                        candidate = _call_checkpoint_verify(
+                            verify, sighting, deadline
+                        )
                     except Exception as err:
                         candidate = None
                         attempt["verify_error"] = str(err)
-                    if isinstance(candidate, dict) and candidate:
+                    # The verifier hashes content while the child is stopped.
+                    # Recheck the remaining activity budget and the exact
+                    # stopped PID immediately before accepting the checkpoint.
+                    remaining = deadline - time.monotonic()
+                    attempt["deadline_remaining_s"] = max(0.0, remaining)
+                    if (
+                        isinstance(candidate, dict)
+                        and candidate
+                        and remaining > 0.0
+                        and self.freeze_still_valid()
+                    ):
                         attempt["verification"] = "performed"
                         attempt["verified"] = True
                         evidence = candidate
@@ -809,13 +872,27 @@ class RunningProcess:
                         break
                     attempt["verification"] = "performed"
                     attempt["verified"] = False
-                    attempt["reason"] = "the frozen checkpoint did not verify"
+                    if remaining <= 0.0:
+                        attempt["reason"] = (
+                            "checkpoint verification finished after the activity deadline"
+                        )
+                        loss_reason = (
+                            "the activity deadline expired while verifying the frozen checkpoint"
+                        )
+                    else:
+                        attempt["reason"] = (
+                            "the frozen checkpoint was no longer the exact stopped child"
+                        )
+                        loss_reason = (
+                            "the frozen checkpoint identity was lost after hashing"
+                        )
                     attempt["resume"] = self.resume()
+                    reason = loss_reason
                     losses.append(
                         {
                             "attempt": attempt["attempt"],
                             "path": sighting.get("path"),
-                            "reason": "checkpoint verification failed while frozen",
+                            "reason": loss_reason,
                         }
                     )
                 else:
@@ -1093,13 +1170,17 @@ def run_process(
                     verify=freeze_verify,
                 )
                 observed = outcome.get("sighted") is True
-                if outcome.get("verified") is True:
+                if outcome.get("verified") is True and proc.freeze_still_valid():
+                    # Final exact-PID recheck after hashing; only this state may
+                    # become the credit-bearing "activity" trigger.
                     proc.kill_trigger = "activity"
                     time.sleep(max(0.0, (kill_after_activity_ms or 0) / 1000.0))
                 else:
-                    # A sighting that could not be frozen/verified is not the
+                    # A sighting that could not be frozen/verified, or whose
+                    # exact stopped identity was lost after hashing, is not the
                     # same as no kill attempt; preserve that distinction in the
-                    # trigger while still guaranteeing cleanup.
+                    # trigger while still guaranteeing cleanup.  A late or
+                    # cleanup kill can never be credited.
                     proc.kill_trigger = (
                         "activity-freeze-lost" if observed else "activity-timeout"
                     )

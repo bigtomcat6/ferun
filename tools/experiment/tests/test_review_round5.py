@@ -302,6 +302,114 @@ class FreezeTests(unittest.TestCase):
             }
             self.assertFalse(fault_landed(invoked), invoked)
 
+    def test_verification_after_the_deadline_resumes_and_never_credits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            counter = root / "counter"
+            child = root / "child.py"
+            child.write_text(
+                "import os, sys, time\n"
+                "from pathlib import Path\n"
+                "c = Path(sys.argv[1])\n"
+                "for i in range(200):\n"
+                "    tmp = c.with_name(c.name + '.tmp')\n"
+                "    tmp.write_text(str(i + 1))\n"
+                "    os.replace(tmp, c)\n"
+                "    time.sleep(0.01)\n"
+            )
+
+            def probe(pid, started):
+                try:
+                    return {"path": str(counter), "value": counter.read_text().strip()}
+                except OSError:
+                    return None
+
+            def slow_verify(sighting):
+                time.sleep(0.2)
+                return {"kind": "test-checkpoint", "path": sighting["path"]}
+
+            result = run_process(
+                [sys.executable, str(child), str(counter)],
+                root,
+                os.environ.copy(),
+                root / "out",
+                root / "err",
+                timeout_s=10,
+                kill_after_activity_ms=0,
+                freeze_probe=probe,
+                freeze_verify=slow_verify,
+                kill_activity_timeout_s=0.05,
+                activity_poll_s=0.005,
+            )
+            self.assertEqual(result.kill_trigger, "activity-freeze-lost")
+            self.assertFalse(result.freeze_evidence["verified"])
+            self.assertEqual(result.freeze_evidence["verification"], "performed")
+            self.assertEqual(len(result.freeze_evidence["attempts"]), 1)
+            attempt = result.freeze_evidence["attempts"][0]
+            self.assertEqual(attempt["deadline_remaining_s"], 0.0)
+            self.assertTrue(attempt["resume"]["resumed"])
+            self.assertIn("deadline", attempt["reason"])
+            self.assertEqual(result.exit_code, -signal.SIGKILL)
+            self.assertIsNone(process_stopped_state(result.pid))
+            invoked = {
+                "alive_at_kill": result.alive_at_kill,
+                "killed": result.killed,
+                "exit_code": result.exit_code,
+                "process_id": result.pid,
+                "kill_trigger": result.kill_trigger,
+                "cancelled": result.cancelled,
+                "progress_evidence": [{"kind": "macos-staged-clone", "path": "/tmp/x"}],
+                "checkpoint_integrity": {"ok": True, "unchanged": True},
+                "freeze": result.freeze_evidence,
+                "termination": result.termination,
+            }
+            self.assertFalse(fault_landed(invoked), invoked)
+
+    def test_verifier_receives_the_remaining_activity_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            counter = root / "counter"
+            child = root / "child.py"
+            child.write_text(
+                "import os, sys, time\n"
+                "from pathlib import Path\n"
+                "c = Path(sys.argv[1])\n"
+                "for i in range(20):\n"
+                "    tmp = c.with_name(c.name + '.tmp')\n"
+                "    tmp.write_text(str(i + 1))\n"
+                "    os.replace(tmp, c)\n"
+                "    time.sleep(0.02)\n"
+            )
+            seen = []
+
+            def probe(pid, started):
+                try:
+                    return {"path": str(counter), "value": counter.read_text().strip()}
+                except OSError:
+                    return None
+
+            def verify(sighting, deadline=None):
+                seen.append(deadline)
+                return {"kind": "test-checkpoint", "path": sighting["path"]}
+
+            result = run_process(
+                [sys.executable, str(child), str(counter)],
+                root,
+                os.environ.copy(),
+                root / "out",
+                root / "err",
+                timeout_s=10,
+                kill_after_activity_ms=0,
+                freeze_probe=probe,
+                freeze_verify=verify,
+                kill_activity_timeout_s=5,
+                activity_poll_s=0.005,
+            )
+            self.assertEqual(result.kill_trigger, "activity")
+            self.assertTrue(seen)
+            self.assertIsInstance(seen[0], float)
+            self.assertGreater(seen[0], time.monotonic() - 5)
+
     def test_unobserved_freeze_is_recorded_as_not_performed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -344,6 +452,19 @@ class StagedSightingTests(unittest.TestCase):
             self.assertTrue(verify_staged_checkpoint(finalized, roots=[target])["ok"])
             payload.write_bytes(b"changed")
             self.assertFalse(verify_staged_checkpoint(finalized, roots=[target])["ok"])
+
+    def test_finalize_refuses_to_hash_past_the_activity_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target, marker, _payload = _staging_state(Path(tmp))
+            sighting = staged_clone_sighting([target], 0x12345, 0)
+            self.assertIsNotNone(sighting)
+            self.assertIsNone(
+                finalize_staged_checkpoint(
+                    sighting,
+                    roots=[target],
+                    deadline=time.monotonic() - 1.0,
+                )
+            )
 
     def test_intent_only_record_is_not_a_staged_sighting(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -575,6 +696,67 @@ class FaultFixtureTests(unittest.TestCase):
                 ["wt-00", "wt-01", "wt-02"],
             )
             self.assertTrue(fixture.restore()["structural_equal"])
+
+    def test_fixture_uses_a_private_cargo_home_and_reclaims_owned_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            measured = root / "measured"
+            measured.mkdir()
+            source = root / "snapshot-initial"
+            source_home = root / "measured-cargo-home"
+            for index in range(2):
+                worktree = source / "worktrees" / f"wt-{index:02d}"
+                (worktree / "target" / "debug" / "deps").mkdir(parents=True)
+                (worktree / "target" / "debug" / "deps" / "lib.rlib").write_bytes(
+                    b"artifact-%d" % index
+                )
+            source_home.mkdir()
+            (source_home / "config.toml").write_text("[net]\noffline = true\n")
+            (source_home / "registry-marker").write_text("registry")
+            cargo = self.FakeCargo()
+            created = []
+
+            def factory(home, logs):
+                created.append((home, logs))
+                return cargo
+
+            fixture = FaultFixture(
+                measured,
+                source_snapshot=source,
+                cargo_home_source=source_home,
+                cargo_factory=factory,
+            )
+            state = fixture.ensure(cargo, 7, lambda run, roots: [0, 1])
+            self.assertEqual(len(created), 1)
+            self.assertEqual(created[0][0], fixture.base / "cargo-home")
+            self.assertTrue((fixture.base / "cargo-home" / "registry-marker").is_file())
+            self.assertEqual(
+                state["cargo_home"]["isolated_from"], str(source_home)
+            )
+            self.assertIs(fixture.cargo, cargo)
+            self.assertTrue(fixture.verify_warm()["ok"])
+            reclaimed = fixture.reclaim()
+            self.assertTrue(reclaimed["reclaimed"])
+            self.assertFalse(fixture.base.exists())
+
+    def test_fixture_setup_failure_reclaims_its_owned_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            measured = root / "measured"
+            measured.mkdir()
+            source = root / "snapshot-initial"
+            (source / "worktrees" / "wt-00" / "target" / "debug" / "deps").mkdir(
+                parents=True
+            )
+            fixture = FaultFixture(
+                measured,
+                source_snapshot=source,
+                cargo_home_source=root / "missing-cargo-home",
+                cargo_factory=lambda home, logs: object(),
+            )
+            with self.assertRaises(ExperimentError):
+                fixture.ensure(self.FakeCargo(), 7, lambda run, roots: [0])
+            self.assertFalse(fixture.base.exists())
 
     def test_fixture_warm_snapshot_restores_same_paths_and_never_measured(self):
         with tempfile.TemporaryDirectory() as tmp:

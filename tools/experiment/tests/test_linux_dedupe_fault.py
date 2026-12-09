@@ -413,6 +413,27 @@ class AbiParserTests(unittest.TestCase):
         self.assertEqual(caught.exception.errno, errno.EPERM)
         self.assertEqual(caught.exception.errno_name, "EPERM")
 
+    def test_child_traceme_uses_the_real_zero_pid_signature(self) -> None:
+        calls = []
+
+        class FakePtrace:
+            def __call__(self, request, pid, address, data):
+                calls.append((request, pid, address, data))
+                return 0
+
+        previous = fault._PTRACE_FUNCTION
+        fault._PTRACE_FUNCTION = FakePtrace()
+        try:
+            fault._child_traceme()
+        finally:
+            fault._PTRACE_FUNCTION = previous
+        self.assertEqual(len(calls), 1, calls)
+        request, pid, address, data = calls[0]
+        self.assertEqual(request, fault.PTRACE_TRACEME)
+        self.assertEqual(pid, 0)
+        self.assertIsNone(address.value)
+        self.assertIsNone(data.value)
+
 
 class SpawnCleanupTests(unittest.TestCase):
     def _witness(self) -> fault._Witness:

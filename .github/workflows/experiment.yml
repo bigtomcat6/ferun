@@ -503,6 +503,12 @@ jobs:
         if: matrix.provision != 'windows'
         shell: python
         env:
+          # The native fault witness requires its evidence root outside the
+          # measured APFS/loop fixture and on a different device.  This is the
+          # same protected runner-temp location used by the short regression;
+          # the harness verifies containment/device separation before writing.
+          FERUN_INVOCATION_EVIDENCE_ROOT: ${{ runner.temp }}/ferun-invocation-evidence
+          FERUN_EXPERIMENT_PLATFORM: ${{ matrix.platform }}
           # Build the bundle directly on the runner-temp host volume.  The
           # harness refuses an explicit bundle inside the measured tree or on
           # the measured device, so packaging cannot inflate the measured APFS

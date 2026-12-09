@@ -1553,6 +1553,22 @@ class WorkflowSafetyTests(unittest.TestCase):
             self.text,
         )
 
+    def test_formal_unix_slot_configures_off_volume_invocation_evidence(self):
+        start = self.code.index("  experiment:")
+        end = self.code.index("\n  scenario_compile:", start)
+        job = self.code[start:end]
+        run_step = job.index("Run prepared A/B experiment")
+        tail = job[run_step:]
+        self.assertIn(
+            "FERUN_INVOCATION_EVIDENCE_ROOT: ${{ runner.temp }}/ferun-invocation-evidence",
+            tail,
+        )
+        self.assertIn("FERUN_EXPERIMENT_PLATFORM: ${{ matrix.platform }}", tail)
+        self.assertIn(
+            "FERUN_EXPERIMENT_ARTIFACT_ROOT: ${{ runner.temp }}/ferun-evidence/artifact",
+            tail,
+        )
+
     def test_short_regression_uploads_independent_invocation_evidence(self):
         start = self.code.index("  regression:")
         end = self.code.index("\n  xcode-27-smoke:", start)

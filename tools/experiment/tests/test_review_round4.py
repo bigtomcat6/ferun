@@ -602,9 +602,19 @@ class DedupeKillRecoveryTests(unittest.TestCase):
             fixture_worktrees = []
 
             class FakeFixture:
-                def __init__(self, root_arg, *, source_snapshot):
+                def __init__(
+                    self,
+                    root_arg,
+                    *,
+                    source_snapshot,
+                    cargo_home_source=None,
+                    cargo_factory=None,
+                ):
                     self.base = fixture_base
                     self.run = fixture_base / "run"
+                    self.snapshot = fixture_base / "snapshot-warm"
+                    self.snapshot.mkdir(parents=True, exist_ok=True)
+                    self.cargo = None
                     self._worktrees = []
                     for index in range(2):
                         worktree = self.run / "worktrees" / f"wt-{index:02d}"
@@ -636,15 +646,28 @@ class DedupeKillRecoveryTests(unittest.TestCase):
                     self.restore_calls += 1
                     return {"structural_equal": True}
 
+                def verify_warm(self):
+                    return {"ok": True}
+
+                def reclaim(self):
+                    return {"path": str(self.base), "reclaimed": True}
+
             events = []
             builds = []
             cargo_calls = [0]
+            fixture_calls = [0]
 
             def cargo_process(argv, cwd, env, stdout, stderr, **kwargs):
                 cargo_calls[0] += 1
                 stdout.touch()
                 stderr.touch()
-                if "step-003-" in stdout.name:
+                if str(fixture_base) in str(cwd):
+                    fixture_calls[0] += 1
+                    if fixture_calls[0] == 1:
+                        window = dict(started_unix_ms=10, ended_unix_ms=90)
+                    else:
+                        window = dict(started_unix_ms=400, ended_unix_ms=450)
+                elif "step-003-" in stdout.name:
                     window = dict(started_unix_ms=111, ended_unix_ms=140)
                 elif cargo_calls[0] <= 2:
                     window = dict(started_unix_ms=10, ended_unix_ms=90)
@@ -676,7 +699,12 @@ class DedupeKillRecoveryTests(unittest.TestCase):
                     invoked["process_window"] = dict(started_unix_ms=101, ended_unix_ms=145)
                     return invoked
                 invoked = self._invoked()
-                invoked.update(command=command, apply=True)
+                invoked.update(
+                    command=command,
+                    apply=True,
+                    started_unix_ms=200,
+                    ended_unix_ms=300,
+                )
                 checkpoint = fixture_dest_paths[0]
                 invoked["progress_evidence"][0]["path"] = str(checkpoint.parent / "marker.owner")
                 invoked["progress_evidence"][0]["staged_sha256"] = hashlib.sha256(
@@ -717,18 +745,35 @@ class DedupeKillRecoveryTests(unittest.TestCase):
             self.assertTrue(attempt["landed"], attempt)
             self.assertEqual(attempt["fixture"]["root"], str(fixture_base))
             self.assertEqual(attempt["freeze"]["verified"], True)
+            calibration = attempt["calibration"]
+            self.assertTrue(calibration["sampler_paused"])
+            self.assertIn("df_before", calibration)
+            self.assertIn("df_after", calibration)
+            self.assertTrue(calibration["warm_after"]["ok"])
+            self.assertTrue(calibration["reclaim"]["reclaimed"])
             argv = ("fake-cargo", "build", "--message-format", "json-render-diagnostics")
             # Baselines and the recovery build all run inside the isolated
-            # fixture; no measured worktree is built by the fault cell.
-            self.assertEqual([build[:2] for build in builds[:3]], [
+            # fixture after the measured steps; no measured worktree is built
+            # by the fault cell.
+            fixture_builds = [
+                build for build in builds if str(fixture_base) in build[1]
+            ]
+            measured_indexes = [
+                index for index, build in enumerate(builds)
+                if str(run / "worktrees") in build[1]
+            ]
+            fixture_indexes = [
+                index for index, build in enumerate(builds)
+                if str(fixture_base) in build[1]
+            ]
+            self.assertTrue(measured_indexes, builds)
+            self.assertTrue(fixture_indexes, builds)
+            self.assertLess(max(measured_indexes), min(fixture_indexes), builds)
+            self.assertEqual([build[:2] for build in fixture_builds[:3]], [
                 (argv, str(fixture_worktrees[0])),
                 (argv, str(fixture_worktrees[1])),
                 (argv, str(fixture_worktrees[0])),
             ])
-            self.assertTrue(
-                all(str(fixture_base) in build[1] for build in builds[:3]),
-                builds[:3],
-            )
             fault_roots = [
                 roots for call_site, label, roots in events
                 if call_site == "dedupe-fault-plan"

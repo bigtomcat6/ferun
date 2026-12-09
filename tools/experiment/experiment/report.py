@@ -195,7 +195,15 @@ def _redact_paths(value: Any) -> Any:
         return {
             key: (
                 Path(str(item)).name
-                if key in ("path", "worktree", "run", "snapshot", "source_snapshot", "root")
+                if key in (
+                    "path",
+                    "worktree",
+                    "run",
+                    "snapshot",
+                    "source_snapshot",
+                    "isolated_from",
+                    "root",
+                )
                 and isinstance(item, str)
                 else (
                     [Path(str(part)).name for part in item]
@@ -224,6 +232,28 @@ def _redact_fault(fault: Optional[dict]) -> Optional[dict]:
             clean["freeze"] = _redact_paths(clean["freeze"])
         if isinstance(clean.get("fixture"), dict):
             clean["fixture"] = _redact_paths(clean["fixture"])
+        if isinstance(clean.get("calibration"), dict):
+            calibration = _redact_paths(clean["calibration"])
+            owned = calibration.get("owned_paths")
+            if isinstance(owned, list):
+                calibration["owned_paths"] = [
+                    Path(str(path)).name for path in owned
+                ]
+            clean["calibration"] = calibration
+        isolation = clean.get("isolation")
+        if isinstance(isolation, dict):
+            isolation = dict(isolation)
+            if isinstance(isolation.get("calibration"), dict):
+                isolation_calibration = _redact_paths(
+                    isolation["calibration"]
+                )
+                owned = isolation_calibration.get("owned_paths")
+                if isinstance(owned, list):
+                    isolation_calibration["owned_paths"] = [
+                        Path(str(path)).name for path in owned
+                    ]
+                isolation["calibration"] = isolation_calibration
+            clean["isolation"] = isolation
         argv = clean.get("argv")
         if isinstance(argv, list):
             clean["argv"] = [Path(str(item)).name for item in argv]

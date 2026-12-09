@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from experiment.arms import (
     DiskSampler,
     ExperimentError,
+    _fault_capability_for_filesystem,
     arm_order_for,
     dedupe_fault_capability,
     dedupe_only_verdict,
@@ -611,6 +612,18 @@ class CapabilityTests(unittest.TestCase):
         self.assertTrue(capability["supported"], capability)
         self.assertEqual(capability["status"], "supported")
 
+    def test_unsupported_linux_filesystem_blocks_before_fixture_setup(self):
+        capability = dedupe_fault_capability("Linux")
+        with patch(
+            "experiment.arms.fixture_volume_root",
+            side_effect=RuntimeError("fixture mount is btrfs, not xfs"),
+        ):
+            blocked = _fault_capability_for_filesystem(capability, Path("/measured"))
+        self.assertFalse(blocked["supported"])
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertIn("XFS", blocked["reason"])
+        self.assertIn("btrfs", blocked["reason"])
+
 
 class KillEvidenceTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
@@ -960,6 +973,21 @@ class BackgroundStopTests(unittest.TestCase):
         self.assertTrue(status["stopped"], status)
         self.assertGreaterEqual(status["cancelled"], 1)
         self.assertGreaterEqual(Runner.cancelled, 1)
+
+
+class DiskSamplerPauseTests(unittest.TestCase):
+    def test_paused_sampler_takes_no_measurement_of_fixture_allocation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sampler = DiskSampler(Path(tmp))
+            sampler.sample_once()
+            before = len(sampler.samples)
+            sampler.pause()
+            sampler.sample_once()
+            self.assertEqual(len(sampler.samples), before)
+            sampler.resume()
+            sampler.sample_once()
+            self.assertEqual(len(sampler.samples), before + 1)
+            self.assertEqual(sampler.pause_count, 1)
 
 
 if __name__ == "__main__":

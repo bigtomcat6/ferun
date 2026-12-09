@@ -1722,6 +1722,12 @@ def _ptrace(request: int, pid: int, address: int = 0, data: int = 0) -> int:
     return int(result)
 
 
+def _child_traceme() -> None:
+    """Make the forked child traced.  ``PTRACE_TRACEME`` always uses pid 0."""
+
+    _ptrace(PTRACE_TRACEME, 0)
+
+
 def _wait_status(
     pid: int,
     deadline: float,
@@ -2015,7 +2021,7 @@ class _Witness:
             try:
                 os.close(error_read)
                 stage = 1
-                _ptrace(PTRACE_TRACEME)
+                _child_traceme()
                 stage = 2
                 devnull = os.open(os.devnull, os.O_RDONLY)
                 os.dup2(devnull, 0)

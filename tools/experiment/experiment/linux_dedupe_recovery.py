@@ -39,10 +39,12 @@ from .linux_dedupe_fault import (
 from .util import sha256_file
 
 LINUX_FAULT_SCHEMA = "ferun.experiment.linux-dedupe-recovery/v1"
+# Only a native permission/availability denial is a blocked gate.  A lost
+# child, ownership failure, or invalid ABI is a hard fault-evidence failure,
+# never a permission result that could be reported as a pass.
 PTRACE_BLOCK_CODES = {
     "ptrace_permission_denied",
     "ptrace_syscall_info_unavailable",
-    "ptrace_child_lost",
 }
 FIDEDUPERANGE_IOCTL = 0xC0189436
 SNAPSHOT_FIELDS = ("exists", "regular", "dev", "ino", "size", "mtime_ns", "sha256")

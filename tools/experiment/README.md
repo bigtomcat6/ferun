@@ -153,7 +153,14 @@ Fault injection is driven by schedule candidates, not ad-hoc timing:
   own-child `PTRACE_SYSCALL`/`PTRACE_GET_SYSCALL_INFO` witness observes live
   `FIDEDUPERANGE` ioctls, proves one whole-file audited completion and a
   distinct later syscall entry, then sends the real `SIGKILL`; chunks are not
-  counted as operations, and a ptrace errno is a blocked gate, not a retry.
+  counted as operations, and only a native ptrace permission/availability
+  errno is a blocked gate, not a retry. A lost child or ownership/ABI failure
+  remains a hard evidence failure.
+  The fixture's private Cargo home, worktree tree, warm snapshot, and logs are
+  owned calibration state: disk sampling pauses before allocation, records
+  explicit before/after boundaries, proves the same warm snapshot after the
+  attempt, and reclaims only those paths on success or failure. The final `df`
+  sample is taken after reclaim.
 - **Build kill** — at the same build/release candidate index, both arms
   start the build and kill it after observed activity. Both arms use the
   same candidate order; the landed step indices are recorded. Measured Cargo
@@ -197,14 +204,16 @@ the dedupe pass is a zero-rebuild failure.
 - Cargo observations are self-contained (`cargo_messages` summaries plus
   raw JSONL paths) because the Ferun report schema is still provisional.
 
-### Per-invocation evidence (short regression)
+### Per-invocation evidence (short regression and formal Unix cells)
 
 `FERUN_INVOCATION_EVIDENCE_ROOT` enables a one-record-per-invocation ledger
-for every real `gc`/`dedupe` process. The short regression sets it to
-`$RUNNER_TEMP/ferun-invocation-evidence`, which is outside the measured APFS
-or loop-volume fixture and is uploaded as its own artifact with `if: always()`.
-The harness refuses a root that is inside (or contains) the measured tree or
-that shares its device, so the writer cannot inflate the measured volume.
+for every real `gc`/`dedupe` process. The short regression and the formal Unix
+cell set it to `$RUNNER_TEMP/ferun-invocation-evidence`, which is outside the
+measured APFS or loop-volume fixture; the short regression uploads it as its
+own artifact with `if: always()`. The harness refuses a root that is inside
+(or contains) the measured tree or that shares its device, so the writer
+cannot inflate the measured volume. The formal Linux witness requires this
+off-volume root for its dedicated fault evidence directory.
 
 Each record has a unique ID and carries the seed, platform label, arm, repeat,
 step, call-site (`maintenance-between`, `maintenance-background`,
