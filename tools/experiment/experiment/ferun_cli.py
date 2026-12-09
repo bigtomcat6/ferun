@@ -67,14 +67,70 @@ def _hash_regular_nofollow(path: Path, expected: Sequence[int]) -> Optional[str]
         return None
 
 
-def staged_clone_checkpoint(paths: Iterable[Path], pid: int, since_ns: int) -> Optional[dict]:
-    """Match the backend's post-clone owner record and its still-staged inode.
+def _parse_staging_owner(record: bytes) -> Optional[Dict[str, Any]]:
+    """Parse the exact macOS staging owner record (cheaply, without hashing)."""
+    try:
+        text = record.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    lines = text.splitlines()
+    if len(lines) < 8 or lines[0] != "ferun-clone-stage-v1" or lines[1] != "version 1":
+        return None
+    if not lines[2].startswith("state "):
+        return None
+    state = lines[2].removeprefix("state ")
+    if state not in ("intent", "pending", "staged"):
+        return None
+    try:
+        parent_dev, parent_ino = (int(value) for value in lines[3].removeprefix("parent ").split(" "))
+        transaction = lines[4].removeprefix("transaction ")
+        transaction_dev, transaction_ino = (
+            int(value) for value in lines[5].removeprefix("transaction-id ").split(" ")
+        )
+        staged_name = lines[6].removeprefix("staged ")
+    except (ValueError, AttributeError):
+        return None
+    if lines[7].startswith("staged-id "):
+        try:
+            staged_id = [int(value) for value in lines[7].removeprefix("staged-id ").split(" ")]
+        except ValueError:
+            return None
+        if len(staged_id) != 3:
+            return None
+        tail = lines[8:]
+        if tail != ["end"]:
+            return None
+    elif state == "staged":
+        return None
+    else:
+        staged_id = None
+        if lines[7:] != ["end"]:
+            return None
+    return {
+        "state": state,
+        "parent_dev": parent_dev,
+        "parent_ino": parent_ino,
+        "transaction": transaction,
+        "transaction_dev": transaction_dev,
+        "transaction_ino": transaction_ino,
+        "staged_name": staged_name,
+        "staged_id": staged_id,
+    }
 
-    The returned identities and digests are the checkpoint.  They are
-    revalidated by :func:`verify_staged_checkpoint` after termination instead
-    of rescanning for a different transaction.
+
+def staged_clone_sighting(
+    paths: Iterable[Path], pid: int, since_ns: int
+) -> Optional[dict]:
+    """Cheap first sighting of this exact PID's already-staged clone.
+
+    Only names and metadata are inspected: the owner record is read (bounded
+    to 4 KiB) and its state must already be ``staged``.  Nothing is hashed.
+    That makes the sighting fast enough to be followed immediately by an exact
+    ``SIGSTOP`` before slow content checks can lose the transaction.
     """
-    name_pattern = re.compile(rf"\.ferun-clone-v1\.{pid:08x}\.[0-9a-f]{{16}}\.[0-9a-f]{{8}}\.owner")
+    name_pattern = re.compile(
+        rf"\.ferun-clone-v1\.{pid:08x}\.[0-9a-f]{{16}}\.[0-9a-f]{{8}}\.owner"
+    )
     for parent in paths:
         try:
             markers = list(parent.iterdir())
@@ -86,49 +142,190 @@ def staged_clone_checkpoint(paths: Iterable[Path], pid: int, since_ns: int) -> O
             name = marker.name.removesuffix(".owner")
             transaction = parent / name
             try:
-                p = parent.lstat()
-                t = transaction.lstat()
-                if not stat.S_ISDIR(p.st_mode) or not stat.S_ISDIR(t.st_mode):
+                parent_stat = parent.lstat()
+                marker_before = marker.lstat()
+                if (
+                    not stat.S_ISDIR(parent_stat.st_mode)
+                    or not stat.S_ISREG(marker_before.st_mode)
+                    or marker_before.st_nlink != 1
+                    or marker_before.st_size > 4096
+                ):
                     continue
-                with os.fdopen(os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as owner:
-                    m = os.fstat(owner.fileno())
-                    born_ns = getattr(m, "st_birthtime_ns", None)
+                with os.fdopen(
+                    os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+                ) as owner:
+                    owner_stat = os.fstat(owner.fileno())
+                    born_ns = getattr(owner_stat, "st_birthtime_ns", None)
                     if born_ns is None:
-                        born_ns = int(m.st_birthtime * 1e9) if hasattr(m, "st_birthtime") else m.st_ctime_ns
-                    if (not stat.S_ISREG(m.st_mode) or m.st_nlink != 1
-                            or born_ns < since_ns or m.st_size > 4096):
+                        born_ns = (
+                            int(owner_stat.st_birthtime * 1e9)
+                            if hasattr(owner_stat, "st_birthtime")
+                            else owner_stat.st_ctime_ns
+                        )
+                    if (
+                        not stat.S_ISREG(owner_stat.st_mode)
+                        or owner_stat.st_nlink != 1
+                        or born_ns < since_ns
+                        or owner_stat.st_size > 4096
+                    ):
                         continue
                     record = owner.read(4097)
-                staged_path = transaction / "staged.lock"
+                marker_after = marker.lstat()
+                if (
+                    marker_before.st_dev,
+                    marker_before.st_ino,
+                    marker_before.st_mtime_ns,
+                    marker_before.st_size,
+                ) != (
+                    marker_after.st_dev,
+                    marker_after.st_ino,
+                    marker_after.st_mtime_ns,
+                    marker_after.st_size,
+                ):
+                    continue
+                parsed = _parse_staging_owner(record)
+                if parsed is None or parsed["state"] != "staged":
+                    continue
+                if parsed["transaction"] != name or parsed["staged_name"] != "staged.lock":
+                    continue
+                if parsed["parent_dev"] != parent_stat.st_dev or parsed["parent_ino"] != parent_stat.st_ino:
+                    continue
+                transaction_stat = transaction.lstat()
+                if (
+                    not stat.S_ISDIR(transaction_stat.st_mode)
+                    or transaction_stat.st_dev != parsed["transaction_dev"]
+                    or transaction_stat.st_ino != parsed["transaction_ino"]
+                ):
+                    continue
+                staged_path = transaction / parsed["staged_name"]
                 staged = staged_path.lstat()
-                if not stat.S_ISREG(staged.st_mode) or staged.st_nlink != 1 or staged.st_dev != p.st_dev:
-                    continue
-                expected = (
-                    "ferun-clone-stage-v1\nversion 1\nstate staged\n"
-                    f"parent {p.st_dev} {p.st_ino}\ntransaction {name}\n"
-                    f"transaction-id {t.st_dev} {t.st_ino}\nstaged staged.lock\n"
-                    f"staged-id {staged.st_dev} {staged.st_ino} {staged.st_size}\nend\n"
-                ).encode()
-                current = marker.lstat()
-                if record != expected or (
-                    current.st_dev, current.st_ino, current.st_mtime_ns, current.st_size
-                ) != (m.st_dev, m.st_ino, m.st_mtime_ns, m.st_size):
-                    continue
-                staged_hash = _hash_regular_nofollow(staged_path, _identity_of(staged))
-                if staged_hash is None:
+                if (
+                    not stat.S_ISREG(staged.st_mode)
+                    or staged.st_nlink != 1
+                    or staged.st_dev != parent_stat.st_dev
+                    or [staged.st_dev, staged.st_ino, staged.st_size] != parsed["staged_id"]
+                ):
                     continue
                 return {
-                    "kind": "macos-staged-clone", "path": str(marker),
-                    "size": staged.st_size, "staged_id": _identity_of(staged),
-                    "staged_sha256": staged_hash,
-                    "marker_id": [m.st_dev, m.st_ino],
-                    "marker_mtime_ns": m.st_mtime_ns,
+                    "kind": "macos-staged-clone-sighting",
+                    "path": str(marker),
+                    "size": int(staged.st_size),
+                    "staged_name": parsed["staged_name"],
+                    "staged_id": parsed["staged_id"],
+                    "marker_id": [marker_before.st_dev, marker_before.st_ino],
+                    "marker_mtime_ns": marker_before.st_mtime_ns,
                     "owner_sha256": hashlib.sha256(record).hexdigest(),
-                    "transaction_id": [t.st_dev, t.st_ino],
+                    "transaction_id": [transaction_stat.st_dev, transaction_stat.st_ino],
                 }
             except OSError:
                 continue
     return None
+
+
+def finalize_staged_checkpoint(
+    evidence: Any, *, roots: Iterable[Path] = ()
+) -> Optional[dict]:
+    """Revalidate a sighting and hash its staged bytes while the child is stopped.
+
+    No rescan is allowed: the exact marker, transaction, staged inode, owner
+    record bytes, and staged content must be unchanged from the sighting that
+    triggered the freeze.  A mismatch is a lost checkpoint, never a kill.
+    """
+    if (
+        not isinstance(evidence, dict)
+        or evidence.get("kind") != "macos-staged-clone-sighting"
+    ):
+        return None
+    marker_value = evidence.get("path")
+    marker_id = evidence.get("marker_id")
+    transaction_id = evidence.get("transaction_id")
+    staged_id = evidence.get("staged_id")
+    owner_sha256 = evidence.get("owner_sha256")
+    marker_mtime_ns = evidence.get("marker_mtime_ns")
+    if (
+        not isinstance(marker_value, str)
+        or not os.path.isabs(marker_value)
+        or not isinstance(marker_id, list)
+        or len(marker_id) != 2
+        or not isinstance(transaction_id, list)
+        or len(transaction_id) != 2
+        or not isinstance(staged_id, list)
+        or len(staged_id) != 3
+        or not isinstance(owner_sha256, str)
+        or len(owner_sha256) != 64
+        or type(marker_mtime_ns) is not int
+    ):
+        return None
+    marker = Path(marker_value)
+    root_values = [Path(root) for root in roots]
+    if root_values and marker.parent not in root_values:
+        return None
+    transaction = marker.parent / marker.name.removesuffix(".owner")
+    try:
+        marker_before = marker.lstat()
+        if (
+            not stat.S_ISREG(marker_before.st_mode)
+            or marker_before.st_nlink != 1
+            or [marker_before.st_dev, marker_before.st_ino] != marker_id
+            or marker_before.st_mtime_ns != marker_mtime_ns
+            or marker_before.st_size > 4096
+        ):
+            return None
+        transaction_after = transaction.lstat()
+        if (
+            not stat.S_ISDIR(transaction_after.st_mode)
+            or [transaction_after.st_dev, transaction_after.st_ino] != transaction_id
+        ):
+            return None
+        staged_path = transaction / str(evidence.get("staged_name") or "staged.lock")
+        staged_after = staged_path.lstat()
+        if (
+            not stat.S_ISREG(staged_after.st_mode)
+            or staged_after.st_nlink != 1
+            or _identity_of(staged_after) != staged_id
+        ):
+            return None
+        staged_hash = _hash_regular_nofollow(staged_path, staged_id)
+        if staged_hash is None:
+            return None
+        with os.fdopen(
+            os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+        ) as owner:
+            owner_now = os.fstat(owner.fileno())
+            record = owner.read(4097)
+        if (
+            [owner_now.st_dev, owner_now.st_ino] != marker_id
+            or owner_now.st_mtime_ns != marker_mtime_ns
+            or hashlib.sha256(record).hexdigest() != owner_sha256
+        ):
+            return None
+    except OSError:
+        return None
+    return {
+        "kind": "macos-staged-clone",
+        "path": str(marker),
+        "size": int(staged_after.st_size),
+        "staged_name": str(evidence.get("staged_name") or "staged.lock"),
+        "staged_id": staged_id,
+        "staged_sha256": staged_hash,
+        "marker_id": marker_id,
+        "marker_mtime_ns": marker_mtime_ns,
+        "owner_sha256": owner_sha256,
+        "transaction_id": transaction_id,
+    }
+
+
+def staged_clone_checkpoint(paths: Iterable[Path], pid: int, since_ns: int) -> Optional[dict]:
+    """Match the backend's post-clone owner record and its still-staged inode.
+
+    The returned identities and digests are the checkpoint.  They are
+    revalidated by :func:`verify_staged_checkpoint` after termination instead
+    of rescanning for a different transaction.
+    """
+    sighting = staged_clone_sighting(paths, pid, since_ns)
+    if sighting is None:
+        return None
+    return finalize_staged_checkpoint(sighting, roots=paths)
 
 
 def verify_staged_checkpoint(
@@ -481,6 +678,60 @@ class FerunRunner:
             return 0
         return self.registry.cancel_all()
 
+    def scrubbed_env(self) -> Dict[str, str]:
+        """The exact environment used for every Ferun child, without scope leaks."""
+
+        env = os.environ.copy()
+        for key in SCRUB_ENV:
+            env.pop(key, None)
+        return env
+
+    def mutation_argv(
+        self,
+        command: str,
+        roots: Sequence[os.PathLike],
+        audit_path: os.PathLike,
+        *,
+        apply: bool,
+    ) -> Dict[str, Any]:
+        """Build and validate the exact mutation argv without running it.
+
+        Callers that must own the child directly (the Linux ptrace witness)
+        use this so the executed argv is byte-for-byte the same surface the
+        ordinary ``mutate`` path would run, with the same apply/scope/audit
+        validation.
+        """
+
+        if command not in ("gc", "dedupe"):
+            raise FerunError(f"unsupported mutation command {command!r}")
+        if apply and not self.allow_apply:
+            raise FerunError("--apply is disabled; explicit allow_apply is required")
+        canonical_roots = self._roots(roots)
+        if apply:
+            # Explicit canonical direct target roots only: no --config, no
+            # project paths, and no inherited directory override can widen
+            # or reshape the mutation scope.
+            canonical_roots = validate_apply_target_roots(
+                canonical_roots, allowed_parent=self.allowed_target_parent
+            )
+            audit = Path(validate_audit_parent(audit_path, canonical_roots))
+        else:
+            audit = Path(audit_path)
+        # The config supplies ages/excludes only.  Explicit positional roots
+        # take precedence over any config roots, and the apply resolver
+        # ignores inherited directory overrides, so scope cannot widen.
+        argv = [self.binary, command, "--json", "--config", self.config_path]
+        if apply:
+            argv.extend(["--apply", "--audit", str(audit)])
+        argv.extend(canonical_roots)
+        return {
+            "argv": argv,
+            "audit": audit,
+            "roots": canonical_roots,
+            "apply": bool(apply),
+            "env": self.scrubbed_env(),
+        }
+
     def _run(
         self,
         argv: Sequence[str],
@@ -498,6 +749,8 @@ class FerunRunner:
         kill_activity_timeout_s: float = 30.0,
         activity_probe: Optional[Any] = None,
         activity_recheck: bool = False,
+        freeze_probe: Optional[Any] = None,
+        freeze_verify: Optional[Any] = None,
         activity_poll_s: float = 0.01,
         overlap_role: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -515,9 +768,7 @@ class FerunRunner:
             prefix.parent.mkdir(parents=True, exist_ok=True)
             stdout_path = prefix.with_suffix(".stdout")
             stderr_path = prefix.with_suffix(".stderr")
-        env = os.environ.copy()
-        for key in SCRUB_ENV:
-            env.pop(key, None)
+        env = self.scrubbed_env()
         result = run_process(
             argv,
             Path.cwd(),
@@ -532,6 +783,8 @@ class FerunRunner:
             activity_max_depth=activity_max_depth,
             activity_probe=activity_probe,
             activity_recheck=activity_recheck,
+            freeze_probe=freeze_probe,
+            freeze_verify=freeze_verify,
             activity_poll_s=activity_poll_s,
             kill_activity_timeout_s=kill_activity_timeout_s,
             registry=self.registry,
@@ -566,6 +819,7 @@ class FerunRunner:
             "activity_observed": result.activity_observed,
             "kill_trigger": result.kill_trigger,
             "progress_evidence": result.progress_evidence,
+            "freeze": result.freeze_evidence,
             "termination": result.termination,
             "timed_out": result.timed_out,
             "stdout_path": result.stdout_path,
@@ -634,28 +888,12 @@ class FerunRunner:
     ) -> Dict[str, Any]:
         if command not in ("gc", "dedupe"):
             raise FerunError(f"unsupported mutation command {command!r}")
-        if apply and not self.allow_apply:
-            raise FerunError("--apply is disabled; explicit allow_apply is required")
-        canonical_roots = self._roots(roots)
-        if apply:
-            # Explicit canonical direct target roots only: no --config, no
-            # project paths, and no inherited directory override can widen
-            # or reshape the mutation scope.
-            canonical_roots = validate_apply_target_roots(
-                canonical_roots, allowed_parent=self.allowed_target_parent
-            )
-            audit = Path(validate_audit_parent(audit_path, canonical_roots))
-        else:
-            audit = Path(audit_path)
+        resolved = self.mutation_argv(command, roots, audit_path, apply=apply)
+        argv = resolved["argv"]
+        audit = resolved["audit"]
+        canonical_roots = resolved["roots"]
         before_state = audit_file_state(audit)
         before = int(before_state["size"]) if before_state.get("exists") is True else 0
-        # The config supplies ages/excludes only.  Explicit positional roots
-        # take precedence over any config roots, and the apply resolver
-        # ignores inherited directory overrides, so scope cannot widen.
-        argv = [self.binary, command, "--json", "--config", self.config_path]
-        if apply:
-            argv.extend(["--apply", "--audit", str(audit)])
-        argv.extend(canonical_roots)
         default_activity = [audit, *[Path(path) for path in canonical_roots]]
         # An explicit empty sequence means "no filesystem scan"; only an
         # omitted argument falls back to the invocation's own audit file.
@@ -682,12 +920,18 @@ class FerunRunner:
             return None
 
         staging_dirs: tuple = ()
+        probe: Optional[Any] = None
+        freeze_probe: Optional[Any] = None
+        freeze_verify: Optional[Any] = None
         if staged_progress:
             staging_dirs = tuple(scan_paths)
-            probe = lambda pid, started: staged_clone_checkpoint(staging_dirs, pid, started)
-            activity_recheck: Any = lambda evidence: verify_staged_checkpoint(
-                evidence, roots=staging_dirs, check_content=False
-            )["ok"]
+            freeze_probe = lambda pid, started: staged_clone_sighting(
+                staging_dirs, pid, started
+            )
+            freeze_verify = lambda evidence: finalize_staged_checkpoint(
+                evidence, roots=staging_dirs
+            )
+            activity_recheck: Any = False
         else:
             probe = _audit_probe if audit_progress else None
             activity_recheck = False
@@ -712,6 +956,8 @@ class FerunRunner:
             kill_activity_timeout_s=kill_activity_timeout_s,
             activity_probe=probe,
             activity_recheck=activity_recheck,
+            freeze_probe=freeze_probe,
+            freeze_verify=freeze_verify,
             overlap_role=call_site if apply and call_site in (
                 "maintenance-background", "maintenance-between"
             ) else None,

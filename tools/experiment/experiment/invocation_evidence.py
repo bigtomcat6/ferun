@@ -855,6 +855,7 @@ class InvocationEvidence:
                 "kill_trigger": invocation.get("kill_trigger"),
                 "termination": invocation.get("termination"),
                 "progress_evidence": invocation.get("progress_evidence"),
+                "freeze": invocation.get("freeze"),
                 "stream_errors": invocation.get("stream_errors"),
                 "report": invocation.get("report"),
                 "report_parse": invocation.get("report_parse"),

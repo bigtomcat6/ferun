@@ -574,19 +574,15 @@ class ScheduledOverlapTests(unittest.TestCase):
 
 class DedupeKillRecoveryTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "requires POSIX kill evidence")
-    def test_arm_brackets_kill_with_real_cargo_runner_without_warming_build_kill(self):
+    def test_arm_isolates_native_fault_on_fresh_warm_fixture_and_keeps_control(self):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             root = Path(tmp).resolve()
             run = root / "run"
-            protected = run / "worktrees" / "wt-00"
-            affected = run / "worktrees" / "wt-01"
-            parent = affected / "target" / "debug" / "deps"
-            parent.mkdir(parents=True)
-            protected_dest = protected / "target" / "debug" / "deps" / "lib.rlib"
-            protected_dest.parent.mkdir(parents=True)
-            protected_dest.write_bytes(b"old artifact")
-            dest = parent / "lib.rlib"
-            dest.write_bytes(b"old artifact")
+            measured = run / "worktrees" / "wt-01"
+            measured_parent = measured / "target" / "debug" / "deps"
+            measured_parent.mkdir(parents=True)
+            measured_dest = measured_parent / "lib.rlib"
+            measured_dest.write_bytes(b"measured artifact")
             schedule = {"steps": [
                 {"index": 1, "kind": "check", "worktree": 0, "concurrent_dedupe": True},
                 {"index": 2, "kind": "build", "worktree": 0},
@@ -599,39 +595,93 @@ class DedupeKillRecoveryTests(unittest.TestCase):
             context = dict(root=str(root), run=str(run), logs=str(root / "logs"),
                            results=str(root / "results"), config_path=str(root / "config"),
                            pins_path=str(root / "pins"), cargo_bin="fake-cargo",
-                           cargo_home=str(root / "cargo-home"), mode="formal")
+                           cargo_home=str(root / "cargo-home"), mode="formal",
+                           snapshot=str(root / "snapshot-initial"))
+            fixture_base = root / "fault-fixture"
+            fixture_dest_paths = []
+            fixture_worktrees = []
+
+            class FakeFixture:
+                def __init__(self, root_arg, *, source_snapshot):
+                    self.base = fixture_base
+                    self.run = fixture_base / "run"
+                    self._worktrees = []
+                    for index in range(2):
+                        worktree = self.run / "worktrees" / f"wt-{index:02d}"
+                        parent = worktree / "target" / "debug" / "deps"
+                        parent.mkdir(parents=True)
+                        dest = parent / "lib.rlib"
+                        dest.write_bytes(b"fixture artifact %d" % index)
+                        self._worktrees.append(worktree)
+                        fixture_worktrees.append(worktree)
+                        fixture_dest_paths.append(dest)
+                    self.ensure_calls = 0
+                    self.restore_calls = 0
+                    self.selected = [0, 1]
+
+                def worktrees(self):
+                    return list(self._worktrees)
+
+                def worktree(self, index):
+                    return self._worktrees[index]
+
+                def roots(self):
+                    return [worktree / "target" for worktree in self._worktrees]
+
+                def ensure(self, cargo, step_index, selector=None):
+                    self.ensure_calls += 1
+                    return {"warm": "fake"}
+
+                def restore(self):
+                    self.restore_calls += 1
+                    return {"structural_equal": True}
+
             events = []
+            builds = []
+            cargo_calls = [0]
 
             def cargo_process(argv, cwd, env, stdout, stderr, **kwargs):
-                fault = kwargs["kill_after_activity_ms"] is not None
-                events.append((tuple(argv), cwd, fault))
-                start = {1: 10, 3: 210}.get(len(events), 260)
+                cargo_calls[0] += 1
                 stdout.touch()
                 stderr.touch()
-                process_window = (dict(started_unix_ms=111, ended_unix_ms=140)
-                                  if "step-003-" in stdout.name else {})
-                return ProcessResult(argv, str(cwd), start, start + 10, 10, 0,
-                                     str(stdout), str(stderr), pid=2345, process_window=process_window)
+                if "step-003-" in stdout.name:
+                    window = dict(started_unix_ms=111, ended_unix_ms=140)
+                elif cargo_calls[0] <= 2:
+                    window = dict(started_unix_ms=10, ended_unix_ms=90)
+                else:
+                    window = dict(started_unix_ms=210, ended_unix_ms=250)
+                builds.append((tuple(argv), str(cwd), window))
+                return ProcessResult(argv, str(cwd), window["started_unix_ms"],
+                                     window["ended_unix_ms"], 10, 0,
+                                     str(stdout), str(stderr), pid=2345,
+                                     process_window=window)
 
             def mutate(command, roots, audit, **kwargs):
-                if kwargs["call_site"] == "dedupe-fault-plan":
+                call_site = kwargs["call_site"]
+                events.append(
+                    (call_site, kwargs.get("label"), tuple(str(value) for value in roots))
+                )
+                if call_site == "dedupe-fault-plan":
                     return {"exit_code": 0, "report_fresh": True, "report": {
                         "status": "dry-run", "complete": True, "items": [
                             {"status": "planned", "action": "dedupe-clone", "path": str(path)}
-                            for path in (protected_dest, dest)
-                    ]}}
-                if kwargs["call_site"] != "concurrent-dedupe":
+                            for path in fixture_dest_paths
+                        ]
+                    }}
+                if call_site != "concurrent-dedupe":
                     return {"command": command}
                 if kwargs["step_index"] == 3:
                     invoked = _refusal(audit.parent, audit_path=str(audit))
                     invoked["report"]["config"]["audit"] = str(audit)
                     invoked["process_window"] = dict(started_unix_ms=101, ended_unix_ms=145)
                     return invoked
-                events.append("dedupe-kill")
                 invoked = self._invoked()
                 invoked.update(command=command, apply=True)
-                invoked["progress_evidence"][0]["path"] = str(parent / "marker.owner")
-                invoked["progress_evidence"][0]["staged_sha256"] = hashlib.sha256(dest.read_bytes()).hexdigest()
+                checkpoint = fixture_dest_paths[0]
+                invoked["progress_evidence"][0]["path"] = str(checkpoint.parent / "marker.owner")
+                invoked["progress_evidence"][0]["staged_sha256"] = hashlib.sha256(
+                    checkpoint.read_bytes()
+                ).hexdigest()
                 return invoked
 
             values = {
@@ -645,9 +695,11 @@ class DedupeKillRecoveryTests(unittest.TestCase):
                 "BackgroundMaintenance.stop": {"stopped": True},
                 "DiskSampler.start": None, "DiskSampler.stop": None,
                 "InvocationEvidence.from_context": None,
+                "cargo_fingerprint_root": (None, "test"),
             }
             for name, value in values.items():
                 stack.enter_context(patch(f"experiment.arms.{name}", return_value=value))
+            stack.enter_context(patch("experiment.arms.FaultFixture", FakeFixture))
             ferun = stack.enter_context(patch("experiment.arms.FerunRunner")).return_value
             ferun.evidence = None
             ferun.registry = None
@@ -663,10 +715,34 @@ class DedupeKillRecoveryTests(unittest.TestCase):
             result = run_arm(context, "b", repeat_index=0, ferun_bin="unused", allow_apply=True)
             attempt = result["dedupe_faults"]["attempts"][0]
             self.assertTrue(attempt["landed"], attempt)
+            self.assertEqual(attempt["fixture"]["root"], str(fixture_base))
+            self.assertEqual(attempt["freeze"]["verified"], True)
             argv = ("fake-cargo", "build", "--message-format", "json-render-diagnostics")
-            self.assertEqual(events[:3], [(argv, affected, False), "dedupe-kill", (argv, affected, False)])
-            self.assertEqual([e for e in events if isinstance(e, tuple) and e[:2] == (argv, protected)],
-                             [(argv, protected, True)])
+            # Baselines and the recovery build all run inside the isolated
+            # fixture; no measured worktree is built by the fault cell.
+            self.assertEqual([build[:2] for build in builds[:3]], [
+                (argv, str(fixture_worktrees[0])),
+                (argv, str(fixture_worktrees[1])),
+                (argv, str(fixture_worktrees[0])),
+            ])
+            self.assertTrue(
+                all(str(fixture_base) in build[1] for build in builds[:3]),
+                builds[:3],
+            )
+            fault_roots = [
+                roots for call_site, label, roots in events
+                if call_site == "dedupe-fault-plan"
+                or (call_site == "concurrent-dedupe" and label == "kill-dedupe-1")
+            ]
+            self.assertEqual(len(fault_roots), 2, events)
+            self.assertTrue(all(
+                all(str(fixture_base) in root for root in roots)
+                for roots in fault_roots
+            ), fault_roots)
+            self.assertFalse(any(
+                str(run / "worktrees") in root
+                for roots in fault_roots for root in roots
+            ), fault_roots)
             control = result["scheduled_dedupe_overlap"]
             self.assertTrue(control["ok"], control)
             self.assertEqual(control["overlap"]["overlap_ms"], 29)
@@ -691,6 +767,11 @@ class DedupeKillRecoveryTests(unittest.TestCase):
                 }
             ],
             "checkpoint_integrity": {"ok": True, "unchanged": True},
+            "freeze": {
+                "verified": True,
+                "verification": "performed",
+                "pid": 1234,
+            },
             "termination": {
                 "confirmed": True,
                 "natural_exit": False,

@@ -137,6 +137,28 @@ def find_progress(
     return found
 
 
+def process_stopped_state(pid: int) -> Optional[str]:
+    """Return the kernel job-control state for an unreaped exact PID.
+
+    ``/bin/ps`` takes a kernel snapshot and does not reap the child, so it can
+    confirm a ``SIGSTOP`` without competing with the terminal wait that owns
+    the process.  A missing row (empty return) means the PID is no longer
+    observable and is never treated as a confirmed stop.
+    """
+    if os.name != "posix" or not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        output = subprocess.check_output(
+            ["/bin/ps", "-o", "stat=", "-p", str(pid)],
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    state = output.strip().splitlines()
+    return state[0].strip() if state and state[0].strip() else None
+
+
 def overlapping_window(first: dict, second: dict) -> dict:
     first_start, first_end = first.get("started_unix_ms"), first.get("ended_unix_ms")
     second_start, second_end = second.get("started_unix_ms"), second.get("ended_unix_ms")
@@ -325,6 +347,7 @@ class ProcessResult:
     kill_method: Optional[str] = None
     kill_trigger: Optional[str] = None
     progress_evidence: List[dict] = field(default_factory=list)
+    freeze_evidence: Dict[str, object] = field(default_factory=dict)
     termination: Dict[str, object] = field(default_factory=dict)
     stream_errors: Dict[str, Optional[str]] = field(default_factory=dict)
     error: Optional[str] = None
@@ -356,6 +379,7 @@ class ProcessResult:
             "kill_method": self.kill_method,
             "kill_trigger": self.kill_trigger,
             "progress_evidence": self.progress_evidence,
+            "freeze": self.freeze_evidence,
             "termination": self.termination,
             "stream_errors": self.stream_errors,
             "error": self.error,
@@ -461,7 +485,9 @@ class RunningProcess:
         self.activity_observed: Optional[bool] = None
         self.kill_method: Optional[str] = None
         self.kill_trigger: Optional[str] = None
+        self.frozen = False
         self.progress_evidence: List[dict] = []
+        self.freeze_evidence: Dict[str, object] = {}
         self.termination: Dict[str, object] = {}
         self.stream_errors: Dict[str, Optional[str]] = {
             "stdout": None,
@@ -637,6 +663,193 @@ class RunningProcess:
         self.activity_observed = False
         return False
 
+    def freeze(self) -> Dict[str, object]:
+        """SIGSTOP the exact unreaped child PID and confirm the stop.
+
+        The PID must stay unreaped (the process-group identity is reserved),
+        and confirmation uses a kernel job-control snapshot rather than a
+        terminal wait.  The exact PID is signalled, so unrelated process-group
+        members are not frozen.  A stop that cannot be confirmed is resumed
+        before returning: a caller may abandon a failed freeze, never a
+        stopped child.
+        """
+        with self._kill_lock:
+            if self.stopped:
+                return {"stopped": False, "pid": self.pid, "reason": "process already reaped"}
+            if self.exited():
+                return {"stopped": False, "pid": self.pid, "reason": "process exited before freeze"}
+            if os.name != "posix":
+                return {"stopped": False, "pid": self.pid, "reason": "SIGSTOP requires POSIX"}
+            try:
+                os.kill(self.pid, signal.SIGSTOP)
+            except ProcessLookupError:
+                return {"stopped": False, "pid": self.pid, "reason": "process exited before SIGSTOP"}
+            except OSError as err:
+                return {"stopped": False, "pid": self.pid, "reason": f"SIGSTOP failed: {err}"}
+            deadline = time.monotonic() + 5.0
+            state: Optional[str] = None
+            while time.monotonic() < deadline:
+                state = process_stopped_state(self.pid)
+                if state is not None and state.startswith("T") and not state.startswith("Z"):
+                    self.frozen = True
+                    return {
+                        "stopped": True,
+                        "pid": self.pid,
+                        "state": state,
+                        "method": "SIGSTOP-exact-pid",
+                    }
+                if self.exited():
+                    return {
+                        "stopped": False,
+                        "pid": self.pid,
+                        "state": state,
+                        "reason": "process exited before the stop was confirmed",
+                    }
+                time.sleep(0.005)
+            self._resume_locked()
+            return {
+                "stopped": False,
+                "pid": self.pid,
+                "state": state,
+                "reason": "SIGSTOP was not confirmed; the exact PID was resumed",
+            }
+
+    def resume(self) -> Dict[str, object]:
+        with self._kill_lock:
+            return self._resume_locked()
+
+    def _resume_locked(self) -> Dict[str, object]:
+        if self.stopped:
+            self.frozen = False
+            return {"resumed": False, "pid": self.pid, "reason": "process already reaped"}
+        try:
+            os.kill(self.pid, signal.SIGCONT)
+        except ProcessLookupError:
+            self.frozen = False
+            return {"resumed": False, "pid": self.pid, "reason": "process exited before SIGCONT"}
+        except OSError as err:
+            self.frozen = False
+            return {"resumed": False, "pid": self.pid, "reason": f"SIGCONT failed: {err}"}
+        self.frozen = False
+        return {"resumed": True, "pid": self.pid, "method": "SIGCONT-exact-pid"}
+
+    def wait_for_freeze(
+        self,
+        probe: Any,
+        *,
+        timeout_s: float,
+        poll_s: float,
+        max_attempts: int,
+        verify: Optional[Any],
+    ) -> Dict[str, Any]:
+        """Freeze on a cheap sighting, verify while stopped, then allow kill.
+
+        The probe is intentionally a cheap sighting (names/metadata) so the
+        stop happens before slow content checks can lose the transaction.
+        ``verify`` performs the identity/content recheck against the exact
+        frozen checkpoint.  A lost verification resumes the child and re-arms
+        for the next marker, bounded by both the attempt budget and the
+        caller's activity deadline.  Only a verified freeze returns
+        ``verified: True``; cleanup and late kills never do.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        attempts: List[dict] = []
+        losses: List[dict] = []
+        sightings: List[dict] = []
+        probe_errors = 0
+        sighted = False
+        verified = False
+        reason = "no owned child checkpoint was sighted"
+        evidence: Optional[dict] = None
+        while True:
+            if time.monotonic() >= deadline:
+                reason = "the owned child checkpoint was not frozen before the activity timeout"
+                break
+            if self.exited():
+                reason = "the process exited before a checkpoint could be frozen"
+                break
+            try:
+                sighting = probe(self.pid, self._started_ns)
+            except Exception:
+                probe_errors += 1
+                sighting = None
+            if sighting:
+                sighted = True
+                self.activity_observed = True
+                if sighting in sightings:
+                    time.sleep(max(0.001, float(poll_s)))
+                    continue
+                sightings.append(sighting)
+                if len(attempts) >= max_attempts:
+                    reason = "the freeze attempt budget was exhausted"
+                    break
+                freeze = self.freeze()
+                attempt: Dict[str, Any] = {
+                    "attempt": len(attempts) + 1,
+                    "sighting": {
+                        "path": sighting.get("path"),
+                        "marker_mtime_ns": sighting.get("marker_mtime_ns"),
+                        "staged_id": sighting.get("staged_id"),
+                    },
+                    "freeze": freeze,
+                }
+                attempts.append(attempt)
+                if freeze.get("stopped") is True:
+                    try:
+                        candidate = verify(sighting) if verify is not None else None
+                    except Exception as err:
+                        candidate = None
+                        attempt["verify_error"] = str(err)
+                    if isinstance(candidate, dict) and candidate:
+                        attempt["verification"] = "performed"
+                        attempt["verified"] = True
+                        evidence = candidate
+                        verified = True
+                        reason = "verified frozen checkpoint"
+                        break
+                    attempt["verification"] = "performed"
+                    attempt["verified"] = False
+                    attempt["reason"] = "the frozen checkpoint did not verify"
+                    attempt["resume"] = self.resume()
+                    losses.append(
+                        {
+                            "attempt": attempt["attempt"],
+                            "path": sighting.get("path"),
+                            "reason": "checkpoint verification failed while frozen",
+                        }
+                    )
+                else:
+                    attempt["verification"] = "not-performed"
+                    attempt["verified"] = False
+                    attempt["reason"] = freeze.get("reason")
+                    losses.append(
+                        {
+                            "attempt": attempt["attempt"],
+                            "path": sighting.get("path"),
+                            "reason": freeze.get("reason") or "freeze was not confirmed",
+                        }
+                    )
+            time.sleep(max(0.001, float(poll_s)))
+        if evidence is not None:
+            self._capture_progress([evidence])
+        self.freeze_evidence = {
+            "required": True,
+            "pid": self.pid,
+            "sighted": sighted,
+            "verified": verified,
+            "verification": "performed" if any(
+                item.get("verification") == "performed" for item in attempts
+            ) else "not-performed",
+            "attempts": attempts,
+            "losses": losses,
+            "probe_errors": probe_errors,
+            "max_attempts": max_attempts,
+            "timeout_s": timeout_s,
+            "reason": reason,
+            "method": "SIGSTOP-exact-pid" + ("+SIGKILL" if verified else ""),
+        }
+        return self.freeze_evidence
+
     def _group_stopped(self) -> bool:
         if self.stopped:
             return True
@@ -720,6 +933,7 @@ class RunningProcess:
                 and os.name == "posix"
                 and code == -signal.SIGKILL
             )
+            frozen_at_kill = bool(self.frozen)
             # Distinguish a verified cancellation kill from a request that
             # lost the race to a natural terminal exit.  Only the former may
             # remove the invocation from audit/accounting.
@@ -730,6 +944,7 @@ class RunningProcess:
                 self.killed = bool(signal_sent and self.stopped)
             self.cancelled = bool(cancel and forced)
             self.cancel_race = bool(cancel and not forced)
+            self.frozen = False
             self.termination = {
                 "confirmed": forced,
                 "natural_exit": False,
@@ -738,6 +953,7 @@ class RunningProcess:
                 "returncode": code,
                 "group_extinct": self.stopped,
                 "timed_out": code is None,
+                "frozen_at_kill": frozen_at_kill,
             }
             if not self.stopped:
                 self.error = self.error or "process group shutdown was not confirmed"
@@ -746,6 +962,10 @@ class RunningProcess:
     def finish(self, extra: Optional[Dict[str, object]] = None) -> ProcessResult:
         ended = now_unix_ms()
         duration_ms = monotonic_ms() - self._started_mono
+        if self.frozen:
+            # A caller that abandons a frozen probe must never leave a stopped
+            # child behind; the normal termination path below kills it.
+            self.resume()
         code = self.wait(timeout=0)
         if not self.stopped:
             self.kill()
@@ -808,6 +1028,7 @@ class RunningProcess:
             kill_method=self.kill_method,
             kill_trigger=self.kill_trigger,
             progress_evidence=list(self.progress_evidence),
+            freeze_evidence=dict(self.freeze_evidence),
             termination=termination,
             stream_errors=dict(self.stream_errors),
             error=self.error,
@@ -833,6 +1054,9 @@ def run_process(
     activity_max_depth: int = 0,
     activity_probe: Optional[Any] = None,
     activity_recheck: Any = False,
+    freeze_probe: Optional[Any] = None,
+    freeze_verify: Optional[Any] = None,
+    freeze_max_attempts: int = 8,
     activity_poll_s: float = 0.01,
     kill_activity_timeout_s: float = 30.0,
     registry: Optional[ProcessRegistry] = None,
@@ -859,6 +1083,34 @@ def run_process(
 
     def do_kill() -> None:
         observed = False
+        if freeze_probe is not None:
+            try:
+                outcome = proc.wait_for_freeze(
+                    freeze_probe,
+                    timeout_s=kill_activity_timeout_s,
+                    poll_s=activity_poll_s,
+                    max_attempts=max(1, int(freeze_max_attempts)),
+                    verify=freeze_verify,
+                )
+                observed = outcome.get("sighted") is True
+                if outcome.get("verified") is True:
+                    proc.kill_trigger = "activity"
+                    time.sleep(max(0.0, (kill_after_activity_ms or 0) / 1000.0))
+                else:
+                    # A sighting that could not be frozen/verified is not the
+                    # same as no kill attempt; preserve that distinction in the
+                    # trigger while still guaranteeing cleanup.
+                    proc.kill_trigger = (
+                        "activity-freeze-lost" if observed else "activity-timeout"
+                    )
+                    if proc.frozen:
+                        proc.resume()
+                proc.kill()
+            finally:
+                # Never leave a stopped exact PID for an unexpected failure.
+                if proc.frozen:
+                    proc.resume()
+            return
         if kill_after_activity_ms is not None:
             observed = proc.wait_for_activity(
                 activity_paths,
@@ -911,6 +1163,11 @@ def run_process(
             proc.kill()
         if killer is not None:
             killer.join(timeout=35)
+            if killer.is_alive():
+                # A slow frozen verification must not outlive the invocation;
+                # force shutdown and join before the result is finalized.
+                proc.kill()
+                killer.join(timeout=5)
     finally:
         result = proc.finish(extra)
         if registry is not None:

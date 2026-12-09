@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from . import EXPERIMENT_SCHEMA
-from .cargo import cargo_evidence_problem, cargo_step_invocations
+from .cargo import cargo_evidence_problem, cargo_fingerprint_staging_root, cargo_step_invocations
 from .util import (
     human_bytes,
     median,
@@ -189,6 +189,27 @@ def _command_mismatches(a: dict, b: dict) -> List[dict]:
     return mismatches
 
 
+def _redact_paths(value: Any) -> Any:
+    """Recursively shorten path-valued fields for a packaged summary."""
+    if isinstance(value, dict):
+        return {
+            key: (
+                Path(str(item)).name
+                if key in ("path", "worktree", "run", "snapshot", "source_snapshot", "root")
+                and isinstance(item, str)
+                else (
+                    [Path(str(part)).name for part in item]
+                    if key == "argv" and isinstance(item, list)
+                    else _redact_paths(item)
+                )
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_paths(item) for item in value]
+    return value
+
+
 def _redact_fault(fault: Optional[dict]) -> Optional[dict]:
     """Strip absolute local paths from fault evidence in packaged summaries."""
     if not isinstance(fault, dict):
@@ -199,6 +220,10 @@ def _redact_fault(fault: Optional[dict]) -> Optional[dict]:
         if not isinstance(attempt, dict):
             continue
         clean = dict(attempt)
+        if isinstance(clean.get("freeze"), dict):
+            clean["freeze"] = _redact_paths(clean["freeze"])
+        if isinstance(clean.get("fixture"), dict):
+            clean["fixture"] = _redact_paths(clean["fixture"])
         argv = clean.get("argv")
         if isinstance(argv, list):
             clean["argv"] = [Path(str(item)).name for item in argv]
@@ -216,6 +241,10 @@ def _redact_fault(fault: Optional[dict]) -> Optional[dict]:
         recovery = clean.get("recovery")
         if isinstance(recovery, dict):
             redacted = dict(recovery)
+            if isinstance(redacted.get("fixture"), dict):
+                redacted["fixture"] = _redact_paths(redacted["fixture"])
+            if isinstance(redacted.get("freeze"), dict):
+                redacted["freeze"] = _redact_paths(redacted["freeze"])
             checkpoint = redacted.get("checkpoint")
             if isinstance(checkpoint, dict):
                 checkpoint = dict(checkpoint)
@@ -1001,7 +1030,12 @@ def _prepare_artifact_dir(artifact_dir: Path) -> None:
     artifact_dir.mkdir(parents=True)
 
 
-def _populate_artifact(artifact_dir: Path, root: Path) -> None:
+def _populate_artifact(
+    artifact_dir: Path,
+    root: Path,
+    *,
+    fingerprint_staging: Optional[Path] = None,
+) -> None:
     for rel in (
         "summary.json",
         "summary.md",
@@ -1043,6 +1077,15 @@ def _populate_artifact(artifact_dir: Path, root: Path) -> None:
                     dest.write_bytes(data)
                 else:
                     shutil.copy2(path, dest)
+    # Genuine Cargo stderr files (CARGO_LOG fingerprint trace) were written
+    # directly off the measured volume during the run.  Copy them into the
+    # bundle after its destination has been prepared.
+    if fingerprint_staging is not None and fingerprint_staging.is_dir():
+        shutil.copytree(
+            fingerprint_staging,
+            artifact_dir / "cargo-fingerprint",
+            symlinks=True,
+        )
 
 
 def _write_artifact_manifest(artifact_dir: Path) -> List[dict]:
@@ -1088,7 +1131,14 @@ def write_reports(
         else:
             artifact_dir = validate_artifact_destination(artifact_root, root)
         _prepare_artifact_dir(artifact_dir)
-        _populate_artifact(artifact_dir, root)
+        fingerprint_staging = (
+            cargo_fingerprint_staging_root(artifact_root)
+            if artifact_root is not None
+            else None
+        )
+        _populate_artifact(
+            artifact_dir, root, fingerprint_staging=fingerprint_staging
+        )
         summary["artifact"] = {
             "root": str(artifact_dir),
             "manifest": str(artifact_dir / "artifact-manifest.json"),
@@ -1131,7 +1181,11 @@ def publish_failed_bundle(
         "measured_root": str(root),
     }
     write_json(artifact_dir / "bundle-status.json", status)
-    _populate_artifact(artifact_dir, root)
+    _populate_artifact(
+        artifact_dir,
+        root,
+        fingerprint_staging=cargo_fingerprint_staging_root(artifact_root),
+    )
     manifest_entries = _write_artifact_manifest(artifact_dir)
     return {
         "schema": ARTIFACT_BUNDLE_STATUS_SCHEMA,

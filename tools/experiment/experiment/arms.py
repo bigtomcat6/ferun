@@ -6,6 +6,7 @@ import contextlib
 import os
 import platform
 import re
+import signal
 import stat
 import threading
 import time
@@ -14,7 +15,12 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from . import EXPERIMENT_SCHEMA
 from .audit import validate_audit
-from .cargo import CargoRunner, cargo_evidence_problem, cargo_step_invocations
+from .cargo import (
+    CargoRunner,
+    cargo_evidence_problem,
+    cargo_fingerprint_root,
+    cargo_step_invocations,
+)
 from .ferun_cli import (
     FerunRunner,
     apply_capability,
@@ -23,6 +29,24 @@ from .ferun_cli import (
 )
 from .fixture_protocol import capture_fixture_toolchain, verify_legacy_initial_locks
 from .invocation_evidence import InvocationEvidence
+from .linux_dedupe_fault import (
+    LinuxDedupeFaultError,
+    load_plan,
+    run_linux_dedupe_fault,
+)
+from .linux_dedupe_recovery import (
+    LinuxLockMonitor,
+    audit_summary,
+    canonical_plan_pairs,
+    expected_fixture_locks,
+    fault_evidence_paths,
+    fixture_volume_root,
+    linux_dedupe_credit,
+    linux_witness_landed,
+    ptrace_gate,
+    reacquire_locks,
+    write_plan_document,
+)
 from .process import ProcessRegistry, RootBarrier, confirmed_interruption, overlapping_window
 from .materialize import (
     compare_structural,
@@ -44,6 +68,7 @@ from .spec import capture_spec
 from .util import (
     append_jsonl,
     now_unix_ms,
+    read_json,
     sha256_file,
     tail_text,
     utc_now_iso,
@@ -82,6 +107,7 @@ def dedupe_fault_capability(
             "status": "supported",
             "supported": True,
             "system": name,
+            "method": "local-test-double",
             "reason": (
                 "local mode uses the generated test double, which exposes a "
                 "staging/audit checkpoint; this is not formal backend evidence"
@@ -89,13 +115,14 @@ def dedupe_fault_capability(
         }
     if name == "Linux":
         return {
-            "status": "blocked",
-            "supported": False,
+            "status": "supported",
+            "supported": True,
             "system": name,
+            "method": "linux-fideduperange-ptrace",
             "reason": (
-                "Linux in-place FICLONE/reflink has no externally attributable staging "
-                "checkpoint without Task 1 instrumentation; the dedupe-kill cell is "
-                "blocked and its baseline result is kept separate"
+                "an unprivileged own-child PTRACE_SYSCALL/GET_SYSCALL_INFO "
+                "witness observes the later FIDEDUPERANGE entry and SIGKILL/reap; "
+                "ptrace EPERM/EACCES/ENOSYS is a blocked gate, never retried or elevated"
             ),
         }
     if name != "Darwin":
@@ -112,6 +139,7 @@ def dedupe_fault_capability(
         "status": "supported",
         "supported": True,
         "system": name,
+        "method": "apfs-staged-clone",
         "reason": "APFS owner records can expose a post-clone, pre-commit checkpoint",
     }
 
@@ -119,25 +147,49 @@ def dedupe_fault_capability(
 def fault_landed(invoked: Dict[str, Any]) -> bool:
     """True only for a verified checkpoint followed by forced termination.
 
-    A built-in macOS staged-clone checkpoint additionally has to survive the
-    kill with its captured identity and content unchanged.  A synthetic or
-    lost checkpoint is never credit for fault injection.
+    A built-in macOS staged-clone checkpoint additionally has to be captured
+    by an exact-PID freeze/verification and survive the kill with its captured
+    identity and content unchanged.  A synthetic, unfrozen, or lost checkpoint
+    is never credit for fault injection.  A Linux witness must independently
+    report a completed full-file pair, a distinct later ``FIDEDUPERANGE``
+    entry, and a real reaped SIGKILL; its report is never replaced by a bool.
     """
     progress = invoked.get("progress_evidence") or []
+    linux = any(
+        isinstance(item, dict) and item.get("kind") == "linux-fideduperange"
+        for item in progress
+    )
+    if linux:
+        witness = invoked.get("linux_witness")
+        return bool(
+            isinstance(witness, dict)
+            and linux_witness_landed(witness)
+            and confirmed_interruption(invoked)
+            and not invoked.get("cancelled")
+            and invoked.get("kill_trigger") == "activity"
+        )
     staged = any(
         isinstance(item, dict) and item.get("kind") == "macos-staged-clone"
         for item in progress
     )
     integrity_ok = True
+    freeze_ok = True
     if staged:
         integrity = invoked.get("checkpoint_integrity") or {}
         integrity_ok = integrity.get("ok") is True and integrity.get("unchanged") is True
+        freeze = invoked.get("freeze") or {}
+        freeze_ok = bool(
+            freeze.get("verified") is True
+            and freeze.get("verification") == "performed"
+            and freeze.get("pid") == invoked.get("process_id")
+        )
     return bool(
         confirmed_interruption(invoked)
         and not invoked.get("cancelled")
         and invoked.get("kill_trigger") == "activity"
         and progress
         and integrity_ok
+        and freeze_ok
     )
 
 
@@ -156,6 +208,11 @@ def counted_background_invocations(results: Sequence[dict]) -> List[dict]:
 
 def _path_key(path: Any) -> str:
     return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _fault_path_key(path: Any) -> str:
+    """Path identity for plan comparisons across resolved/symlinked roots."""
+    return os.path.normcase(os.path.realpath(str(path)))
 
 
 def destination_snapshot(paths: Sequence[os.PathLike]) -> List[dict]:
@@ -222,7 +279,9 @@ def destination_recovery(
         for item in after
         if isinstance(item, dict) and item.get("path")
     }
-    parent_key = _path_key(checkpoint_parent) if checkpoint_parent is not None else None
+    parent_key = (
+        _fault_path_key(checkpoint_parent) if checkpoint_parent is not None else None
+    )
     checked = 0
     parent_checked = 0
     changed: List[dict] = []
@@ -236,7 +295,8 @@ def destination_recovery(
             continue
         checked += 1
         if (
-            parent_key is not None and _path_key(Path(str(item["path"])).parent) == parent_key
+            parent_key is not None
+            and _fault_path_key(Path(str(item["path"])).parent) == parent_key
             and (checkpoint_sha256 is None or item.get("sha256") == checkpoint_sha256)
         ):
             parent_checked += 1
@@ -313,14 +373,22 @@ def zero_rebuild_evidence(result: Any) -> Dict[str, Any]:
     }
 
 
-def _fault_build(cargo: CargoRunner, index: int, root_index: int, parent: Path, phase: str) -> dict:
+def _fault_build(
+    cargo: CargoRunner,
+    index: int,
+    root_index: int,
+    parent: Path,
+    phase: str,
+    label_suffix: str = "",
+) -> dict:
     profile = parent.parent.name
     command = "release" if profile == "release" else "build"
     worktree = parent.parents[2]
     result = cargo.run(
         index, "b", root_index, command, worktree,
         message_format="json-render-diagnostics", timeout_s=3600.0,
-        log_label=f"dedupe-{phase}-{command}",
+        log_label=f"dedupe-{phase}-{command}{label_suffix}",
+        fingerprint=False,
     )
     process = result["cargo"]
     return {
@@ -329,6 +397,559 @@ def _fault_build(cargo: CargoRunner, index: int, root_index: int, parent: Path, 
         "started_unix_ms": process.get("started_unix_ms"),
         "ended_unix_ms": process.get("ended_unix_ms"),
     }
+
+
+def _linux_content_paths(pairs: Sequence[Dict[str, Any]]) -> List[str]:
+    paths: List[str] = []
+    seen: set[str] = set()
+    for pair in pairs:
+        for role in ("source", "destination"):
+            path = str(pair[role])
+            key = os.path.normcase(os.path.realpath(path))
+            if key in seen:
+                continue
+            seen.add(key)
+            paths.append(path)
+    return paths
+
+
+def _linux_failed_warm(reason: str) -> dict:
+    return {
+        "ok": False,
+        "reason": reason,
+        "compiled_artifacts": None,
+        "artifacts": None,
+        "argv": None,
+        "worktree": None,
+        "worktree_index": None,
+        "profile": None,
+        "started_unix_ms": None,
+        "ended_unix_ms": None,
+    }
+
+
+def _run_linux_fault_attempt(
+    *,
+    cargo: CargoRunner,
+    fault_ferun: FerunRunner,
+    fault_fixture: FaultFixture,
+    plan_report: Dict[str, Any],
+    step_index: int,
+    attempt_sequence: int,
+    baselines: Dict[Path, dict],
+    isolation: Dict[str, Any],
+    measured_root: Path,
+    registry: Optional[ProcessRegistry],
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    """Run one Linux witness attempt on the isolated fixture and prove recovery.
+
+    The witness forks and waits for the exact Ferun child itself.  This
+    function never launches the mutation through ``run_process``, so no
+    registry/cleanup path can race the tracer or signal a stale pid.
+    """
+
+    fixture_root = Path(os.path.realpath(fault_fixture.run))
+    volume_root = fixture_volume_root(fixture_root)
+    pairs = canonical_plan_pairs(fixture_root, plan_report, fixture_root=fixture_root)
+    locks = expected_fixture_locks(fault_fixture.worktrees())
+    paths = fault_evidence_paths(
+        fault_ferun, step_index=step_index, attempt_index=attempt_sequence
+    )
+    document = write_plan_document(
+        paths["plan"],
+        fixture_root=fixture_root,
+        volume_root=volume_root,
+        pairs=pairs,
+        locks=locks,
+    )
+    mutation = fault_ferun.mutation_argv(
+        "dedupe", fault_fixture.roots(), paths["audit"], apply=True
+    )
+    content_paths = _linux_content_paths(pairs)
+    content_before = destination_snapshot(content_paths)
+    witness: Dict[str, Any] = {}
+    error: Optional[LinuxDedupeFaultError] = None
+    monitor_evidence: Dict[str, Any] = {}
+    monitor = LinuxLockMonitor(locks)
+    try:
+        monitor.start()
+        try:
+            witness = run_linux_dedupe_fault(
+                command=mutation["argv"],
+                plan=document,
+                audit_path=mutation["audit"],
+                evidence_dir=paths["evidence"],
+                timeout_s=300.0,
+                env=mutation["env"],
+                cwd=Path.cwd(),
+            )
+        except LinuxDedupeFaultError as err:
+            error = err
+            witness = dict(err.report or {})
+    finally:
+        monitor_evidence = monitor.stop()
+    after_reap = bool((witness.get("child") or {}).get("reaped") is True)
+    reacquire = reacquire_locks(locks, after_reap=after_reap)
+    content_after_kill = destination_snapshot(content_paths)
+
+    completed = [
+        item
+        for item in (witness.get("completed_pairs") or [])
+        if isinstance(item, dict) and type(item.get("index")) is int
+    ]
+    completed_index = int(completed[0]["index"]) if completed else None
+    baseline = {}
+    warm: Dict[str, Any] = _linux_failed_warm(
+        "no verified completed pair, owned-child SIGKILL, and exact audit bijection"
+    )
+    if completed_index is not None and 0 <= completed_index < len(pairs):
+        destination = str(pairs[completed_index]["destination"])
+        worktree_index = _fixture_worktree_index(fault_fixture.run, destination)
+        if worktree_index is not None:
+            worktree = fault_fixture.worktree(worktree_index)
+            parent = worktree / "target" / "debug" / "deps"
+            baseline = dict(baselines.get(parent) or {})
+            if (
+                linux_witness_landed(witness)
+                and baseline.get("ok") is True
+                and (witness.get("kill") or {}).get("reaped") is True
+            ):
+                warm = _fault_build(
+                    cargo,
+                    step_index,
+                    worktree_index,
+                    parent,
+                    "after",
+                    f"-attempt{attempt_sequence}",
+                )
+    content_after_build = destination_snapshot(content_paths)
+    if registry is not None:
+        drain_after = registry.drain(timeout=30.0)
+        isolation["drain_after"] = drain_after
+        isolation["drained_after"] = bool(
+            drain_after.get("idle")
+            and drain_after.get("cancelled") == 0
+            and drain_after.get("remaining") == 0
+        )
+
+    audit_bytes = b""
+    raw_audit = ((witness.get("evidence") or {}).get("audit") or {}).get("raw") or {}
+    raw_audit_path = raw_audit.get("path")
+    for candidate in (raw_audit_path, str(mutation["audit"])):
+        if not isinstance(candidate, str) or not candidate:
+            continue
+        try:
+            audit_bytes = Path(candidate).read_bytes()
+            break
+        except OSError:
+            continue
+
+    recovery = linux_dedupe_credit(
+        witness=witness,
+        pairs=pairs,
+        audit_bytes=audit_bytes,
+        content_before=content_before,
+        content_after_kill=content_after_kill,
+        content_after_build=content_after_build,
+        lock_monitor=monitor_evidence,
+        lock_reacquire=reacquire,
+        expected_locks=locks,
+        baseline_build=baseline,
+        warm_build=warm,
+        isolation=isolation,
+        fixture_root=fixture_root,
+        measured_root=measured_root,
+    )
+    kill = witness.get("kill") or {}
+    kill_status = kill.get("status") or {}
+    child = witness.get("child") or {}
+    termination = {
+        "confirmed": bool(
+            kill_status.get("signaled") is True
+            and kill_status.get("term_signal") == signal.SIGKILL
+            and kill.get("reaped") is True
+        ),
+        "natural_exit": False,
+        "returncode": -signal.SIGKILL if kill_status.get("signaled") is True else None,
+        "pid": kill.get("pid") or child.get("pid"),
+        "signal_sent": kill.get("reaped") is True,
+        "group_extinct": True,
+        "source": "linux-owned-child-ptrace",
+        "term_signal": kill_status.get("term_signal"),
+    }
+    gate = ptrace_gate(error) if error is not None else None
+    invoked: Dict[str, Any] = {
+        "command": "dedupe",
+        "apply": True,
+        "argv": list(mutation["argv"]),
+        "cwd": str(Path.cwd()),
+        "started_unix_ms": witness.get("started_unix_ms"),
+        "ended_unix_ms": witness.get("ended_unix_ms"),
+        "duration_ms": (
+            int(witness.get("ended_unix_ms") or 0)
+            - int(witness.get("started_unix_ms") or 0)
+            if witness.get("ended_unix_ms") and witness.get("started_unix_ms")
+            else None
+        ),
+        "exit_code": -signal.SIGKILL if kill_status.get("signaled") is True else None,
+        "process_id": kill.get("pid") or child.get("pid"),
+        "process_window": {
+            "started_unix_ms": witness.get("started_unix_ms"),
+            "ended_unix_ms": witness.get("ended_unix_ms"),
+        },
+        "killed": kill.get("signal") == signal.SIGKILL and kill.get("reaped") is True,
+        "alive_at_kill": kill.get("credit_eligible") is True,
+        "cancelled": False,
+        "timed_out": bool(
+            (witness.get("error") or {}).get("code") == "syscall_trace_timeout"
+        ),
+        "kill_trigger": "activity" if linux_witness_landed(witness) else None,
+        "activity_observed": bool(witness.get("stopped_at")),
+        "progress_evidence": (
+            [
+                {
+                    "kind": "linux-fideduperange",
+                    "path": str(paths["audit"]),
+                    "ioctl": 0xC0189436,
+                    "entry": dict(witness.get("stopped_at") or {}),
+                }
+            ]
+            if witness.get("stopped_at")
+            else []
+        ),
+        "checkpoint_integrity": None,
+        "freeze": None,
+        "termination": termination,
+        "audit_path": str(mutation["audit"]),
+        "audit": audit_summary(recovery.get("audit") or {}),
+        "linux_witness": witness,
+        "linux_recovery": recovery,
+        "linux_evidence": {
+            "dir": str(paths["base"]),
+            "plan": str(paths["plan"]),
+            "witness_evidence": str(paths["evidence"]),
+            "audit": str(mutation["audit"]),
+            "locks": [str(lock) for lock in locks],
+        },
+        "report": None,
+        "report_parse": "not-applicable",
+        "stream_capture": "witness-evidence",
+        "error": str(error) if error is not None else None,
+    }
+    if gate is not None:
+        invoked["ptrace_gate"] = gate
+    return invoked, recovery
+
+
+FAULT_FIXTURE_SCHEMA = "ferun.experiment.fault-fixture/v1"
+FAULT_FIXTURE_WORKTREES = 2
+
+
+def fault_fixture_paths(root: Path) -> Dict[str, Path]:
+    base = root / "fault-fixture"
+    return {
+        "base": base,
+        "run": base / "run",
+        "snapshot": base / "snapshot-warm",
+        "state": base / "state.json",
+    }
+
+
+class FaultFixture:
+    """Independently materialized, warm Cargo fixture for native fault cells.
+
+    The measured A/B worktrees are never warmed, planned against, or built by
+    a fault cell.  Candidate worktrees are materialized from the canonical
+    snapshot below a distinct path, a read-only plan selects a pair that still
+    contains a byte-identical destination, and only those worktrees are warmed
+    once at their exact path.  Every attempt is restored from that warm CoW
+    snapshot, so a baseline and its recovery build use the same
+    worktree/command/profile and can prove a real zero rebuild.
+    """
+
+    def __init__(self, root: Path, *, source_snapshot: Path) -> None:
+        paths = fault_fixture_paths(root)
+        self.base = paths["base"]
+        self.run = paths["run"]
+        self.snapshot = paths["snapshot"]
+        self.state_path = paths["state"]
+        self.source_snapshot = Path(source_snapshot)
+        self.selected: List[int] = list(range(FAULT_FIXTURE_WORKTREES))
+        self._prepared = False
+        self._error: Optional[str] = None
+
+    def worktree(self, index: int) -> Path:
+        return self.run / "worktrees" / f"wt-{index:02d}"
+
+    def worktrees(self) -> List[Path]:
+        return [self.worktree(index) for index in self.selected]
+
+    def roots(self) -> List[Path]:
+        return [worktree / "target" for worktree in self.worktrees()]
+
+    def candidate_indexes(self) -> List[int]:
+        indexes: List[int] = []
+        for candidate in sorted((self.source_snapshot / "worktrees").iterdir()):
+            if candidate.is_dir() and re.fullmatch(r"wt-[0-9]{2}", candidate.name):
+                indexes.append(int(candidate.name.removeprefix("wt-")))
+        return indexes
+
+    def _state(self) -> Optional[dict]:
+        try:
+            value = read_json(self.state_path)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(value, dict):
+            return None
+        selected = value.get("selected_worktrees")
+        if (
+            isinstance(selected, list)
+            and selected
+            and all(type(index) is int for index in selected)
+        ):
+            self.selected = list(selected)
+        return value
+
+    def ensure(
+        self,
+        cargo: CargoRunner,
+        step_index: int,
+        selector: Optional[Any] = None,
+    ) -> dict:
+        if self._error is not None:
+            raise ExperimentError(self._error)
+        state = self._state()
+        if state is not None and self.snapshot.is_dir():
+            self._prepared = True
+            return state
+        try:
+            state = self._materialize(cargo, step_index, selector)
+        except Exception as err:
+            self._error = f"isolated fault fixture is unavailable: {err}"
+            raise ExperimentError(self._error) from err
+        self._prepared = True
+        return state
+
+    def _materialize(
+        self,
+        cargo: CargoRunner,
+        step_index: int,
+        selector: Optional[Any],
+    ) -> dict:
+        remove_tree(self.base)
+        self.base.mkdir(parents=True, exist_ok=True)
+        try:
+            if os.stat(self.base).st_dev != os.stat(self.source_snapshot).st_dev:
+                raise ExperimentError(
+                    "isolated fault fixture is not on the canonical/measured filesystem"
+                )
+        except OSError as err:
+            raise ExperimentError(
+                f"cannot verify the isolated fault fixture filesystem: {err}"
+            ) from err
+        candidates = self.candidate_indexes()
+        if not candidates:
+            raise ExperimentError(
+                f"canonical snapshot has no wt-* worktrees under {self.source_snapshot}"
+            )
+        for index in candidates:
+            source = self.source_snapshot / "worktrees" / f"wt-{index:02d}"
+            worktree = self.worktree(index)
+            snapshot_tree(source, worktree, method="auto")
+            # Keep only the profile this fault cell warms.  Dedupe must not be
+            # able to plan a destination whose baseline cannot be proven.
+            remove_tree(worktree / "target" / "release")
+        if selector is not None:
+            selected = selector(
+                self.run,
+                [self.worktree(index) / "target" for index in candidates],
+            )
+        else:
+            selected = list(candidates[:FAULT_FIXTURE_WORKTREES])
+        if (
+            not isinstance(selected, list)
+            or not selected
+            or not all(type(index) is int and index in candidates for index in selected)
+            or len(set(selected)) != len(selected)
+        ):
+            raise ExperimentError(f"invalid isolated fixture selection: {selected!r}")
+        self.selected = list(selected)
+        for index in candidates:
+            if index not in self.selected:
+                remove_tree(self.worktree(index))
+        warm: List[dict] = []
+
+        def warm_worktree(index: int) -> None:
+            worktree = self.worktree(index)
+            result = cargo.run(
+                step_index,
+                "b",
+                index,
+                "build",
+                worktree,
+                message_format="json-render-diagnostics",
+                timeout_s=7200.0,
+                log_label=f"fault-fixture-warm-{index}",
+                fingerprint=False,
+            )
+            messages = result.get("cargo_messages") or {}
+            ok = bool(
+                result.get("exit_code") == 0
+                and (messages.get("finished") or {}).get("success") is True
+                and type(messages.get("artifacts")) is int
+                and messages.get("artifacts") > 0
+            )
+            warm.append(
+                {
+                    "worktree_index": index,
+                    "worktree": str(worktree),
+                    "argv": result.get("argv"),
+                    "exit_code": result.get("exit_code"),
+                    "artifacts": messages.get("artifacts"),
+                    "fresh_artifacts": messages.get("fresh_artifacts"),
+                    "compiled_artifacts": messages.get("compiled_artifacts"),
+                    "duration_ms": result.get("duration_ms"),
+                    "ok": ok,
+                }
+            )
+            if not ok:
+                raise ExperimentError(
+                    f"warm build failed for isolated fault fixture {worktree}: "
+                    f"{tail_text(result.get('cargo', {}).get('stderr_path', ''), 2000)}"
+                )
+
+        for index in self.selected:
+            warm_worktree(index)
+        if selector is not None:
+            # Rewarming at the fixture paths can rewrite an artifact whose
+            # bytes were only coincidentally equal.  Replan after the warm
+            # build; if the chosen pair no longer has a real clone, expand to
+            # every materialized candidate rather than committing an empty
+            # fault cell.
+            try:
+                selector(
+                    self.run,
+                    [self.worktree(index) / "target" for index in self.selected],
+                )
+            except ExperimentError:
+                extras = [index for index in candidates if index not in self.selected]
+                for index in extras:
+                    source = self.source_snapshot / "worktrees" / f"wt-{index:02d}"
+                    snapshot_tree(source, self.worktree(index), method="auto")
+                    remove_tree(self.worktree(index) / "target" / "release")
+                for index in extras:
+                    warm_worktree(index)
+                self.selected = list(candidates)
+        manifest = structural_manifest(self.run)
+        remove_tree(self.snapshot)
+        snapshot_manifest = snapshot_tree(self.run, self.snapshot, method="auto")
+        state = {
+            "schema": FAULT_FIXTURE_SCHEMA,
+            "source_snapshot": str(self.source_snapshot),
+            "run": str(self.run),
+            "snapshot": str(self.snapshot),
+            "selected_worktrees": list(self.selected),
+            "device": {
+                "fixture": int(os.stat(self.base).st_dev),
+                "source_snapshot": int(os.stat(self.source_snapshot).st_dev),
+            },
+            "warm_entries_sha256": manifest.get("entries_sha256"),
+            "warm_entries": len(manifest.get("entries") or []),
+            "warm_file_bytes": manifest.get("file_bytes"),
+            "snapshot_method": snapshot_manifest.get("method"),
+            "snapshot_counts": snapshot_manifest.get("counts"),
+            "warm": warm,
+        }
+        write_json(self.state_path, state)
+        return state
+
+    def restore(self) -> dict:
+        state = self._state()
+        if state is None or not self.snapshot.is_dir():
+            raise ExperimentError("isolated fault fixture has no warm snapshot")
+        remove_tree(self.run)
+        manifest = snapshot_tree(self.snapshot, self.run, method="auto")
+        actual = structural_manifest(self.run)
+        equal = actual.get("entries_sha256") == state.get("warm_entries_sha256")
+        detail = {
+            "method": manifest.get("method"),
+            "structural_equal": equal,
+            "expected_sha256": state.get("warm_entries_sha256"),
+            "actual_sha256": actual.get("entries_sha256"),
+            "entries": len(actual.get("entries") or []),
+            "selected_worktrees": list(self.selected),
+            "snapshot_counts": state.get("snapshot_counts"),
+        }
+        if not equal:
+            raise ExperimentError(
+                f"restored fault fixture does not match its warm snapshot: {detail}"
+            )
+        return detail
+
+
+def _fault_plan_report(plan: Dict[str, Any]) -> Dict[str, Any]:
+    report = plan.get("report") or {}
+    if (
+        plan.get("exit_code") != 0
+        or plan.get("report_fresh") is not True
+        or any(
+            plan.get(key)
+            for key in ("killed", "cancelled", "timed_out", "report_uncertain")
+        )
+        or report.get("status") != "dry-run"
+        or report.get("complete") is not True
+    ):
+        raise ExperimentError("dedupe fault did not produce a valid live plan")
+    return report
+
+
+def _fixture_worktree_index(run: Path, value: Any) -> Optional[int]:
+    if not isinstance(value, str):
+        return None
+    path = Path(value)
+    try:
+        relative = Path(os.path.realpath(path)).relative_to(
+            os.path.realpath(run / "worktrees")
+        )
+    except ValueError:
+        return None
+    parts = relative.parts
+    if len(parts) < 2 or not re.fullmatch(r"wt-[0-9]{2}", parts[0]):
+        return None
+    return int(parts[0].removeprefix("wt-"))
+
+
+def select_fault_fixture_worktrees(
+    run: Path, plan_report: Dict[str, Any]
+) -> List[int]:
+    """Select the smallest worktree set that still holds a planned deps clone.
+
+    The canonical snapshot has one warm target per pinned worktree.  The
+    duplicate destination may be on any pair, so a read-only plan on the
+    materialized (still cold) fixture chooses both endpoints of an actual
+    planned clone.  Unselected worktrees are removed before warming.
+    """
+    for item in plan_report.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("status") != "planned" or item.get("action") != "dedupe-clone":
+            continue
+        destination = item.get("path")
+        source = item.get("source")
+        if not isinstance(destination, str) or not isinstance(source, str):
+            continue
+        destination_path = Path(destination)
+        if (
+            destination_path.parent.name != "deps"
+            or destination_path.parent.parent.name != "debug"
+        ):
+            continue
+        destination_index = _fixture_worktree_index(run, destination)
+        source_index = _fixture_worktree_index(run, source)
+        if destination_index is None or source_index is None:
+            continue
+        return sorted({destination_index, source_index})
+    raise ExperimentError("the isolated fixture plan has no planned debug deps clone")
 
 
 def _partial_context(
@@ -386,6 +1007,11 @@ def dedupe_kill_credit(
     ok = fault and checkpoint_ok and destinations_ok and warm_ok and drained
     reasons: List[str] = []
     if not fault:
+        freeze = invoked.get("freeze") or {}
+        if staged and freeze.get("verified") is not True:
+            reasons.append(
+                "staged checkpoint freeze/verification was not performed or did not verify"
+            )
         reasons.append("fault checkpoint/SIGKILL not verified")
     if not checkpoint_ok:
         reasons.append("staged mutant identity/content did not survive recovery")
@@ -399,6 +1025,7 @@ def dedupe_kill_credit(
         "ok": ok,
         "reasons": reasons,
         "fault": fault,
+        "freeze": dict(invoked.get("freeze") or {}),
         "checkpoint": checkpoint,
         "destinations": destinations,
         "baseline_build": baseline,
@@ -1344,6 +1971,12 @@ def run_arm(
     for path in (results_dir / "audit", Path(context["logs"]) / f"repeat-{repeat_index:03d}" / arm):
         path.mkdir(parents=True, exist_ok=True)
     registry = ProcessRegistry()
+    fingerprint_root, fingerprint_reason = cargo_fingerprint_root(context)
+    fingerprint_arm_root = (
+        fingerprint_root / f"repeat-{repeat_index:03d}" / arm
+        if fingerprint_root is not None
+        else None
+    )
     cargo = CargoRunner(
         pins,
         context["cargo_bin"],
@@ -1352,6 +1985,7 @@ def run_arm(
         offline=True,
         jobs=int(context.get("jobs") or 4),
         registry=registry,
+        fingerprint_root=fingerprint_arm_root,
     )
     arm_started_unix_ms = now_unix_ms()
     sampler = DiskSampler(run)
@@ -1414,9 +2048,6 @@ def run_arm(
         overlap_control_step = None
     scheduled_overlap: Optional[dict] = None
     build_candidate_steps = {c["step"] for c in build_candidates}
-    # The canonical snapshot warmed debug builds; release is eligible only
-    # after the same release workload has completed in the regular schedule.
-    warm_profiles = {(i, "debug") for i in range(len(roots))}
     dedupe_required = (
         schedule["faults"]["dedupe_kills"]["required"]
         if killed_faults_certified
@@ -1435,6 +2066,7 @@ def run_arm(
     build_attempts: List[dict] = []
     build_landed = 0
     dedupe_landed = 0
+    ptrace_state: Dict[str, Any] = {}
     maintenance_counter = [0]
     steps_out: List[dict] = []
     between_maintenance: List[dict] = []
@@ -1478,6 +2110,47 @@ def run_arm(
             )
     kill_capability = dedupe_fault_capability(mode=mode)
     barrier = RootBarrier()
+    fault_fixture: Optional[FaultFixture] = None
+    fault_ferun: Optional[FerunRunner] = None
+    snapshot_root = context.get("snapshot")
+    if (
+        arm == "b"
+        and ferun is not None
+        and mode != "local"
+        and kill_capability["supported"]
+        and killed_faults_certified
+        and dedupe_required > 0
+        and snapshot_root
+    ):
+        # Native fault cells never touch the measured A/B worktrees.  Their
+        # own fixture is materialized from the canonical snapshot, warmed at a
+        # stable distinct path, and restored for every attempt.
+        fault_fixture = FaultFixture(root, source_snapshot=Path(snapshot_root))
+        resolved_fixture = (
+            fault_fixture.base.resolve()
+            if fault_fixture.base.exists()
+            else fault_fixture.base.absolute()
+        )
+        resolved_run = run.resolve()
+        if (
+            resolved_fixture == resolved_run
+            or resolved_fixture.is_relative_to(resolved_run)
+            or resolved_run.is_relative_to(resolved_fixture)
+        ):
+            raise ExperimentError(
+                "isolated native fault fixture must not alias the measured run "
+                f"({resolved_fixture} vs {resolved_run})"
+            )
+        fault_ferun = FerunRunner(
+            ferun_bin,
+            config_path,
+            logs_dir=repeat_logs_dir,
+            allow_apply=allow_apply,
+            allowed_target_parent=fault_fixture.run / "worktrees",
+            registry=registry,
+            evidence=ferun.evidence,
+            evidence_setup_error=ferun.evidence_setup_error,
+        )
     concurrent_thread: Optional[BackgroundMaintenance] = None
     concurrent_thread_handle: Optional[threading.Thread] = None
     concurrent_stop: Dict[str, Any] = {}
@@ -1516,27 +2189,31 @@ def run_arm(
                     index in candidate_steps
                     and killed_faults_certified
                     and kill_capability["supported"]
+                    and not ptrace_state.get("blocked")
                     and dedupe_landed < dedupe_required
                 )
                 audit = results_dir / "audit" / f"kill-dedupe-{index:03d}-{now_unix_ms()}.jsonl"
-                # macOS stages each clone next to its destination; deps/ is
-                # where the overwhelming majority of candidates live.  The
-                # scan stays shallow and name-filtered so polling is cheap.
-                staging_dirs = [
-                    root / profile / "deps"
-                    for root in roots
-                    for profile in ("debug", "release")
-                ]
                 local_mode = mode == "local"
+                method = kill_capability.get("method") or (
+                    "local-test-double" if local_mode else "apfs-staged-clone"
+                )
+                linux_witness = should_kill and method == "linux-fideduperange-ptrace"
                 audit_progress = should_kill and local_mode
-                staging_scan = should_kill and not local_mode
+                staging_scan = should_kill and not local_mode and not linux_witness
                 started_event = threading.Event()
+                attempt_sequence = len(dedupe_attempts) + 1
 
                 isolation: Dict[str, Any] = {
                     "required": bool(should_kill),
                     "step_deferred_until_recovery": bool(should_kill),
                     "overlap_control": bool(is_overlap_control),
+                    "method": method,
                 }
+                if staging_scan or linux_witness:
+                    isolation["fixture"] = {
+                        "root": str(fault_fixture.base) if fault_fixture is not None else None,
+                        "measured_roots": [str(root) for root in roots],
+                    }
 
                 def run_concurrent(
                     should_kill: bool = should_kill,
@@ -1546,25 +2223,98 @@ def run_arm(
                     nonlocal dedupe_landed, concurrent
                     try:
                         plan_report: Dict[str, Any] = {}
+                        linux_pairs: List[Dict[str, Any]] = []
+                        linux_recovery: Optional[Dict[str, Any]] = None
                         plan_destinations: List[str] = []
                         destination_before: List[dict] = []
                         baselines: Dict[Path, dict] = {}
+                        fixture_state: Dict[str, Any] = {}
+                        fixture_restore: Dict[str, Any] = {}
+                        runner = ferun
+                        target_roots: Sequence[Path] = roots
                         with barrier.shared(roots):
                             if not should_kill:
                                 started_event.set()
-                            if should_kill and staging_scan:
-                                # A read-only plan is the only existing way to
-                                # name the destination the staged mutant would
-                                # replace.  It runs in the drained window and
-                                # never writes audit or product state.
+                            if should_kill and (staging_scan or linux_witness):
+                                if fault_fixture is None or fault_ferun is None:
+                                    raise ExperimentError(
+                                        "the isolated native fault fixture is unavailable"
+                                    )
+
+                                def select_candidates(
+                                    candidate_run: Path,
+                                    candidate_roots: Sequence[Path],
+                                ) -> List[int]:
+                                    select_audit = (
+                                        results_dir
+                                        / "audit"
+                                        / f"select-dedupe-{index:03d}-{now_unix_ms()}.jsonl"
+                                    )
+                                    plan = fault_ferun.mutate(
+                                        "dedupe",
+                                        candidate_roots,
+                                        select_audit,
+                                        step_index=index,
+                                        arm="b",
+                                        apply=False,
+                                        label=f"select-dedupe-{index}",
+                                        call_site="dedupe-fault-select",
+                                    )
+                                    report = _fault_plan_report(plan)
+                                    try:
+                                        return select_fault_fixture_worktrees(
+                                            candidate_run, report
+                                        )
+                                    except ExperimentError:
+                                        # Never pretend the pair exists; keep the
+                                        # full materialized set available, and
+                                        # let the real attempt plan fail closed
+                                        # if no destination remains.
+                                        indexes = sorted(
+                                            {
+                                                candidate_index
+                                                for root in candidate_roots
+                                                if (
+                                                    candidate_index := _fixture_worktree_index(
+                                                        candidate_run, str(root)
+                                                    )
+                                                )
+                                                is not None
+                                            }
+                                        )
+                                        if not indexes:
+                                            raise
+                                        return indexes
+
+                                fixture_state = fault_fixture.ensure(
+                                    cargo, index, select_candidates
+                                )
+                                fixture_restore = fault_fixture.restore()
+                                if isinstance(isolation.get("fixture"), dict):
+                                    isolation["fixture"]["selected_worktrees"] = list(
+                                        fault_fixture.selected
+                                    )
+                                runner = fault_ferun
+                                target_roots = fault_fixture.roots()
+                                fault_staging_dirs = [
+                                    worktree / "target" / "debug" / "deps"
+                                    for worktree in fault_fixture.worktrees()
+                                ]
+                                fault_staging_keys = {
+                                    _fault_path_key(path) for path in fault_staging_dirs
+                                }
+                                # A read-only plan names the destinations a
+                                # staged mutant would replace.  It runs on the
+                                # isolated fixture and never writes product or
+                                # measured A/B state.
                                 plan_audit = (
                                     results_dir
                                     / "audit"
                                     / f"plan-dedupe-{index:03d}-{now_unix_ms()}.jsonl"
                                 )
-                                plan = ferun.mutate(
+                                plan = fault_ferun.mutate(
                                     "dedupe",
-                                    roots,
+                                    target_roots,
                                     plan_audit,
                                     step_index=index,
                                     arm="b",
@@ -1572,81 +2322,125 @@ def run_arm(
                                     label=f"plan-dedupe-{index}",
                                     call_site="dedupe-fault-plan",
                                 )
-                                plan_report = plan.get("report") or {}
-                                if (
-                                    plan.get("exit_code") != 0 or plan.get("report_fresh") is not True
-                                    or any(plan.get(key) for key in ("killed", "cancelled", "timed_out", "report_uncertain"))
-                                    or plan_report.get("status") != "dry-run"
-                                    or plan_report.get("complete") is not True
-                                ):
-                                    raise ExperimentError("dedupe fault did not produce a valid live plan")
-                                for item in plan_report.get("items") or []:
-                                    if not isinstance(item, dict):
-                                        continue
-                                    if item.get("status") != "planned" or item.get("action") != "dedupe-clone":
-                                        continue
-                                    item_path = item.get("path")
-                                    if not isinstance(item_path, str):
-                                        continue
-                                    parent = Path(item_path).parent
-                                    if parent in staging_dirs:
-                                        plan_destinations.append(item_path)
-                                # Keep even the other profiles on pending
-                                # build-kill worktrees untouched by probes.
-                                pending = [s for s in schedule["steps"] if (
-                                    s["index"] >= index and s["index"] in build_candidate_steps
-                                )][:build_kill_budget - len(build_attempts)]
-                                protected = {s["worktree"] for s in pending} if build_landed < build_required else set()
-                                planned_parents = {Path(path).parent for path in plan_destinations}
-                                for root_index, root in enumerate(roots):
-                                    if root_index in protected:
-                                        continue
-                                    for profile in ("debug", "release"):
-                                        parent = root / profile / "deps"
-                                        if parent not in planned_parents or (root_index, profile) not in warm_profiles:
+                                plan_report = _fault_plan_report(plan)
+                                if linux_witness:
+                                    # The witness consumes every ordered live
+                                    # clone pair, not just the debug/deps files
+                                    # the staging-marker scan looks at.
+                                    linux_pairs = canonical_plan_pairs(
+                                        fault_fixture.run,
+                                        plan_report,
+                                        fixture_root=fault_fixture.run,
+                                    )
+                                    plan_destinations = [
+                                        pair["destination"] for pair in linux_pairs
+                                    ]
+                                else:
+                                    for item in plan_report.get("items") or []:
+                                        if not isinstance(item, dict):
                                             continue
-                                        baseline = _fault_build(cargo, index, root_index, parent, "before")
-                                        if baseline["ok"]:
-                                            baselines[parent] = baseline
-                                        else:
-                                            # Never later credit a cache warmed by a failed probe.
-                                            warm_profiles.discard((root_index, profile))
+                                        if item.get("status") != "planned" or item.get("action") != "dedupe-clone":
+                                            continue
+                                        item_path = item.get("path")
+                                        if not isinstance(item_path, str):
+                                            continue
+                                        parent = Path(item_path).parent
+                                        if _fault_path_key(parent) in fault_staging_keys:
+                                            plan_destinations.append(item_path)
+                                planned_parents = {Path(path).parent for path in plan_destinations}
+                                planned_parent_keys = {
+                                    _fault_path_key(path) for path in planned_parents
+                                }
+                                for fixture_index in fault_fixture.selected:
+                                    worktree = fault_fixture.worktree(fixture_index)
+                                    parent = worktree / "target" / "debug" / "deps"
+                                    if (
+                                        not linux_witness
+                                        and _fault_path_key(parent) not in planned_parent_keys
+                                    ):
+                                        continue
+                                    baseline = _fault_build(
+                                        cargo,
+                                        index,
+                                        fixture_index,
+                                        parent,
+                                        "before",
+                                        f"-attempt{attempt_sequence}",
+                                    )
+                                    if baseline["ok"]:
+                                        baselines[parent] = baseline
+                                if linux_witness and len(baselines) != len(
+                                    fault_fixture.selected
+                                ):
+                                    raise ExperimentError(
+                                        "not every isolated candidate had a zero-rebuild Cargo baseline"
+                                    )
                                 if not baselines:
-                                    raise ExperimentError("no eligible planned destination had a zero-rebuild Cargo baseline")
-                                destination_before = destination_snapshot(plan_destinations)
-                            # An intent marker alone is written before clonefile.
-                            invoked = ferun.mutate(
-                                "dedupe",
-                                roots,
-                                audit,
-                                step_index=index,
-                                arm="b",
-                                apply=True,
-                                label=f"kill-dedupe-{index}",
-                                kill_after_activity_ms=candidate["delay_ms"]
-                                if should_kill
-                                else None,
-                                activity_paths=baselines.keys() if staging_scan else (),
-                                kill_activity_timeout_s=candidate.get(
-                                    "activity_timeout_s", 30
-                                ),
-                                audit_progress=audit_progress,
-                                staged_progress=staging_scan,
-                                call_site="concurrent-dedupe",
-                            )
-                            records = read_audit_slice(audit, invoked.get("audit_offset_before", 0))
-                            invoked["audit"] = validate_audit(
-                                records, invoked, expected_complete=not should_kill,
-                                concurrent_partial=None if should_kill else _partial_context(
-                                    registry, invoked, "concurrent-cargo-step", {"cargo"},
-                                ),
-                            )
-                            if ferun.evidence is not None:
-                                ferun.evidence.attach_audit(
-                                    invoked, invoked["audit"], audit_records=records
+                                    raise ExperimentError(
+                                        "no isolated planned destination had a zero-rebuild Cargo baseline"
+                                    )
+                                destination_before = destination_snapshot(
+                                    _linux_content_paths(linux_pairs)
+                                    if linux_witness
+                                    else plan_destinations
                                 )
+                            # An intent marker alone is written before clonefile.
+                            if linux_witness:
+                                if fault_fixture is None or fault_ferun is None:
+                                    raise ExperimentError(
+                                        "the isolated native fault fixture is unavailable"
+                                    )
+                                invoked, linux_recovery = _run_linux_fault_attempt(
+                                    cargo=cargo,
+                                    fault_ferun=fault_ferun,
+                                    fault_fixture=fault_fixture,
+                                    plan_report=plan_report,
+                                    step_index=index,
+                                    attempt_sequence=attempt_sequence,
+                                    baselines=baselines,
+                                    isolation=isolation,
+                                    measured_root=root,
+                                    registry=registry,
+                                )
+                            else:
+                                invoked = runner.mutate(
+                                    "dedupe",
+                                    target_roots,
+                                    audit,
+                                    step_index=index,
+                                    arm="b",
+                                    apply=True,
+                                    label=f"kill-dedupe-{index}",
+                                    kill_after_activity_ms=candidate["delay_ms"]
+                                    if should_kill
+                                    else None,
+                                    activity_paths=baselines.keys(),
+                                    kill_activity_timeout_s=candidate.get(
+                                        "activity_timeout_s", 30
+                                    ),
+                                    audit_progress=audit_progress,
+                                    staged_progress=staging_scan,
+                                    call_site="concurrent-dedupe",
+                                )
+                                records = read_audit_slice(audit, invoked.get("audit_offset_before", 0))
+                                invoked["audit"] = validate_audit(
+                                    records, invoked, expected_complete=not should_kill,
+                                    concurrent_partial=None if should_kill else _partial_context(
+                                        registry, invoked, "concurrent-cargo-step", {"cargo"},
+                                    ),
+                                )
+                                if runner is not None and runner.evidence is not None:
+                                    runner.evidence.attach_audit(
+                                        invoked, invoked["audit"], audit_records=records
+                                    )
                         if should_kill:
-                            if not staging_scan:
+                            if linux_witness:
+                                credit = linux_recovery or {
+                                    "ok": False,
+                                    "reasons": ["Linux witness recovery did not run"],
+                                    "fault": False,
+                                }
+                            elif not staging_scan:
                                 credit = {
                                     "ok": fault_landed(invoked),
                                     "reason": "local test double has no staged macOS checkpoint",
@@ -1701,9 +2495,8 @@ def run_arm(
                                 ):
                                     warm = _fault_build(
                                         cargo, index, baseline["worktree_index"], checkpoint_parent, "after",
+                                        f"-attempt{attempt_sequence}",
                                     )
-                                    if not warm["ok"]:
-                                        warm_profiles.discard((baseline["worktree_index"], baseline["profile"]))
                                     checkpoint_after = verify_staged_checkpoint(
                                         staged_item, roots=baselines,
                                     )
@@ -1719,6 +2512,10 @@ def run_arm(
                                         "status": plan_report.get("status"),
                                         "planned_destinations": len(plan_destinations),
                                         "snapshotted": len(destination_before),
+                                    },
+                                    "fixture": {
+                                        "setup": fixture_state,
+                                        "restore": fixture_restore,
                                     },
                                     "checkpoint": {**checkpoint, "after_build": checkpoint_after},
                                     "staged_mutant": {
@@ -1750,19 +2547,51 @@ def run_arm(
                                     "killed": invoked.get("killed"),
                                     "activity_observed": invoked.get("activity_observed"),
                                     "kill_trigger": invoked.get("kill_trigger"),
+                                    "freeze": invoked.get("freeze"),
                                     "progress_evidence": invoked.get("progress_evidence"),
                                     "checkpoint_integrity": invoked.get("checkpoint_integrity"),
                                     "termination": invoked.get("termination"),
                                     "process_id": invoked.get("process_id"),
                                     "argv": invoked.get("argv"),
                                     "candidate": candidate,
+                                    "fixture": {
+                                        "root": str(fault_fixture.base) if fault_fixture is not None else None,
+                                        "setup": fixture_state,
+                                        "restore": fixture_restore,
+                                    },
                                     "exit_code": invoked.get("exit_code"),
                                     "audit_outcome": invoked["audit"].get("outcome"),
                                     "audit_uncertain": not invoked["audit"].get("ok", False),
                                     "isolation": dict(isolation),
                                     "recovery": credit,
+                                    "linux_witness": (
+                                        invoked.get("linux_witness")
+                                        if linux_witness
+                                        else None
+                                    ),
+                                    "linux_evidence": invoked.get("linux_evidence"),
+                                    "ptrace_gate": invoked.get("ptrace_gate"),
+                                    "ptrace_blocked": bool(invoked.get("ptrace_gate")),
                                 }
                             )
+                            gate = invoked.get("ptrace_gate")
+                            if isinstance(gate, dict) and gate.get("blocked") is True:
+                                # An explicit ptrace permission/availability
+                                # gate stops fault attempts.  It is neither an
+                                # ordinary failure nor an invitation to retry,
+                                # elevate, or accept a partial result.
+                                ptrace_state.update(gate)
+                                kill_capability = {
+                                    **kill_capability,
+                                    "status": "blocked",
+                                    "supported": False,
+                                    "reason": (
+                                        "Linux own-child ptrace is unavailable: "
+                                        f"{gate.get('code')} errno "
+                                        f"{gate.get('errno')} ({gate.get('errno_name')})"
+                                    ),
+                                    "ptrace": dict(gate),
+                                }
                         concurrent = invoked
                     except Exception as err:
                         concurrent = {"error": str(err), "audit_uncertain": True}
@@ -1831,11 +2660,6 @@ def run_arm(
                 kill_build=step_kill, barrier=barrier,
             )
             inner = result.get("result") or {}
-            if (
-                step["kind"] in ("build", "release") and inner.get("exit_code") == 0
-                and not cargo_evidence_problem(step["kind"], inner)
-            ):
-                warm_profiles.add((step["worktree"], "release" if step["kind"] == "release" else "debug"))
             if concurrent_thread_handle is not None:
                 concurrent_thread_handle.join(timeout=1800)
                 if concurrent_thread_handle.is_alive():
@@ -1986,7 +2810,7 @@ def run_arm(
                     f"{maintenance.get('error') or audit.get('uncertain')}"
                 )
         concurrent = step.get("concurrent_dedupe")
-        if concurrent:
+        if concurrent and not concurrent.get("ptrace_gate"):
             audit = concurrent.get("audit") or {}
             if concurrent.get("error") or not audit.get("ok", True):
                 uncertainties.append(
@@ -2007,7 +2831,7 @@ def run_arm(
                 )
     if killed_faults_certified:
         for attempt in dedupe_attempts:
-            if attempt.get("audit_uncertain"):
+            if attempt.get("audit_uncertain") and not attempt.get("ptrace_blocked"):
                 uncertainties.append(
                     f"dedupe kill at step {attempt.get('step')} produced uncertain audit evidence"
                 )
@@ -2064,15 +2888,16 @@ def run_arm(
         }
         blocked_cells: List[dict] = []
     elif not kill_capability["supported"]:
+        landed_attempts = [a for a in dedupe_attempts if a.get("landed")]
         dedupe_faults = {
             "label": "dedupe-kill",
             "applicable": True,
             "status": "blocked",
             "capability": kill_capability,
             "required": dedupe_required,
-            "landed": 0,
+            "landed": len(landed_attempts),
             "attempts": list(dedupe_attempts),
-            "landed_steps": [],
+            "landed_steps": [a.get("step") for a in landed_attempts],
             "ok": False,
             "blocked_reason": kill_capability["reason"],
         }
@@ -2146,6 +2971,13 @@ def run_arm(
         "apply_capability": apply_capability(),
         "audit_totals": audit_totals,
         "reclaim_totals": reclaim_totals,
+        "cargo_fingerprint": {
+            "enabled": fingerprint_arm_root is not None,
+            "filter": "cargo::core::compiler::fingerprint=info",
+            "root": str(fingerprint_arm_root) if fingerprint_arm_root is not None else None,
+            "reason": fingerprint_reason,
+            "logs": list(cargo.fingerprint_records),
+        },
         "status": status,
         "baseline_status": baseline_status,
         "blocked_cells": blocked_cells,

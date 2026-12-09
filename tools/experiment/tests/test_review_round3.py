@@ -533,8 +533,7 @@ class CheckpointIntegrityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             target, marker, payload = _marker_state(root)
-            since = marker.stat().st_mtime_ns - 1_000_000
-            checkpoint = staged_clone_checkpoint([target], 0x12345, since)
+            checkpoint = staged_clone_checkpoint([target], 0x12345, 0)
             self.assertIsNotNone(checkpoint)
             self.assertTrue(verify_staged_checkpoint(checkpoint, roots=[target])["ok"])
             payload.write_bytes(b"changed")
@@ -575,6 +574,13 @@ class CheckpointIntegrityTests(unittest.TestCase):
         }
         self.assertFalse(fault_landed(confirmed))
         confirmed["checkpoint_integrity"] = {"ok": True, "unchanged": True}
+        # A staged checkpoint also needs the frozen exact-PID kill evidence.
+        self.assertFalse(fault_landed(confirmed))
+        confirmed["freeze"] = {
+            "verified": True,
+            "verification": "performed",
+            "pid": 1234,
+        }
         self.assertTrue(fault_landed(confirmed))
 
 

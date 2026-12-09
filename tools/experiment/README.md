@@ -141,13 +141,25 @@ file, so concurrent records cannot be attributed to the wrong operation.
 Fault injection is driven by schedule candidates, not ad-hoc timing:
 
 - **Dedupe kill** — at a concurrent-dedupe candidate, Arm B starts
-  `dedupe --apply`, waits for observed activity, then sends a process-tree
-  kill. The harness samples liveness immediately before the signal and
-  records the result. It retries later candidates until two kills are
-  verified; a kill of an exited process is never counted.
+  `dedupe --apply` against its own independently materialized warm fixture,
+  never the measured A/B worktrees. On macOS the first cheap staged-marker
+  sighting freezes the exact unreaped child PID, revalidates the staged
+  transaction identity and bytes while stopped, and only then sends the real
+  process-tree `SIGKILL`. A lost checkpoint resumes and re-arms under a
+  bounded attempt/time budget, and cleanup or late kills are never counted.
+  The harness samples liveness immediately before the signal and records the
+  result. It retries later candidates until two kills are verified; a kill of
+  an exited process is never counted. On Linux x86_64 XFS one unprivileged
+  own-child `PTRACE_SYSCALL`/`PTRACE_GET_SYSCALL_INFO` witness observes live
+  `FIDEDUPERANGE` ioctls, proves one whole-file audited completion and a
+  distinct later syscall entry, then sends the real `SIGKILL`; chunks are not
+  counted as operations, and a ptrace errno is a blocked gate, not a retry.
 - **Build kill** — at the same build/release candidate index, both arms
   start the build and kill it after observed activity. Both arms use the
-  same candidate order; the landed step indices are recorded.
+  same candidate order; the landed step indices are recorded. Measured Cargo
+  stderr carries the fingerprint trace to the off-volume artifact staging
+  sibling when that existing artifact root is configured, for both arms; JSON
+  stdout and the metric definition are unchanged.
 
 Audit records are validated strictly against the provisional
 `ferun.audit/v1` contract:

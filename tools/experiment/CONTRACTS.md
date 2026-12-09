@@ -83,6 +83,60 @@ structural manifest hashes path, size, mtime, mode, symlink target, and
 hard-link group for restore verification. The snapshot copy and restore use
 the same absolute run path so Cargo fingerprints are comparable.
 
+## Native fault cells and Cargo fingerprint evidence
+
+Native dedupe-kill cells run only against an independently materialized warm
+fixture under the experiment root (`fault-fixture/run`), restored from its own
+CoW `snapshot-warm` for every attempt. The measured A/B worktrees are never
+planned against, warmed, or built by a fault cell. The fixture warms the debug
+profile at its stable path once, then every attempt proves a zero-rebuild
+baseline, the frozen staged-clone checkpoint, unchanged destinations, and a
+same-worktree/command/profile zero-rebuild recovery.
+
+On macOS the fault cell freezes the exact unreaped child PID on a cheap marker
+sighting, revalidates the transaction identity and staged bytes while stopped,
+and only then sends the real `SIGKILL`. A lost verification resumes with
+`SIGCONT` and re-arms for the next marker under a bounded attempt/time budget;
+cleanup or late kills never count. The recorded `freeze.verification` field
+distinguishes a performed check from one that was not performed.
+
+On Linux x86_64 XFS the same isolated fixture is mutated by one exact absolute
+Ferun `dedupe --apply --audit <path>` child. The harness forks that child
+itself, makes it `PTRACE_TRACEME` and the sole traced process, and uses
+`PTRACE_SYSCALL` plus `PTRACE_GET_SYSCALL_INFO` to observe the live
+`FIDEDUPERANGE` ioctl (`0xc0189436`). It continues until at least one planned
+pair has completed every planned byte across one or more successful
+`FIDEDUPERANGE` chunks, then stops a distinct later planned pair at syscall
+**entry** and sends a real `SIGKILL`. A chunk is not an operation: the fault
+cell requires exactly one audited `dedupe-clone` `ok` whole-file record for
+each completed pair, no record for an uncompleted or unknown pair, and no
+duplicate or failed record. Completed endpoints must retain their plan
+identity and hash, every other planned source/destination must be byte-exact
+before and after, the owning fixture Cargo locks must be observed held by the
+traced child and be reacquirable after it is reaped, and the same Cargo
+workload/profile on the same worktree must prove a zero-rebuild baseline and
+recovery. Witness stdout, stderr, audit bytes, and report live in the unique
+off-measurement evidence directory; the audit file itself is on the same
+independent device. The harness verifies the evidence device and containment
+again after the witness returns.
+
+The Linux witness is limited to unprivileged x86_64 XFS, its own direct child,
+one destination range per `FIDEDUPERANGE` request, and the plan order returned
+by the product's read-only dry run. It never attaches to a foreign process,
+never elevates, and never retries to pass. A `PTRACE_TRACEME`/ptrace
+permission or availability failure (`EPERM`, `EACCES`, `ENOSYS`, or a lost
+child) is reported as an explicit blocked gate with the kernel errno, separate
+from ordinary audit/ioctl/build failures; the blocked cell keeps that errno and
+never becomes a pass. The ordinary scheduled overlap, build-kill cell,
+dedupe-only comparison, and Windows NOT RUN behavior are unchanged.
+
+Both measured arms write the scheduled Cargo stderr with
+`CARGO_LOG=cargo::core::compiler::fingerprint=info` directly to the existing
+off-volume artifact staging sibling (`<artifact-root>-cargo-fingerprint`); the
+files are copied into the artifact bundle after the bundle directory is
+prepared. Cargo's JSON stdout, the command series, and the
+fresh/compiled metric definition are unchanged.
+
 ## Experiment reports
 
 `ferun.experiment/v1` is the harness-owned summary. It embeds pinned inputs,
