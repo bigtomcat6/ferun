@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -44,9 +46,404 @@ REPORT_APPLIED_STATUS = {"evicted", "applied", "ok", "cloned", "cleaned"}
 ACCEPTED_APPLY_STATUS = {"applied"}
 ACCEPTED_PREVIEW_STATUS = {"dry-run", "ok"}
 
+# Native Cargo-busy refusals are expected concurrency outcomes, but only the
+# exact structured form the product emits is accepted.  A refusal string in
+# stderr, an unknown reason, or a relative/non-lock path remains uncertain.
+CARGO_LOCK_BUSY_RE = re.compile(
+    r"^preflight lock failure: Cargo lock is busy: (/.+)$"
+)
+PARTIAL_DEDUPE_REASON = "destination identity changed before clone"
+PARTIAL_DEDUPE_ERROR = "one or more planned clones did not complete"
+INVENTORY_ITEM_STATUSES = {"report-only"}
+# ferun_cli marks every intentionally non-complete report with these exact
+# completeness diagnostics.  Any other ``report_uncertain`` value is a real
+# parse/contract failure and must stay uncertain.
+EXPECTED_REPORT_UNCERTAIN = {
+    "report is not complete",
+    "non-complete report status 'refused'",
+    "non-complete report status 'incomplete'",
+}
+
 
 def _norm(path: Any) -> str:
     return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _trusted_absolute_path(value: Any) -> Optional[str]:
+    """An absolute path with no ``..`` component, or None."""
+    if not isinstance(value, str) or not value:
+        return None
+    if not os.path.isabs(value):
+        return None
+    if os.pardir in Path(value).parts:
+        return None
+    return value
+
+
+def _typed_bucket(totals: Any, name: str) -> Optional[tuple]:
+    if not isinstance(totals, dict):
+        return None
+    bucket = totals.get(name)
+    if not isinstance(bucket, dict):
+        return None
+    items = bucket.get("items")
+    byte_count = bucket.get("bytes")
+    if type(items) is not int or items < 0:
+        return None
+    if type(byte_count) is not int or byte_count < 0:
+        return None
+    return items, byte_count
+
+
+def _zero_state_pair(before: Any, after: Any) -> bool:
+    """Both snapshots prove the same audit file did not gain bytes."""
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return False
+    if before.get("exists") is False and after.get("exists") is False:
+        return True
+    if before.get("exists") is not True or after.get("exists") is not True:
+        return False
+    return (
+        type(before.get("dev")) is int
+        and before.get("dev") == after.get("dev")
+        and type(before.get("ino")) is int
+        and before.get("ino") == after.get("ino")
+        and type(before.get("size")) is int
+        and before.get("size") == after.get("size")
+    )
+
+
+def _zero_appended_bytes(
+    records: Sequence[dict],
+    invocation: Dict[str, Any],
+) -> bool:
+    """Prove zero audit append from filesystem identity, not an empty parse.
+
+    A caller may pass the live :class:`AuditRecords` (with fd snapshots) or an
+    invocation carrying pre/post audit-file states.  An empty Python list with
+    no such proof is deliberately not enough.
+    """
+    raw = getattr(records, "raw_bytes", None)
+    if raw is not None and raw != b"":
+        return False
+    if len(records) != 0:
+        return False
+    growth = invocation.get("audit_growth_bytes")
+    if growth is not None and growth != 0:
+        return False
+    offset_before = invocation.get("audit_offset_before")
+    offset_after = invocation.get("audit_offset_after")
+    if offset_before is not None or offset_after is not None:
+        if offset_before != offset_after:
+            return False
+    before = invocation.get("audit_file_before")
+    after = invocation.get("audit_file_after")
+    if isinstance(before, dict) and isinstance(after, dict):
+        return _zero_state_pair(before, after)
+    missing = getattr(records, "missing", None)
+    offset = getattr(records, "offset", None)
+    if missing is True and offset == 0:
+        return True
+    fd_before = getattr(records, "fd_before", None)
+    fd_after = getattr(records, "fd_after", None)
+    if isinstance(fd_before, dict) and isinstance(fd_after, dict):
+        return (
+            offset == 0
+            and fd_before.get("dev") == fd_after.get("dev")
+            and fd_before.get("ino") == fd_after.get("ino")
+            and fd_before.get("size") == 0
+            and fd_after.get("size") == 0
+        )
+    return False
+
+
+def _split_report_items(report_items: Sequence[dict]) -> tuple:
+    """Separate report-only inventory rows from eligible operation rows."""
+    inventory: List[dict] = []
+    operations: List[dict] = []
+    malformed: List[str] = []
+    for index, item in enumerate(report_items):
+        if not isinstance(item, dict):
+            malformed.append(f"report item {index} is not an object")
+            continue
+        status = item.get("status")
+        if status in INVENTORY_ITEM_STATUSES:
+            inventory.append(item)
+        elif isinstance(status, str):
+            operations.append(item)
+        else:
+            malformed.append(f"report item {index} has no string status")
+    return inventory, operations, malformed
+
+
+def _expected_base_problem(
+    invocation: Dict[str, Any],
+    report: dict,
+    command: Optional[str],
+    *,
+    status: str,
+) -> Optional[str]:
+    if invocation.get("killed"):
+        return "expected concurrency outcome was killed before its terminal report"
+    if invocation.get("timed_out"):
+        return "expected concurrency outcome timed out before its terminal report"
+    if invocation.get("cancelled"):
+        return "expected concurrency outcome was cancelled before its terminal report"
+    if invocation.get("exit_code") != 1:
+        return f"expected native exit code 1, got {invocation.get('exit_code')!r}"
+    if report.get("schema") != REPORT_SCHEMA:
+        return f"unexpected report schema {report.get('schema')!r}"
+    if report.get("command") != command:
+        return f"report command {report.get('command')!r} != {command!r}"
+    if report.get("mode") != "apply" or invocation.get("apply") is not True:
+        return "expected concurrency outcome is not an apply invocation"
+    if report.get("complete") is not False:
+        return "expected non-complete report is marked complete"
+    if report.get("status") != status:
+        return f"unexpected non-complete report status {report.get('status')!r}"
+    if invocation.get("report_fresh") is not True:
+        return "report timestamp is missing or outside the invocation window"
+    report_uncertain = invocation.get("report_uncertain")
+    if report_uncertain not in EXPECTED_REPORT_UNCERTAIN:
+        return str(report_uncertain or "report carries an unexpected uncertainty")
+    audit_path = invocation.get("audit_path")
+    report_audit = report.get("audit_path")
+    if report_audit:
+        if not audit_path:
+            return "report names an audit file but the invocation has none"
+        if _norm(report_audit) != _norm(audit_path):
+            return "report audit_path does not match the invocation audit file"
+    return None
+
+
+def _classify_expected_outcome(
+    invocation: Dict[str, Any],
+    records: Sequence[dict],
+    command: Optional[str],
+    *,
+    ok_records: Sequence[dict],
+    attributed: int,
+    counts: Dict[str, int],
+) -> Dict[str, Any]:
+    """Classify a structured native refusal or a genuine partial dedupe.
+
+    Only the exact forms observed from the real product are eligible.  Every
+    other refused/incomplete report is returned as ``unexpected`` with a
+    concrete reason so the caller keeps it uncertain.
+    """
+    result: Dict[str, Any] = {
+        "handled": False,
+        "outcome": None,
+        "reasons": [],
+        "native_refusal": None,
+        "expected_partial": None,
+        "inventory_items": 0,
+    }
+    report = invocation.get("report")
+    if (
+        not isinstance(report, dict)
+        or command not in ("gc", "dedupe")
+        or invocation.get("apply") is not True
+    ):
+        return result
+    status = report.get("status")
+    if status not in ("refused", "incomplete"):
+        return result
+    result["handled"] = True
+    base = _expected_base_problem(invocation, report, command, status=status)
+    if base:
+        result["reasons"].append(base)
+        return result
+
+    report_items = list(report.get("items") or [])
+    inventory, operations, malformed = _split_report_items(report_items)
+    result["inventory_items"] = len(inventory)
+    if malformed:
+        result["reasons"].extend(malformed)
+
+    totals = report.get("totals")
+    planned = _typed_bucket(totals, "planned")
+    evicted = _typed_bucket(totals, "evicted")
+    skipped = _typed_bucket(totals, "skipped")
+    failed = _typed_bucket(totals, "failed")
+    if not all((planned, evicted, skipped, failed)):
+        result["reasons"].append("report totals lack exact typed planned/evicted/skipped/failed counters")
+        return result
+    assert planned and evicted and skipped and failed
+
+    if status == "refused":
+        refusal = report.get("refusal")
+        if not isinstance(refusal, dict):
+            result["reasons"].append("refused report has no structured refusal object")
+            return result
+        if refusal.get("operation") != command:
+            result["reasons"].append("structured refusal operation does not match the command")
+        if refusal.get("reason") != "lock-unavailable":
+            result["reasons"].append(
+                f"structured refusal reason {refusal.get('reason')!r} is not lock-unavailable"
+            )
+        detail = refusal.get("detail")
+        match = CARGO_LOCK_BUSY_RE.fullmatch(detail) if isinstance(detail, str) else None
+        lock_path = _trusted_absolute_path(match.group(1)) if match else None
+        if not lock_path or Path(lock_path).name != ".cargo-lock":
+            result["reasons"].append(
+                "structured refusal does not carry an absolute Cargo .cargo-lock busy detail"
+            )
+        if not _trusted_absolute_path(refusal.get("target")):
+            result["reasons"].append("structured refusal target is not an absolute trusted path")
+        errors = report.get("errors")
+        if (
+            not isinstance(errors, list)
+            or not errors
+            or not all(isinstance(error, str) for error in errors)
+            or any(error != detail for error in errors)
+        ):
+            result["reasons"].append("refused report errors do not exactly echo the Cargo busy detail")
+        statuses = [str(item.get("status") or "") for item in operations]
+        if any(item_status != "skipped" for item_status in statuses):
+            result["reasons"].append("refused report contains an operation that was not skipped")
+        for item in operations:
+            if not _trusted_absolute_path(item.get("path")):
+                result["reasons"].append("refused report operation path is not absolute and trusted")
+                break
+            if not isinstance(item.get("reason"), str) or not item.get("reason"):
+                result["reasons"].append("refused report operation lacks a Ferun reason")
+                break
+        if planned[0] != skipped[0] or planned[1] != skipped[1]:
+            result["reasons"].append("refused report planned and skipped counters differ")
+        if len(operations) != planned[0]:
+            result["reasons"].append("refused report eligible operation rows do not match planned items")
+        if evicted[0] != 0 or evicted[1] != 0 or failed[0] != 0 or failed[1] != 0:
+            result["reasons"].append("refused report claims executed or failed operations")
+        if not _zero_appended_bytes(records, invocation):
+            result["reasons"].append(
+                "refused report does not prove zero audit bytes/records by file identity"
+            )
+        if result["reasons"]:
+            return result
+        result.update(
+            {
+                "outcome": "expected_refusal",
+                "native_refusal": {
+                    "operation": command,
+                    "reason": "lock-unavailable",
+                    "detail": detail,
+                    "lock_path": lock_path,
+                    "target": refusal.get("target"),
+                    "exit_code": 1,
+                    "planned_items": planned[0],
+                    "skipped_items": skipped[0],
+                    "inventory_items": len(inventory),
+                },
+            }
+        )
+        return result
+
+    # Genuine partial dedupe: only the observed destination-identity reason is
+    # accepted, and every executed report intent must own exactly one audit
+    # record with identical action/path/source/bytes.
+    if command != "dedupe":
+        result["reasons"].append("only dedupe may report an expected partial clone outcome")
+        return result
+    errors = report.get("errors")
+    if errors != [PARTIAL_DEDUPE_ERROR]:
+        result["reasons"].append("incomplete report errors are not the exact partial-clone diagnostic")
+    statuses: List[str] = []
+    skipped_rows = 0
+    evicted_rows = 0
+    evicted_bytes = 0
+    skipped_bytes = 0
+    for item in operations:
+        item_status = str(item.get("status") or "")
+        statuses.append(item_status)
+        if item.get("action") != "dedupe-clone":
+            result["reasons"].append("partial report contains a non dedupe-clone operation")
+            continue
+        item_path = _trusted_absolute_path(item.get("path"))
+        item_source = _trusted_absolute_path(item.get("source"))
+        item_bytes = item.get("bytes")
+        if not item_path or not item_source:
+            result["reasons"].append("partial report operation path or source is not absolute and trusted")
+            continue
+        if type(item_bytes) is not int or item_bytes < 0:
+            result["reasons"].append("partial report operation has an invalid byte count")
+            continue
+        if item_status == "skipped":
+            skipped_rows += 1
+            skipped_bytes += item_bytes
+            if item.get("reason") != PARTIAL_DEDUPE_REASON:
+                result["reasons"].append("partial report skip reason is not the recognized destination identity change")
+        elif item_status == "evicted":
+            evicted_rows += 1
+            evicted_bytes += item_bytes
+        else:
+            result["reasons"].append(f"partial report operation has unexpected status {item_status!r}")
+    if any(item_status not in ("evicted", "skipped") for item_status in statuses):
+        result["reasons"].append("partial report contains a non-terminal operation row")
+    if planned[0] != evicted[0] + skipped[0]:
+        result["reasons"].append("partial report planned counter is not evicted plus skipped")
+    if planned[1] != evicted[1] + skipped[1]:
+        result["reasons"].append("partial report planned bytes are not evicted plus skipped bytes")
+    if evicted_rows != evicted[0] or skipped_rows != skipped[0]:
+        result["reasons"].append("partial report operation rows do not match evicted/skipped counters")
+    if evicted_bytes != evicted[1] or skipped_bytes != skipped[1]:
+        result["reasons"].append("partial report operation bytes do not match evicted/skipped counters")
+    if failed[0] != 0 or failed[1] != 0:
+        result["reasons"].append("partial report claims failed operations")
+    if len(ok_records) != len(records) or attributed != len(records):
+        result["reasons"].append("partial report audit slice contains an unattributed record")
+    if counts.get("failed", 0) != 0 or counts.get("skipped", 0) != 0:
+        result["reasons"].append("partial report audit slice contains failed or skipped records")
+    if len(ok_records) != evicted_rows:
+        result["reasons"].append("partial report evicted intents do not equal attributed ok audit records")
+    report_audit = report.get("audit_path")
+    if not report_audit or not invocation.get("audit_path") or _norm(report_audit) != _norm(invocation["audit_path"]):
+        result["reasons"].append("partial report does not name its exact invocation audit file")
+    signatures = []
+    for record in ok_records:
+        signatures.append(
+            (
+                record.get("action"),
+                _norm(record.get("path")),
+                _norm(record.get("source")) if record.get("source") else None,
+                record.get("bytes"),
+            )
+        )
+    expected_signatures = [
+        (
+            item.get("action"),
+            _norm(item.get("path")),
+            _norm(item.get("source")),
+            item.get("bytes"),
+        )
+        for item in operations
+        if item.get("status") == "evicted"
+    ]
+    if Counter(signatures) != Counter(expected_signatures):
+        result["reasons"].append(
+            "partial report evicted intents do not match audit action/path/source/bytes one-to-one"
+        )
+    audit_bytes = sum(int(record.get("bytes") or 0) for record in ok_records)
+    if audit_bytes != evicted[1]:
+        result["reasons"].append("partial report audit bytes do not match evicted byte counter")
+    if result["reasons"]:
+        return result
+    result.update(
+        {
+            "outcome": "expected_partial",
+            "expected_partial": {
+                "planned_items": planned[0],
+                "evicted_items": evicted_rows,
+                "skipped_items": skipped_rows,
+                "skipped_reason": PARTIAL_DEDUPE_REASON,
+                "audit_records": len(ok_records),
+                "audit_bytes": audit_bytes,
+                "inventory_items": len(inventory),
+                "exit_code": 1,
+            },
+        }
+    )
+    return result
 
 
 def _hash(path: Path) -> str:
@@ -164,6 +561,7 @@ def validate_audit(
     bytes_total = 0
     reclaimable_total = 0
     seen: List[dict] = []
+    ok_records: List[dict] = []
 
     for index, record in enumerate(records):
         if "_json_error" in record:
@@ -294,11 +692,38 @@ def validate_audit(
                 "reclaimable_bytes": reclaimable,
             }
         )
+        if status == "ok":
+            ok_records.append(
+                {
+                    "action": action,
+                    "path": path,
+                    "status": status,
+                    "bytes": byte_count,
+                    "source": record.get("source"),
+                }
+            )
 
     report = invocation.get("report")
     report_items: List[Dict[str, Any]] = []
     if isinstance(report, dict):
         report_items = [item for item in (report.get("items") or []) if isinstance(item, dict)]
+    classification = _classify_expected_outcome(
+        invocation,
+        records,
+        command,
+        ok_records=ok_records,
+        attributed=attributed,
+        counts=counts,
+    )
+    if classification["handled"]:
+        if classification["outcome"]:
+            # The expected branch itself owns every report/audit consistency
+            # check.  Do not also apply the complete-report diagnostics.
+            pass
+        else:
+            for reason in classification["reasons"]:
+                uncertain.append({"reason": reason})
+    elif isinstance(report, dict):
         # A killed invocation may have emitted a partial report; only a
         # completed invocation's claims are treated as terminal.
         if check_report:
@@ -346,7 +771,7 @@ def validate_audit(
                     }
                 )
 
-    if require_terminal:
+    if require_terminal and not classification["handled"]:
         problem = _report_problem(invocation, command, expected_complete=True)
         if problem:
             uncertain.append({"reason": problem})
@@ -357,11 +782,23 @@ def validate_audit(
                     "reason": "dedupe-only evidence requires at least one attributed ok dedupe-clone record",
                 }
             )
+    outcome = classification["outcome"]
+    if outcome is None:
+        outcome = "unexpected" if classification["handled"] else ("killed" if killed else "applied")
+    if uncertain and not classification["outcome"]:
+        outcome = "uncertain"
     return {
         "ok": not uncertain,
         "command": command,
+        "outcome": outcome,
+        "expected": bool(classification["outcome"]),
+        "native_refusal": classification["native_refusal"],
+        "expected_partial": classification["expected_partial"],
+        "native_refusals": 1 if classification["outcome"] == "expected_refusal" else 0,
+        "inventory_items": classification["inventory_items"],
         "records": len(records),
         "attributed": attributed,
+        "executed": sum(actions_ok.values()),
         "counts": counts,
         "actions": actions,
         "actions_ok": actions_ok,

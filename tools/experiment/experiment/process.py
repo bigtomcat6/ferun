@@ -15,6 +15,7 @@ holds the filesystem evidence that was observed before the signal, and
 
 from __future__ import annotations
 
+import contextlib
 import os
 import select
 import signal
@@ -25,15 +26,19 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence
 
 from .util import monotonic_ms, now_unix_ms
 
 
 def confirmed_interruption(invocation: dict) -> bool:
     termination = invocation.get("termination") or {}
+    process_id = invocation.get("process_id")
     return (
         os.name == "posix"
+        and type(process_id) is int
+        and process_id > 0
+        and termination.get("pid") == process_id
         and invocation.get("alive_at_kill") is True
         and invocation.get("killed") is True
         and not invocation.get("timed_out")
@@ -162,6 +167,112 @@ class ProcessRegistry:
             self.remove(process)
         return cancelled
 
+    def wait_idle(self, timeout: float = 30.0) -> bool:
+        """Wait until every registered process has actually finished.
+
+        Read-only: a timeout is reported and left to the caller.  It never
+        fabricates a lock state or claims a process was reaped when it was
+        not.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            if not self.active():
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+
+    def drain(self, timeout: float = 30.0) -> dict:
+        """Wait for natural completion, then cancel only what is still live."""
+        idle = self.wait_idle(timeout)
+        cancelled = 0 if idle else self.cancel_all()
+        return {
+            "idle": idle,
+            "cancelled": cancelled,
+            "remaining": len(self.active()),
+        }
+
+
+class RootBarrier:
+    """Shared/exclusive harness coordination keyed by canonical target root.
+
+    Audited Ferun mutations hold a shared permit from process launch through
+    their live audit validation.  ``cargo clean -p`` takes the exclusive
+    permit for only its own target root, so it cannot delete a clone endpoint
+    while that endpoint is still being validated.  Ordinary builds and checks
+    do not take this barrier and still overlap as the schedule intends.
+
+    A waiting writer blocks new readers on its roots (writer preference), and
+    a multi-root request claims every root atomically.  No caller may wait for
+    a thread while holding a permit that the thread needs.
+    """
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._readers: Dict[str, int] = {}
+        self._writers: set[str] = set()
+        self._waiting_writers: Dict[str, int] = {}
+
+    @staticmethod
+    def _key(path: os.PathLike) -> str:
+        return os.path.normcase(os.path.abspath(str(path)))
+
+    def _keys(self, roots: Iterable[os.PathLike]) -> List[str]:
+        return sorted({self._key(root) for root in roots})
+
+    @contextlib.contextmanager
+    def shared(self, roots: Iterable[os.PathLike]) -> Iterator[None]:
+        keys = self._keys(roots)
+        with self._condition:
+            while any(
+                key in self._writers or self._waiting_writers.get(key, 0)
+                for key in keys
+            ):
+                self._condition.wait()
+            for key in keys:
+                self._readers[key] = self._readers.get(key, 0) + 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                for key in keys:
+                    remaining = self._readers.get(key, 0) - 1
+                    if remaining > 0:
+                        self._readers[key] = remaining
+                    else:
+                        self._readers.pop(key, None)
+                self._condition.notify_all()
+
+    @contextlib.contextmanager
+    def exclusive(self, roots: Iterable[os.PathLike]) -> Iterator[None]:
+        keys = self._keys(roots)
+        with self._condition:
+            for key in keys:
+                self._waiting_writers[key] = self._waiting_writers.get(key, 0) + 1
+            try:
+                while any(
+                    key in self._writers or self._readers.get(key, 0)
+                    for key in keys
+                ):
+                    self._condition.wait()
+                for key in keys:
+                    self._writers.add(key)
+            finally:
+                for key in keys:
+                    remaining = self._waiting_writers.get(key, 0) - 1
+                    if remaining > 0:
+                        self._waiting_writers[key] = remaining
+                    else:
+                        self._waiting_writers.pop(key, None)
+                self._condition.notify_all()
+        try:
+            yield
+        finally:
+            with self._condition:
+                for key in keys:
+                    self._writers.discard(key)
+                self._condition.notify_all()
+
 
 @dataclass
 class ProcessResult:
@@ -187,9 +298,11 @@ class ProcessResult:
     extra: Dict[str, object] = field(default_factory=dict)
     stdout_bytes: Optional[bytes] = field(default=None, repr=False)
     stream_open_error: Optional[str] = None
+    pid: Optional[int] = None
 
     def as_dict(self) -> dict:
         return {
+            "pid": self.pid,
             "argv": self.argv,
             "cwd": self.cwd,
             "started_unix_ms": self.started_unix_ms,
@@ -554,6 +667,7 @@ class RunningProcess:
                 "confirmed": forced,
                 "natural_exit": False,
                 "signal_sent": self.killed,
+                "pid": self.pid,
                 "returncode": code,
                 "group_extinct": self.stopped,
                 "timed_out": code is None,
@@ -598,6 +712,7 @@ class RunningProcess:
                 "confirmed": code is not None,
                 "natural_exit": True,
                 "signal_sent": False,
+                "pid": self.pid,
                 "returncode": code,
                 "group_extinct": None,
                 "timed_out": code is None,
@@ -609,6 +724,7 @@ class RunningProcess:
             ended_unix_ms=ended,
             duration_ms=duration_ms,
             exit_code=code,
+            pid=self.pid,
             stdout_path=str(self.stdout_path) if self.stdout_path is not None else None,
             stderr_path=str(self.stderr_path) if self.stderr_path is not None else None,
             killed=self.killed,
@@ -642,7 +758,7 @@ def run_process(
     activity_suffixes: Sequence[str] = (),
     activity_max_depth: int = 0,
     activity_probe: Optional[Any] = None,
-    activity_recheck: bool = False,
+    activity_recheck: Any = False,
     activity_poll_s: float = 0.01,
     kill_activity_timeout_s: float = 30.0,
     registry: Optional[ProcessRegistry] = None,
@@ -689,17 +805,24 @@ def run_process(
             proc.kill_trigger = "timer"
 
         def same_checkpoint() -> bool:
+            if not activity_recheck or not proc.progress_evidence:
+                return not activity_recheck
             try:
-                return bool(activity_probe and proc.progress_evidence
-                            and activity_probe(proc.pid, proc._started_ns) == proc.progress_evidence[0])
-            except (OSError, ValueError):
+                if callable(activity_recheck):
+                    return bool(activity_recheck(proc.progress_evidence[0]))
+                return bool(
+                    activity_probe
+                    and activity_probe(proc.pid, proc._started_ns)
+                    == proc.progress_evidence[0]
+                )
+            except (OSError, ValueError, KeyError, TypeError):
                 return False
 
-        if activity_recheck and observed and not same_checkpoint():
+        if (activity_recheck is True or callable(activity_recheck)) and observed and not same_checkpoint():
             proc.kill_trigger = "checkpoint-lost"
             return  # Let an invocation that may have committed finish normally.
         proc.kill()
-        if activity_recheck and observed and not same_checkpoint():
+        if (activity_recheck is True or callable(activity_recheck)) and observed and not same_checkpoint():
             proc.kill_trigger = "checkpoint-lost"
 
     if kill_after_ms is not None or kill_after_activity_ms is not None:

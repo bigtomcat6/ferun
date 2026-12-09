@@ -267,9 +267,13 @@ def _fault_config(all_steps: List[dict], *, label: str) -> dict:
     return {
         "dedupe_kills": {
             "required": 2,
-            "delay_ms": 150,
+            # The staged clone itself is the post-mutation checkpoint.  Once
+            # its identity/content has been captured there is no need to wait
+            # before the kill; a delay only lets the transaction commit and
+            # turns a real checkpoint into ``checkpoint-lost``.
+            "delay_ms": 0,
             "candidates": [
-                {"step": idx, "delay_ms": 150, "activity_timeout_s": 30}
+                {"step": idx, "delay_ms": 0, "activity_timeout_s": 30}
                 for idx in dedupe_candidates
             ],
         },
@@ -340,7 +344,7 @@ def _not_certified_fault_config() -> dict:
         ),
         "dedupe_kills": {
             "required": 0,
-            "delay_ms": 150,
+            "delay_ms": 0,
             "candidates": [],
         },
         "build_kills": {

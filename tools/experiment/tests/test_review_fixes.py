@@ -41,9 +41,10 @@ from experiment.repos import load_pins
 CACHEDIR_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
 CONFIRMED_KILL = {
     "alive_at_kill": True, "killed": True, "exit_code": -9,
+    "process_id": 1234,
     "kill_trigger": "activity", "progress_evidence": [{"path": "/tmp/progress", "mtime_ns": 2}],
     "termination": {"confirmed": True, "natural_exit": False, "returncode": -9,
-                    "signal_sent": True, "group_extinct": True},
+                    "pid": 1234, "signal_sent": True, "group_extinct": True},
 }
 
 

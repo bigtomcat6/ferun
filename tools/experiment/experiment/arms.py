@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import platform
 import re
@@ -16,7 +17,7 @@ from .cargo import CargoRunner, cargo_evidence_problem, cargo_step_invocations
 from .ferun_cli import FerunRunner, apply_capability, read_audit_slice
 from .fixture_protocol import capture_fixture_toolchain, verify_legacy_initial_locks
 from .invocation_evidence import InvocationEvidence
-from .process import ProcessRegistry, confirmed_interruption
+from .process import ProcessRegistry, RootBarrier, confirmed_interruption
 from .materialize import (
     compare_structural,
     disk_usage,
@@ -110,13 +111,41 @@ def dedupe_fault_capability(
 
 
 def fault_landed(invoked: Dict[str, Any]) -> bool:
-    """True only for a verified checkpoint followed by forced termination."""
+    """True only for a verified checkpoint followed by forced termination.
+
+    A built-in macOS staged-clone checkpoint additionally has to survive the
+    kill with its captured identity and content unchanged.  A synthetic or
+    lost checkpoint is never credit for fault injection.
+    """
+    progress = invoked.get("progress_evidence") or []
+    staged = any(
+        isinstance(item, dict) and item.get("kind") == "macos-staged-clone"
+        for item in progress
+    )
+    integrity_ok = True
+    if staged:
+        integrity = invoked.get("checkpoint_integrity") or {}
+        integrity_ok = integrity.get("ok") is True and integrity.get("unchanged") is True
     return bool(
         confirmed_interruption(invoked)
         and not invoked.get("cancelled")
         and invoked.get("kill_trigger") == "activity"
-        and invoked.get("progress_evidence")
+        and progress
+        and integrity_ok
     )
+
+
+def counted_background_invocations(results: Sequence[dict]) -> List[dict]:
+    """Only an invocation that itself was cancelled is excluded.
+
+    A shutdown that cancels one in-flight operation must not discard other
+    background results that already completed and validated.
+    """
+    return [
+        invocation
+        for invocation in results
+        if not invocation.get("cancelled")
+    ]
 
 
 def maintenance_costs(
@@ -279,6 +308,7 @@ class BackgroundMaintenance(threading.Thread):
         config_path: Path,
         *,
         interval_s: float = 5.0,
+        barrier: Optional[RootBarrier] = None,
     ) -> None:
         super().__init__(name="ferun-concurrent-maintenance", daemon=True)
         self.runner = runner
@@ -286,8 +316,12 @@ class BackgroundMaintenance(threading.Thread):
         self.results_dir = results_dir
         self.config_path = config_path
         self.interval_s = interval_s
+        self.barrier = barrier
         self._halt = threading.Event()
         self._lock = threading.Lock()
+        self._invoke_lock = threading.Lock()
+        self._paused = threading.Event()
+        self.pause_count = 0
         self.counter = 0
         self.results: List[dict] = []
         self.stop_status: Dict[str, Any] = {
@@ -297,6 +331,14 @@ class BackgroundMaintenance(threading.Thread):
         }
 
     def _invoke(self, command: str) -> dict:
+        with (
+            self.barrier.shared(self.roots)
+            if self.barrier is not None
+            else contextlib.nullcontext()
+        ):
+            return self._invoke_locked(command)
+
+    def _invoke_locked(self, command: str) -> dict:
         with self._lock:
             self.counter += 1
             counter = self.counter
@@ -334,14 +376,33 @@ class BackgroundMaintenance(threading.Thread):
                 "cancelled": cancelled,
             }
 
+    def pause(self) -> None:
+        """Wait until the current audited invocation and its children finish.
+
+        New invocations do not start while paused.  The caller must not hold a
+        barrier permit that this worker needs.
+        """
+        self._paused.set()
+        with self._invoke_lock:
+            self.pause_count += 1
+
+    def resume(self) -> None:
+        self._paused.clear()
+
     def run(self) -> None:
         index = 0
         commands = ("gc", "dedupe")
         while not self._halt.is_set():
-            invoked = self._invoke(commands[index % 2])
-            index += 1
-            with self._lock:
-                self.results.append(invoked)
+            if self._paused.is_set():
+                self._halt.wait(0.01)
+                continue
+            with self._invoke_lock:
+                if self._paused.is_set() or self._halt.is_set():
+                    continue
+                invoked = self._invoke(commands[index % 2])
+                index += 1
+                with self._lock:
+                    self.results.append(invoked)
             if invoked.get("cancelled") or self._halt.is_set():
                 break
             self._halt.wait(self.interval_s)
@@ -663,6 +724,7 @@ def _maintenance(
     audit_counter: List[int],
     *,
     phase: str,
+    barrier: Optional[RootBarrier] = None,
 ) -> List[dict]:
     out: List[dict] = []
     for command in ("gc", "dedupe"):
@@ -673,22 +735,27 @@ def _maintenance(
             / f"between-{step_index:03d}-{audit_counter[0]:04d}-{now_unix_ms()}-{command}.jsonl"
         )
         try:
-            invoked = runner.mutate(
-                command,
-                roots,
-                audit,
-                step_index=step_index,
-                arm="b",
-                apply=True,
-                label=f"{phase}-{command}",
-                call_site=f"maintenance-{phase}",
-            )
-            records = read_audit_slice(audit, 0)
-            invoked["audit"] = validate_audit(records, invoked)
-            if getattr(runner, "evidence", None) is not None:
-                runner.evidence.attach_audit(
-                    invoked, invoked["audit"], audit_records=records
+            with (
+                barrier.shared(roots)
+                if barrier is not None
+                else contextlib.nullcontext()
+            ):
+                invoked = runner.mutate(
+                    command,
+                    roots,
+                    audit,
+                    step_index=step_index,
+                    arm="b",
+                    apply=True,
+                    label=f"{phase}-{command}",
+                    call_site=f"maintenance-{phase}",
                 )
+                records = read_audit_slice(audit, 0)
+                invoked["audit"] = validate_audit(records, invoked)
+                if getattr(runner, "evidence", None) is not None:
+                    runner.evidence.attach_audit(
+                        invoked, invoked["audit"], audit_records=records
+                    )
             out.append(invoked)
         except Exception as err:
             out.append(
@@ -739,6 +806,7 @@ def execute_step(
     *,
     arm: str,
     kill_build: Optional[dict] = None,
+    barrier: Optional[RootBarrier] = None,
 ) -> dict:
     pins = load_pins(Path(context["pins_path"]))
     kind = step["kind"]
@@ -815,16 +883,23 @@ def execute_step(
                 raise ExperimentError(f"Cargo.lock restore failed: {restored['stderr']}")
             result = {"restored": "Cargo.lock"}
         elif kind == "clean_parallel":
-            clean = cargo.run_argv(
-                step["index"],
-                arm,
-                int(step["worktree"]),
-                cargo.command("clean_p"),
-                worktree,
-                timeout_s=900.0,
-                log_label="clean-p",
-                command_name="clean_p",
+            clean_root = worktree / "target"
+            clean_scope = (
+                barrier.exclusive([clean_root])
+                if barrier is not None
+                else contextlib.nullcontext()
             )
+            with clean_scope:
+                clean = cargo.run_argv(
+                    step["index"],
+                    arm,
+                    int(step["worktree"]),
+                    cargo.command("clean_p"),
+                    worktree,
+                    timeout_s=900.0,
+                    log_label="clean-p",
+                    command_name="clean_p",
+                )
             parallel = cargo.run_parallel(
                 step["index"],
                 arm,
@@ -1083,7 +1158,15 @@ def run_arm(
     maintenance_counter = [0]
     steps_out: List[dict] = []
     between_maintenance: List[dict] = []
-    audit_totals = {"records": 0, "bytes": 0, "actions": {}, "by_status": {}}
+    audit_totals = {
+        "records": 0,
+        "bytes": 0,
+        "executed": 0,
+        "native_refusals": 0,
+        "actions": {},
+        "by_status": {},
+        "outcomes": {},
+    }
     reclaim_totals = {
         "gc": {"logical_bytes": 0, "reclaimable_bytes": 0},
         "dedupe": {"logical_bytes": 0, "reclaimable_bytes": 0},
@@ -1092,8 +1175,17 @@ def run_arm(
     def add_audit(audit: dict) -> None:
         if not audit:
             return
+        outcome = str(audit.get("outcome") or "unknown")
+        audit_totals["outcomes"][outcome] = audit_totals["outcomes"].get(outcome, 0) + 1
+        if audit.get("native_refusals"):
+            audit_totals["native_refusals"] += int(audit.get("native_refusals") or 0)
+        if outcome == "expected_refusal":
+            # Native refusals are expected concurrency evidence, never an
+            # execution or an audited operation.
+            return
         audit_totals["records"] += int(audit.get("records") or 0)
         audit_totals["bytes"] += int(audit.get("bytes") or 0)
+        audit_totals["executed"] += int(audit.get("executed") or 0)
         for action, count in (audit.get("actions") or {}).items():
             audit_totals["actions"][action] = audit_totals["actions"].get(action, 0) + int(count)
         for status, count in (audit.get("counts") or {}).items():
@@ -1105,12 +1197,13 @@ def run_arm(
                 audit.get("reclaimable_bytes") or 0
             )
     kill_capability = dedupe_fault_capability(mode=mode)
+    barrier = RootBarrier()
     concurrent_thread: Optional[BackgroundMaintenance] = None
     concurrent_thread_handle: Optional[threading.Thread] = None
     concurrent_stop: Dict[str, Any] = {}
     if arm == "b" and ferun is not None:
         concurrent_thread = BackgroundMaintenance(
-            ferun, roots, results_dir, config_path, interval_s=5.0
+            ferun, roots, results_dir, config_path, interval_s=5.0, barrier=barrier
         )
         concurrent_thread.start()
 
@@ -1145,6 +1238,8 @@ def run_arm(
                 audit_progress = should_kill and local_mode
                 staging_scan = should_kill and not local_mode
 
+                isolation: Dict[str, Any] = {"required": bool(should_kill)}
+
                 def run_concurrent(
                     should_kill: bool = should_kill,
                     audit: Path = audit,
@@ -1152,34 +1247,35 @@ def run_arm(
                 ) -> None:
                     nonlocal dedupe_landed, concurrent
                     try:
-                        # An intent marker alone is written before clonefile.
-                        invoked = ferun.mutate(
-                            "dedupe",
-                            roots,
-                            audit,
-                            step_index=index,
-                            arm="b",
-                            apply=True,
-                            label=f"kill-dedupe-{index}",
-                            kill_after_activity_ms=candidate["delay_ms"]
-                            if should_kill
-                            else None,
-                            activity_paths=staging_dirs if staging_scan else (),
-                            kill_activity_timeout_s=candidate.get(
-                                "activity_timeout_s", 30
-                            ),
-                            audit_progress=audit_progress,
-                            staged_progress=staging_scan,
-                            call_site="concurrent-dedupe",
-                        )
-                        records = read_audit_slice(audit, 0)
-                        invoked["audit"] = validate_audit(
-                            records, invoked, expected_complete=not should_kill
-                        )
-                        if ferun.evidence is not None:
-                            ferun.evidence.attach_audit(
-                                invoked, invoked["audit"], audit_records=records
+                        with barrier.shared(roots):
+                            # An intent marker alone is written before clonefile.
+                            invoked = ferun.mutate(
+                                "dedupe",
+                                roots,
+                                audit,
+                                step_index=index,
+                                arm="b",
+                                apply=True,
+                                label=f"kill-dedupe-{index}",
+                                kill_after_activity_ms=candidate["delay_ms"]
+                                if should_kill
+                                else None,
+                                activity_paths=staging_dirs if staging_scan else (),
+                                kill_activity_timeout_s=candidate.get(
+                                    "activity_timeout_s", 30
+                                ),
+                                audit_progress=audit_progress,
+                                staged_progress=staging_scan,
+                                call_site="concurrent-dedupe",
                             )
+                            records = read_audit_slice(audit, 0)
+                            invoked["audit"] = validate_audit(
+                                records, invoked, expected_complete=not should_kill
+                            )
+                            if ferun.evidence is not None:
+                                ferun.evidence.attach_audit(
+                                    invoked, invoked["audit"], audit_records=records
+                                )
                         if should_kill:
                             landed = fault_landed(invoked)
                             if landed:
@@ -1193,11 +1289,15 @@ def run_arm(
                                     "activity_observed": invoked.get("activity_observed"),
                                     "kill_trigger": invoked.get("kill_trigger"),
                                     "progress_evidence": invoked.get("progress_evidence"),
+                                    "checkpoint_integrity": invoked.get("checkpoint_integrity"),
                                     "termination": invoked.get("termination"),
+                                    "process_id": invoked.get("process_id"),
                                     "argv": invoked.get("argv"),
                                     "candidate": candidate,
                                     "exit_code": invoked.get("exit_code"),
+                                    "audit_outcome": invoked["audit"].get("outcome"),
                                     "audit_uncertain": not invoked["audit"].get("ok", False),
+                                    "isolation": dict(isolation),
                                 }
                             )
                         concurrent = invoked
@@ -1205,13 +1305,48 @@ def run_arm(
                         concurrent = {"error": str(err), "audit_uncertain": True}
                         if should_kill:
                             dedupe_attempts.append(
-                                {"step": index, "landed": False, "error": str(err)}
+                                {
+                                    "step": index,
+                                    "landed": False,
+                                    "error": str(err),
+                                    "isolation": dict(isolation),
+                                }
                             )
 
-                concurrent_thread_handle = threading.Thread(
-                    target=run_concurrent, name=f"dedupe-kill-{index}", daemon=True
-                )
-                concurrent_thread_handle.start()
+                if should_kill:
+                    # Dedicated fault windows are isolated from background
+                    # applies and from the step's own Cargo process.  Ordinary
+                    # (non-kill) dedupe continues to overlap the step.
+                    if concurrent_thread is not None:
+                        concurrent_thread.pause()
+                        isolation["background_paused"] = True
+                    try:
+                        drain = registry.drain(timeout=30.0)
+                        isolation["drain"] = drain
+                        isolation["drained"] = bool(
+                            drain.get("idle")
+                            and drain.get("cancelled") == 0
+                            and drain.get("remaining") == 0
+                        )
+                        if isolation["drained"]:
+                            run_concurrent()
+                        else:
+                            dedupe_attempts.append(
+                                {
+                                    "step": index,
+                                    "landed": False,
+                                    "error": "competing processes did not drain before the fault target",
+                                    "isolation": dict(isolation),
+                                }
+                            )
+                    finally:
+                        if concurrent_thread is not None:
+                            concurrent_thread.resume()
+                else:
+                    concurrent_thread_handle = threading.Thread(
+                        target=run_concurrent, name=f"dedupe-kill-{index}", daemon=True
+                    )
+                    concurrent_thread_handle.start()
             if (
                 killed_faults_certified
                 and arm in ("a", "b")
@@ -1230,6 +1365,7 @@ def run_arm(
                 results_dir,
                 arm=arm,
                 kill_build=step_kill,
+                barrier=barrier,
             )
             if concurrent_thread_handle is not None:
                 concurrent_thread_handle.join(timeout=1800)
@@ -1269,6 +1405,7 @@ def run_arm(
                     index,
                     maintenance_counter,
                     phase="between",
+                    barrier=barrier,
                 )
                 for maintenance in result["maintenance"]:
                     between_maintenance.append(maintenance)
@@ -1289,14 +1426,30 @@ def run_arm(
         finally:
             sampler.stop()
 
+    background_measurements: List[dict] = []
     if concurrent_thread is not None:
         write_json(results_dir / "concurrent-maintenance.json", concurrent_thread.results)
-        for invocation in concurrent_thread.results:
-            if invocation.get("cancelled") or concurrent_stop.get("cancelled"):
-                # A shutdown-cancelled maintenance invocation is not a
-                # measurement; it is excluded from attribution and cost.
-                continue
+        for invocation in counted_background_invocations(concurrent_thread.results):
             add_audit(invocation.get("audit") or {})
+            audit = invocation.get("audit") or {}
+            background_measurements.append(
+                {
+                    "invocation_id": invocation.get("invocation_id"),
+                    "sequence": invocation.get("sequence"),
+                    "command": invocation.get("command"),
+                    "call_site": invocation.get("call_site"),
+                    "exit_code": invocation.get("exit_code"),
+                    "error": invocation.get("error"),
+                    "audit_outcome": audit.get("outcome"),
+                    "audit_ok": audit.get("ok"),
+                    "audit_records": audit.get("records"),
+                    "audit_attributed": audit.get("attributed"),
+                    "audit_executed": audit.get("executed"),
+                    "native_refusal": audit.get("native_refusal"),
+                    "expected_partial": audit.get("expected_partial"),
+                    "audit_uncertain": audit.get("uncertain"),
+                }
+            )
     maintenance_costs_value = maintenance_costs(
         between_maintenance,
         concurrent_thread.results if concurrent_thread is not None else (),
@@ -1510,6 +1663,7 @@ def run_arm(
         "uncertainties": uncertainties,
         "maintenance_invocations": maintenance_counter[0],
         "concurrent_maintenance": len(concurrent_thread.results) if concurrent_thread else 0,
+        "concurrent_maintenance_results": background_measurements,
     }
     if not killed_faults_certified:
         arm_result["faults_not_certified"] = list(
@@ -1616,26 +1770,28 @@ def run_dedupe_only(
     audit_parent = results_dir / "audit"
     audit_parent.mkdir(parents=True, exist_ok=True)
     audit = audit_parent / f"audit-{now_unix_ms()}.jsonl"
-    dedupe = ferun.mutate(
-        "dedupe",
-        roots,
-        audit,
-        step_index=9002,
-        arm="dedupe-only",
-        apply=True,
-        label="dedupe-only",
-        call_site="dedupe-only",
-    )
-    dedupe_audit_records = read_audit_slice(audit, 0)
-    dedupe["audit"] = validate_audit(
-        dedupe_audit_records, dedupe, require_clone=True
-    )
-    if ferun.evidence is not None:
-        ferun.evidence.attach_audit(
-            dedupe,
-            dedupe["audit"],
-            audit_records=dedupe_audit_records,
+    barrier = RootBarrier()
+    with barrier.shared(roots):
+        dedupe = ferun.mutate(
+            "dedupe",
+            roots,
+            audit,
+            step_index=9002,
+            arm="dedupe-only",
+            apply=True,
+            label="dedupe-only",
+            call_site="dedupe-only",
         )
+        dedupe_audit_records = read_audit_slice(audit, 0)
+        dedupe["audit"] = validate_audit(
+            dedupe_audit_records, dedupe, require_clone=True
+        )
+        if ferun.evidence is not None:
+            ferun.evidence.attach_audit(
+                dedupe,
+                dedupe["audit"],
+                audit_records=dedupe_audit_records,
+            )
     after = []
     for index in range(pins.worktrees):
         build = cargo.build_json(9003, "dedupe-only", index, _worktree_path(run, index))

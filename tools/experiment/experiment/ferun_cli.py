@@ -21,6 +21,7 @@ inside the invocation window.  The audit log is parsed more strictly by
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
@@ -37,8 +38,42 @@ from .process import ProcessRegistry, run_process
 from .util import tail_text
 
 
+def _identity_of(stat_result: os.stat_result) -> List[int]:
+    return [stat_result.st_dev, stat_result.st_ino, stat_result.st_size]
+
+
+def _hash_regular_nofollow(path: Path, expected: Sequence[int]) -> Optional[str]:
+    """Hash exactly the captured regular-file identity, never a replacement."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if _identity_of(info) != list(expected) or info.st_nlink != 1:
+                return None
+            digest = hashlib.sha256()
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+            after = os.fstat(handle.fileno())
+            if _identity_of(after) != list(expected):
+                return None
+            return digest.hexdigest()
+    except OSError:
+        return None
+
+
 def staged_clone_checkpoint(paths: Iterable[Path], pid: int, since_ns: int) -> Optional[dict]:
-    """Match the backend's post-clone owner record and its still-staged inode."""
+    """Match the backend's post-clone owner record and its still-staged inode.
+
+    The returned identities and digests are the checkpoint.  They are
+    revalidated by :func:`verify_staged_checkpoint` after termination instead
+    of rescanning for a different transaction.
+    """
     name_pattern = re.compile(rf"\.ferun-clone-v1\.{pid:08x}\.[0-9a-f]{{16}}\.[0-9a-f]{{8}}\.owner")
     for parent in paths:
         try:
@@ -64,7 +99,8 @@ def staged_clone_checkpoint(paths: Iterable[Path], pid: int, since_ns: int) -> O
                             or born_ns < since_ns or m.st_size > 4096):
                         continue
                     record = owner.read(4097)
-                staged = (transaction / "staged.lock").lstat()
+                staged_path = transaction / "staged.lock"
+                staged = staged_path.lstat()
                 if not stat.S_ISREG(staged.st_mode) or staged.st_nlink != 1 or staged.st_dev != p.st_dev:
                     continue
                 expected = (
@@ -74,17 +110,115 @@ def staged_clone_checkpoint(paths: Iterable[Path], pid: int, since_ns: int) -> O
                     f"staged-id {staged.st_dev} {staged.st_ino} {staged.st_size}\nend\n"
                 ).encode()
                 current = marker.lstat()
-                if record == expected and (
+                if record != expected or (
                     current.st_dev, current.st_ino, current.st_mtime_ns, current.st_size
-                ) == (m.st_dev, m.st_ino, m.st_mtime_ns, m.st_size):
-                    return {
-                        "kind": "macos-staged-clone", "path": str(marker),
-                        "size": staged.st_size, "staged_id": [staged.st_dev, staged.st_ino, staged.st_size],
-                        "marker_id": [m.st_dev, m.st_ino], "transaction_id": [t.st_dev, t.st_ino],
-                    }
+                ) != (m.st_dev, m.st_ino, m.st_mtime_ns, m.st_size):
+                    continue
+                staged_hash = _hash_regular_nofollow(staged_path, _identity_of(staged))
+                if staged_hash is None:
+                    continue
+                return {
+                    "kind": "macos-staged-clone", "path": str(marker),
+                    "size": staged.st_size, "staged_id": _identity_of(staged),
+                    "staged_sha256": staged_hash,
+                    "marker_id": [m.st_dev, m.st_ino],
+                    "marker_mtime_ns": m.st_mtime_ns,
+                    "owner_sha256": hashlib.sha256(record).hexdigest(),
+                    "transaction_id": [t.st_dev, t.st_ino],
+                }
             except OSError:
                 continue
     return None
+
+
+def verify_staged_checkpoint(
+    evidence: Any,
+    *,
+    roots: Iterable[Path] = (),
+    check_content: bool = True,
+) -> Dict[str, Any]:
+    """Revalidate the exact captured staging identity and content.
+
+    No rescan is allowed: the marker, transaction, staged inode and content
+    digest must all be unchanged.  Missing/ambiguous evidence is reported as
+    false, never silently converted into a landed kill.
+    """
+    if not isinstance(evidence, dict) or evidence.get("kind") != "macos-staged-clone":
+        return {"ok": False, "reason": "no captured staged-clone checkpoint"}
+    marker_value = evidence.get("path")
+    marker_id = evidence.get("marker_id")
+    transaction_id = evidence.get("transaction_id")
+    staged_id = evidence.get("staged_id")
+    owner_sha256 = evidence.get("owner_sha256")
+    staged_sha256 = evidence.get("staged_sha256")
+    marker_mtime_ns = evidence.get("marker_mtime_ns")
+    if (
+        not isinstance(marker_value, str)
+        or not os.path.isabs(marker_value)
+        or not isinstance(marker_id, list)
+        or len(marker_id) != 2
+        or not isinstance(transaction_id, list)
+        or len(transaction_id) != 2
+        or not isinstance(staged_id, list)
+        or len(staged_id) != 3
+        or not isinstance(owner_sha256, str)
+        or len(owner_sha256) != 64
+        or not isinstance(staged_sha256, str)
+        or len(staged_sha256) != 64
+        or type(marker_mtime_ns) is not int
+    ):
+        return {"ok": False, "reason": "captured checkpoint metadata is incomplete"}
+    marker = Path(marker_value)
+    root_values = [Path(root) for root in roots]
+    if root_values and marker.parent not in root_values:
+        return {"ok": False, "reason": "captured checkpoint is outside the requested staging roots"}
+    transaction = marker.parent / marker.name.removesuffix(".owner")
+    try:
+        marker_before = marker.lstat()
+        if (
+            not stat.S_ISREG(marker_before.st_mode)
+            or marker_before.st_nlink != 1
+            or [marker_before.st_dev, marker_before.st_ino] != marker_id
+            or marker_before.st_mtime_ns != marker_mtime_ns
+            or marker_before.st_size > 4096
+        ):
+            return {"ok": False, "reason": "staging owner record identity changed"}
+        transaction_after = transaction.lstat()
+        if (
+            not stat.S_ISDIR(transaction_after.st_mode)
+            or [transaction_after.st_dev, transaction_after.st_ino] != transaction_id
+        ):
+            return {"ok": False, "reason": "staging transaction identity changed"}
+        staged_path = transaction / str(evidence.get("staged_name") or "staged.lock")
+        staged_after = staged_path.lstat()
+        if (
+            not stat.S_ISREG(staged_after.st_mode)
+            or staged_after.st_nlink != 1
+            or _identity_of(staged_after) != staged_id
+        ):
+            return {"ok": False, "reason": "staged clone identity changed"}
+        if check_content and _hash_regular_nofollow(staged_path, staged_id) != staged_sha256:
+            return {"ok": False, "reason": "staged clone content changed"}
+        with os.fdopen(os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as owner:
+            owner_now = os.fstat(owner.fileno())
+            record = owner.read(4097)
+        if (
+            [owner_now.st_dev, owner_now.st_ino] != marker_id
+            or owner_now.st_mtime_ns != marker_mtime_ns
+            or hashlib.sha256(record).hexdigest() != owner_sha256
+        ):
+            return {"ok": False, "reason": "staging owner record content changed"}
+    except OSError as err:
+        return {"ok": False, "reason": f"captured checkpoint disappeared: {err}"}
+    return {
+        "ok": True,
+        "unchanged": True,
+        "marker_path": str(marker),
+        "marker_id": marker_id,
+        "transaction_id": transaction_id,
+        "staged_id": staged_id,
+        "staged_sha256": staged_sha256,
+    }
 
 ALLOWED_COMMANDS = ("du", "gc", "dedupe")
 CACHEDIR_TAG = "CACHEDIR.TAG"
@@ -421,6 +555,7 @@ class FerunRunner:
             "ended_unix_ms": result.ended_unix_ms,
             "duration_ms": result.duration_ms,
             "exit_code": result.exit_code,
+            "process_id": result.pid,
             "killed": result.killed,
             "cancelled": result.cancelled,
             "alive_at_kill": result.alive_at_kill,
@@ -542,11 +677,16 @@ class FerunRunner:
                     }
             return None
 
+        staging_dirs: tuple = ()
         if staged_progress:
             staging_dirs = tuple(scan_paths)
             probe = lambda pid, started: staged_clone_checkpoint(staging_dirs, pid, started)
+            activity_recheck: Any = lambda evidence: verify_staged_checkpoint(
+                evidence, roots=staging_dirs, check_content=False
+            )["ok"]
         else:
             probe = _audit_probe if audit_progress else None
+            activity_recheck = False
 
         reservation = (
             self.evidence.reserve() if self.evidence is not None else None
@@ -567,7 +707,7 @@ class FerunRunner:
             activity_poll_s=activity_poll_s,
             kill_activity_timeout_s=kill_activity_timeout_s,
             activity_probe=probe,
-            activity_recheck=staged_progress,
+            activity_recheck=activity_recheck,
         )
         after_state = audit_file_state(audit)
         after = int(after_state["size"]) if after_state.get("exists") is True else before
@@ -583,6 +723,10 @@ class FerunRunner:
                 "audit_file_after": after_state,
             }
         )
+        if staged_progress and result.get("progress_evidence"):
+            result["checkpoint_integrity"] = verify_staged_checkpoint(
+                result["progress_evidence"][0], roots=staging_dirs
+            )
         self._validate_report(
             result,
             command,

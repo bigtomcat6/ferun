@@ -352,6 +352,7 @@ class CargoRunner:
             )
         parsed["exit_code"] = result.exit_code
         parsed["duration_ms"] = result.duration_ms
+        parsed["process_id"] = result.pid
         parsed["killed"] = result.killed
         parsed["cancelled"] = result.cancelled
         parsed["alive_at_kill"] = result.alive_at_kill

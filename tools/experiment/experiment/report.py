@@ -251,6 +251,21 @@ def _arm_metrics(arm: dict) -> dict:
                         "uncertain": audit.get("uncertain"),
                     }
                 )
+    background = arm.get("concurrent_maintenance_results") or []
+    for item in background:
+        if not isinstance(item, dict):
+            continue
+        if item.get("error") or item.get("audit_ok") is not True:
+            audit_uncertain.append(
+                {
+                    "step": item.get("sequence"),
+                    "command": item.get("command"),
+                    "scope": "maintenance-background",
+                    "invocation_id": item.get("invocation_id"),
+                    "error": item.get("error"),
+                    "uncertain": item.get("audit_uncertain"),
+                }
+            )
     total = sum(_step_duration(s) for s in steps)
     tests_passed = 0
     tests_failed = 0
@@ -333,6 +348,9 @@ def _arm_metrics(arm: dict) -> dict:
         "build_faults": _redact_fault(arm.get("build_faults")),
         "maintenance_invocations": arm.get("maintenance_invocations"),
         "concurrent_maintenance": arm.get("concurrent_maintenance"),
+        "concurrent_maintenance_results": len(background),
+        "audit_outcomes": (arm.get("audit_totals") or {}).get("outcomes") or {},
+        "native_refusals": (arm.get("audit_totals") or {}).get("native_refusals") or 0,
         "concurrent_maintenance_stop": arm.get("concurrent_maintenance_stop"),
         "apply_capability": arm.get("apply_capability"),
         "audit_uncertain": audit_uncertain,
@@ -479,6 +497,28 @@ def build_summary(context: Dict[str, Any], arms: Sequence[dict], dedupe_only: Op
             and (dedupe_only.get("dedupe") or {}).get("audit", {}).get("ok")
             and ((dedupe_only.get("verdict") or {}).get("ok") is True)
         )
+    if dedupe_only is not None and not dedupe_ok:
+        # A positive dedupe kill is only credit when the real apply-only
+        # control also proves zero rebuild.  Do not let the arm's local cell
+        # reading stand alone as success.
+        for arm in arms:
+            faults = arm.get("dedupe_faults") or {}
+            required = int(faults.get("required") or 0)
+            if (
+                str(arm.get("arm")) == "b"
+                and required > 0
+                and int(faults.get("landed") or 0) >= required
+            ):
+                regressions.append(
+                    {
+                        "metric": "dedupe_fault_zero_rebuild",
+                        "detail": (
+                            "dedupe checkpoint kills landed but the dedupe-only "
+                            "zero-rebuild proof did not pass"
+                        ),
+                    }
+                )
+                break
     arm_status = [str(a.get("status")) for a in arms]
     dedupe_status = str((dedupe_only or {}).get("status") or "not-run")
     fatal_regressions = [
@@ -491,6 +531,11 @@ def build_summary(context: Dict[str, Any], arms: Sequence[dict], dedupe_only: Op
         )
         or str(regression.get("metric")) == "dedupe_fault_cell"
     ]
+    fatal_regressions.extend(
+        regression
+        for regression in regressions
+        if str(regression.get("metric")) == "dedupe_fault_zero_rebuild"
+    )
     # Timing deltas stay in ``regressions`` for interpretation.  At N=1 on a
     # shared runner they are noise; only identity/outcome mismatches fail.
     blocked_cells = []
@@ -699,6 +744,19 @@ def render_summary_markdown(summary: dict) -> str:
             )
     lines.append("")
     lines.append("## Audit attribution\n")
+    native_refusals = sum(
+        int((arm.get("native_refusals") or 0))
+        for arm in summary.get("arms") or []
+    )
+    background_invocations = sum(
+        int((arm.get("concurrent_maintenance_results") or 0))
+        for arm in summary.get("arms") or []
+    )
+    lines.append(
+        f"- Native Cargo-busy refusals (expected, not executions/audit operations): "
+        f"{native_refusals}"
+    )
+    lines.append(f"- Background maintenance invocations accounted: {background_invocations}")
     if not summary.get("uncertain"):
         lines.append("No uncertain or unattributed audit records.\n")
     else:
