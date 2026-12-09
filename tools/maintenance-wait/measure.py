@@ -286,13 +286,12 @@ def parse_one_json(text: str) -> Any:
 def finalize_stdout_snapshot(
     path: str, stdout: bytes
 ) -> tuple[Optional[Any], Optional[str]]:
-    """Persist the owned final stdout, then validate it as one JSON value.
+    """Persist an owned stdout snapshot, then parse it as one JSON value.
 
     The raw bytes are written *before* parsing so a malformed, truncated, or
-    appended final object still leaves the exact observed stream on disk for
-    bounded diagnostics; validation itself stays fail-closed.  Callers must
-    re-read the verified owned log and pass those bytes here after the process
-    exits instead of trusting a prefix cached during polling.
+    appended object still leaves the exact observed stream on disk for bounded
+    diagnostics. A parsed value is eligible only if the caller verified exit
+    before re-reading the owned log.
     """
 
     atomic_write(path, stdout, 0o600)
@@ -2562,6 +2561,7 @@ class MaintenanceController:
         error: Optional[str] = None
         maintenance_timed_out = False
         trigger_timed_out = False
+        exit_observed_before_stdout = False
         completion_monotonic_ns: Optional[int] = None
         envelope: Optional[dict[str, Any]] = None
         envelope_monotonic_ns: Optional[int] = None
@@ -2739,27 +2739,29 @@ class MaintenanceController:
                     error = str(parse_error)
                     break
                 if parsed is not None:
-                    envelope = parsed
                     envelope_monotonic_ns = now_ns()
-                alive = process_running(pid, cache_seconds=0.05)
-                if envelope is not None and not alive:
-                    completion_monotonic_ns = now_ns()
+                alive = process_running(pid, cache_seconds=0.0)
+                if now_mono() >= self.deadline:
+                    maintenance_timed_out = True
                     break
                 if not alive:
+                    exit_observed_before_stdout = True
+                    if envelope_monotonic_ns is not None:
+                        completion_monotonic_ns = now_ns()
+                        break
                     # Keep a short grace for launchd to flush the final bytes.
                     if completion_monotonic_ns is None:
                         completion_monotonic_ns = now_ns()
                     if now_mono() - (completion_monotonic_ns / 1e9) > 2.0:
                         break
-                if now_mono() >= self.deadline:
-                    maintenance_timed_out = True
-                    break
                 time.sleep(0.05)
-            # Always re-read the final owned stdout after the process exits.
-            # Polling may have observed a complete envelope and then the
-            # process appended bytes before the liveness check; the final
-            # snapshot is the authority for sample eligibility, so never trust
-            # a prefix cached during polling.
+            if not exit_observed_before_stdout and now_mono() >= self.deadline:
+                maintenance_timed_out = True
+            # A final-looking read without prior receipt-owned exit proof is
+            # only a partial artifact, even if a later check sees the pid gone.
+            stdout_is_final = (
+                exit_observed_before_stdout and command_ok is True and not maintenance_timed_out
+            )
             appended, read_error = read_appended_log(
                 self.install.stdout_path, stdout_identity, stdout_prefix_size
             )
@@ -2780,6 +2782,13 @@ class MaintenanceController:
             else:
                 atomic_write(store_path, stdout_appended, 0o600)
                 envelope, final_error = None, read_error
+            if not stdout_is_final:
+                envelope = None
+                if final_error is None and error is None:
+                    final_error = (
+                        "launchd stdout is partial: no verified receipt-owned exit "
+                        "before capture within budget"
+                    )
             if final_error is not None:
                 error = final_error
             if envelope is not None:
@@ -2884,6 +2893,7 @@ class MaintenanceController:
         dedupe_stage = stages.get("dedupe") or {}
         envelope_valid = envelope is not None and error is None and not maintenance_timed_out
         final_process = process_state(pid)
+        # A later observation cannot promote a partial stdout snapshot.
         process_exit_observed = not process_running(pid, cache_seconds=0.0)
         outcomes_doc = maintenance_outcomes(envelope)
         audit_by_command = count_audit_rows(audit_rows)
@@ -4644,6 +4654,112 @@ def run_self_test() -> int:
     check(env.get("KEEP") == "yes", "unrelated environment kept")
     check(env.get("CARGO_TERM_COLOR") == "never", "color disabled")
     recorder.close()
+
+    # Inert controller replay: drive only the clock and writer, not launchd.
+    from unittest.mock import Mock, patch
+
+    for scenario, expected_valid, expected_timeout in (
+        ("late-append", False, True),
+        ("completed", True, False),
+        ("completed-with-tail", False, False),
+        ("still-live", False, True),
+    ):
+        with tempfile.TemporaryDirectory(prefix="mw-selftest-stdout-") as root:
+            fixture_paths = dataclasses.replace(paths, inputs=root + "/inputs.json", raw=root)
+            stdout, stderr, audit = (root + suffix for suffix in ("/stdout", "/stderr", "/audit.jsonl"))
+            install = InstallInfo("unused", "unused", "unused", stdout, stderr, "unused",
+                                  "unused", None, fixture_paths.inputs, toolchain.ferun,
+                                  "unused", 0, 0.0)
+            fixture = Worktree(0, root, root + "/target", "unused")
+            target_row = {"worktree": root, "target": fixture.target, "outcomes": [
+                {"operation": op, "outcome": "executed"} for op in ("gc", "dedupe")
+            ]}
+            for op in ("gc", "dedupe"):
+                target_row[op] = dict(no_op, schema="ferun.report/v1", command=op,
+                                      mode="apply", audit_path=audit)
+            prefix = json.dumps({"schema": MAINTENANCE_SCHEMA, "targets": [target_row]}).encode() + b"\n"
+            tail = b'{"late":}'
+            atomic_write(stdout, b"pre-kickstart bytes\n")
+            atomic_write(stderr, b"")
+            now = 0.0
+            running = True
+            deadline = 0.025 if expected_timeout else 0.5
+
+            def append(data: bytes) -> None:
+                with open(stdout, "ab") as log:
+                    log.write(data)
+
+            def kickstart() -> tuple[int, dict[str, Any]]:
+                append(prefix)
+                atomic_write(audit, b"")
+                return 7, {}
+
+            def kill(pid: int, signum: int) -> None:
+                assert (pid, signum) == (7, 0)
+                if not running:
+                    raise ProcessLookupError
+
+            def state(pid: int) -> Optional[dict[str, Any]]:
+                assert pid == 7
+                argv = f"{toolchain.ferun} maintain --inputs {fixture_paths.inputs}"
+                return {"pid": pid, "state": "S", "running": True, "command": argv} if running else None
+
+            def sleep(seconds: float) -> None:
+                nonlocal now, running
+                now += seconds
+                if scenario.startswith("completed") and running:
+                    if scenario == "completed-with-tail":
+                        append(tail)
+                    running = False
+
+            original_read = read_nofollow
+
+            def read(path: str) -> bytes:
+                nonlocal running
+                snapshot = original_read(path)
+                if path == stdout and scenario == "late-append" and now >= deadline and running:
+                    append(tail)
+                    running = False
+                return snapshot
+
+            recorder = Recorder(root)
+            controller = MaintenanceController(fixture_paths, {}, recorder, None, None,
+                                               toolchain, deadline, install, 0.05)
+            sampler = Mock()
+            sampler.summary.return_value = dict(
+                snapshot_count=0, sampling_intervals_seconds=[], snapshot_duration_seconds=[],
+                parent_seen=True, parent_gone_monotonic_ns=None, errors=[],
+                expected_target_lock_intervals={"by_phase": {}}, stage_lifetimes={},
+            )
+            with patch.object(controller, "_ensure_idle", return_value=[]), \
+                 patch.object(controller, "_kickstart", kickstart), \
+                 patch.object(os, "kill", kill), \
+                 patch.multiple(time, monotonic=lambda: now, monotonic_ns=lambda: int(now * 1e9), sleep=sleep), \
+                 patch.multiple(sys.modules[__name__], process_state=state, read_nofollow=read,
+                                ProbeSampler=Mock(return_value=sampler),
+                                run_simple=Mock(side_effect=AssertionError("unexpected real command"))):
+                record = controller.run(1, "quiet", fixture, None, None, audit)
+            recorder.close()
+            check(record["valid"] is expected_valid,
+                  f"{scenario}: quiet validity {record['valid']!r}, expected {expected_valid!r}; {record['error']}")
+            check(record["maintenance_timed_out"] is expected_timeout,
+                  f"{scenario}: timeout {record['maintenance_timed_out']!r}, expected {expected_timeout!r}")
+            expected_raw = prefix + (tail if scenario == "completed-with-tail" else b"")
+            persisted = read_nofollow(record["stdout_path"])
+            check(persisted == expected_raw and record["envelope_sha256"] == sha256_bytes(expected_raw),
+                  f"{scenario}: persisted {persisted!r}, expected {expected_raw!r} and matching digest")
+            if scenario == "late-append":
+                check(
+                    record["command_matches_receipt"] is True and read_nofollow(stdout).endswith(tail)
+                    and record["actual_completion"]["process_exit_observed"],
+                    "race fixture must prove ownership, append after the partial read, and subsequently observe exit",
+                )
+            elif scenario == "completed-with-tail":
+                check('"late":}' in (record["error"] or ""),
+                      f"malformed final stdout must quote the observed tail: {record['error']!r}")
+            if expected_timeout:
+                check(record["envelope"] is None and not record["envelope_valid"],
+                      f"{scenario}: a partial read must not supply an envelope")
 
     # Source state toggling is reversible and idempotent.
     with tempfile.TemporaryDirectory(prefix="mw-selftest-src-") as root:
