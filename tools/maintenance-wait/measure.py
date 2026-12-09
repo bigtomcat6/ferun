@@ -47,6 +47,7 @@ import tempfile
 import threading
 import time
 import traceback
+from collections import Counter
 from typing import Any, Iterable, Optional
 
 # ---------------------------------------------------------------------------
@@ -1452,8 +1453,10 @@ class CargoRunner:
         stderr_file = open(stderr_path, "wb")
         events_file = open(events_path, "a", encoding="utf-8", buffering=1)
         process: Optional[subprocess.Popen[Any]] = None
+        launch_end_ns = None
         try:
             try:
+                launch_begin_ns = now_ns()
                 process = subprocess.Popen(
                     argv,
                     stdin=subprocess.DEVNULL,
@@ -1463,6 +1466,7 @@ class CargoRunner:
                     env=self.env,
                     start_new_session=True,
                 )
+                launch_end_ns = now_ns()
             except OSError as error:
                 spawn_error = str(error)
                 rc = None
@@ -1474,7 +1478,9 @@ class CargoRunner:
                             "purpose": purpose,
                             "command": command,
                             "worktree": worktree.path,
-                            "monotonic_ns": started_ns,
+                            "monotonic_ns": launch_end_ns,
+                            "launch_begin_monotonic_ns": launch_begin_ns,
+                            "launch_end_monotonic_ns": launch_end_ns,
                             "unix_ms": now_ms(),
                         },
                         sort_keys=True,
@@ -1520,14 +1526,14 @@ class CargoRunner:
                             )
                             events_file.flush()
 
-            threads = [
+            threads = [] if process is None else [
                 threading.Thread(target=reader, args=(process.stdout, "stdout", stdout_file), daemon=True),
                 threading.Thread(target=reader, args=(process.stderr, "stderr", stderr_file), daemon=True),
             ]
             for thread in threads:
                 thread.start()
             try:
-                rc = process.wait(timeout=max(0.1, limit))
+                rc = process.wait(timeout=max(0.1, limit)) if process is not None else None
             except subprocess.TimeoutExpired:
                 timed_out = True
                 try:
@@ -1580,6 +1586,8 @@ class CargoRunner:
             "spawn_error": spawn_error,
             "wall_seconds": finished - started,
             "started_monotonic_ns": started_ns,
+            "launch_begin_monotonic_ns": launch_begin_ns,
+            "launch_end_monotonic_ns": launch_end_ns,
             "finished_monotonic_ns": finished_ns,
             "line_counts": dict(line_counts),
             "warning_count": len(warning_snapshot),
@@ -1607,6 +1615,53 @@ class CargoRunner:
 # ---------------------------------------------------------------------------
 
 
+def spawn_evidence(
+    samples: Iterable[dict[str, Any]], cargo: dict[str, Any], target: str, max_age: float,
+) -> dict[str, Any]:
+    evidence: dict[str, Any] = {"category": "uncertain", "reason": "missing Cargo launch bracket"}
+    begin_ns = cargo.get("launch_begin_monotonic_ns")
+    end_ns = cargo.get("launch_end_monotonic_ns")
+    if begin_ns is None or end_ns is None or begin_ns > end_ns:
+        return evidence
+    begin, end = begin_ns / 1e9, end_ns / 1e9
+    before = after = None
+    crossing = []
+    for sample in samples:
+        if sample["end"] <= begin:
+            before = sample
+        elif sample["start"] >= end:
+            after = sample
+            break
+        else:
+            crossing.append(sample)
+    evidence.update(before=before, after=after, crossing=crossing)
+    if before is None or after is None:
+        return dict(evidence, reason="missing neighboring probe sample")
+    neighbors = [before, *crossing, after]
+    if (
+        begin - before["start"] > max_age or after["end"] - end > max_age
+        or any(sample["errors"] for sample in neighbors)
+    ):
+        return dict(evidence, reason="stale or failed neighboring probe sample")
+    children = [{pid for pid, _, _ in sample["entries"]} for sample in neighbors]
+    descriptors = [
+        {(pid, path) for pid, _, locks in sample["entries"] for path in locks
+         if lock_path_under_target(path, target)}
+        for sample in neighbors
+    ]
+    common = set.intersection(*descriptors)
+    if common:
+        pid, path = min(common)
+        evidence.update(category="descriptor-positive", path=path)
+    elif not any(descriptors) and (continuous := set.intersection(*children)):
+        pid = min(continuous)
+        evidence.update(category="active-child-only")
+    else:
+        return dict(evidence, reason="no continuous child/descriptor evidence across Cargo launch")
+    phases = {phase for sample in neighbors for child, phase, _ in sample["entries"] if child == pid}
+    return dict(evidence, reason=None, pid=pid, phase=next(iter(phases)) if len(phases) == 1 else "unknown")
+
+
 class ProbeSampler:
     def __init__(
         self,
@@ -1616,6 +1671,7 @@ class ProbeSampler:
         raw_path: str,
         interval: float,
         recorder: Recorder,
+        capture_spawn: bool = False,
     ) -> None:
         self.probe = probe
         self.maintenance_pid = maintenance_pid
@@ -1627,6 +1683,7 @@ class ProbeSampler:
         self.thread: Optional[threading.Thread] = None
         self.latest: Optional[dict[str, Any]] = None
         self.latest_lock = threading.Lock()
+        self.spawn_samples: Optional[list[dict[str, Any]]] = [] if capture_spawn else None
         self.errors: list[str] = []
         self.sampling_starts: list[float] = []
         self.sampling_durations: list[float] = []
@@ -1784,6 +1841,9 @@ class ProbeSampler:
                     raw = self.probe.snapshot(self.maintenance_pid)
                 except Exception as error:  # ProbeError and defensive failures
                     self.errors.append(str(error))
+                    if self.spawn_samples is not None:
+                        self.spawn_samples.append({"start": started, "end": now_mono(),
+                                                   "entries": [], "errors": [str(error)]})
                     self._record_change("probe_error", started, error=str(error))
                     if len(self.errors) > 5:
                         break
@@ -1841,6 +1901,8 @@ class ProbeSampler:
                         "entries": entries,
                         "errors": errors,
                     }
+                    if self.spawn_samples is not None:
+                        self.spawn_samples.append(self.latest)
                 # Stop shortly after the parent has definitely gone, but keep
                 # sampling through the maintenance envelope write.
                 if self.parent_seen and self.parent_gone_monotonic_ns is not None:
@@ -1937,8 +1999,8 @@ class ProbeSampler:
                     "pids": [],
                     "first": None,
                     "last": None,
-                    "observed_seconds": 0.0,
-                    "zero_observable": True,
+                    "observed_seconds": None,
+                    "zero_observable": None,
                 }
         return {
             "snapshot_count": self.snapshot_count,
@@ -2083,6 +2145,95 @@ def process_state(pid: int) -> Optional[dict[str, Any]]:
     return {"pid": pid, "state": state, "command": command, "running": True}
 
 
+def classify_maintenance_command(
+    command: Any, expected_argv: list[str], label: str
+) -> str:
+    """Classify one ``ps`` command line for the kicked pid.
+
+    launchd reports the transient ``xpcproxy <label>`` process in the window
+    between ``kickstart -p`` returning and the job image being executed.  Only
+    the exact receipt argv counts as proof; a bare ``maintain`` substring is
+    not evidence of receipt ownership.
+    """
+
+    rendered = str(command or "").strip()
+    if rendered == " ".join(expected_argv):
+        return "receipt"
+    if rendered == f"xpcproxy {label}":
+        return "xpcproxy"
+    return "unknown"
+
+
+def await_maintenance_exec(
+    pid: int,
+    expected_argv: list[str],
+    label: str,
+    timeout: float,
+    *,
+    state_reader: Any = None,
+    clock: Any = None,
+    sleeper: Any = None,
+) -> dict[str, Any]:
+    """Bounded wait for the launchd xpcproxy transition to exec the receipt argv.
+
+    Returns the observed command kinds, the first/last ``ps`` states, and a
+    status of ``receipt``, ``xpcproxy``, ``unknown``, ``exited``, or
+    ``unavailable``.  Only ``receipt`` is proof of the receipt-owned command;
+    the caller keeps the other outcomes as uncertainty.
+    """
+
+    read = state_reader or process_state
+    now = clock or now_mono
+    pause = sleeper or time.sleep
+    started = now()
+    first: Optional[dict[str, Any]] = None
+    last: Optional[dict[str, Any]] = None
+    kinds: list[str] = []
+
+    while True:
+        state = read(pid)
+        if state is not None and state.get("running"):
+            kind = classify_maintenance_command(state.get("command"), expected_argv, label)
+            if first is None:
+                first = state
+            last = state
+            if not kinds or kinds[-1] != kind:
+                kinds.append(kind)
+            if kind == "receipt":
+                return {
+                    "status": "receipt",
+                    "first": first,
+                    "last": last,
+                    "kinds": kinds,
+                    "waited_seconds": max(0.0, now() - started),
+                }
+        elif state is not None:
+            kinds.append("exited")
+            return {
+                "status": "exited",
+                "first": first,
+                "last": last,
+                "kinds": kinds,
+                "waited_seconds": max(0.0, now() - started),
+            }
+        elapsed = max(0.0, now() - started)
+        if elapsed >= timeout:
+            last_kind = kinds[-1] if kinds else None
+            status = (
+                "xpcproxy" if last_kind == "xpcproxy"
+                else "unknown" if last_kind == "unknown"
+                else "unavailable"
+            )
+            return {
+                "status": status,
+                "first": first,
+                "last": last,
+                "kinds": kinds,
+                "waited_seconds": elapsed,
+            }
+        pause(min(0.02, max(0.0, timeout - elapsed)))
+
+
 _PROCESS_RUNNING_CACHE: dict[int, tuple[float, bool]] = {}
 
 
@@ -2137,6 +2288,9 @@ class MaintenanceController:
         self.deadline = deadline
         self.install = install
         self.probe_interval = probe_interval
+        self.expected_argv = [
+            install.ferun_executable, "maintain", "--inputs", install.inputs_path,
+        ]
         self.run_counter = 0
         self.last_target: Optional[int] = None
         self.last_pid: Optional[int] = None
@@ -2196,7 +2350,7 @@ class MaintenanceController:
         audit_path: str,
     ) -> dict[str, Any]:
         self.run_counter += 1
-        audit_before = snapshot_audit(audit_path)
+        sidecar_path = audit_path + ".maintenance.jsonl"
         write_inputs(self.paths.inputs, target, self.toolchain.cargo, audit_path)
         anchor_ns = now_ns()
         installed_elapsed = (anchor_ns - self.install.install_anchor_monotonic_ns) / 1e9
@@ -2210,6 +2364,8 @@ class MaintenanceController:
         # checked independently with os.kill/ps, never inferred from an empty
         # probe snapshot.
         preexisting = self._ensure_idle(self.paths.inputs)
+        audit_before = snapshot_audit(audit_path)
+        sidecar_before = snapshot_audit(sidecar_path)
         # Re-anchor immediately before the real kickstart; a preexisting-run
         # wait above must not consume the exclusive hourly window silently.
         anchor_ns = now_ns()
@@ -2247,13 +2403,53 @@ class MaintenanceController:
         self.last_pid = pid
         self.last_target = target.index
         initial_process = process_state(pid)
-        command_ok = True
-        if initial_process is not None:
-            command = str(initial_process.get("command") or "")
-            # ``ps`` may truncate long command lines; a new pid that is not one
-            # of the preexisting pids is the primary stale-attribution guard.
-            if command and "maintain" not in command:
+        command_ok: Optional[bool] = None
+        command_evidence: Optional[dict[str, Any]] = None
+        initial_command = str((initial_process or {}).get("command") or "").strip()
+        kind = (
+            classify_maintenance_command(
+                initial_command, self.expected_argv, self.install.label
+            )
+            if initial_process is not None and initial_command else None
+        )
+        if kind == "receipt":
+            command_ok = True
+            command_evidence = {
+                "status": "receipt",
+                "first": initial_process,
+                "last": initial_process,
+                "kinds": ["receipt"],
+                "waited_seconds": 0.0,
+            }
+        elif kind == "unknown":
+            # A non-empty command that is neither the exact receipt argv nor
+            # launchd's pre-exec xpcproxy is a positive mismatch.
+            command_ok = False
+            command_evidence = {
+                "status": "unknown",
+                "first": initial_process,
+                "last": initial_process,
+                "kinds": ["unknown"],
+                "waited_seconds": 0.0,
+            }
+        else:
+            # xpcproxy (or a transiently unavailable ps): wait briefly for the
+            # kernel exec.  The kickstart timestamp is not moved; if the exact
+            # argv never appears the evidence stays uncertain rather than being
+            # trusted, and a still-running pid blocks any further kickstart.
+            command_evidence = await_maintenance_exec(
+                pid,
+                self.expected_argv,
+                self.install.label,
+                min(3.0, max(0.0, self.deadline - now_mono())),
+            )
+            if command_evidence["status"] == "receipt":
+                command_ok = True
+            elif command_evidence["status"] == "unknown":
                 command_ok = False
+            receipt_process = command_evidence.get("last")
+            if isinstance(receipt_process, dict):
+                initial_process = initial_process or receipt_process
         self.recorder.event(
             "maintenance_started",
             run_id=run_id,
@@ -2261,6 +2457,8 @@ class MaintenanceController:
             kickstart=kickstart_safe,
             launched_monotonic_ns=int(launched * 1_000_000_000),
             initial_process=initial_process,
+            receipt_process=(command_evidence or {}).get("last"),
+            command_evidence=command_evidence,
             command_matches_receipt=command_ok,
         )
         sampler = ProbeSampler(
@@ -2270,6 +2468,7 @@ class MaintenanceController:
             os.path.join(self.paths.raw, "probe", f"run-{run_id:03d}.jsonl"),
             self.probe_interval,
             self.recorder,
+            capture_spawn=trial is not None,
         )
         sampler.start()
         cargo_result: Optional[dict[str, Any]] = None
@@ -2284,12 +2483,10 @@ class MaintenanceController:
         stdout_appended = b""
         stderr_appended = b""
         triggered = False
-        cargo_started_ns: Optional[int] = None
-        cargo_finished_ns: Optional[int] = None
         store_path = os.path.join(self.paths.raw, "launchd", f"run-{run_id:03d}.stdout.log")
         store_stderr = os.path.join(self.paths.raw, "launchd", f"run-{run_id:03d}.stderr.log")
         try:
-            if not command_ok:
+            if command_ok is False:
                 error = "kickstarted pid does not match the receipt maintenance argv"
             if trial is not None and error is None:
                 if calibration is None or "bands" not in calibration:
@@ -2304,6 +2501,7 @@ class MaintenanceController:
                         3.0 * calibrated_total,
                     )
                     trigger_loop_end = min(self.deadline, launched + calibration_cap)
+                    max_sample_age = max(0.05, 4.0 * self.probe_interval + 0.02)
                     while now_mono() < trigger_loop_end:
                         latest = None
                         with sampler.latest_lock:
@@ -2341,7 +2539,8 @@ class MaintenanceController:
                         fresh = bool(
                             latest is not None
                             and sample_age is not None
-                            and sample_age <= max(0.05, 4.0 * self.probe_interval + 0.02)
+                            and not latest["errors"]
+                            and sample_age <= max_sample_age
                         )
                         lock_observed = bool(positive_entries)
                         candidate_entries = positive_entries or active_entries
@@ -2351,9 +2550,7 @@ class MaintenanceController:
                             and fresh
                             and not triggered
                         ):
-                            # One real Cargo trial per maintenance run.  A
-                            # no-descriptor active-child sample is retained as
-                            # a proxy; it never claims a lock window.
+                            # This sample chooses when to try, not the evidence at spawn.
                             cargo_worktree = trial["cargo_worktree"]
                             source_edit = None
                             if trial["command"] == "build":
@@ -2361,13 +2558,10 @@ class MaintenanceController:
                                     cargo_worktree, f"trial-{run_id:03d}"
                                 )
                             triggered = True
-                            cargo_started_ns = now_ns()
                             selected = candidate_entries[0]
                             trigger = {
-                                "phase": selected[1],
-                                "active_phase": selected[1],
-                                "lock_observed": lock_observed,
-                                "proxy": not lock_observed,
+                                "candidate_phase": selected[1],
+                                "candidate_descriptor": lock_observed,
                                 "fresh_evidence": fresh,
                                 "snapshot_age_seconds": sample_age,
                                 "snapshot_monotonic_ns": int(latest["end"] * 1_000_000_000),
@@ -2387,12 +2581,6 @@ class MaintenanceController:
                                 ],
                                 "source_edit": source_edit,
                             }
-                            self.recorder.event(
-                                "trial_triggered",
-                                run_id=run_id,
-                                trial_id=trial.get("trial_id"),
-                                **trigger,
-                            )
                             try:
                                 cargo_result = self.cargo_runner.run(
                                     trial["command"],
@@ -2401,24 +2589,14 @@ class MaintenanceController:
                                     measured=True,
                                 )
                             except Exception as cargo_error:
-                                error = f"Cargo trial raised: {type(cargo_error).__name__}: {cargo_error}"
-                            cargo_finished_ns = now_ns()
-                            spawn_seconds = cargo_started_ns / 1e9
-                            starts = sampler.sampling_starts
-                            previous = max((value for value in starts if value <= spawn_seconds), default=None)
-                            following = min((value for value in starts if value >= spawn_seconds), default=None)
-                            trigger["spawn_previous_sample_seconds"] = previous
-                            trigger["spawn_next_sample_seconds"] = following
-                            trigger["spawn_sample_interval_seconds"] = (
-                                None if previous is None or following is None else following - previous
-                            )
+                                if isinstance(cargo_error, (StopRequested, DeadlineReached)):
+                                    raise
+                                trigger["cargo_error"] = f"{type(cargo_error).__name__}: {cargo_error}"
                             self.recorder.event(
-                                "trial_spawn_bracket",
+                                "trial_triggered",
                                 run_id=run_id,
                                 trial_id=trial.get("trial_id"),
-                                lock_observed=lock_observed,
-                                previous_sample_seconds=previous,
-                                next_sample_seconds=following,
+                                **trigger,
                             )
                             break
                         if elapsed > high_elapsed:
@@ -2575,7 +2753,6 @@ class MaintenanceController:
         audit_after = snapshot_audit(audit_path)
         audit_present = bool(audit_after.get("exists"))
         audit_rows, audit_errors, audit_copy = read_audit_rows(audit_path)
-        sidecar_path = audit_path + ".maintenance.jsonl"
         sidecar_rows, sidecar_errors, sidecar_copy = read_audit_rows(sidecar_path)
         if audit_copy is not None:
             atomic_write(
@@ -2590,6 +2767,11 @@ class MaintenanceController:
                 0o600,
             )
         sampler_summary = sampler.summary()
+        cargo = cargo_result or {}
+        if trigger is not None:
+            trigger["spawn_evidence"] = spawn_evidence(
+                sampler.spawn_samples or [], cargo, target.target, max_sample_age,
+            )
         lock_intervals_by_phase = sampler_summary["expected_target_lock_intervals"]["by_phase"]
         all_intervals = [
             (item["start"], item["end"])
@@ -2597,8 +2779,8 @@ class MaintenanceController:
             for item in lock_intervals_by_phase.get(phase, [])
         ]
         zero_observable = {
-            phase: len(lock_intervals_by_phase.get(phase, [])) == 0
-            for phase in ("gc", "dedupe")
+            phase: not lock_intervals_by_phase[phase] if stage["pids"] else None
+            for phase, stage in sampler_summary["stage_lifetimes"].items()
         }
         sampler_ok = not sampler_summary["errors"]
         stages = sampler_summary["stage_lifetimes"]
@@ -2611,13 +2793,16 @@ class MaintenanceController:
         audit_by_command = count_audit_rows(audit_rows)
         sidecar_by_operation = count_evidence_rows(sidecar_rows)
         outcome_evidence_ok, outcome_evidence_reason = outcome_audit_evidence(
-            outcomes_doc,
+            envelope["targets"][0] if envelope_valid else {},
             audit_present,
-            audit_by_command,
-            sidecar_by_operation,
+            audit_rows,
+            sidecar_rows,
             sidecar_path,
         )
-        if audit_errors or sidecar_errors:
+        if any(before.get("exists") or before.get("error") for before in (audit_before, sidecar_before)):
+            outcome_evidence_ok = False
+            outcome_evidence_reason = "per-run audit or refusal sidecar was not fresh at kickstart"
+        elif audit_errors or sidecar_errors:
             outcome_evidence_ok = False
             outcome_evidence_reason = "audit or sidecar contains malformed rows"
         maintenance_valid = bool(
@@ -2648,6 +2833,7 @@ class MaintenanceController:
             "audit_rows_by_command": audit_by_command,
             "audit_errors": audit_errors,
             "sidecar_path": sidecar_path,
+            "sidecar_before": sidecar_before,
             "sidecar_rows": len(sidecar_rows),
             "sidecar_rows_by_operation": sidecar_by_operation,
             "sidecar_errors": sidecar_errors,
@@ -2658,6 +2844,8 @@ class MaintenanceController:
             "preexisting_pids": preexisting,
             "exclusive_window_seconds": installed_elapsed,
             "initial_process": initial_process,
+            "receipt_process": (command_evidence or {}).get("last"),
+            "command_evidence": command_evidence,
             "command_matches_receipt": command_ok,
             "launched_monotonic_ns": int(launched * 1_000_000_000),
             "completion_monotonic_ns": int(completion * 1_000_000_000),
@@ -2683,14 +2871,14 @@ class MaintenanceController:
                     "seen": bool(gc_stage.get("pids")),
                     "lifetime_seconds": gc_stage.get("observed_seconds", 0.0),
                     "pids": gc_stage.get("pids", []),
-                    "lock_observable": not zero_observable.get("gc", True),
+                    "lock_observable": None if not gc_stage.get("pids") else not zero_observable["gc"],
                     "full_stage": bool(envelope_valid and gc_stage.get("pids")),
                 },
                 "dedupe": {
                     "seen": bool(dedupe_stage.get("pids")),
                     "lifetime_seconds": dedupe_stage.get("observed_seconds", 0.0),
                     "pids": dedupe_stage.get("pids", []),
-                    "lock_observable": not zero_observable.get("dedupe", True),
+                    "lock_observable": None if not dedupe_stage.get("pids") else not zero_observable["dedupe"],
                     "full_stage": bool(envelope_valid and dedupe_stage.get("pids")),
                 },
             },
@@ -2706,8 +2894,8 @@ class MaintenanceController:
             "trigger": trigger,
             "trigger_miss": trigger_miss,
             "cargo": cargo_result,
-            "cargo_started_monotonic_ns": cargo_started_ns,
-            "cargo_finished_monotonic_ns": cargo_finished_ns,
+            "cargo_started_monotonic_ns": cargo.get("launch_begin_monotonic_ns"),
+            "cargo_finished_monotonic_ns": cargo.get("finished_monotonic_ns"),
             "sampler": sampler_summary,
             "lock_intervals_by_phase": lock_intervals_by_phase,
             "lock_intervals_all": [
@@ -2717,11 +2905,11 @@ class MaintenanceController:
             "lock_intervals_stats": interval_residual(merge_intervals(all_intervals, gap=0.02)),
             "zero_observable_by_phase": zero_observable,
             "sampler_ok": sampler_ok,
-            "outcomes": maintenance_outcomes(envelope),
+            "outcomes": outcomes_doc,
             "gc_status": maintenance_command_status(envelope, "gc"),
             "dedupe_status": maintenance_command_status(envelope, "dedupe"),
             "valid": (maintenance_valid and sampler_ok) if kind == "quiet" else False,
-            "trial_start_confirmed": triggered,
+            "trial_start_confirmed": cargo.get("launch_end_monotonic_ns") is not None,
             "calibrated_total_seconds": (
                 None if calibration is None else calibration.get("total_seconds")
             ),
@@ -2817,34 +3005,37 @@ def count_audit_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def outcome_audit_evidence(
-    outcomes: Any,
+    target_report: dict[str, Any],
     audit_present: bool,
-    audit_rows_by_command: dict[str, Any],
-    sidecar_rows_by_operation: dict[str, Any],
+    audit_rows: list[dict[str, Any]],
+    sidecar_rows: list[dict[str, Any]],
     sidecar_path: str,
 ) -> tuple[bool, Optional[str]]:
-    """Require evidence appropriate to the product-reported outcomes.
-
-    Refused-no-change requires the separate maintenance evidence sidecar.
-    Executed operations require the configured audit artifact.  This keeps a
-    complete quiet no-descriptor run report-eligible while rejecting a run that
-    merely claims success without the matching artifact.
-    """
-
-    if not isinstance(outcomes, list) or len(outcomes) != 2:
+    """Compare already parsed product evidence from the fresh per-run paths."""
+    outcomes = target_report.get("outcomes")
+    operations = ("gc", "dedupe")
+    if (not isinstance(outcomes, list) or len(outcomes) != 2
+        or any(not isinstance(row, dict) for row in outcomes)
+        or not all(any(row.get("operation") == op for row in outcomes) for op in operations)):
         return False, "envelope lacks the two operation outcomes"
+    if (any(row.get("command") not in operations or row.get("schema") != REPORT_SCHEMA for row in audit_rows)
+        or any(row.get("operation") not in operations for row in sidecar_rows)):
+        return False, "unexpected operation or audit schema in evidence rows"
     reasons: list[str] = []
     for outcome in outcomes:
-        if not isinstance(outcome, dict):
-            reasons.append("outcome is not an object")
-            continue
-        operation = outcome.get("operation")
+        operation = outcome["operation"]
         status = outcome.get("outcome")
-        if operation not in ("gc", "dedupe"):
-            reasons.append(f"unknown outcome operation {operation!r}")
-            continue
+        rows = [row for row in audit_rows if row["command"] == operation]
+        sidecar = [row for row in sidecar_rows if row["operation"] == operation]
         if status == "refused-no-change":
-            if int(sidecar_rows_by_operation.get(operation, 0)) < 1:
+            refusal, proof = outcome.get("refusal"), outcome.get("zero_change")
+            if (rows or len(sidecar) != 1 or not isinstance(refusal, dict)
+                or not isinstance(proof, dict) or proof.get("equal") is not True
+                or any(sidecar[0].get(key) != value for key, value in {
+                    "schema": EVIDENCE_SCHEMA, "schema_version": 1, "kind": status,
+                    "worktree": target_report.get("worktree"), "target": target_report.get("target"),
+                    "refusal": refusal, "zero_change": proof,
+                }.items())):
                 reasons.append(f"{operation} refused without matching sidecar evidence")
             evidence_path = outcome.get("evidence_path")
             if (
@@ -2856,9 +3047,35 @@ def outcome_audit_evidence(
         elif status == "executed":
             if not audit_present:
                 reasons.append(f"{operation} executed without the configured audit")
+            elif sidecar or not executed_audit_matches(target_report.get(operation), rows):
+                reasons.append(f"{operation} executed without matching operation audit rows")
         else:
             reasons.append(f"{operation} has unknown outcome {status!r}")
     return (not reasons), ("; ".join(reasons) if reasons else None)
+
+
+def executed_audit_matches(report: Any, rows: list[dict[str, Any]]) -> bool:
+    if not isinstance(report, dict) or report.get("complete") is not True or report.get("status") != "applied":
+        return False
+    expected = []
+    reported_counts: Counter[str] = Counter()
+    try:
+        for item in report.get("items", []):
+            status, action = item["status"], item["action"]
+            if status not in ("evicted", "failed", "cleaned"):
+                continue  # Plans and policy skips aren't evidence of attempted changes.
+            reported_counts[status] += action != "cleanup-staging"
+            audit_action = {"evict-modern-unit": "evict-unit", "cleanup-staging": "cleanup-quarantine"}.get(action, action)
+            expected.append((audit_action, "failed" if status == "failed" else "ok", item["path"], item.get("source")))
+        for status in ("evicted", "failed"):
+            count = report["totals"][status]["items"]
+            if type(count) is not int or count != reported_counts[status]:
+                return False
+        return Counter(expected) == Counter(
+            (row["action"], row["status"], row["path"], row.get("source")) for row in rows
+        )
+    except (KeyError, TypeError):
+        return False
 
 
 def count_evidence_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -3476,77 +3693,73 @@ def execute_trial(
     fraction_delta_calibrated = None
     fraction_delta_actual = None
     spawn_within_band = None
-    cargo_start = run_record.get("cargo_started_monotonic_ns")
+    launch_begin = (cargo or {}).get("launch_begin_monotonic_ns")
+    launch_end = (cargo or {}).get("launch_end_monotonic_ns")
     launched = run_record["launched_monotonic_ns"] / 1e9
     if trigger and calibrated_total > 0:
         trigger_calibrated_fraction = float(trigger["elapsed_seconds"]) / calibrated_total
         fraction_delta_calibrated = trigger_calibrated_fraction - expected_fraction
-    if cargo_start and calibrated_total > 0:
-        spawn_calibrated_fraction = (cargo_start / 1e9 - launched) / calibrated_total
-        spawn_within_band = (
-            timing_band["low"] <= spawn_calibrated_fraction <= timing_band["high"]
-        )
+    spawn_fractions = None
+    if launch_begin is not None and launch_end is not None and launch_begin <= launch_end and calibrated_total > 0:
+        spawn_fractions = [(stamp / 1e9 - launched) / calibrated_total for stamp in (launch_begin, launch_end)]
+        spawn_calibrated_fraction = spawn_fractions[0]  # Lower bound; both endpoints qualify below.
+        spawn_within_band = timing_band["low"] <= spawn_fractions[0] <= spawn_fractions[1] <= timing_band["high"]
     total = run_record.get("total_seconds") or 0.0
     if trigger and total > 0:
         trigger_actual_fraction = float(trigger["elapsed_seconds"]) / total
         fraction_delta_actual = trigger_actual_fraction - expected_fraction
     cargo_ok = bool(cargo and cargo.get("ok") and not cargo.get("timed_out"))
-    # A trial is valid when the one real Cargo command actually spawned in the
-    # calibrated, non-overlapping band and completed successfully.  A no-lock
-    # proxy is allowed only when the trigger recorded fresh active-child
-    # evidence; it is never converted into a claimed lock window.  A later
-    # maintenance failure is recorded separately.
-    valid = bool(
-        cargo_ok
-        and run_record.get("trial_start_confirmed")
-        and spawn_within_band
-    )
+    timing_valid = bool(cargo_ok and spawn_within_band)
+    evidence = trigger.get("spawn_evidence") or {}
+    category = evidence.get("category", "uncertain")
+    attribution_miss = evidence.get("reason", "missing launch probe evidence")
+    cargo_finish = (cargo or {}).get("finished_monotonic_ns")
+    overlap = None
+    overlap_pieces: list[dict[str, float]] = []
+    intervals = []
+    if category == "descriptor-positive" and launch_end is not None and cargo_finish is not None:
+        intervals = [
+            (item["start"], item["end"])
+            for item in run_record.get("sampler", {}).get("raw_expected_target_intervals", [])
+            if item.get("pid") == evidence["pid"] and item.get("path") == evidence["path"]
+            and item.get("end") is not None
+        ]
+        seconds, overlap_pieces = intersect_seconds(launch_end / 1e9, cargo_finish / 1e9, intervals)
+        if seconds > 0:
+            overlap = seconds
+        else:
+            category, attribution_miss = "uncertain", "no sampled FD overlap after Cargo launch"
+    elif category == "descriptor-positive":
+        category, attribution_miss = "uncertain", "missing Cargo execution bounds"
+    valid = timing_valid and category != "uncertain"
     failure = None
     if not valid:
-        if not run_record.get("trial_start_confirmed"):
-            failure = "no FD-positive/proxy trigger in the calibrated timing band"
-        elif not cargo_ok:
+        if not cargo_ok:
             failure = (
                 "Cargo trial timed out"
                 if cargo and cargo.get("timed_out")
                 else f"Cargo trial failed rc={cargo.get('rc')}" if cargo
-                else "Cargo trial did not start"
+                else trigger.get("cargo_error") or "Cargo trial did not start"
             )
+        elif spawn_within_band is None:
+            failure = "missing Cargo launch bracket"
         elif not spawn_within_band:
             failure = (
-                f"Cargo spawn outside calibrated band: spawn fraction "
-                f"{spawn_calibrated_fraction} vs {timing_band}"
+                f"Cargo launch bracket outside calibrated band: {spawn_fractions} vs {timing_band}"
             )
-        elif maintenance_error:
-            failure = maintenance_error
+        else:
+            failure = attribution_miss
     baseline_key = (cargo_worktree.index, trial["command"])
     matched = baselines.get(baseline_key)
     baseline_median = matched["median_seconds"] if matched else None
     wall = float(cargo["wall_seconds"]) if cargo else None
     delta = (wall - baseline_median) if (wall is not None and baseline_median is not None) else None
-    cargo_finish = run_record.get("cargo_finished_monotonic_ns")
-    overlap = 0.0
-    overlap_pieces: list[dict[str, float]] = []
-    if cargo_start and cargo_finish:
-        intervals = [
-            (item["start"], item["end"])
-            for phase in ("gc", "dedupe", "unknown")
-            for item in run_record.get("lock_intervals_by_phase", {}).get(phase, [])
-        ]
-        overlap, overlap_pieces = intersect_seconds(
-            cargo_start / 1e9, cargo_finish / 1e9, intervals
-        )
     warning_events = cargo.get("warnings", []) if cargo else []
     warning_count = len(warning_events)
     post_warning_wait = None
     warning_bounds = None
-    if warning_events and cargo_finish:
+    if warning_events and cargo_finish and overlap is not None:
         first_warning = min(item["monotonic_ns"] for item in warning_events) / 1e9
-        intervals = [
-            (item["start"], item["end"])
-            for phase in ("gc", "dedupe", "unknown")
-            for item in run_record.get("lock_intervals_by_phase", {}).get(phase, [])
-        ]
         containing = [
             (start, end) for start, end in intervals if start <= first_warning <= end
         ]
@@ -3587,6 +3800,7 @@ def execute_trial(
         "source_state_before": source_state_before,
         "source_state_after": source_state(source_path),
         "prewarm": prewarm,
+        "cargo": cargo,
         "calibration": calibration,
         "run": run_record,
         "maintenance_valid": maintenance_valid,
@@ -3600,14 +3814,18 @@ def execute_trial(
         "trigger_fraction_calibrated": trigger_calibrated_fraction,
         "trigger_fraction_actual": trigger_actual_fraction,
         "spawn_fraction_calibrated": spawn_calibrated_fraction,
+        "spawn_fraction_bounds_calibrated": spawn_fractions,
         "timing_band": dict(timing_band),
         "spawn_within_calibrated_band": spawn_within_band,
         "trigger_fraction_expected": expected_fraction,
         "trigger_fraction_delta_calibrated": fraction_delta_calibrated,
         "trigger_fraction_delta_actual": fraction_delta_actual,
-        "lock_observed": bool(trigger.get("lock_observed")),
-        "proxy": bool(trigger.get("proxy")),
-        "active_phase": trigger.get("active_phase"),
+        "timing_valid": timing_valid,
+        "spawn_attribution": category,
+        "attribution_miss": attribution_miss,
+        "lock_observed": None if category == "uncertain" else category == "descriptor-positive",
+        "proxy": category == "active-child-only",
+        "active_phase": evidence.get("phase"),
         "lock_overlap_seconds": overlap,
         "lock_overlap_pieces": overlap_pieces,
         "baseline": matched,
@@ -3633,8 +3851,9 @@ def execute_trial(
         valid=valid,
         wall_seconds=wall,
         delta=delta,
-        lock_observed=bool(trigger.get("lock_observed")),
-        proxy=bool(trigger.get("proxy")),
+        timing_valid=timing_valid,
+        spawn_attribution=category,
+        attribution_miss=attribution_miss,
         spawn_within_band=spawn_within_band,
         lock_overlap_seconds=overlap,
         warning_count=warning_count,
@@ -3647,6 +3866,18 @@ def execute_trial(
 # ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
+
+
+def phase_sampled(record: dict[str, Any], phase: str) -> bool:
+    return bool(
+        record.get("sampler", {}).get("stage_lifetimes", {}).get(phase, {}).get("pids")
+        or record.get("maintenance_stages", {}).get(phase, {}).get("seen")
+        or record.get("lock_intervals_by_phase", {}).get(phase)
+    )
+
+
+def summary_measure(value: Any, precision: int = 3) -> str:
+    return "—" if value is None else f"{value:.{precision}f}"
 
 
 def write_summary(
@@ -3752,14 +3983,13 @@ def write_summary(
     lines.append("## Quiet calibration and per-target probability / 3600")
     lines.append("")
     lines.append(
-        "Probability is the per-valid-quiet-run average `observed expected-target "
+        "Probability averages `observed expected-target "
         "lock seconds / 3600`, i.e. the fraction of a one-hour interval during "
-        "which a random instant falls in the sampled lock window. Failed "
-        "maintenance runs are excluded from this table; a target with no valid "
-        "quiet run is `-`, never zero. A complete quiet run with no descriptor "
-        "samples is a report-eligible zero-observable row (it is not used as "
-        "timing calibration). Unknown-phase positive intervals are included in "
-        "the all-phase columns where the probe classified the child as unknown. "
+        "which a random instant falls in the sampled lock window. Only valid "
+        "quiet runs with a sampled child for the phase enter its average; `—` "
+        "means unsampled, not zero. A sampled child with no expected-target "
+        "descriptor is observed zero. All-phase coverage includes unknown-phase "
+        "children; proof gaps are not sampled child coverage. "
         "Residual mean is `Σd² / (2Σd)` over "
         "observed contiguous intervals, with `max(d)`; intervals still open at "
         "run end are excluded from the residual but included in the observed "
@@ -3767,9 +3997,9 @@ def write_summary(
     )
     lines.append("")
     lines.append(
-        "| target | runs | total s | gc lifetime s | dedupe lifetime s | gc lock s | gc prob / 3600 | dedupe lock s | dedupe prob / 3600 | all lock s | all prob / 3600 | intervals n | residual mean s | max d s | zero gc | zero dedupe | audit rows | dedupe audit rows |"
+        "| target | runs | total s | gc lifetime s | dedupe lifetime s | gc lock s | gc prob / 3600 | dedupe lock s | dedupe prob / 3600 | all lock s | all prob / 3600 | intervals n | residual mean s | max d s | sampled gc/dedupe/all | audit rows | dedupe audit rows |"
     )
-    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|")
+    lines.append("|" + "---|" * 17)
     quiet_by_target: dict[int, list[dict[str, Any]]] = {}
     for record in valid_quiet:
         quiet_by_target.setdefault(int(record["target_index"]), []).append(record)
@@ -3777,18 +4007,18 @@ def write_summary(
         records = quiet_by_target.get(target_index, [])
         if not records:
             lines.append(
-                f"| {target_index} | 0 | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - |"
+                f"| {target_index} | 0 |" + " — |" * 15
             )
             continue
         total = statistics.median([record.get("total_seconds") or 0.0 for record in records])
-        gc_life = statistics.median([
-            record.get("sampler", {}).get("stage_lifetimes", {}).get("gc", {}).get("observed_seconds", 0.0)
-            for record in records
-        ])
-        dedupe_life = statistics.median([
-            record.get("sampler", {}).get("stage_lifetimes", {}).get("dedupe", {}).get("observed_seconds", 0.0)
-            for record in records
-        ])
+        phases = ("gc", "dedupe", "unknown")
+        coverage = {phase: sum(phase_sampled(record, phase) for record in records) for phase in phases}
+        all_coverage = sum(any(phase_sampled(record, phase) for phase in phases) for record in records)
+        def lifetime(phase: str) -> str:
+            return summary_measure(median_or_none(
+                stage["observed_seconds"] for record in records
+                if (stage := record.get("sampler", {}).get("stage_lifetimes", {}).get(phase, {})).get("pids")
+            ))
         per_phase: dict[str, list[tuple[float, float]]] = {
             "gc": [], "dedupe": [], "unknown": []
         }
@@ -3814,16 +4044,6 @@ def write_summary(
                 ):
                     closed_intervals.append((float(item["start"]), float(item["end"])))
         stats = interval_residual(merge_intervals(closed_intervals, gap=0.02))
-        missing_gc = all(
-            not (record.get("maintenance_stages", {}).get("gc", {}).get("seen"))
-            for record in records
-        )
-        missing_dedupe = all(
-            not (record.get("maintenance_stages", {}).get("dedupe", {}).get("seen"))
-            for record in records
-        )
-        zero_gc = all(record.get("zero_observable_by_phase", {}).get("gc") for record in records)
-        zero_dedupe = all(record.get("zero_observable_by_phase", {}).get("dedupe") for record in records)
         audit_rows = sum(record.get("audit_rows", 0) for record in records)
         dedupe_rows = sum(
             sum(
@@ -3833,25 +4053,28 @@ def write_summary(
             )
             for record in records
         )
-        divisor = 3600.0 * len(records)
+        def lock_cells(seconds: float, sampled: int) -> str:
+            return f"{seconds:.3f} | {seconds / (3600 * sampled):.6f}" if sampled else "— | —"
         lines.append(
-            f"| {target_index} | {len(records)} | {total:.3f} | {gc_life:.3f} | {dedupe_life:.3f} | "
-            f"{gc_seconds:.3f} | {gc_seconds / divisor:.6f} | "
-            f"{dedupe_seconds:.3f} | {dedupe_seconds / divisor:.6f} | "
-            f"{all_seconds:.3f} | {all_seconds / divisor:.6f} | {stats['count']} | "
-            f"{'%.3f' % stats['residual_mean_seconds'] if stats['residual_mean_seconds'] is not None else '-'} | "
-            f"{'%.3f' % stats['max_seconds'] if stats['max_seconds'] is not None else '-'} | "
-            f"{'missing child' if missing_gc else zero_gc} | "
-            f"{'missing child' if missing_dedupe else zero_dedupe} | "
+            f"| {target_index} | {len(records)} | {total:.3f} | {lifetime('gc')} | {lifetime('dedupe')} | "
+            f"{lock_cells(gc_seconds, coverage['gc'])} | {lock_cells(dedupe_seconds, coverage['dedupe'])} | "
+            f"{lock_cells(all_seconds, all_coverage)} | {stats['count'] if all_coverage else '—'} | "
+            f"{summary_measure(stats['residual_mean_seconds'])} | {summary_measure(stats['max_seconds'])} | "
+            f"{coverage['gc']}/{coverage['dedupe']}/{all_coverage} | "
             f"{audit_rows} | {dedupe_rows} |"
         )
     lines.append("")
     lines.append("## Measurement matrix")
     lines.append("")
     lines.append(
-        "| command | location | timepoint | valid/attempts | timing misses | median wall s | baseline median s | delta s | median lock overlap s | warnings | maintenance failures | failures |"
+        "Wall times, baseline deltas, and warnings include all successful in-band Cargo runs, "
+        "even if attribution is uncertain. FD overlap uses descriptor-positive trials only."
     )
-    lines.append("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+    lines.append("")
+    lines.append(
+        "| command | location | timepoint | valid/attempts | valid FD / active-child proxy | timing valid | timing misses | in-band attribution misses | median wall s | baseline median s | delta s | median FD overlap s | warnings | maintenance failures | failures |"
+    )
+    lines.append("|" + "---|" * 15)
     grouped_attempts: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for trial in trials:
         key = (trial["command"], trial["location"], trial["timepoint"])
@@ -3862,31 +4085,33 @@ def write_summary(
                 key = (command, location, timepoint)
                 records = grouped_attempts.get(key, [])
                 valid = [record for record in records if record.get("valid")]
+                timed = [record for record in records if record.get("timing_valid")]
+                positive = [record for record in valid if record.get("spawn_attribution") == "descriptor-positive"]
                 walls = [
                     float(record["cargo"]["wall_seconds"])
-                    for record in valid
+                    for record in timed
                     if record.get("cargo")
                 ]
                 deltas = [
                     float(record["delta_vs_baseline_median_seconds"])
-                    for record in valid
+                    for record in timed
                     if record.get("delta_vs_baseline_median_seconds") is not None
                 ]
                 overlaps = [
                     float(record["lock_overlap_seconds"])
-                    for record in valid
+                    for record in positive
                     if record.get("lock_overlap_seconds") is not None
                 ]
-                warnings = sum(int(record.get("warning_count") or 0) for record in valid)
+                warnings = sum(int(record.get("warning_count") or 0) for record in timed)
                 cell_maintenance_failures = sum(
                     1 for record in records if record.get("maintenance_valid") is False
                 )
                 timing_misses = sum(
                     1
                     for record in records
-                    if record.get("trigger_miss")
-                    or record.get("spawn_within_calibrated_band") is False
+                    if "timing_valid" in record and record.get("spawn_within_calibrated_band") is not True
                 )
+                attribution_misses = sum(record.get("spawn_attribution") == "uncertain" for record in timed)
                 failures = [record.get("failure_reason") for record in records if not record.get("valid")]
                 failure_text = "; ".join(
                     str(item).replace("\n", " ").replace("|", "/")
@@ -3897,41 +4122,35 @@ def write_summary(
                     failure_text += f"; +{len(failures) - 3} more"
                 baseline_values = [
                     record.get("baseline_median_seconds")
-                    for record in valid
+                    for record in timed
                     if record.get("baseline_median_seconds") is not None
                 ]
                 lines.append(
                     f"| {command} | {location} | {timepoint} | {len(valid)}/{len(records)} | "
-                    f"{timing_misses} | "
+                    f"{len(positive)} / {len(valid) - len(positive)} | {len(timed)} | "
+                    f"{timing_misses} | {attribution_misses} | "
                     f"{'%.3f' % median_or_none(walls) if walls else '-'} | "
                     f"{'%.3f' % median_or_none(baseline_values) if baseline_values else '-'} | "
                     f"{'%+.3f' % median_or_none(deltas) if deltas else '-'} | "
-                    f"{'%.4f' % median_or_none(overlaps) if overlaps else '-'} | "
+                    f"{summary_measure(median_or_none(overlaps), 4)} | "
                     f"{warnings} | {cell_maintenance_failures} | {failure_text or '-'} |"
                 )
     lines.append("")
     lines.append("## Lock windows by target and phase (all runs)")
     lines.append("")
-    lines.append("| target | phase | intervals | observable | lock s | uncertain s | residual mean s | max d s |")
-    lines.append("|---|---|---:|---|---:|---:|---:|---:|")
+    lines.append("| target | phase | closed intervals | observable | lock s | uncertain s | residual mean s | max d s | sampled runs / attempts |")
+    lines.append("|" + "---|" * 9)
     all_by_target_phase: dict[tuple[int, str], list[tuple[float, float]]] = {}
     closed_by_target_phase: dict[tuple[int, str], list[tuple[float, float]]] = {}
-    seen_by_target_phase: dict[tuple[int, str], bool] = {}
+    seen_by_target_phase: Counter[tuple[int, str]] = Counter()
     uncertainty_by_target_phase: dict[tuple[int, str], float] = {}
     run_count_by_target: dict[int, int] = {}
-    failed_targets: set[int] = set()
     for record in runs:
         target_key = int(record["target_index"])
         run_count_by_target[target_key] = run_count_by_target.get(target_key, 0) + 1
-        if record.get("kind") == "quiet" and not record.get("valid"):
-            failed_targets.add(target_key)
-        stages = record.get("maintenance_stages") or {}
-        for phase in ("gc", "dedupe"):
-            stage = stages.get(phase) or {}
-            if stage.get("seen"):
-                seen_by_target_phase[(target_key, phase)] = True
         for phase in ("gc", "dedupe", "unknown"):
             key = (target_key, phase)
+            seen_by_target_phase[key] += phase_sampled(record, phase)
             for item in record.get("lock_intervals_by_phase", {}).get(phase, []):
                 all_by_target_phase.setdefault(key, []).append((item["start"], item["end"]))
         for item in record.get("sampler", {}).get("raw_expected_target_intervals", []):
@@ -3950,7 +4169,7 @@ def write_summary(
         for phase in ("gc", "dedupe", "unknown"):
             if target_index not in run_count_by_target:
                 lines.append(
-                    f"| {target_index} | {phase} | 0 | no run | - | - | - | - |"
+                    f"| {target_index} | {phase} | — | no run | — | — | — | — | 0/0 |"
                 )
                 continue
             merged = merge_intervals(all_by_target_phase.get((target_index, phase), []), gap=0.02)
@@ -3959,24 +4178,21 @@ def write_summary(
                     closed_by_target_phase.get((target_index, phase), []), gap=0.02
                 )
             )
-            observable_label = "yes" if merged else (
-                "missing child"
-                if not seen_by_target_phase.get((target_index, phase), False)
-                else "failed/no lock" if target_index in failed_targets else "zero observable"
-            )
+            sampled = seen_by_target_phase[(target_index, phase)]
+            observable_label = ("yes" if merged else "zero observable" if sampled else "unsampled")
             lines.append(
-                f"| {target_index} | {phase} | {stats['count']} | "
-                f"{observable_label} | {sum(end - start for start, end in merged):.3f} | "
-                f"{uncertainty_by_target_phase.get((target_index, phase), 0.0):.3f} | "
-                f"{'%.3f' % stats['residual_mean_seconds'] if stats['residual_mean_seconds'] is not None else '-'} | "
-                f"{'%.3f' % stats['max_seconds'] if stats['max_seconds'] is not None else '-'} |"
+                f"| {target_index} | {phase} | {stats['count'] if sampled else '—'} | "
+                f"{observable_label} | {summary_measure(sum(end - start for start, end in merged) if sampled else None)} | "
+                f"{summary_measure(uncertainty_by_target_phase.get((target_index, phase), 0.0) if sampled else None)} | "
+                f"{summary_measure(stats['residual_mean_seconds'])} | {summary_measure(stats['max_seconds'])} | "
+                f"{sampled}/{run_count_by_target[target_index]} |"
             )
     lines.append("")
     lines.append("## Maintenance completion, stages, and proof gaps")
     lines.append("")
     lines.append(
         "A maintenance failure does not erase a confirmed Cargo start: valid "
-        "Cargo trials are counted independently. The GC and dedupe stage "
+        "Cargo timings are counted independently. The GC and dedupe stage "
         "lifetimes are sampled child-process lifetimes; empty probe snapshots "
         "between children are retained as proof gaps rather than parent exit."
     )
@@ -3990,7 +4206,7 @@ def write_summary(
         gc_stage = stages.get("gc") or {}
         dedupe_stage = stages.get("dedupe") or {}
         actual = record.get("actual_completion") or {}
-        error_text = str(record.get("error") or "").replace("\n", " ").replace("|", "/")
+        error_text = str(record.get("error") or record.get("outcome_evidence_reason") or "").replace("\n", " ").replace("|", "/")
         if len(error_text) > 120:
             error_text = error_text[:117] + "..."
         lines.append(
@@ -4001,31 +4217,33 @@ def write_summary(
             f"{record.get('maintenance_failure_stage')} | "
             f"{error_text or '-'} | "
             f"{'seen' if gc_stage.get('seen') else 'missing'} | "
-            f"{gc_stage.get('full_stage')} | "
-            f"{float(gc_stage.get('lifetime_seconds') or 0.0):.3f} | "
-            f"{gc_stage.get('lock_observable')} | "
+            f"{gc_stage.get('full_stage') if gc_stage.get('seen') else '—'} | "
+            f"{summary_measure(gc_stage.get('lifetime_seconds') if gc_stage.get('seen') else None)} | "
+            f"{gc_stage.get('lock_observable') if gc_stage.get('seen') else '—'} | "
             f"{'seen' if dedupe_stage.get('seen') else 'missing'} | "
-            f"{dedupe_stage.get('full_stage')} | "
-            f"{float(dedupe_stage.get('lifetime_seconds') or 0.0):.3f} | "
-            f"{dedupe_stage.get('lock_observable')} | "
-            f"{float(record.get('sampler', {}).get('proof_gap_seconds') or 0.0):.3f} | "
-            f"{float(record.get('total_seconds') or 0.0):.3f} |"
+            f"{dedupe_stage.get('full_stage') if dedupe_stage.get('seen') else '—'} | "
+            f"{summary_measure(dedupe_stage.get('lifetime_seconds') if dedupe_stage.get('seen') else None)} | "
+            f"{dedupe_stage.get('lock_observable') if dedupe_stage.get('seen') else '—'} | "
+            f"{summary_measure(record.get('sampler', {}).get('proof_gap_seconds'))} | "
+            f"{summary_measure(record.get('total_seconds'))} |"
         )
     lines.append("")
     lines.append("## Cargo warning and completion evidence")
     lines.append("")
-    warning_trials = [trial for trial in valid_trials if trial.get("warning_count")]
+    cargo_trials = [trial for trial in trials if trial.get("cargo")]
+    warning_trials = [trial for trial in cargo_trials if trial.get("warning_count")]
     lines.append(
-        f"- Valid trials with a Cargo `Blocking waiting for file lock` line: "
-        f"{len(warning_trials)}/{len(valid_trials)}."
+        f"- Cargo attempts with a `Blocking waiting for file lock` line: "
+        f"{len(warning_trials)}/{len(cargo_trials)}."
     )
     for trial in warning_trials:
         lines.append(
             f"- trial {trial['trial_id']} ({trial['command']}/{trial['location']}/"
             f"{trial['timepoint']}): {trial['warning_count']} warning line(s); "
             f"wall {trial['cargo']['wall_seconds']:.3f}s; overlap "
-            f"{trial['lock_overlap_seconds']:.4f}s; estimated post-warning wait "
-            f"{trial['estimated_post_warning_wait_seconds']}"
+            f"{summary_measure(trial['lock_overlap_seconds'], 4)}; estimated post-warning wait "
+            f"{summary_measure(trial['estimated_post_warning_wait_seconds'])} s; "
+            f"attribution {trial['spawn_attribution']}"
         )
     lines.append(
         "- Open Cargo lock descriptors are a **sampled proxy**, not direct proof "
@@ -4152,47 +4370,36 @@ def run_self_test() -> int:
         check(False, "zero-observable sample is not calibration eligible")
     except MeasureError:
         check(True, "zero-observable sample is not calibration eligible")
-    ok_exec, _ = outcome_audit_evidence(
-        [
-            {"operation": "gc", "outcome": "executed"},
-            {"operation": "dedupe", "outcome": "executed"},
-        ],
-        True,
-        {"gc:evict-unit:ok": 1},
-        {},
-        "/tmp/audit.maintenance.jsonl",
-    )
-    check(ok_exec, "executed outcomes require audit")
-    ok_refused, _ = outcome_audit_evidence(
-        [
-            {"operation": "gc", "outcome": "executed"},
-            {
-                "operation": "dedupe",
-                "outcome": "refused-no-change",
-                "evidence_path": "/tmp/audit.maintenance.jsonl",
-            },
-        ],
-        True,
-        {},
-        {"dedupe": 1},
-        "/tmp/audit.maintenance.jsonl",
-    )
-    check(ok_refused, "refused outcome accepts matching sidecar")
-    bad_refused, _ = outcome_audit_evidence(
-        [
-            {"operation": "gc", "outcome": "executed"},
-            {
-                "operation": "dedupe",
-                "outcome": "refused-no-change",
-                "evidence_path": "/tmp/other.jsonl",
-            },
-        ],
-        True,
-        {},
-        {"dedupe": 1},
-        "/tmp/audit.maintenance.jsonl",
-    )
-    check(not bad_refused, "refused outcome rejects wrong sidecar")
+    sidecar_path = "/tmp/audit.maintenance.jsonl"
+    no_op = {"status": "applied", "complete": True,
+             "totals": {"evicted": {"items": 0}, "failed": {"items": 0}}}
+    target_report = {"worktree": "/tmp/wt", "target": "/tmp/wt/target", "gc": no_op, "dedupe": no_op,
+                     "outcomes": [{"operation": phase, "outcome": "executed"} for phase in ("gc", "dedupe")]}
+    check(outcome_audit_evidence(target_report, True, [], [], sidecar_path)[0],
+          "proven no-op accepts existing empty audit")
+    check(not outcome_audit_evidence(target_report, False, [], [], sidecar_path)[0],
+          "executed no-op still requires the audit file")
+    target_report["gc"] = {"status": "applied", "complete": True}
+    check(not outcome_audit_evidence(target_report, True, [], [], sidecar_path)[0],
+          "empty audit without reported no-op evidence is not sufficient")
+    item = {"action": "evict-modern-unit", "status": "evicted", "path": "/tmp/wt/target/unit"}
+    target_report["gc"] = dict(no_op, totals={"evicted": {"items": 1}, "failed": {"items": 0}}, items=[item])
+    audit_row = dict(item, schema=REPORT_SCHEMA, command="gc", action="evict-unit", status="ok")
+    for audit_rows, expected in (([audit_row], True), ([], False), ([dict(audit_row, path="wrong")], False)):
+        observed, reason = outcome_audit_evidence(target_report, True, audit_rows, [], sidecar_path)
+        check(observed == expected, f"executed change for {audit_rows!r}: {observed}, {reason}; expected {expected}")
+    refused = dict(operation="dedupe", outcome="refused-no-change", evidence_path=sidecar_path,
+                   refusal={"reason": "report-only-modern-layout"}, zero_change={"equal": True})
+    target_report["outcomes"][1] = refused
+    sidecar_row = dict(schema=EVIDENCE_SCHEMA, schema_version=1, kind=refused["outcome"], operation="dedupe",
+                       worktree=target_report["worktree"], target=target_report["target"],
+                       refusal=refused["refusal"], zero_change=refused["zero_change"])
+    for sidecar_rows, expected in (([sidecar_row], True), ([dict(sidecar_row, target="wrong")], False), ([], False)):
+        observed, reason = outcome_audit_evidence(target_report, True, [audit_row], sidecar_rows, sidecar_path)
+        check(observed == expected, f"refusal for {sidecar_rows!r}: {observed}, {reason}; expected {expected}")
+    refused["evidence_path"] = sidecar_path + ".wrong"
+    check(not outcome_audit_evidence(target_report, True, [audit_row], [sidecar_row], sidecar_path)[0],
+          "refused outcome rejects wrong sidecar path")
 
     # Interval merging and residual formula.
     merged = merge_intervals([(1, 3), (5, 8), (9, 10)], gap=0.0)
@@ -4294,6 +4501,54 @@ def run_self_test() -> int:
     check(all(value == VALID_PER_CELL for value in counts.values()), "each cell repeated 3 times")
     check(len(counts) == 12, "12 matrix cells")
 
+    # launchd xpcproxy is a bounded pre-exec transition, not a receipt mismatch.
+    expected_argv = ["/opt/ferun", "maintain", "--inputs", "/tmp/root/maintenance/inputs.json"]
+    label = "io.github.ferun.maintenance." + "0" * 32
+    check(
+        classify_maintenance_command(" ".join(expected_argv), expected_argv, label) == "receipt",
+        "exact receipt argv classifies as receipt",
+    )
+    check(
+        classify_maintenance_command(f"xpcproxy {label}", expected_argv, label) == "xpcproxy",
+        "exact launchd xpcproxy label classifies as transitional",
+    )
+    check(
+        classify_maintenance_command("maintain", expected_argv, label) == "unknown",
+        "bare maintain substring is not receipt evidence",
+    )
+    check(
+        classify_maintenance_command(f"xpcproxy {label} extra", expected_argv, label) == "unknown",
+        "xpcproxy with extra arguments is not the launchd transition",
+    )
+    observed = [
+        {"pid": 7, "state": "S", "command": f"xpcproxy {label}", "running": True},
+        {"pid": 7, "state": "U", "command": " ".join(expected_argv), "running": True},
+    ]
+    evidence = await_maintenance_exec(
+        7, expected_argv, label, 1.0,
+        state_reader=lambda _pid: observed.pop(0) if observed else None,
+        clock=lambda: 0.0, sleeper=lambda _seconds: None,
+    )
+    check(
+        evidence["status"] == "receipt" and evidence["kinds"] == ["xpcproxy", "receipt"],
+        f"xpcproxy execs into receipt argv: {evidence}",
+    )
+    fake_now = [0.0]
+
+    def advance_clock() -> float:
+        fake_now[0] += 0.1
+        return fake_now[0]
+
+    stuck = await_maintenance_exec(
+        7, expected_argv, label, 0.5,
+        state_reader=lambda _pid: {"pid": 7, "command": f"xpcproxy {label}", "running": True},
+        clock=advance_clock, sleeper=lambda _seconds: None,
+    )
+    check(
+        stuck["status"] == "xpcproxy" and 0.5 <= stuck["waited_seconds"] < 0.7,
+        f"bounded xpcproxy wait keeps uncertainty: {stuck}",
+    )
+
     # Lock path matching and warnings.
     check(
         lock_path_under_target("/a/target/debug/.cargo-lock", "/a/target"),
@@ -4305,6 +4560,90 @@ def run_self_test() -> int:
     )
     check(warning_text("Blocking waiting for file lock on build directory"), "warning text")
     check(not warning_text("Compiling leptos"), "non-warning text")
+
+    # Reproduce the false FD-positive: the trigger sample predates Cargo,
+    # with no descriptor interval overlapping the actual launch.
+    with tempfile.TemporaryDirectory(prefix="mw-selftest-trial-") as root:
+        fixture = Worktree(0, root, os.path.join(root, "target"), "fake")
+        fd = os.path.join(fixture.target, "debug", ".cargo-lock")
+        cargo = {"ok": True, "wall_seconds": 0.12, "warnings": [], "stderr_path": "cargo.stderr",
+                 "launch_begin_monotonic_ns": 11_000_000_000,
+                 "launch_end_monotonic_ns": 11_004_000_000,
+                 "finished_monotonic_ns": 11_120_000_000}
+        run = {
+            "launched_monotonic_ns": 10_000_000_000, "total_seconds": 2.0,
+            "cargo_started_monotonic_ns": 11_000_000_000,
+            "cargo_finished_monotonic_ns": 11_120_000_000,
+            "trial_start_confirmed": True, "cargo": cargo,
+            "trigger": {"elapsed_seconds": 0.998, "lock_observed": True,
+                        "spawn_previous_sample_seconds": 10.997, "spawn_next_sample_seconds": 11.005},
+            "lock_intervals_by_phase": {"gc": [{"start": 10.990, "end": 10.999}]},
+        }
+        previous = {"start": 10.997, "end": 10.999, "entries": [(42, "gc", [fd])], "errors": []}
+        following = {"start": 11.005, "end": 11.006, "entries": [], "errors": []}
+        samples = [previous, following]
+
+        class SyntheticTrial:
+            def run(self, *_args: Any) -> dict[str, Any]:
+                run["trigger"]["spawn_evidence"] = spawn_evidence(samples, cargo, fixture.target, 0.05)
+                return run
+
+            def check_warm(self, *_args: Any) -> None:
+                pass
+
+            def note_check(self, _worktree: Worktree) -> None:
+                pass
+
+        trial = {"trial_id": 1, "command": "check", "location": "same", "timepoint": "middle",
+                 "cell": "middle/check/same", "repetition": 0, "cargo_worktree": fixture}
+        calibration = {"total_seconds": 2.0, "fractions": {"middle": 0.50},
+                       "bands": {"middle": {"low": 0.48, "high": 0.52}}}
+        synthetic = SyntheticTrial()
+        recorder = Recorder(root)
+
+        def measure_trial() -> dict[str, Any]:
+            return execute_trial(trial, synthetic, None, synthetic, recorder,
+                                 1, fixture, "unused", calibration, {}, 12.0)[0]
+
+        result = measure_trial()
+        check(not result["valid"] and result["lock_observed"] is None and result["lock_overlap_seconds"] is None,
+              "pre-launch FD evidence and zero overlap do not qualify as FD-positive")
+        check(result.get("timing_valid") and result.get("cargo", {}).get("stderr_path") == "cargo.stderr",
+              "uncertain attribution retains in-band Cargo timing and its stderr")
+        following["entries"] = [(42, "gc", [fd])]
+        run["sampler"] = {"raw_expected_target_intervals": [{"pid": 42, "path": fd, "start": 10.998, "end": 11.01}]}
+        measured = measure_trial()
+        check(measured["valid"] and measured["spawn_attribution"] == "descriptor-positive"
+              and abs(measured["lock_overlap_seconds"] - 0.006) < 1e-9, "same PID/path brackets launch with overlap")
+        following["entries"] = [(43, "gc", [fd])]
+        check(measure_trial()["spawn_attribution"] == "uncertain", "same path on different children does not qualify")
+        following["entries"] = [(42, "gc", [os.path.join(fixture.target, ".cargo-build-lock")])]
+        check(measure_trial()["spawn_attribution"] == "uncertain", "same child with changed path does not qualify")
+        previous["entries"] = following["entries"] = [(42, "unknown", [])]
+        measured = measure_trial()
+        check(measured["valid"] and measured["proxy"] and measured["lock_overlap_seconds"] is None
+              and measured["active_phase"] == "unknown", "active-child-only is a distinct proxy, retaining unknown phase")
+        samples.pop()
+        check(measure_trial()["spawn_attribution"] == "uncertain", "missing after sample is not a proxy")
+        cargo["launch_end_monotonic_ns"] = 11_050_000_000
+        check(measure_trial()["spawn_within_calibrated_band"] is False, "both Popen bracket ends must fit the band")
+        del cargo["launch_end_monotonic_ns"]
+        check(measure_trial()["spawn_within_calibrated_band"] is None, "legacy start stamp is not a Popen bracket")
+        quiet = {"run_id": 2, "kind": "quiet", "target_index": 0, "valid": True,
+                 "total_seconds": 2.0, "maintenance_stages": {"gc": {"seen": True, "lifetime_seconds": 0.0}},
+                 "sampler": {"stage_lifetimes": {"gc": {"pids": [42], "observed_seconds": 0.0}}}}
+        missing = dict(quiet, run_id=3, target_index=1, maintenance_stages={}, sampler={"snapshot_count": 4})
+        summary_path = write_summary(dataclasses.replace(paths, out=root), recorder,
+                                     {"runs": [quiet, missing], "trials": [result]})
+        with open(summary_path, encoding="utf-8") as summary:
+            text = summary.read()
+        check("| 0 | dedupe | — | unsampled | — | — |" in text
+              and "| 0 | gc | 0 | zero observable | 0.000 | 0.000 |" in text
+              and "| 1 | 1 | 2.000 | — | — | — | — | — | — | — | — | — |" in text,
+              "summary distinguishes unsampled phase and aggregate from sampled zero")
+        check("| check | same | middle | 0/1 | 0 / 0 | 1 | 0 | 1 | 0.120 | - | - | — |" in text,
+              "matrix retains wall time but shows no FD-positive or lock-overlap statistic for the miss")
+        recorder.close()
 
     safe = safe_run_event({"kind": "quiet", "run_id": 1, "valid": True})
     check(safe.get("run_kind") == "quiet" and "kind" not in safe, "safe event kind rename")
@@ -4599,18 +4938,25 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         controller.bind_toggle(manager.toggle_state)
 
-        # Quiet calibration: first/third/fifth target positions when possible.
+        # Quiet calibration.  One eligible quiet run is enough to time the
+        # matrix, so enter the fixed-cap matrix immediately instead of spending
+        # three full maintenance windows first.  Extra quiet controls are kept
+        # for spare time after the matrix; a same-target sample that was never
+        # collected stays missing.
         quiet_samples: dict[int, list[dict[str, Any]]] = {}
         report_quiet: list[dict[str, Any]] = []
         quiet_attempts = 0
         quiet_candidates = list(QUIET_TARGETS) + [1, 3]
-        for candidate in quiet_candidates:
-            if len(report_quiet) >= 3 and any(quiet_samples.values()):
-                break
-            if now_mono() >= deadline:
-                break
+        quiet_done: set[int] = set()
+
+        def collected_calibrations() -> list[dict[str, Any]]:
+            return [item for values in quiet_samples.values() for item in values]
+
+        def quiet_attempt(candidate: int) -> None:
+            nonlocal quiet_attempts
             worktree = manager.worktrees[candidate]
             quiet_attempts += 1
+            quiet_done.add(candidate)
             run_id = 1000 + quiet_attempts
             audit_path = os.path.join(paths.audits, f"quiet-{quiet_attempts:03d}.jsonl")
             recorder.event(
@@ -4673,13 +5019,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                         f"quiet maintenance pid {controller.last_pid} is still running; "
                         "refusing to start a concurrent run"
                     )
-        calibration_samples = [
-            item for values in quiet_samples.values() for item in values
-        ]
-        if len(report_quiet) < 3:
-            raise MeasureError(
-                f"quiet report eligibility produced {len(report_quiet)} complete runs; need 3"
-            )
+
+        for candidate in quiet_candidates:
+            if collected_calibrations() or now_mono() >= deadline:
+                break
+            quiet_attempt(candidate)
+        calibration_samples = collected_calibrations()
         if not calibration_samples:
             raise MeasureError(
                 "quiet calibration produced no observable expected-target lock interval"
@@ -4845,6 +5190,23 @@ def main(argv: Optional[list[str]] = None) -> int:
             "{}/{}/{}".format(*key): value for key, value in attempts.items()
         }
         state["total_attempts"] = total_attempts
+
+        # Spare time only: fill the remaining quiet controls without taking
+        # time away from a matrix cell.  Report eligibility needs three
+        # complete quiet runs, but the matrix always comes first.
+        for candidate in quiet_candidates:
+            if len(report_quiet) >= 3 or now_mono() >= deadline:
+                break
+            if candidate in quiet_done:
+                continue
+            quiet_attempt(candidate)
+        calibration_samples = collected_calibrations()
+        state["quiet_report_eligible"] = len(report_quiet)
+        state["quiet_calibration_samples"] = len(calibration_samples)
+        state["quiet_calibrations"] = {
+            str(key): values for key, values in quiet_samples.items()
+        }
+
         if now_mono() < deadline:
             try:
                 final_snapshots = manager.metadata_snapshot("final")

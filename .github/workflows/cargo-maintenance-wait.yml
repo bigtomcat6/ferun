@@ -12,9 +12,9 @@
 # There are no secrets, no pull_request_target trigger, no repository-write
 # permissions, and actions are pinned to full commit SHAs. Raw measurement
 # output is uploaded with `if: always()` so partial records survive a failed or
-# timed-out benchmark. The measurement (including TERM grace) ends 12 minutes
-# before the first-step deadline estimate to allow for runner setup, summary,
-# and upload.
+# timed-out benchmark. The supervisor caps the measurement (including TERM
+# grace) at 64 minutes inside the 80-minute job hard cap, keeping the
+# 12-minute post-step/setup reserve for summary and upload.
 
 name: cargo-maintenance-wait
 
@@ -39,14 +39,14 @@ jobs:
       github.event.pull_request.head.ref == 'measure/cargo-maintenance-wait' &&
       github.event.pull_request.draft == true
     runs-on: macos-26-intel
-    timeout-minutes: 65
+    timeout-minutes: 80
     steps:
       - name: Runner info (first step)
         timeout-minutes: 2
         shell: bash
         run: |
           set -euo pipefail
-          printf 'MEASURE_JOB_DEADLINE_EPOCH=%s\n' "$(( $(date +%s) + 64 * 60 ))" >>"$GITHUB_ENV"
+          printf 'MEASURE_JOB_DEADLINE_EPOCH=%s\n' "$(( $(date +%s) + 76 * 60 ))" >>"$GITHUB_ENV"
           echo "runner=${RUNNER_NAME:-unknown} os=${RUNNER_OS:-unknown} arch=${RUNNER_ARCH:-unknown} image=${ImageOS:-unknown}"
           uname -a
           sw_vers || true
@@ -187,12 +187,16 @@ jobs:
 
       - name: Measure the Cargo maintenance wait
         id: measure
-        timeout-minutes: 42
+        timeout-minutes: 66
         shell: bash
         env:
           MEASURE_FERUN: ${{ github.workspace }}/target/release/ferun
           MEASURE_ROOT: ${{ runner.temp }}/cargo-maintenance-wait
           MEASURE_OUT: ${{ runner.temp }}/cargo-maintenance-wait-results
+          # Raise the harness working budget from its 40-minute default
+          # (2400 s) to 60 minutes; the internal 150 s reserve leaves 57.5
+          # minutes of measured work, about 20 minutes more than the first run.
+          MEASURE_STEP_BUDGET_SECONDS: "3600"
         run: |
           set -euo pipefail
           : "${MEASURE_CARGO:?MEASURE_CARGO is missing}"
@@ -217,13 +221,14 @@ jobs:
           export RUSTC="$MEASURE_RUSTC"
           export RUSTDOC="$toolchain_bin/rustdoc"
           mkdir -p "$MEASURE_OUT"
-          # The 64-minute estimate is set after runner setup; budget 7 minutes
-          # for summary/upload and 5 more for the setup offset and overhead.
+          # The job deadline is 76 minutes after the first step: the 64-minute
+          # measurement cap plus the 12-minute reserve for summary, upload, and
+          # setup offset inside the 80-minute job hard cap.
           deadline="${MEASURE_JOB_DEADLINE_EPOCH:?MEASURE_JOB_DEADLINE_EPOCH is missing}"
           now="$(date +%s)"
           reserve_seconds=$((12 * 60))
           term_grace_seconds=30
-          max_measure_seconds=$((40 * 60))
+          max_measure_seconds=$((64 * 60))
           remaining=$((deadline - now - reserve_seconds))
           if [ "$remaining" -lt "$((60 + term_grace_seconds))" ]; then
             echo "::error::only $((deadline - now))s remain before the estimated job deadline; need ${reserve_seconds}s for post-steps plus measurement and TERM grace"
