@@ -245,6 +245,24 @@ def json_line(value: Any) -> bytes:
     )
 
 
+def observed_text(text: str, limit: int = 400) -> str:
+    """Describe the exact parser input for a fail-closed error message.
+
+    Hosted failures are diagnosed from the run log alone, so a parse error must
+    quote the value that was actually parsed (not just the expected contract).
+    Long launchd streams are bounded with an explicit marker and the full
+    character count; the tail is retained because a truncated envelope usually
+    differs at its end.
+    """
+
+    if len(text) <= limit:
+        return repr(text)
+    return (
+        f"{text[:limit]!r}... ({len(text)} characters observed; "
+        f"tail {text[-120:]!r})"
+    )
+
+
 def parse_one_json(text: str) -> Any:
     decoder = json.JSONDecoder()
     stripped = text.strip()
@@ -252,7 +270,10 @@ def parse_one_json(text: str) -> Any:
         return None
     value, end = decoder.raw_decode(stripped)
     if stripped[end:].strip():
-        raise MeasureError("artifact contains more than one JSON value")
+        raise MeasureError(
+            "artifact contains more than one JSON value; "
+            f"observed {observed_text(stripped)}"
+        )
     return value
 
 
@@ -269,10 +290,16 @@ def parse_maybe_complete(text: str) -> Optional[Any]:
         # A closing brace after an error means the stream is not merely
         # incomplete; it is malformed.
         if stripped.endswith("}") or stripped.endswith("]"):
-            raise MeasureError("maintenance stdout is not one complete JSON object")
+            raise MeasureError(
+                "maintenance stdout is not one complete JSON object; "
+                f"observed {observed_text(stripped)}"
+            )
         return None
     if stripped[end:].strip():
-        raise MeasureError("maintenance stdout appended more than one JSON object")
+        raise MeasureError(
+            "maintenance stdout appended more than one JSON object; "
+            f"observed {observed_text(stripped)}"
+        )
     return value
 
 
@@ -1278,7 +1305,10 @@ class WorktreeManager:
                 try:
                     document = json.loads(result.get("stdout") or "{}")
                 except ValueError as parse_error:
-                    error = f"metadata JSON unreadable: {parse_error}"
+                    error = (
+                        f"metadata JSON unreadable: {parse_error}; observed "
+                        f"{observed_text(result.get('stdout') or '')}"
+                    )
             else:
                 error = command_error(result)
             target_directory = document.get("target_directory") if document else None
@@ -2266,6 +2296,34 @@ def process_running(pid: int, cache_seconds: float = 0.15) -> bool:
     return running
 
 
+def sample_record_fields(
+    run_kind: str,
+    command_kind: Optional[str],
+    maintenance_valid: bool,
+    sampler_ok: bool,
+) -> dict[str, Any]:
+    """Return the persisted identity and validity of one maintenance sample.
+
+    ``run_kind`` is the experiment sample label (``"quiet"`` or ``"trial"``).
+    ``command_kind`` is the transient ``ps`` classification observed for the
+    kicked pid (``"receipt"``, ``"xpcproxy"``, ``"unknown"``, or ``None``).
+    They are deliberately separate fields: launchd's pre-exec ``xpcproxy``
+    state must never overwrite the sample label, or completed quiet samples are
+    silently dropped from calibration and the probability table (GitHub run
+    48277155869 lost all three completed quiet samples this way).
+
+    Acceptance stays strict: only a quiet sample with a valid maintenance
+    envelope/audit outcome and an error-free probe sampler is report-eligible.
+    Trial samples are never valid for the quiet probability table.
+    """
+
+    return {
+        "kind": run_kind,
+        "command_kind": command_kind,
+        "valid": bool(run_kind == "quiet" and maintenance_valid and sampler_ok),
+    }
+
+
 class MaintenanceController:
     def __init__(
         self,
@@ -2406,13 +2464,15 @@ class MaintenanceController:
         command_ok: Optional[bool] = None
         command_evidence: Optional[dict[str, Any]] = None
         initial_command = str((initial_process or {}).get("command") or "").strip()
-        kind = (
+        # Keep the observed transient status out of ``kind``: this value is
+        # launchd's pre-exec classification, not the experiment sample label.
+        command_kind = (
             classify_maintenance_command(
                 initial_command, self.expected_argv, self.install.label
             )
             if initial_process is not None and initial_command else None
         )
-        if kind == "receipt":
+        if command_kind == "receipt":
             command_ok = True
             command_evidence = {
                 "status": "receipt",
@@ -2421,7 +2481,7 @@ class MaintenanceController:
                 "kinds": ["receipt"],
                 "waited_seconds": 0.0,
             }
-        elif kind == "unknown":
+        elif command_kind == "unknown":
             # A non-empty command that is neither the exact receipt argv nor
             # launchd's pre-exec xpcproxy is a positive mismatch.
             command_ok = False
@@ -2701,7 +2761,11 @@ class MaintenanceController:
                     envelope,
                 )
             if error is None and envelope is None:
-                error = "launchd stdout contained no complete ferun.maintenance/v1 object"
+                error = (
+                    "launchd stdout contained no complete ferun.maintenance/v1 "
+                    "object; observed "
+                    + observed_text(stdout_appended.decode("utf-8", "replace"))
+                )
         except Exception as exception:  # retain partial records
             error = f"{type(exception).__name__}: {exception}"
             self.recorder.event(
@@ -2821,7 +2885,7 @@ class MaintenanceController:
         record = {
             "schema": "ferun.maintenance-wait.run/v1",
             "run_id": run_id,
-            "kind": kind,
+            **sample_record_fields(kind, command_kind, maintenance_valid, sampler_ok),
             "target_index": target.index,
             "target": target.path,
             "target_dir": target.target,
@@ -2908,7 +2972,6 @@ class MaintenanceController:
             "outcomes": outcomes_doc,
             "gc_status": maintenance_command_status(envelope, "gc"),
             "dedupe_status": maintenance_command_status(envelope, "dedupe"),
-            "valid": (maintenance_valid and sampler_ok) if kind == "quiet" else False,
             "trial_start_confirmed": cargo.get("launch_end_monotonic_ns") is not None,
             "calibrated_total_seconds": (
                 None if calibration is None else calibration.get("total_seconds")
@@ -2984,10 +3047,16 @@ def read_audit_rows(path: str) -> tuple[list[dict[str, Any]], list[str], Optiona
         try:
             value = json.loads(line)
         except ValueError as error:
-            errors.append(f"line {line_number}: malformed JSON: {error}")
+            errors.append(
+                f"line {line_number}: malformed JSON: {error}; "
+                f"observed {observed_text(line.decode('utf-8', 'replace'))}"
+            )
             continue
         if not isinstance(value, dict):
-            errors.append(f"line {line_number}: not a JSON object")
+            errors.append(
+                f"line {line_number}: not a JSON object; "
+                f"observed {observed_text(line.decode('utf-8', 'replace'))}"
+            )
             continue
         rows.append(value)
     return rows, errors, data
@@ -3088,11 +3157,14 @@ def count_evidence_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 def safe_run_event(record: dict[str, Any]) -> dict[str, Any]:
     keys = (
-        "run_id", "kind", "target_index", "target", "pid", "total_seconds",
-        "error", "timed_out", "trial_triggered", "envelope_valid", "valid",
-        "audit_rows", "sidecar_rows", "exclusive_window_seconds",
+        "run_id", "kind", "command_kind", "target_index", "target", "pid",
+        "total_seconds", "error", "timed_out", "trial_triggered",
+        "envelope_valid", "valid", "audit_rows", "sidecar_rows",
+        "exclusive_window_seconds",
     )
     values = {key: record.get(key) for key in keys}
+    # ``kind`` is reserved for the recorder event name; the sample label becomes
+    # ``run_kind`` and the observed transient ps status stays ``command_kind``.
     values["run_kind"] = values.pop("kind", None)
     return values
 
@@ -4328,15 +4400,37 @@ def run_self_test() -> int:
         if not condition:
             failures.append(message)
 
-    # JSON completeness.
+    # JSON completeness.  Malformed or trailing input must fail closed and the
+    # error must quote the actual observed bytes so a hosted failure is
+    # diagnosable from the run log alone.  Truncated (still growing) output is
+    # not an error and must keep returning None.
     check(parse_maybe_complete("") is None, "empty JSON is incomplete")
     check(parse_maybe_complete('{"a":1}') == {"a": 1}, "complete JSON parses")
     check(parse_maybe_complete('{"a":1') is None, "truncated JSON is incomplete")
     try:
         parse_maybe_complete('{"a":1} {"b":2}')
         check(False, "two JSON values must fail")
-    except MeasureError:
-        check(True, "two JSON values fail")
+    except MeasureError as error:
+        check(
+            '{"a":1} {"b":2}' in str(error),
+            f"appended JSON error must quote observed input: {error}",
+        )
+    try:
+        parse_maybe_complete('{"a":}')
+        check(False, "malformed complete JSON must fail")
+    except MeasureError as error:
+        check(
+            '{"a":}' in str(error),
+            f"malformed JSON error must quote observed input: {error}",
+        )
+    try:
+        parse_one_json('{"a":1} {"b":2}')
+        check(False, "parse_one_json trailing value must fail")
+    except MeasureError as error:
+        check(
+            '{"a":1} {"b":2}' in str(error),
+            f"parse_one_json error must quote observed input: {error}",
+        )
 
     # Review-fix targeted checks.
     df_device, df_mount = parse_df_device_output(
@@ -4641,12 +4735,79 @@ def run_self_test() -> int:
               and "| 0 | gc | 0 | zero observable | 0.000 | 0.000 |" in text
               and "| 1 | 1 | 2.000 | — | — | — | — | — | — | — | — | — |" in text,
               "summary distinguishes unsampled phase and aggregate from sampled zero")
+        check(
+            "Quiet report-eligible runs: 2 / 2 attempts" in text,
+            "summary must count quiet runs by the preserved sample label: "
+            f"observed header {[line for line in text.splitlines() if 'Quiet report-eligible' in line]!r}",
+        )
         check("| check | same | middle | 0/1 | 0 / 0 | 1 | 0 | 1 | 0.120 | - | - | — |" in text,
               "matrix retains wall time but shows no FD-positive or lock-overlap statistic for the miss")
         recorder.close()
 
     safe = safe_run_event({"kind": "quiet", "run_id": 1, "valid": True})
     check(safe.get("run_kind") == "quiet" and "kind" not in safe, "safe event kind rename")
+
+    # Regression: GitHub run 48277155869 (branch measure/cargo-maintenance-wait,
+    # workflow .github/workflows/cargo-maintenance-wait.yml).  Artifact
+    # cargo-maintenance-wait-48277155869-1/runs.jsonl has SHA-256
+    # 16a107ee0f887a2e7435d49d2dbf75a4942982221cfa8bafb38d69989ae15b09;
+    # events.jsonl SHA-256
+    # b9f0bec61e58890995a80375f746b609e92117ed9e515098715498972cdb2434.
+    # The values below are copied unmodified for run_id 1001-1004 from that
+    # file (quiet_start 1001 at 2026-12-09T10:44:57Z through run 1004 at
+    # 11:05:33Z).  The transient ps classification ("xpcproxy") had overwritten
+    # the sample label, so all four records carried kind="xpcproxy" and the
+    # three completed envelopes (1001-1003) were dropped from quiet calibration
+    # and reported as "0 / 0 attempts".  The fix keeps the sample label and the
+    # observed transient status in separate fields, so the same observed input
+    # now yields quiet samples again without weakening acceptance.
+    hosted_quiet_runs = (
+        # run_id, observed transient kind, maintenance_valid, sampler_ok,
+        # expected fixed validity.  Run 1001 stays invalid only because its
+        # sampler hit a real EINVAL argv error; 1002/1003 must become valid.
+        (1001, "xpcproxy", True, False, False),
+        (1002, "xpcproxy", True, True, True),
+        (1003, "xpcproxy", True, True, True),
+        (1004, "xpcproxy", False, False, False),
+    )
+    for run_id, transient_kind, maintenance_valid, sampler_ok, expected in hosted_quiet_runs:
+        fixed = sample_record_fields("quiet", transient_kind, maintenance_valid, sampler_ok)
+        check(
+            fixed["kind"] == "quiet",
+            f"hosted quiet run {run_id} must keep the sample label: observed {fixed!r}",
+        )
+        check(
+            fixed["command_kind"] == transient_kind,
+            f"hosted quiet run {run_id} must retain the observed transient status: "
+            f"observed {fixed['command_kind']!r}, expected {transient_kind!r}",
+        )
+        pre_fix_valid = (
+            maintenance_valid and sampler_ok
+        ) if transient_kind == "quiet" else False
+        check(
+            pre_fix_valid is False,
+            f"hosted quiet run {run_id} reproduces the pre-fix drop: observed {pre_fix_valid!r}",
+        )
+        check(
+            fixed["valid"] is expected,
+            f"hosted quiet run {run_id} fixed validity: observed {fixed['valid']!r}, "
+            f"expected {expected!r} (maintenance_valid={maintenance_valid!r}, "
+            f"sampler_ok={sampler_ok!r}, transient={transient_kind!r})",
+        )
+    trial_fields = sample_record_fields("trial", "receipt", True, True)
+    check(
+        trial_fields == {"kind": "trial", "command_kind": "receipt", "valid": False},
+        f"trial samples must never become quiet-valid: observed {trial_fields!r}",
+    )
+    separated = safe_run_event(
+        {"kind": "quiet", "command_kind": "xpcproxy", "run_id": 1003, "valid": True}
+    )
+    check(
+        separated.get("run_kind") == "quiet"
+        and separated.get("command_kind") == "xpcproxy"
+        and "kind" not in separated,
+        f"event must keep sample kind and transient status separate: observed {separated!r}",
+    )
 
     # Audit parsing.
     with tempfile.TemporaryDirectory(prefix="mw-selftest-audit-") as root:
@@ -4656,10 +4817,14 @@ def run_self_test() -> int:
             stream.write('{"command":"dedupe","action":"dedupe-clone","status":"ok"}\n')
             stream.write("not json\n")
         rows, errors, data = read_audit_rows(audit)
-        check(len(rows) == 2 and len(errors) == 1, "audit rows/malformed")
+        check(len(rows) == 2 and len(errors) == 1, f"audit rows/malformed: observed {errors!r}")
         counts = count_audit_rows(rows)
         check(counts.get("gc:evict-unit:ok") == 1, "audit count")
         check(data is not None, "audit raw retained")
+        check(
+            "not json" in errors[0],
+            f"audit parse error must quote the observed line: observed {errors[0]!r}",
+        )
 
     # Maintenance envelope validation.
     class FakeWorktree:
