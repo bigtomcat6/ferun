@@ -1960,6 +1960,78 @@ struct ArchiveProof {
     loadable_stamps: Vec<(PathBuf, FileKey)>,
 }
 
+/// The managed-loadable inventory available to one loose-object validation.
+#[derive(Clone, Copy)]
+enum LooseLoadables<'a> {
+    /// Observe the profile now. Used by per-item revalidation outside the held
+    /// apply path and by isolated tests.
+    Observe,
+    /// The single fresh inventory the held apply path observed before its
+    /// first mutation.
+    Held(&'a [LoadableEvidence]),
+    /// The held observation can no longer be proven unchanged. Affected loose
+    /// removals fail closed without a rescan.
+    Refused(&'a str),
+}
+
+/// One profile's managed-loadable inventory for the held apply path.
+///
+/// The walk is expensive (it probes every file and parses every loadable), so
+/// the held path observes it once before the first mutation of its single
+/// bound profile and reuses it for every planned loose-object removal while
+/// the same complete lock set still guards the run. An earlier directory
+/// mutation invalidates the observation: later loose removals are refused
+/// rather than rescanned or validated against weakened evidence.
+enum HeldLoadables {
+    /// The held plan contains no modern loose-object removal.
+    NotNeeded,
+    /// The one fresh observation, compared against each planned proof.
+    Fresh(Vec<LoadableEvidence>),
+    /// The one fresh observation could not be completed.
+    Unavailable(String),
+    /// An earlier directory mutation could have changed the inventory or its
+    /// N_OSO reference resolution.
+    Invalidated,
+}
+
+impl HeldLoadables {
+    /// Observe the profile once, but only when the held plan actually removes
+    /// a modern loose object.
+    fn collect(profile: &Path, plan: &[PlanItem]) -> Self {
+        if !plan
+            .iter()
+            .any(|item| item.report.status == "planned" && item.action == ActionKind::LooseObject)
+        {
+            return Self::NotNeeded;
+        }
+        match managed_loadables(profile) {
+            Ok(loadables) => Self::Fresh(loadables),
+            Err(reason) => Self::Unavailable(format!(
+                "managed loadable inventory or resolution could not be observed before apply: \
+                 {reason}"
+            )),
+        }
+    }
+
+    fn source(&self) -> LooseLoadables<'_> {
+        match self {
+            Self::Fresh(loadables) => LooseLoadables::Held(loadables),
+            Self::Unavailable(reason) => LooseLoadables::Refused(reason),
+            Self::Invalidated => LooseLoadables::Refused(
+                "managed loadable inventory can no longer be proven unchanged after an \
+                 earlier mutation; loose object removal withheld without rescanning",
+            ),
+            Self::NotNeeded => LooseLoadables::Observe,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        if matches!(self, Self::Fresh(_)) {
+            *self = Self::Invalidated;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plan_item(
     plan: &mut Vec<PlanItem>,
@@ -3716,6 +3788,24 @@ struct LoadableEvidence {
     osos: Vec<OsoForm>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Per-thread count of full managed-loadable observations. Tests assert
+    /// that the held apply path performs exactly one, without observing other
+    /// tests running in parallel.
+    static MANAGED_LOADABLE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_managed_loadable_scan_count() {
+    MANAGED_LOADABLE_SCANS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn managed_loadable_scan_count() -> usize {
+    MANAGED_LOADABLE_SCANS.with(std::cell::Cell::get)
+}
+
 /// Scan every managed loadable in one profile.
 ///
 /// The walk is over the real profile tree, not the exclude-filtered inventory,
@@ -3723,6 +3813,8 @@ struct LoadableEvidence {
 /// Mach-O file this reader cannot fully understand is an error so the caller
 /// refuses modern loose-object mutation for the profile.
 fn managed_loadables(profile: &Path) -> Result<Vec<LoadableEvidence>, String> {
+    #[cfg(test)]
+    MANAGED_LOADABLE_SCANS.with(|count| count.set(count.get() + 1));
     let mut loadables = Vec::new();
     for path in scan_regular_files(profile)? {
         let kind = loose_macho::probe_macho(&path)
@@ -4663,6 +4755,16 @@ fn apply_plan(
     };
     report.audit_path = Some(audit.path().to_path_buf());
 
+    // The held apply path observes the managed-loadable inventory once, before
+    // the first profile mutation. Every planned modern loose-object proof is
+    // compared against this one set of full stamps, and the observation is
+    // reused for each removal while the same complete lock set still guards
+    // the run. No later rescan can silently substitute for it.
+    let mut held_loadables = match scope.held() {
+        Some(held) => HeldLoadables::collect(&held.profile, &plan),
+        None => HeldLoadables::NotNeeded,
+    };
+
     let mut created_bases = BTreeMap::new();
     let mut failed = false;
     let mut skipped = false;
@@ -4670,7 +4772,17 @@ fn apply_plan(
         if item.report.status != "planned" {
             continue;
         }
-        let revalidation = revalidate_item(item, config).and_then(|()| {
+        let loose_loadables = if scope.held().is_some() && item.action == ActionKind::LooseObject {
+            held_loadables.source()
+        } else {
+            LooseLoadables::Observe
+        };
+        let revalidation = if scope.held().is_some() && item.action == ActionKind::LooseObject {
+            revalidate_item_with_loadables(item, config, loose_loadables)
+        } else {
+            revalidate_item(item, config)
+        }
+        .and_then(|()| {
             if let Some((proof, dest)) = &item.snapshot {
                 dest.revalidate(
                     &item.profile,
@@ -4714,17 +4826,27 @@ fn apply_plan(
         }
 
         let result = match item.action {
-            ActionKind::LooseObject => {
-                revalidate_mutation_boundary(item, planned_evidence, scope, locks, config)
-                    .map_err(|reason| {
-                        quarantine_refusal(format!("mutation boundary refused: {reason}"))
-                    })
-                    .and_then(|()| remove_loose(item))
-            }
+            ActionKind::LooseObject => revalidate_mutation_boundary(
+                item,
+                planned_evidence,
+                scope,
+                locks,
+                config,
+                loose_loadables,
+            )
+            .map_err(|reason| quarantine_refusal(format!("mutation boundary refused: {reason}")))
+            .and_then(|()| remove_loose(item)),
             ActionKind::ModernUnit | ActionKind::Incremental => match item.snapshot.as_ref() {
                 Some((proof, dest)) => {
                     let boundary = || {
-                        revalidate_mutation_boundary(item, planned_evidence, scope, locks, config)
+                        revalidate_mutation_boundary(
+                            item,
+                            planned_evidence,
+                            scope,
+                            locks,
+                            config,
+                            LooseLoadables::Observe,
+                        )
                     };
                     quarantine_delete(QuarantineDeleteRequest {
                         profile: &item.profile,
@@ -4747,6 +4869,15 @@ fn apply_plan(
                 "preexisting quarantine is report-only; refusing recursive deletion",
             )),
         };
+
+        if item.action != ActionKind::LooseObject {
+            // Only an executed directory move/delete can change the profile
+            // tree here. Treat it as invalidating even when it reports failure:
+            // a partial quarantine delete must not leave later loose removals
+            // validated against a now-stale observation, and they are never
+            // rescanned.
+            held_loadables.invalidate();
+        }
 
         match result {
             Ok(()) => {
@@ -5060,6 +5191,14 @@ fn revalidate_scope_profile_static(
 }
 
 fn revalidate_item(item: &PlanItem, config: &Config) -> Result<(), String> {
+    revalidate_item_with_loadables(item, config, LooseLoadables::Observe)
+}
+
+fn revalidate_item_with_loadables(
+    item: &PlanItem,
+    config: &Config,
+    loadables: LooseLoadables<'_>,
+) -> Result<(), String> {
     match item.action {
         ActionKind::LooseObject => {
             let Some(loose) = &item.loose else {
@@ -5079,7 +5218,7 @@ fn revalidate_item(item: &PlanItem, config: &Config) -> Result<(), String> {
                 return Err("loose object identity changed before mutation".to_owned());
             }
             if loose.archive.is_some() {
-                validate_modern_loose_archive(loose, &item.profile)?;
+                validate_modern_loose_archive_with(loose, &item.profile, loadables)?;
             }
             Ok(())
         }
@@ -5107,8 +5246,9 @@ fn revalidate_mutation_boundary(
     scope: ScopeMode<'_>,
     locks: &[ProfileLock],
     config: &Config,
+    loose_loadables: LooseLoadables<'_>,
 ) -> Result<(), String> {
-    revalidate_item(item, config)?;
+    revalidate_item_with_loadables(item, config, loose_loadables)?;
     if let Some(expected) = planned
         .get(&item.profile)
         .and_then(|planned| planned.scope.as_ref())
@@ -5132,7 +5272,11 @@ fn revalidate_mutation_boundary(
 /// unlink. This repeats the loose object's file identity, the exact rlib
 /// identity and unique identical member, and the N_OSO evidence of every
 /// loadable observed at planning. Any change refuses the item.
-fn validate_modern_loose_archive(loose: &LooseSnapshot, profile: &Path) -> Result<(), String> {
+fn validate_modern_loose_archive_with(
+    loose: &LooseSnapshot,
+    profile: &Path,
+    loadables: LooseLoadables<'_>,
+) -> Result<(), String> {
     let Some(proof) = &loose.archive else {
         return Ok(());
     };
@@ -5190,7 +5334,15 @@ fn validate_modern_loose_archive(loose: &LooseSnapshot, profile: &Path) -> Resul
     let canonical = fs::canonicalize(&loose.path)
         .map_err(|error| format!("canonicalize loose object: {error}"))?;
     let canonical_bytes = canonical.as_os_str().as_encoded_bytes().to_vec();
-    let fresh = managed_loadables(profile)?;
+    let observed = match loadables {
+        LooseLoadables::Observe => Some(managed_loadables(profile)?),
+        LooseLoadables::Refused(reason) => return Err(reason.to_owned()),
+        LooseLoadables::Held(_) => None,
+    };
+    let fresh: &[LoadableEvidence] = match loadables {
+        LooseLoadables::Held(fresh) => fresh,
+        _ => observed.as_deref().unwrap_or_default(),
+    };
     let fresh_stamps: Vec<(PathBuf, FileKey)> = fresh
         .iter()
         .map(|loadable| (loadable.path.clone(), loadable.stamp.key))
@@ -5198,7 +5350,7 @@ fn validate_modern_loose_archive(loose: &LooseSnapshot, profile: &Path) -> Resul
     if fresh_stamps != proof.loadable_stamps {
         return Err("managed loadable inventory changed before mutation".to_owned());
     }
-    for loadable in &fresh {
+    for loadable in fresh {
         if !loadable.stamp.regular() {
             return Err(format!(
                 "managed loadable is no longer regular: {}",
@@ -7791,6 +7943,290 @@ mod tests {
         )
         .unwrap();
         assert!(revalidate_item(&plan[0], &config).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    struct HeldLooseApplyFixture {
+        fixture: ScopedRealFixture,
+        profile: PathBuf,
+        target: PathBuf,
+        objects: Vec<PathBuf>,
+    }
+
+    /// A real disposable Cargo profile (for the held scope proof and complete
+    /// lock set) plus synthetic single-link modern lib units, because real
+    /// Cargo hard-links its loose objects into the incremental cache and the
+    /// nlink>1 shape is deliberately never evictable.
+    #[cfg(target_os = "macos")]
+    fn held_loose_apply_fixture(count: usize) -> Result<Option<HeldLooseApplyFixture>, String> {
+        let Some(fixture) = scoped_real_fixture()? else {
+            return Ok(None);
+        };
+        let target = fixture.target.clone();
+        let profile = target.join("debug");
+        let bytes = synthetic_apple_object();
+        let mut objects = Vec::new();
+        for index in 0..count {
+            let package = format!("heldloose{index}");
+            let hash = format!("{index:016x}");
+            let unit = profile.join("build").join(&package).join(&hash);
+            let out = unit.join("out");
+            let fingerprint = unit.join("fingerprint");
+            fs::create_dir_all(&out).map_err(|error| format!("create synthetic out: {error}"))?;
+            fs::create_dir_all(&fingerprint)
+                .map_err(|error| format!("create synthetic fingerprint: {error}"))?;
+            fs::write(fingerprint.join(format!("lib-{package}")), hash.as_bytes())
+                .map_err(|error| format!("write fingerprint class: {error}"))?;
+            fs::write(
+                fingerprint.join(format!("lib-{package}.json")),
+                br#"{"deps":[]}"#,
+            )
+            .map_err(|error| format!("write fingerprint json: {error}"))?;
+            let object_name = format!("{package}-{hash}.{package}.fedcba9876543210-cgu.0.rcgu.o");
+            let object = out.join(&object_name);
+            fs::write(&object, &bytes)
+                .map_err(|error| format!("write synthetic object: {error}"))?;
+            fs::write(
+                out.join(format!("lib{package}-{hash}.rlib")),
+                synthetic_archive(&[(&object_name, &bytes)]),
+            )
+            .map_err(|error| format!("write synthetic rlib: {error}"))?;
+            objects.push(object);
+        }
+        Ok(Some(HeldLooseApplyFixture {
+            fixture,
+            profile,
+            target,
+            objects,
+        }))
+    }
+
+    #[cfg(target_os = "macos")]
+    struct HeldLoosePlan {
+        plan: Vec<PlanItem>,
+        report: CommandReport,
+        config: Config,
+        held: HeldScope,
+        planned: BTreeMap<PathBuf, PlannedProfile>,
+        audit: PathBuf,
+    }
+
+    /// Plan the synthetic modern loose objects and build the exact held scope
+    /// evidence apply uses, without running the Ferun CLI or a scheduler.
+    #[cfg(target_os = "macos")]
+    fn plan_held_loose(fixture: &HeldLooseApplyFixture) -> HeldLoosePlan {
+        let resolved = ResolvedRoots {
+            targets: vec![fixture.target.clone()],
+            unresolved: Vec::new(),
+        };
+        let config = Config {
+            roots: vec![fixture.fixture.workspace.clone()],
+            // Keep the real Cargo incremental cache out of this plan.
+            idle_days: 3_650,
+            stale_days: 3_650,
+            ..Config::default()
+        };
+        let inventory = inventory::discover(&resolved.targets, &config.excludes).unwrap();
+        let target = inventory
+            .targets
+            .iter()
+            .find(|target| target.root == fixture.target)
+            .expect("fixture target was discovered");
+        let profile = target
+            .profiles
+            .iter()
+            .find(|profile| profile.path == fixture.profile)
+            .expect("fixture profile was discovered");
+        let mut report = synthetic_report(&fixture.target, &config);
+        let mut plan = Vec::new();
+        plan_modern_loose_objects(
+            &mut plan,
+            &mut report,
+            target,
+            profile,
+            &config,
+            SystemTime::now(),
+            false,
+        );
+
+        let evidence = crate::lock::inspect(&fixture.profile).unwrap();
+        assert_eq!(
+            evidence.kind(),
+            crate::lock::ProfileLockKind::Complete,
+            "{evidence:?}"
+        );
+        let locks = vec![
+            crate::lock::lock_complete_profile_with_evidence(&fixture.profile, &evidence).unwrap(),
+        ];
+        let profile_identity = DirectoryIdentity::of_dir(&fixture.profile).unwrap();
+        let held = HeldScope {
+            proof: fixture.fixture.proof.clone(),
+            target: CheckedTarget {
+                canonical_root: fs::canonicalize(&fixture.target).unwrap(),
+                scan_root: fixture.target.clone(),
+                identity: DirectoryIdentity::of_dir(&fixture.target).unwrap(),
+            },
+            locks,
+            evidence: evidence.clone(),
+            profile: fixture.profile.clone(),
+            profile_identity,
+        };
+        let planned = BTreeMap::from([(
+            fixture.profile.clone(),
+            PlannedProfile {
+                locks: evidence,
+                scope: Some(ScopeProfileEvidence {
+                    binding: fixture.fixture.proof.binding(),
+                    profile_identity,
+                }),
+            },
+        )]);
+        let audit = fixture.fixture._dir.path().join("held-loose-audit.jsonl");
+        HeldLoosePlan {
+            plan,
+            report,
+            config,
+            held,
+            planned,
+            audit,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn apply_held_loose(planned: HeldLoosePlan) -> CommandReport {
+        let HeldLoosePlan {
+            plan,
+            mut report,
+            config,
+            held,
+            planned,
+            audit,
+        } = planned;
+        let options = GcOptions {
+            apply: true,
+            audit: Some(audit),
+        };
+        reset_managed_loadable_scan_count();
+        apply_plan(
+            &mut report,
+            plan,
+            &options,
+            &config,
+            &planned,
+            ScopeMode::Held(&held),
+        )
+        .unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn held_apply_observes_managed_loadables_once_across_many_evictions() {
+        let Some(fixture) = held_loose_apply_fixture(3).unwrap_or_else(|error| panic!("{error}"))
+        else {
+            eprintln!("skipping: no Cargo 1.100.x producer with complete locks available");
+            return;
+        };
+        let planned = plan_held_loose(&fixture);
+        let loose: Vec<&PlanItem> = planned
+            .plan
+            .iter()
+            .filter(|item| {
+                item.report.status == "planned" && item.action == ActionKind::LooseObject
+            })
+            .collect();
+        assert_eq!(loose.len(), 3, "{:#?}", planned.report);
+
+        let report = apply_held_loose(planned);
+        assert_eq!(
+            managed_loadable_scan_count(),
+            1,
+            "the held apply path must observe the managed loadables once: {report:#?}"
+        );
+        assert_eq!(report.totals.evicted.items, 3, "{report:#?}");
+        assert_eq!(report.totals.skipped.items, 0, "{report:#?}");
+        for object in &fixture.objects {
+            assert!(
+                !object.exists(),
+                "object was not evicted: {}",
+                object.display()
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn held_apply_refuses_inserted_executable_without_mutation() {
+        let Some(fixture) = held_loose_apply_fixture(1).unwrap_or_else(|error| panic!("{error}"))
+        else {
+            eprintln!("skipping: no Cargo 1.100.x producer with complete locks available");
+            return;
+        };
+        let planned = plan_held_loose(&fixture);
+        assert_eq!(planned.plan.len(), 1, "{:#?}", planned.report);
+        fs::write(
+            fixture.target.join("debug/inserted-executable"),
+            synthetic_apple_loadable(b"/unrelated/object.o"),
+        )
+        .unwrap();
+
+        let report = apply_held_loose(planned);
+        assert_eq!(managed_loadable_scan_count(), 1, "{report:#?}");
+        assert_eq!(report.totals.evicted.items, 0, "{report:#?}");
+        assert_eq!(report.totals.skipped.items, 1, "{report:#?}");
+        assert!(
+            fixture.objects[0].exists(),
+            "an inserted executable must withhold the loose-object removal"
+        );
+        let item = report
+            .items
+            .iter()
+            .find(|item| item.action == "remove-loose-object")
+            .expect("loose-object report item");
+        assert_eq!(item.status, "skipped", "{report:#?}");
+        assert!(
+            item.reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("managed loadable inventory changed before mutation"),
+            "{report:#?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn held_apply_refuses_changed_executable_without_mutation() {
+        let Some(fixture) = held_loose_apply_fixture(1).unwrap_or_else(|error| panic!("{error}"))
+        else {
+            eprintln!("skipping: no Cargo 1.100.x producer with complete locks available");
+            return;
+        };
+        let executable = fixture.target.join("debug/tracked-executable");
+        fs::write(&executable, synthetic_apple_loadable(b"/first/object.o")).unwrap();
+        let planned = plan_held_loose(&fixture);
+        assert_eq!(planned.plan.len(), 1, "{:#?}", planned.report);
+        fs::write(&executable, synthetic_apple_loadable(b"/changed/object.o")).unwrap();
+
+        let report = apply_held_loose(planned);
+        assert_eq!(managed_loadable_scan_count(), 1, "{report:#?}");
+        assert_eq!(report.totals.evicted.items, 0, "{report:#?}");
+        assert_eq!(report.totals.skipped.items, 1, "{report:#?}");
+        assert!(
+            fixture.objects[0].exists(),
+            "a changed executable must withhold the loose-object removal"
+        );
+        let item = report
+            .items
+            .iter()
+            .find(|item| item.action == "remove-loose-object")
+            .expect("loose-object report item");
+        assert_eq!(item.status, "skipped", "{report:#?}");
+        assert!(
+            item.reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("managed loadable inventory changed before mutation"),
+            "{report:#?}"
+        );
     }
 
     #[test]
