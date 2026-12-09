@@ -247,15 +247,44 @@ def _apply_seed_rotation(
             _stable_update_plan(step, update_plans)
 
 
+def _overlap_control(all_steps: List[dict]) -> Optional[dict]:
+    """Reserve one ordinary Cargo/dedupe overlap outside kill retries.
+
+    A check step is intentionally chosen: it is not a build-kill candidate and
+    therefore remains a genuine, non-faulted scheduled control even when every
+    build-kill retry is consumed.  The same step is excluded from the dedupe
+    kill candidate list below.
+    """
+    concurrent = [
+        step
+        for step in all_steps
+        if step.get("concurrent_dedupe") and step["kind"] == "check"
+    ]
+    if not concurrent:
+        return None
+    step = concurrent[-1]
+    return {
+        "step": int(step["index"]),
+        "kind": step["kind"],
+        "worktree": step.get("worktree"),
+    }
+
+
 def _fault_config(all_steps: List[dict], *, label: str) -> dict:
     # Both arms must attempt kills at the same schedule positions.  Dedupe
     # candidates are concurrent-dedupe steps; build candidates are actual
     # builds.  The runner retries later candidates until the required count is
-    # reached, so a fast process that already exited is never counted.
+    # reached, so a fast process that already exited is never counted.  One
+    # check step is reserved as a normal (non-kill) overlap control so fault
+    # retries can never consume the scheduled Cargo/dedupe-overlap proof.
+    overlap_control = _overlap_control(all_steps)
+    reserved = overlap_control["step"] if overlap_control else None
     dedupe_candidates = [
         s["index"]
         for s in all_steps
-        if s.get("concurrent_dedupe") and s["kind"] in ("check", "build", "release")
+        if s.get("concurrent_dedupe")
+        and s["kind"] in ("check", "build", "release")
+        and s["index"] != reserved
     ][:8]
     build_candidates = [
         s["index"] for s in all_steps if s["kind"] in ("build", "release")
@@ -265,11 +294,16 @@ def _fault_config(all_steps: List[dict], *, label: str) -> dict:
     if not build_candidates:
         raise ScheduleError(f"{label} schedule needs a build-kill candidate")
     return {
+        "overlap_control": overlap_control,
         "dedupe_kills": {
             "required": 2,
-            "delay_ms": 150,
+            # The staged clone itself is the post-mutation checkpoint.  Once
+            # its identity/content has been captured there is no need to wait
+            # before the kill; a delay only lets the transaction commit and
+            # turns a real checkpoint into ``checkpoint-lost``.
+            "delay_ms": 0,
             "candidates": [
-                {"step": idx, "delay_ms": 150, "activity_timeout_s": 30}
+                {"step": idx, "delay_ms": 0, "activity_timeout_s": 30}
                 for idx in dedupe_candidates
             ],
         },
@@ -340,7 +374,7 @@ def _not_certified_fault_config() -> dict:
         ),
         "dedupe_kills": {
             "required": 0,
-            "delay_ms": 150,
+            "delay_ms": 0,
             "candidates": [],
         },
         "build_kills": {

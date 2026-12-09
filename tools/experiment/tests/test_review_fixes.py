@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from experiment.arms import (
     DiskSampler,
     ExperimentError,
+    _fault_capability_for_filesystem,
     arm_order_for,
     dedupe_fault_capability,
     dedupe_only_verdict,
@@ -41,9 +42,10 @@ from experiment.repos import load_pins
 CACHEDIR_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
 CONFIRMED_KILL = {
     "alive_at_kill": True, "killed": True, "exit_code": -9,
+    "process_id": 1234,
     "kill_trigger": "activity", "progress_evidence": [{"path": "/tmp/progress", "mtime_ns": 2}],
     "termination": {"confirmed": True, "natural_exit": False, "returncode": -9,
-                    "signal_sent": True, "group_extinct": True},
+                    "pid": 1234, "signal_sent": True, "group_extinct": True},
 }
 
 
@@ -592,21 +594,35 @@ class CapabilityTests(unittest.TestCase):
             self.assertTrue(capability["supported"], capability)
             self.assertEqual(capability["status"], "supported")
 
-    def test_linux_in_place_dedupe_fault_cell_is_blocked(self):
+    def test_linux_own_child_dedupe_fault_witness_is_supported(self):
         capability = dedupe_fault_capability("Linux")
-        self.assertFalse(capability["supported"])
-        self.assertEqual(capability["status"], "blocked")
-        self.assertIn("in-place", capability["reason"])
+        self.assertTrue(capability["supported"], capability)
+        self.assertEqual(capability["status"], "supported")
+        self.assertEqual(capability["method"], "linux-fideduperange-ptrace")
+        self.assertIn("ptrace", capability["reason"])
 
     def test_macos_staged_dedupe_fault_is_supported(self):
         capability = dedupe_fault_capability("Darwin")
         self.assertTrue(capability["supported"], capability)
         self.assertEqual(capability["status"], "supported")
+        self.assertEqual(capability["method"], "apfs-staged-clone")
 
     def test_local_test_double_exposes_a_checkpoint(self):
         capability = dedupe_fault_capability("Linux", mode="local")
         self.assertTrue(capability["supported"], capability)
         self.assertEqual(capability["status"], "supported")
+
+    def test_unsupported_linux_filesystem_blocks_before_fixture_setup(self):
+        capability = dedupe_fault_capability("Linux")
+        with patch(
+            "experiment.arms.fixture_volume_root",
+            side_effect=RuntimeError("fixture mount is btrfs, not xfs"),
+        ):
+            blocked = _fault_capability_for_filesystem(capability, Path("/measured"))
+        self.assertFalse(blocked["supported"])
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertIn("XFS", blocked["reason"])
+        self.assertIn("btrfs", blocked["reason"])
 
 
 class KillEvidenceTests(unittest.TestCase):
@@ -645,9 +661,40 @@ class KillEvidenceTests(unittest.TestCase):
     def test_macos_checkpoint_requires_a_staged_payload_through_termination(self):
         from experiment.ferun_cli import FerunRunner
 
-        for state in ("intent", "bad-id", "staged", "committed"):
+        for state in ("intent", "bad-id", "staged"):
             with self.subTest(state=state), tempfile.TemporaryDirectory() as tmp:
                 self._check_staging_child(Path(tmp), state, FerunRunner)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX signals")
+    def test_committed_without_a_live_staging_marker_is_not_a_landed_fault(self):
+        from experiment.ferun_cli import FerunRunner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = _tagged_target(root / "wt-00")
+            binary = root / "fake-ferun"
+            binary.write_text(
+                f"#!{sys.executable}\n"
+                "import sys, time\nfrom pathlib import Path\n"
+                "Path(sys.argv[-1], 'committed.lock').write_bytes(b'committed')\n"
+                "time.sleep(2)\n"
+            )
+            binary.chmod(0o700)
+            config = root / "config.toml"
+            config.write_text("idle_days = 0\n")
+            with patch("experiment.ferun_cli.apply_capability", return_value={"supported": True}):
+                runner = FerunRunner(str(binary), config, logs_dir=root / "logs", allow_apply=True,
+                                     allowed_target_parent=root)
+                invoked = runner.mutate(
+                    "dedupe", [target], root / "audit.jsonl", 1, "b", apply=True,
+                    kill_after_activity_ms=0, kill_activity_timeout_s=0.3,
+                    activity_paths=[target], staged_progress=True,
+                )
+            self.assertEqual(invoked["progress_evidence"], [])
+            self.assertFalse(fault_landed(invoked), invoked)
+            self.assertEqual(invoked["kill_trigger"], "activity-timeout")
+            self.assertFalse(invoked["freeze"]["verified"])
+            self.assertEqual(invoked["freeze"]["verification"], "not-performed")
 
     def _check_staging_child(self, root, state, runner_class):
             target = _tagged_target(root / "wt-00")
@@ -666,10 +713,7 @@ class KillEvidenceTests(unittest.TestCase):
                 "(parent / (name + '.owner')).write_text('ferun-clone-stage-v1\\nversion 1\\n'\n"
                 "    f'state {\"staged\" if identity else \"intent\"}\\nparent {p.st_dev} {p.st_ino}\\ntransaction {name}\\n'\n"
                 "    f'transaction-id {t.st_dev} {t.st_ino}\\nstaged staged.lock\\n{identity}end\\n')\n"
-                "if state == 'committed':\n"
-                "    time.sleep(0.10); payload.rename(parent / 'committed.lock')\n"
-                "else:\n"
-                "    time.sleep(3)\n"
+                "time.sleep(3)\n"
             )
             binary.chmod(0o700)
             config = root / "config.toml"
@@ -679,15 +723,16 @@ class KillEvidenceTests(unittest.TestCase):
                                      allowed_target_parent=root)
                 invoked = runner.mutate(
                     "dedupe", [target], root / "audit.jsonl", 1, "b", apply=True,
-                    kill_after_activity_ms=200 if state == "committed" else 0, kill_activity_timeout_s=0.5,
+                    kill_after_activity_ms=0, kill_activity_timeout_s=0.5,
                     activity_paths=[target], staged_progress=True,
                 )
             self.assertEqual(fault_landed(invoked), state == "staged", invoked)
             if state in ("intent", "bad-id"):
                 self.assertEqual(invoked["progress_evidence"], [])
-            if state == "committed":
-                self.assertEqual(invoked["exit_code"], 0)
-                self.assertTrue((target / "committed.lock").is_file())
+            if state == "staged":
+                self.assertTrue(invoked["freeze"]["verified"], invoked["freeze"])
+                self.assertEqual(invoked["freeze"]["pid"], invoked["process_id"])
+                self.assertTrue(invoked["termination"]["frozen_at_kill"])
 
     def _landed(self, **overrides):
         return fault_landed(dict(CONFIRMED_KILL, **overrides))
@@ -928,6 +973,21 @@ class BackgroundStopTests(unittest.TestCase):
         self.assertTrue(status["stopped"], status)
         self.assertGreaterEqual(status["cancelled"], 1)
         self.assertGreaterEqual(Runner.cancelled, 1)
+
+
+class DiskSamplerPauseTests(unittest.TestCase):
+    def test_paused_sampler_takes_no_measurement_of_fixture_allocation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sampler = DiskSampler(Path(tmp))
+            sampler.sample_once()
+            before = len(sampler.samples)
+            sampler.pause()
+            sampler.sample_once()
+            self.assertEqual(len(sampler.samples), before)
+            sampler.resume()
+            sampler.sample_once()
+            self.assertEqual(len(sampler.samples), before + 1)
+            self.assertEqual(sampler.pause_count, 1)
 
 
 if __name__ == "__main__":

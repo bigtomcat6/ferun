@@ -24,11 +24,21 @@ from experiment.cli import (
     EXPECTED_PROFILES,
     SHARD_SCHEMA,
     cmd_matrix,
+    cmd_merge_artifacts,
     expected_shards,
     merge_artifact_shards,
 )
 from experiment.repos import load_pins
 from experiment.schedule import generate_schedule
+from experiment.windows_refusal import (
+    FERUN_AUDIT_FILE_NAME,
+    FERUN_STATE_APP_DIR,
+    WINDOWS_BLOCKED_REASON,
+    WINDOWS_PAIRED_SPACE_EXPERIMENT,
+    WINDOWS_REFUSAL_SCHEMA,
+    WINDOWS_REFUSAL_STATUS,
+    expected_apply_refusal,
+)
 
 
 BASE_SEED = DEFAULT_BASE_SEED
@@ -102,7 +112,83 @@ def _summary(spec, *, seed=None, status="ok", regressions=None, uncertain=None, 
     }
 
 
-def _blocker(spec, *, seed=None, kind=None, reason="Windows --apply is unavailable"):
+def _native_refusal():
+    fixture_root = "E:\\ferun-experiment\\native-refusal-fixture"
+    fixture_sha256 = "a" * 64
+    audit_state_path = (
+        "C:\\Users\\runneradmin\\AppData\\Local\\"
+        f"{FERUN_STATE_APP_DIR}\\{FERUN_AUDIT_FILE_NAME}"
+    )
+    audit_state_snapshot = {
+        "state_dir_exists": True,
+        "kind": "file",
+        "size": 0,
+        "sha256": hashlib.sha256(b"").hexdigest(),
+    }
+    commands = []
+    for command in ("gc", "dedupe"):
+        stderr = expected_apply_refusal(command) + "\n"
+        audit_path = f"{fixture_root}\\audit-{command}.jsonl"
+        target = f"{fixture_root}\\target"
+        commands.append(
+            {
+                "command": command,
+                "argv": [
+                    "D:\\a\\Ferun\\Ferun\\target\\release\\ferun.exe",
+                    command,
+                    "--json",
+                    "--apply",
+                    "--audit",
+                    audit_path,
+                    target,
+                ],
+                "exit_code": 2,
+                "stdout": "",
+                "stderr": stderr,
+                "stderr_sha256": hashlib.sha256(stderr.encode("utf-8")).hexdigest(),
+                "stdout_bytes_sha256": hashlib.sha256(b"").hexdigest(),
+                "stderr_bytes_sha256": hashlib.sha256(
+                    stderr.encode("utf-8")
+                ).hexdigest(),
+                "expected_stderr_sha256": hashlib.sha256(
+                    stderr.encode("utf-8")
+                ).hexdigest(),
+                "timed_out": False,
+                "run_error": None,
+                "structured_reason": None,
+                "expected_exit_code": 2,
+                "expected_stderr": stderr,
+                "audit_path": audit_path,
+                "audit_created": False,
+                "fixture_sha256_before": fixture_sha256,
+                "fixture_sha256_after": fixture_sha256,
+                "fixture_unchanged": True,
+                "no_side_effects": True,
+            }
+        )
+    return {
+        "schema": WINDOWS_REFUSAL_SCHEMA,
+        "status": WINDOWS_REFUSAL_STATUS,
+        "platform": "windows",
+        "fixture_filesystem": "refs",
+        "fixture_root": fixture_root,
+        "fixture_sha256": fixture_sha256,
+        "commands": commands,
+        "no_side_effects": True,
+        "audit_state": {
+            "path": audit_state_path,
+            "state_dir": (
+                "C:\\Users\\runneradmin\\AppData\\Local\\"
+                f"{FERUN_STATE_APP_DIR}"
+            ),
+            "before": dict(audit_state_snapshot),
+            "after": dict(audit_state_snapshot),
+            "unchanged": True,
+        },
+    }
+
+
+def _blocker(spec, *, seed=None, kind=None, reason=WINDOWS_BLOCKED_REASON):
     return {
         "schema": SHARD_SCHEMA,
         "kind": kind or spec["kind"],
@@ -114,6 +200,8 @@ def _blocker(spec, *, seed=None, kind=None, reason="Windows --apply is unavailab
         "status": "blocked",
         "reason": reason,
         "build_outcome": "success",
+        "native_refusal": _native_refusal(),
+        "paired_space_experiment": dict(WINDOWS_PAIRED_SPACE_EXPERIMENT),
     }
 
 
@@ -356,6 +444,247 @@ class AggregateTests(unittest.TestCase):
             self.assertEqual(len(merged["blocked"]), 1)
             self.assertNotEqual(merged["status"], "ok")
 
+    def test_missing_windows_refusal_artifact_is_not_accepted(self):
+        specs = EXPECTED_PROFILES["regression"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_root(Path(tmp), specs)
+            windows = next(spec for spec in specs if spec["platform"] == "windows-refs")
+            artifact = root / _artifact_name(windows)
+            shutil.rmtree(artifact)
+            merged, code = merge_artifact_shards(root, "regression")
+            self.assertEqual(code, 4)
+            self.assertEqual(merged["status"], "incomplete")
+            self.assertEqual(
+                merged["missing"],
+                ["regression:windows-refs:refs:20261203"],
+            )
+
+    def test_mismatched_native_refusal_is_rejected(self):
+        specs = EXPECTED_PROFILES["regression"]
+        cases = (
+            ("exit_code", 0),
+            ("stderr", "different refusal\n"),
+            ("no_side_effects", False),
+            ("audit_created", True),
+            ("fixture_unchanged", False),
+        )
+        for field, value in cases:
+            with self.subTest(field=field):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = self._make_root(Path(tmp), specs)
+                    windows = next(
+                        spec for spec in specs if spec["platform"] == "windows-refs"
+                    )
+                    blocker = _blocker(windows)
+                    blocker["native_refusal"]["commands"][0][field] = value
+                    _write_json(
+                        root / _artifact_name(windows) / "ferun-evidence" / "shard.json",
+                        blocker,
+                    )
+                    merged, code = merge_artifact_shards(root, "regression")
+                    self.assertEqual(code, 1, merged["issues"])
+                    self.assertEqual(merged["status"], "failed")
+                    self.assertFalse(
+                        [
+                            shard
+                            for shard in merged["shards"]
+                            if shard.get("expected_refusal")
+                        ]
+                    )
+
+    def test_native_refusal_requires_self_consistent_command_paths_and_digests(self):
+        specs = EXPECTED_PROFILES["regression"]
+
+        def remove_root(blocker):
+            del blocker["native_refusal"]["fixture_root"]
+
+        def relative_root(blocker):
+            blocker["native_refusal"]["fixture_root"] = "relative\\fixture"
+
+        def remove_argv(blocker):
+            del blocker["native_refusal"]["commands"][0]["argv"]
+
+        def short_argv(blocker):
+            blocker["native_refusal"]["commands"][0]["argv"].pop()
+
+        def wrong_argv_flag(blocker):
+            blocker["native_refusal"]["commands"][0]["argv"][2] = "--apply"
+
+        def wrong_argv_audit(blocker):
+            blocker["native_refusal"]["commands"][0]["argv"][5] = (
+                "C:\\elsewhere\\audit-gc.jsonl"
+            )
+
+        def wrong_argv_target(blocker):
+            blocker["native_refusal"]["commands"][0]["argv"][6] = "C:\\elsewhere\\target"
+
+        def remove_audit_path(blocker):
+            del blocker["native_refusal"]["commands"][0]["audit_path"]
+
+        def audit_path_outside_root(blocker):
+            blocker["native_refusal"]["commands"][0]["audit_path"] = (
+                "C:\\elsewhere\\audit-gc.jsonl"
+            )
+
+        def remove_fixture_digest(blocker):
+            del blocker["native_refusal"]["fixture_sha256"]
+
+        def malformed_fixture_digest(blocker):
+            blocker["native_refusal"]["fixture_sha256"] = "not-a-sha256"
+
+        def remove_before_digest(blocker):
+            del blocker["native_refusal"]["commands"][0]["fixture_sha256_before"]
+
+        def remove_after_digest(blocker):
+            del blocker["native_refusal"]["commands"][0]["fixture_sha256_after"]
+
+        def before_after_differ(blocker):
+            blocker["native_refusal"]["commands"][0]["fixture_sha256_after"] = "b" * 64
+
+        def before_not_fixture_hash(blocker):
+            blocker["native_refusal"]["commands"][0]["fixture_sha256_before"] = "b" * 64
+
+        def remove_expected_stderr(blocker):
+            del blocker["native_refusal"]["commands"][0]["expected_stderr"]
+
+        def wrong_expected_stderr(blocker):
+            blocker["native_refusal"]["commands"][0]["expected_stderr"] = "different\n"
+
+        def remove_audit_state(blocker):
+            del blocker["native_refusal"]["audit_state"]
+
+        def audit_state_changed(blocker):
+            blocker["native_refusal"]["audit_state"]["unchanged"] = False
+
+        def audit_state_differs(blocker):
+            blocker["native_refusal"]["audit_state"]["after"]["sha256"] = "b" * 64
+
+        def audit_state_relative(blocker):
+            blocker["native_refusal"]["audit_state"]["path"] = (
+                "ferun\\audit.jsonl"
+            )
+
+        def audit_state_dir_wrong(blocker):
+            blocker["native_refusal"]["audit_state"]["state_dir"] = (
+                "C:\\elsewhere\\ferun"
+            )
+
+        def audit_state_kind_bad(blocker):
+            blocker["native_refusal"]["audit_state"]["before"]["kind"] = "directory"
+            blocker["native_refusal"]["audit_state"]["after"]["kind"] = "directory"
+
+        mutations = (
+            ("missing fixture root", remove_root),
+            ("relative fixture root", relative_root),
+            ("missing argv", remove_argv),
+            ("short argv", short_argv),
+            ("changed argv flag", wrong_argv_flag),
+            ("changed argv audit path", wrong_argv_audit),
+            ("changed argv target", wrong_argv_target),
+            ("missing audit path", remove_audit_path),
+            ("audit path outside root", audit_path_outside_root),
+            ("missing fixture digest", remove_fixture_digest),
+            ("malformed fixture digest", malformed_fixture_digest),
+            ("missing before digest", remove_before_digest),
+            ("missing after digest", remove_after_digest),
+            ("before/after differ", before_after_differ),
+            ("before differs from fixture hash", before_not_fixture_hash),
+            ("missing expected stderr", remove_expected_stderr),
+            ("wrong expected stderr", wrong_expected_stderr),
+            ("missing audit state", remove_audit_state),
+            ("audit state changed flag", audit_state_changed),
+            ("audit state snapshots differ", audit_state_differs),
+            ("relative audit state path", audit_state_relative),
+            ("wrong audit state dir", audit_state_dir_wrong),
+            ("bad audit state kind", audit_state_kind_bad),
+        )
+        for name, mutate in mutations:
+            with self.subTest(name=name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = self._make_root(Path(tmp), specs)
+                    windows = next(
+                        spec for spec in specs if spec["platform"] == "windows-refs"
+                    )
+                    blocker = _blocker(windows)
+                    mutate(blocker)
+                    _write_json(
+                        root / _artifact_name(windows) / "ferun-evidence" / "shard.json",
+                        blocker,
+                    )
+                    merged, code = merge_artifact_shards(root, "regression")
+                    self.assertEqual(code, 1, merged["issues"])
+                    self.assertEqual(merged["status"], "failed")
+                    self.assertFalse(
+                        [
+                            shard
+                            for shard in merged["shards"]
+                            if shard.get("expected_refusal")
+                        ]
+                    )
+
+    def test_windows_blocker_without_native_evidence_is_rejected(self):
+        specs = EXPECTED_PROFILES["regression"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_root(Path(tmp), specs)
+            windows = next(spec for spec in specs if spec["platform"] == "windows-refs")
+            blocker = _blocker(windows)
+            del blocker["native_refusal"]
+            _write_json(
+                root / _artifact_name(windows) / "ferun-evidence" / "shard.json",
+                blocker,
+            )
+            merged, code = merge_artifact_shards(root, "regression")
+            self.assertEqual(code, 1)
+            self.assertEqual(merged["status"], "failed")
+            self.assertTrue(
+                any("native_refusal" in issue for issue in merged["issues"])
+            )
+
+    def test_windows_paired_space_experiment_must_be_not_run(self):
+        specs = EXPECTED_PROFILES["regression"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_root(Path(tmp), specs)
+            windows = next(spec for spec in specs if spec["platform"] == "windows-refs")
+            blocker = _blocker(windows)
+            blocker["paired_space_experiment"]["status"] = "ran"
+            _write_json(
+                root / _artifact_name(windows) / "ferun-evidence" / "shard.json",
+                blocker,
+            )
+            merged, code = merge_artifact_shards(root, "regression")
+            self.assertEqual(code, 1)
+            self.assertEqual(merged["status"], "failed")
+            self.assertTrue(
+                any("NOT RUN" in issue for issue in merged["issues"])
+            )
+
+    def test_non_windows_blocker_is_rejected(self):
+        specs = EXPECTED_PROFILES["regression"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_root(Path(tmp), specs)
+            linux = next(spec for spec in specs if spec["platform"] == "linux-xfs")
+            artifact = root / _artifact_name(linux)
+            _write_json(
+                artifact / "ferun-evidence" / "shard.json",
+                _blocker(linux),
+            )
+            (artifact / "ferun-evidence" / "summary.json").unlink()
+            merged, code = merge_artifact_shards(root, "regression")
+            self.assertEqual(code, 1)
+            self.assertEqual(merged["status"], "failed")
+            self.assertTrue(
+                any("only the Windows ReFS expected refusal" in issue for issue in merged["issues"])
+            )
+
+    def test_formal_expected_refusal_stays_strict(self):
+        specs = EXPECTED_PROFILES["formal"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_root(Path(tmp), specs)
+            merged, code = merge_artifact_shards(root, "formal")
+            self.assertEqual(code, 2, merged["issues"])
+            self.assertEqual(merged["status"], "blocked")
+            self.assertNotEqual(merged["status"], "ok")
+
     def test_summary_and_blocker_conflict(self):
         specs = EXPECTED_PROFILES["regression"]
         with tempfile.TemporaryDirectory() as tmp:
@@ -372,13 +701,47 @@ class AggregateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = self._make_root(Path(tmp), specs)
             merged, code = merge_artifact_shards(root, "regression")
-            self.assertEqual(code, 2, merged["issues"])
+            self.assertEqual(code, 0, merged["issues"])
             self.assertEqual(merged["status"], "blocked")
             self.assertEqual(len(merged["shards"]), 3)
             self.assertEqual(
                 sorted(s["platform"] for s in merged["shards"] if s["status"] == "ok"),
                 ["linux-xfs", "macos-26-intel"],
             )
+            windows = next(
+                shard for shard in merged["shards"] if shard["platform"] == "windows-refs"
+            )
+            self.assertTrue(windows["expected_refusal"])
+            self.assertEqual(
+                merged["blocked"][0]["reason"],
+                WINDOWS_BLOCKED_REASON,
+            )
+
+    def test_merge_artifacts_cli_accepts_only_regression_expected_refusal(self):
+        import argparse
+        import contextlib
+        import io
+
+        for profile, expected_code in (("regression", 0), ("formal", 2)):
+            with self.subTest(profile=profile):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = self._make_root(Path(tmp), EXPECTED_PROFILES[profile])
+                    out = Path(tmp) / "merged.json"
+                    stats = io.StringIO()
+                    with contextlib.redirect_stdout(stats):
+                        code = cmd_merge_artifacts(
+                            argparse.Namespace(
+                                dir=str(root),
+                                out=str(out),
+                                expect=profile,
+                                seeds="20261203",
+                                iterations="20" if profile == "regression" else "60",
+                            )
+                        )
+                    self.assertEqual(code, expected_code, stats.getvalue())
+                    merged = json.loads(out.read_text(encoding="utf-8"))
+                    self.assertEqual(merged["status"], "blocked")
+                    self.assertTrue(out.with_suffix(".md").is_file())
 
     def test_blocker_without_successful_build_is_rejected(self):
         specs = EXPECTED_PROFILES["formal"]
@@ -536,7 +899,7 @@ class AggregateTests(unittest.TestCase):
             summary["pairs"][0]["b"].pop("schedule_sha256", None)
             _write_json(root / _artifact_name(spec) / "ferun-evidence" / "summary.json", summary)
             merged, code = merge_artifact_shards(root, "regression")
-            self.assertEqual(code, 2, merged["issues"])
+            self.assertEqual(code, 0, merged["issues"])
             self.assertEqual(merged["status"], "blocked")
             self.assertEqual(
                 merged["shards"][0]["schedule_sha256"],
@@ -569,7 +932,7 @@ class AggregateTests(unittest.TestCase):
             del summary["pairs"][0]["schedule_sha256"]
             _write_json(root / _artifact_name(spec) / "ferun-evidence" / "summary.json", summary)
             merged, code = merge_artifact_shards(root, "regression")
-            self.assertEqual(code, 2, merged["issues"])
+            self.assertEqual(code, 0, merged["issues"])
             self.assertEqual(merged["status"], "blocked")
             self.assertEqual(
                 merged["shards"][0]["schedule_sha256"],
@@ -622,7 +985,7 @@ class AggregateTests(unittest.TestCase):
             summary = _summary(spec, schedule=hashlib.sha256(b"20-step").hexdigest())
             _write_json(root / _artifact_name(spec) / "ferun-evidence" / "summary.json", summary)
             merged, code = merge_artifact_shards(root, "regression")
-            self.assertEqual(code, 2, merged["issues"])
+            self.assertEqual(code, 0, merged["issues"])
             self.assertEqual(merged["status"], "blocked")
 
     def test_ok_summary_with_identity_regression_is_rejected(self):
@@ -656,7 +1019,7 @@ class AggregateTests(unittest.TestCase):
                 candidate,
             )
             merged, code = merge_artifact_shards(root, "regression")
-            self.assertEqual(code, 2, merged["issues"])
+            self.assertEqual(code, 0, merged["issues"])
             self.assertEqual(merged["status"], "blocked")
 
     def test_ok_summary_with_uncertain_records_is_rejected(self):
@@ -669,6 +1032,124 @@ class AggregateTests(unittest.TestCase):
             merged, code = merge_artifact_shards(root, "regression")
             self.assertEqual(code, 1)
             self.assertEqual(merged["status"], "failed")
+
+    def test_pair_level_fatal_evidence_is_rejected(self):
+        specs = EXPECTED_PROFILES["regression"]
+
+        def fatal_regression(summary):
+            summary["regressions"] = []
+            summary["pairs"][0]["regressions"] = [
+                {"metric": "audit_uncertain", "detail": "uncertain audit"}
+            ]
+
+        def uncertain_pair(summary):
+            summary["uncertain"] = []
+            summary["pairs"][0]["uncertain"] = [{"reason": "audit"}]
+
+        def blocked_pair(summary):
+            summary["blocked_cells"] = []
+            summary["pairs"][0]["blocked_cells"] = [{"cell": "dedupe"}]
+
+        def regressions_not_list(summary):
+            summary["regressions"] = {"metric": "audit_uncertain"}
+
+        def uncertain_not_list(summary):
+            summary["uncertain"] = {"reason": "audit"}
+
+        def pair_regressions_not_list(summary):
+            summary["pairs"][0]["regressions"] = {"metric": "audit_uncertain"}
+
+        mutations = (
+            ("fatal pair regression", fatal_regression),
+            ("pair uncertain evidence", uncertain_pair),
+            ("pair blocked cell", blocked_pair),
+            ("summary regressions not a list", regressions_not_list),
+            ("summary uncertain not a list", uncertain_not_list),
+            ("pair regressions not a list", pair_regressions_not_list),
+        )
+        for name, mutate in mutations:
+            with self.subTest(name=name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = self._make_root(Path(tmp), specs)
+                    spec = specs[0]
+                    bad = _summary(spec)
+                    mutate(bad)
+                    _write_json(
+                        root / _artifact_name(spec) / "ferun-evidence" / "summary.json",
+                        bad,
+                    )
+                    merged, code = merge_artifact_shards(root, "regression")
+                    self.assertEqual(code, 1, merged["issues"])
+                    self.assertEqual(merged["status"], "failed")
+
+    def test_boolean_numeric_summary_fields_are_rejected(self):
+        specs = EXPECTED_PROFILES["regression"]
+
+        def bool_summary_repeats(summary):
+            summary["repeats"] = True
+
+        def bool_summary_iterations(summary):
+            summary["iterations"] = True
+
+        def bool_pair_repeat(summary):
+            summary["pairs"][0]["repeat"] = False
+
+        def bool_arm_a_repeat(summary):
+            summary["pairs"][0]["a"]["repeat"] = False
+
+        def bool_arm_b_repeat(summary):
+            summary["pairs"][0]["b"]["repeat"] = False
+
+        def bool_step_count(summary):
+            summary["pairs"][0]["b"]["step_count"] = True
+
+        mutations = (
+            ("summary repeats", bool_summary_repeats),
+            ("summary iterations", bool_summary_iterations),
+            ("pair repeat", bool_pair_repeat),
+            ("arm a repeat", bool_arm_a_repeat),
+            ("arm b repeat", bool_arm_b_repeat),
+            ("step count", bool_step_count),
+        )
+        for name, mutate in mutations:
+            with self.subTest(name=name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = self._make_root(Path(tmp), specs)
+                    spec = specs[0]
+                    bad = _summary(spec)
+                    mutate(bad)
+                    _write_json(
+                        root / _artifact_name(spec) / "ferun-evidence" / "summary.json",
+                        bad,
+                    )
+                    merged, code = merge_artifact_shards(root, "regression")
+                    self.assertEqual(code, 1, merged["issues"])
+                    self.assertEqual(merged["status"], "failed")
+                    self.assertTrue(
+                        any("integer" in issue for issue in merged["issues"])
+                    )
+
+    def test_boolean_numeric_blocker_fields_are_rejected(self):
+        specs = EXPECTED_PROFILES["regression"]
+        for field in ("iterations", "repeats"):
+            with self.subTest(field=field):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = self._make_root(Path(tmp), specs)
+                    windows = next(
+                        spec for spec in specs if spec["platform"] == "windows-refs"
+                    )
+                    blocker = _blocker(windows)
+                    blocker[field] = True
+                    _write_json(
+                        root / _artifact_name(windows) / "ferun-evidence" / "shard.json",
+                        blocker,
+                    )
+                    merged, code = merge_artifact_shards(root, "regression")
+                    self.assertEqual(code, 1, merged["issues"])
+                    self.assertEqual(merged["status"], "failed")
+                    self.assertTrue(
+                        any("integer" in issue for issue in merged["issues"])
+                    )
 
 
 class MatrixPlanTests(unittest.TestCase):
@@ -684,6 +1165,28 @@ class MatrixPlanTests(unittest.TestCase):
             for spec in EXPECTED_PROFILES[profile]:
                 with self.subTest(profile=profile, platform=spec["platform"]):
                     self.assertEqual(spec["runner"], expected[spec["platform"]])
+
+    def test_regression_linux_xfs_fixture_capacity_has_proven_headroom(self):
+        regression = {
+            spec["platform"]: spec for spec in EXPECTED_PROFILES["regression"]
+        }
+        formal = {
+            spec["platform"]: spec
+            for spec in EXPECTED_PROFILES["formal"]
+            if spec["tier"] == "full"
+        }
+        self.assertEqual(regression["linux-xfs"]["size"], "32G")
+        self.assertEqual(formal["linux-xfs"]["size"], "10G")
+        self.assertEqual(regression["macos-26-intel"]["size"], "8G")
+        self.assertEqual(regression["windows-refs"]["size"], "8G")
+
+        provision = (
+            Path(__file__).resolve().parents[1] / "scripts" / "provision-linux.sh"
+        ).read_text(encoding="utf-8")
+        self.assertIn('requested_bytes="$(numfmt --from=iec "$size")"', provision)
+        self.assertIn('capacity_bytes="$(df -B1 --output=size "$root"', provision)
+        self.assertIn("minimum_capacity=$(( requested_bytes * 95 / 100 ))", provision)
+        self.assertIn("mounted capacity", provision)
 
     def test_matrix_matches_aggregator_budget_for_formal_and_regression(self):
         import argparse
@@ -937,8 +1440,108 @@ class WorkflowSafetyTests(unittest.TestCase):
                 break
         self.assertEqual(
             values,
-            ["src/gc.rs", "src/dedupe.rs", "src/*/*.rs"],
+            [
+                "src/gc.rs",
+                "src/dedupe.rs",
+                "src/*/*.rs",
+                ".github/workflows/experiment.yml",
+                "tools/experiment/**",
+            ],
         )
+
+    def test_pr_and_formal_windows_paths_execute_the_native_refusal_guard(self):
+        self.assertEqual(self.code.count("run.py\", \"windows-refusal\""), 2)
+        self.assertIn("Verify native Windows --apply refusal on inert ReFS fixture", self.code)
+        self.assertNotIn("Record explicit Windows apply blocker", self.code)
+        self.assertNotIn("Fail closed on Windows apply blocker", self.code)
+        self.assertNotIn("Windows short regression is BLOCKED", self.code)
+
+    def test_short_regression_pins_fixture_cargo_without_changing_product_build(self):
+        start = self.code.index("  regression:")
+        end = self.code.index("\n  xcode-27-smoke:", start)
+        regression = self.code[start:end]
+        build = regression.index('"cargo", "build", "--release", "--bin", "ferun"')
+        install = regression.index("Install pinned legacy Cargo 1.91.1")
+        self.assertLess(
+            build,
+            install,
+            "the product binary must be built with the host Cargo before the fixture pin",
+        )
+        pin = regression[install:regression.index("Run short regression pair", install)]
+        self.assertIn("if: matrix.provision != 'windows'", pin)
+        self.assertIn(
+            "rustup toolchain install 1.91.1 --profile minimal --component clippy",
+            pin,
+        )
+        for expected in (
+            '"cargo 1.91.1 "*)',
+            '"rustc 1.91.1 "*)',
+            '"clippy 0.1.91 "*)',
+        ):
+            self.assertIn(expected, pin)
+        self.assertIn("FERUN_EXPERIMENT_FIXTURE_CARGO", pin)
+        self.assertIn("FERUN_EXPERIMENT_FIXTURE_RUSTC", pin)
+        self.assertIn("FERUN_EXPERIMENT_FIXTURE_CLIPPY", pin)
+
+        run = regression[regression.index("Run short regression pair"):]
+        self.assertIn('os.environ["FERUN_EXPERIMENT_FIXTURE_CARGO"]', run)
+        self.assertIn('os.environ["FERUN_EXPERIMENT_FIXTURE_RUSTC"]', run)
+        self.assertIn('fixture_env["RUSTC"] = fixture_rustc', run)
+        self.assertIn(
+            'fixture_env["PATH"] = toolchain_bin + os.pathsep', run
+        )
+        self.assertIn('"--cargo-bin", fixture_cargo', run)
+        self.assertEqual(run.count('"--cargo-bin", fixture_cargo'), 2)
+        self.assertEqual(run.count('"--require-cargo-version", "1.91.1"'), 2)
+        self.assertEqual(run.count('"--require-legacy-initial-locks"'), 2)
+        self.assertNotIn("RUSTC_BOOTSTRAP", regression)
+        self.assertNotIn("trim-paths", regression)
+        self.assertNotRegex(regression, r"(?<!-)-Z\s")
+
+    def test_fixture_cargo_pin_is_limited_to_short_regression(self):
+        marker = "FERUN_EXPERIMENT_FIXTURE_CARGO"
+        start = self.code.index("  regression:")
+        end = self.code.index("\n  xcode-27-smoke:", start)
+        self.assertIn(marker, self.code[start:end])
+        for start_marker, end_marker in (
+            ("  experiment:", "\n  scenario_compile:"),
+            ("  scenario_compile:", "\n  scenario_preflight:"),
+            ("  scenario_preflight:", "\n  scenario_formal:"),
+            ("  scenario_formal:", "\n  regression:"),
+            ("  xcode-27-smoke:", "\n  aggregate:"),
+        ):
+            start = self.code.index(start_marker)
+            end = self.code.index(end_marker, start)
+            with self.subTest(job=start_marker.strip(": ")):
+                self.assertNotIn(marker, self.code[start:end])
+                self.assertNotIn(
+                    "--require-legacy-initial-locks", self.code[start:end]
+                )
+
+    def test_formal_windows_shard_fails_after_evidence_upload_only(self):
+        formal_start = self.code.index("  experiment:")
+        formal_end = self.code.index("\n  scenario_compile:", formal_start)
+        formal = self.code[formal_start:formal_end]
+        upload = formal.index("Upload experiment artifact")
+        fail_step = formal.index(
+            "Fail closed on Windows formal paired experiment"
+        )
+        self.assertGreater(
+            fail_step,
+            upload,
+            "the formal Windows failure must run after evidence/artifact upload",
+        )
+        tail = formal[fail_step:]
+        self.assertIn("exit 1", tail)
+        self.assertIn("NOT RUN", tail)
+        self.assertIn("matrix.provision == 'windows'", tail)
+
+        regression_start = self.code.index("  regression:")
+        regression_end = self.code.index("\n  xcode-27-smoke:", regression_start)
+        regression = self.code[regression_start:regression_end]
+        self.assertIn("Verify native Windows --apply refusal", regression)
+        self.assertNotIn("Fail closed on Windows", regression)
+        self.assertNotIn("exit 1", regression)
 
     def test_artifact_names_carry_the_seed(self):
         self.assertIn(
@@ -949,6 +1552,45 @@ class WorkflowSafetyTests(unittest.TestCase):
             "ferun-regression-${{ matrix.platform }}-${{ matrix.fs }}-${{ matrix.seed }}-${{ github.run_id }}",
             self.text,
         )
+
+    def test_formal_unix_slot_configures_off_volume_invocation_evidence(self):
+        start = self.code.index("  experiment:")
+        end = self.code.index("\n  scenario_compile:", start)
+        job = self.code[start:end]
+        run_step = job.index("Run prepared A/B experiment")
+        tail = job[run_step:]
+        self.assertIn(
+            "FERUN_INVOCATION_EVIDENCE_ROOT: ${{ runner.temp }}/ferun-invocation-evidence",
+            tail,
+        )
+        self.assertIn("FERUN_EXPERIMENT_PLATFORM: ${{ matrix.platform }}", tail)
+        self.assertIn(
+            "FERUN_EXPERIMENT_ARTIFACT_ROOT: ${{ runner.temp }}/ferun-evidence/artifact",
+            tail,
+        )
+
+    def test_short_regression_uploads_independent_invocation_evidence(self):
+        start = self.code.index("  regression:")
+        end = self.code.index("\n  xcode-27-smoke:", start)
+        job = self.code[start:end]
+        run_step = job.index("Run short regression pair")
+        self.assertIn(
+            "FERUN_INVOCATION_EVIDENCE_ROOT: ${{ runner.temp }}/ferun-invocation-evidence",
+            job[run_step:],
+        )
+        self.assertIn(
+            "FERUN_EXPERIMENT_PLATFORM: ${{ matrix.platform }}", job
+        )
+        upload = job.index("Upload per-invocation evidence")
+        tail = job[upload:]
+        self.assertIn("if: always()", tail)
+        self.assertIn(
+            "path: ${{ runner.temp }}/ferun-invocation-evidence", tail
+        )
+        self.assertNotIn("ferun-evidence/artifact", tail)
+        # Windows still uploads its exact native refusal and NOT RUN pair.
+        self.assertIn("Verify native Windows --apply refusal", job)
+        self.assertIn("ferun-evidence/shard.json", job)
 
     def test_plan_and_aggregate_share_the_same_validated_budget(self):
         self.assertIn("--seeds \"$seed\"", self.text)

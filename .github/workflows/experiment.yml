@@ -14,8 +14,8 @@
 #      public B maintain commit; the documented all-zero placeholder is
 #      rejected before any scenario cell starts.
 #   2. pull_request — short three-platform regression matrix, but only when
-#      the change touches gc, dedupe, or a native clone backend. The full
-#      matrix is never a PR gate.
+#      the change touches gc, dedupe, a native clone backend, or the experiment
+#      harness/workflow. The full matrix is never a PR gate.
 #
 # Matrix (one job per (platform, seed); seeds are distinct schedules, not
 # vacuous repeats of the same value. Change numbers only with user approval):
@@ -30,7 +30,10 @@
 #                                      never part of the formal aggregate
 # PR changes to gc/dedupe/native backends run the same three mini platforms
 # (macos-26-intel, ubuntu-latest XFS, windows-latest ReFS) for 20 steps x 1
-# repeat and nothing else.
+# repeat and nothing else. The runnable Unix short cells build the product
+# binary with the host Cargo, then pin only their fixture Cargo/rustc/clippy to
+# 1.91.1 so real gc/dedupe observe the legacy .cargo-lock protocol; the
+# Windows cell keeps its exact native refusal / NOT RUN path.
 #
 # Workflow dispatch can override the full-tier step count (20 or 60) and the
 # seed budget (a base seed, expanded to base/base+1/base+2 for the full cells,
@@ -40,8 +43,10 @@
 #
 # Windows formal A/B is intentionally BLOCKED: the Task 1 v0.1 trial CLI
 # refuses `--apply` on Windows until audited-handle privacy is implemented.
-# The Windows shard still captures runner/filesystem evidence and uploads an
-# explicit blocker; it never reports a pass.
+# The Windows shard executes that native refusal on an inert ReFS fixture,
+# verifies the exact exit status/reason and no filesystem side effects, and
+# uploads an explicit blocker that marks the paired space experiment NOT RUN.
+# It never reports a pass or fabricates a paired metric.
 #
 # `xcode-27` / `xcode-27-xlarge` are the official actions/runner-images labels
 # (macOS 27, arm64, Xcode 27). actionlint 1.7.12 predates them, so
@@ -107,6 +112,11 @@ on:
       # macos, windows, and the shared mod.rs). This glob matches exactly one
       # directory level so unrelated top-level source changes do not trigger.
       - "src/*/*.rs"
+      # The harness and this workflow are part of the regression contract.
+      # Include them so a repair PR actually exercises the short matrix on its
+      # own head; the full formal matrix is still never a PR gate.
+      - ".github/workflows/experiment.yml"
+      - "tools/experiment/**"
 
 permissions:
   contents: read
@@ -492,6 +502,18 @@ jobs:
       - name: Run prepared A/B experiment
         if: matrix.provision != 'windows'
         shell: python
+        env:
+          # The native fault witness requires its evidence root outside the
+          # measured APFS/loop fixture and on a different device.  This is the
+          # same protected runner-temp location used by the short regression;
+          # the harness verifies containment/device separation before writing.
+          FERUN_INVOCATION_EVIDENCE_ROOT: ${{ runner.temp }}/ferun-invocation-evidence
+          FERUN_EXPERIMENT_PLATFORM: ${{ matrix.platform }}
+          # Build the bundle directly on the runner-temp host volume.  The
+          # harness refuses an explicit bundle inside the measured tree or on
+          # the measured device, so packaging cannot inflate the measured APFS
+          # or loop volume.
+          FERUN_EXPERIMENT_ARTIFACT_ROOT: ${{ runner.temp }}/ferun-evidence/artifact
         run: |
           import os, subprocess, sys
           root = os.path.join(os.environ["FERUN_EXPERIMENT_ROOT"], "experiment")
@@ -510,8 +532,9 @@ jobs:
               "--mode", "formal", "--allow-apply",
               "--repeats-override", "${{ matrix.repeats }}",
           ], check=True)
-      - name: Record explicit Windows apply blocker
-        if: always() && matrix.provision == 'windows'
+      - name: Verify native Windows --apply refusal on inert ReFS fixture
+        id: windows-refusal
+        if: matrix.provision == 'windows' && steps.build-ferun.outcome == 'success'
         shell: python
         env:
           SHARD_PLATFORM: ${{ matrix.platform }}
@@ -519,48 +542,24 @@ jobs:
           SHARD_ITERATIONS: ${{ matrix.iterations }}
           SHARD_REPEATS: ${{ matrix.repeats }}
           SHARD_KIND: experiment
-          BUILD_OUTCOME: ${{ steps.build-ferun.outcome }}
         run: |
-          import json, os, pathlib
+          import os, pathlib, subprocess, sys
           temp = pathlib.Path(os.environ["RUNNER_TEMP"])
-          evidence = temp / "ferun-evidence"
-          evidence.mkdir(parents=True, exist_ok=True)
-          def read_spec(name):
-              path = temp / name
-              if not path.is_file():
-                  return None
-              try:
-                  return json.loads(path.read_text(encoding="utf-8"))
-              except Exception as err:
-                  return {"read_error": str(err)}
-          reason = (
-              "Windows formal A/B is BLOCKED by design: the Task 1 v0.1 trial CLI "
-              "refuses ferun gc/dedupe --apply on Windows until audited-handle "
-              "privacy is implemented. This job did not attempt an apply and does "
-              "not claim a Windows pass; runner and ReFS filesystem evidence are "
-              "still collected."
-          )
-          blocker = {
-              "schema": "ferun.experiment.shard/v1",
-              "kind": os.environ["SHARD_KIND"],
-              "platform": os.environ["SHARD_PLATFORM"],
-              "fs": os.environ["SHARD_FS"],
-              "iterations": int(os.environ["SHARD_ITERATIONS"]),
-              "repeats": int(os.environ["SHARD_REPEATS"]),
-              "seed": int(os.environ["FERUN_EXPERIMENT_SEED"]),
-              "status": "blocked",
-              "reason": reason,
-              "build_outcome": os.environ.get("BUILD_OUTCOME", "unknown"),
-              "runner_spec_base": read_spec("runner-spec-base.json"),
-              "runner_spec_volume": read_spec("runner-spec-volume.json"),
-          }
-          (evidence / "shard.json").write_text(
-              json.dumps(blocker, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-              encoding="utf-8",
-          )
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
-              out.write("## Windows shard: BLOCKED\n\n")
-              out.write(reason + "\n")
+          out = temp / "ferun-evidence" / "shard.json"
+          subprocess.run([
+              sys.executable, "tools/experiment/run.py", "windows-refusal",
+              "--root", os.environ["FERUN_EXPERIMENT_ROOT"],
+              "--ferun-bin", os.environ["FERUN_BIN"],
+              "--out", str(out),
+              "--kind", os.environ["SHARD_KIND"],
+              "--platform", os.environ["SHARD_PLATFORM"],
+              "--fs", os.environ["SHARD_FS"],
+              "--seed", os.environ["FERUN_EXPERIMENT_SEED"],
+              "--iterations", os.environ["SHARD_ITERATIONS"],
+              "--repeats", os.environ["SHARD_REPEATS"],
+              "--runner-spec-base", str(temp / "runner-spec-base.json"),
+              "--runner-spec-volume", str(temp / "runner-spec-volume.json"),
+          ], check=True)
       - name: Publish job summary
         if: always()
         shell: python
@@ -575,7 +574,7 @@ jobs:
         if: always()
         shell: python
         run: |
-          import os, pathlib, shutil
+          import os, pathlib, shutil, sys
           root = os.environ.get("FERUN_EXPERIMENT_ROOT")
           staging = pathlib.Path(os.environ["RUNNER_TEMP"]) / "ferun-evidence"
           staging.mkdir(parents=True, exist_ok=True)
@@ -587,18 +586,12 @@ jobs:
                   candidate = source / name
                   if candidate.is_file():
                       shutil.copy2(candidate, staging / name)
-              artifact = source / "artifact"
-              if artifact.is_dir():
-                  target = staging / "artifact"
-                  if target.exists():
-                      shutil.rmtree(target)
-                  shutil.copytree(artifact, target, symlinks=True)
-      - name: Fail closed on Windows apply blocker
-        if: always() && matrix.provision == 'windows' && steps.build-ferun.outcome == 'success'
-        shell: bash
-        run: |
-          echo "::error::Windows formal A/B is BLOCKED: the Task 1 v0.1 trial CLI refuses --apply on Windows; no pass is claimed."
-          exit 1
+              artifact = staging / "artifact"
+              if source.is_dir() and not (artifact / "artifact-manifest.json").is_file():
+                  # Standalone prepare can fail before all gets to publish.
+                  sys.path.insert(0, "tools/experiment")
+                  from experiment.report import publish_failed_bundle
+                  publish_failed_bundle({"root": str(source)}, RuntimeError("all did not publish an artifact bundle"), artifact)
       - name: Upload experiment artifact
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -611,9 +604,26 @@ jobs:
             ${{ runner.temp }}/ferun-evidence/summary.md
             ${{ runner.temp }}/ferun-evidence/regression-repro.md
             ${{ runner.temp }}/ferun-evidence/artifact
+            ${{ runner.temp }}/ferun-evidence/native-refusal
             ${{ runner.temp }}/ferun-evidence/shard.json
           if-no-files-found: warn
           retention-days: 30
+      - name: Upload formal XFS fault witness evidence
+        if: always() && matrix.platform == 'linux-xfs'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ferun-fault-witness-${{ matrix.platform }}-${{ matrix.fs }}-${{ matrix.seed }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/ferun-invocation-evidence/session-*/fault-dedupe/**
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Fail closed on Windows formal paired experiment
+        if: >-
+          always() && matrix.provision == 'windows' &&
+          github.event_name == 'workflow_dispatch' && inputs.mode == 'formal'
+        shell: bash
+        run: |
+          echo "::error::Windows formal paired A/B is NOT RUN: the Task 1 v0.1 trial CLI refuses --apply on Windows, so this formal shard remains failed after uploading the exact refusal and artifact evidence. No Windows metric or pass is claimed."
+          exit 1
       - name: Clean up experiment filesystem (Unix)
         if: always() && matrix.provision != 'windows'
         shell: bash
@@ -1231,6 +1241,7 @@ jobs:
       FERUN_EXPERIMENT_SIZE: ${{ matrix.size }}
       FERUN_EXPERIMENT_APPLY: "1"
       FERUN_EXPERIMENT_SEED: ${{ matrix.seed }}
+      FERUN_EXPERIMENT_PLATFORM: ${{ matrix.platform }}
     steps:
       - name: Runner info (first step)
         shell: bash
@@ -1291,72 +1302,129 @@ jobs:
               sys.exit("built ferun binary not found")
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
               env.write(f"FERUN_BIN={binary}\n")
+      - name: Install pinned legacy Cargo 1.91.1 for the short regression fixture
+        if: matrix.provision != 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The short regression runs real Ferun gc/dedupe between Cargo
+          # steps. Ambient Cargo 1.98+ writes the complete three-lock protocol,
+          # which v0.1 correctly refuses as report-only; that would turn this
+          # cell into an unsupported three-lock mutation test. Pin only the
+          # fixture subprocesses to the same positive legacy era as the native
+          # fixture tests. The Ferun product binary above is already built
+          # with the host Cargo.
+          rustup toolchain install 1.91.1 --profile minimal --component clippy
+          toolchain_bin="$(dirname "$(rustup which --toolchain 1.91.1 cargo)")"
+          fixture_cargo="$toolchain_bin/cargo"
+          fixture_rustc="$toolchain_bin/rustc"
+          fixture_clippy="$toolchain_bin/cargo-clippy"
+          for binary in "$fixture_cargo" "$fixture_rustc" "$fixture_clippy"; do
+            if [[ ! -x "$binary" ]]; then
+              printf 'error: missing executable %s\n' "$binary" >&2
+              false
+            fi
+          done
+          cargo_version="$("$fixture_cargo" --version)"
+          rustc_version="$("$fixture_rustc" --version)"
+          clippy_version="$("$fixture_clippy" --version)"
+          case "$cargo_version" in
+            "cargo 1.91.1 "*) ;;
+            *)
+              printf 'error: expected cargo 1.91.1, got %s\n' "$cargo_version" >&2
+              false
+              ;;
+          esac
+          case "$rustc_version" in
+            "rustc 1.91.1 "*) ;;
+            *)
+              printf 'error: expected rustc 1.91.1, got %s\n' "$rustc_version" >&2
+              false
+              ;;
+          esac
+          case "$clippy_version" in
+            "clippy 0.1.91 "*) ;;
+            *)
+              printf 'error: expected clippy 0.1.91, got %s\n' "$clippy_version" >&2
+              false
+              ;;
+          esac
+          {
+            printf 'FERUN_EXPERIMENT_FIXTURE_CARGO=%s\n' "$fixture_cargo"
+            printf 'FERUN_EXPERIMENT_FIXTURE_RUSTC=%s\n' "$fixture_rustc"
+            printf 'FERUN_EXPERIMENT_FIXTURE_CLIPPY=%s\n' "$fixture_clippy"
+            printf 'FERUN_EXPERIMENT_FIXTURE_CARGO_VERSION=%s\n' "$cargo_version"
+            printf 'FERUN_EXPERIMENT_FIXTURE_RUSTC_VERSION=%s\n' "$rustc_version"
+            printf 'FERUN_EXPERIMENT_FIXTURE_CLIPPY_VERSION=%s\n' "$clippy_version"
+          } >> "$GITHUB_ENV"
+          printf 'fixture_cargo=%s\n' "$cargo_version"
+          printf 'fixture_rustc=%s\n' "$rustc_version"
+          printf 'fixture_clippy=%s\n' "$clippy_version"
       - name: Run short regression pair
         if: matrix.provision != 'windows'
         shell: python
+        env:
+          # The invocation ledger lives on the runner-temp host volume, not the
+          # measured APFS/XFS fixture. The harness verifies containment and
+          # device separation before writing a record.
+          FERUN_INVOCATION_EVIDENCE_ROOT: ${{ runner.temp }}/ferun-invocation-evidence
+          FERUN_EXPERIMENT_ARTIFACT_ROOT: ${{ runner.temp }}/ferun-evidence/artifact
         run: |
           import os, subprocess, sys
           root = os.path.join(os.environ["FERUN_EXPERIMENT_ROOT"], "experiment")
+          fixture_cargo = os.environ["FERUN_EXPERIMENT_FIXTURE_CARGO"]
+          fixture_rustc = os.environ["FERUN_EXPERIMENT_FIXTURE_RUSTC"]
+          fixture_env = os.environ.copy()
+          fixture_env["RUSTC"] = fixture_rustc
+          toolchain_bin = os.path.dirname(fixture_cargo)
+          fixture_env["PATH"] = toolchain_bin + os.pathsep + fixture_env.get("PATH", "")
           common = [sys.executable, "tools/experiment/run.py"]
           subprocess.run(common + ["prepare", "--root", root, "--seed",
                                    os.environ["FERUN_EXPERIMENT_SEED"], "--iterations", "20",
-                                   "--repeats", "1", "--mode", "formal"], check=True)
+                                   "--repeats", "1", "--mode", "formal",
+                                   "--cargo-bin", fixture_cargo,
+                                   "--require-cargo-version", "1.91.1",
+                                   "--require-legacy-initial-locks"],
+                         check=True, env=fixture_env)
           subprocess.run(common + ["all", "--root", root, "--ferun-bin",
                                    os.environ["FERUN_BIN"], "--mode", "formal",
-                                   "--allow-apply"], check=True)
-      - name: Record explicit Windows apply blocker
-        if: always() && matrix.provision == 'windows'
+                                   "--allow-apply", "--cargo-bin", fixture_cargo,
+                                   "--require-cargo-version", "1.91.1",
+                                   "--require-legacy-initial-locks"],
+                         check=True, env=fixture_env)
+      - name: Verify native Windows --apply refusal on inert ReFS fixture
+        id: windows-refusal
+        if: matrix.provision == 'windows' && steps.build-ferun.outcome == 'success'
         shell: python
         env:
           SHARD_PLATFORM: ${{ matrix.platform }}
           SHARD_FS: ${{ matrix.fs }}
-          BUILD_OUTCOME: ${{ steps.build-ferun.outcome }}
+          SHARD_ITERATIONS: "20"
+          SHARD_REPEATS: "1"
+          SHARD_KIND: regression
         run: |
-          import json, os, pathlib
+          import os, pathlib, subprocess, sys
           temp = pathlib.Path(os.environ["RUNNER_TEMP"])
-          evidence = temp / "ferun-evidence"
-          evidence.mkdir(parents=True, exist_ok=True)
-          def read_spec(name):
-              path = temp / name
-              if not path.is_file():
-                  return None
-              try:
-                  return json.loads(path.read_text(encoding="utf-8"))
-              except Exception as err:
-                  return {"read_error": str(err)}
-          reason = (
-              "Windows formal A/B is BLOCKED by design: the Task 1 v0.1 trial CLI "
-              "refuses ferun gc/dedupe --apply on Windows until audited-handle "
-              "privacy is implemented. This job did not attempt an apply and does "
-              "not claim a Windows pass; runner and ReFS filesystem evidence are "
-              "still collected."
-          )
-          blocker = {
-              "schema": "ferun.experiment.shard/v1",
-              "kind": "regression",
-              "platform": os.environ["SHARD_PLATFORM"],
-              "fs": os.environ["SHARD_FS"],
-              "iterations": 20,
-              "repeats": 1,
-              "seed": int(os.environ["FERUN_EXPERIMENT_SEED"]),
-              "status": "blocked",
-              "reason": reason,
-              "build_outcome": os.environ.get("BUILD_OUTCOME", "unknown"),
-              "runner_spec_base": read_spec("runner-spec-base.json"),
-              "runner_spec_volume": read_spec("runner-spec-volume.json"),
-          }
-          (evidence / "shard.json").write_text(
-              json.dumps(blocker, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-              encoding="utf-8",
-          )
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
-              out.write("## Windows shard: BLOCKED\n\n")
-              out.write(reason + "\n")
+          out = temp / "ferun-evidence" / "shard.json"
+          subprocess.run([
+              sys.executable, "tools/experiment/run.py", "windows-refusal",
+              "--root", os.environ["FERUN_EXPERIMENT_ROOT"],
+              "--ferun-bin", os.environ["FERUN_BIN"],
+              "--out", str(out),
+              "--kind", os.environ["SHARD_KIND"],
+              "--platform", os.environ["SHARD_PLATFORM"],
+              "--fs", os.environ["SHARD_FS"],
+              "--seed", os.environ["FERUN_EXPERIMENT_SEED"],
+              "--iterations", os.environ["SHARD_ITERATIONS"],
+              "--repeats", os.environ["SHARD_REPEATS"],
+              "--runner-spec-base", str(temp / "runner-spec-base.json"),
+              "--runner-spec-volume", str(temp / "runner-spec-volume.json"),
+          ], check=True)
       - name: Stage evidence for upload
         if: always()
         shell: python
         run: |
-          import os, pathlib, shutil
+          import os, pathlib, shutil, sys
           root = os.environ.get("FERUN_EXPERIMENT_ROOT")
           staging = pathlib.Path(os.environ["RUNNER_TEMP"]) / "ferun-evidence"
           staging.mkdir(parents=True, exist_ok=True)
@@ -1368,18 +1436,12 @@ jobs:
                   candidate = source / name
                   if candidate.is_file():
                       shutil.copy2(candidate, staging / name)
-              artifact = source / "artifact"
-              if artifact.is_dir():
-                  target = staging / "artifact"
-                  if target.exists():
-                      shutil.rmtree(target)
-                  shutil.copytree(artifact, target, symlinks=True)
-      - name: Fail closed on Windows apply blocker
-        if: always() && matrix.provision == 'windows' && steps.build-ferun.outcome == 'success'
-        shell: bash
-        run: |
-          echo "::error::Windows short regression is BLOCKED: the Task 1 v0.1 trial CLI refuses --apply on Windows; no pass is claimed."
-          exit 1
+              artifact = staging / "artifact"
+              if source.is_dir() and not (artifact / "artifact-manifest.json").is_file():
+                  # Standalone prepare can fail before all gets to publish.
+                  sys.path.insert(0, "tools/experiment")
+                  from experiment.report import publish_failed_bundle
+                  publish_failed_bundle({"root": str(source)}, RuntimeError("all did not publish an artifact bundle"), artifact)
       - name: Upload regression artifact
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -1391,7 +1453,17 @@ jobs:
             ${{ runner.temp }}/ferun-evidence/summary.json
             ${{ runner.temp }}/ferun-evidence/summary.md
             ${{ runner.temp }}/ferun-evidence/regression-repro.md
+            ${{ runner.temp }}/ferun-evidence/artifact
+            ${{ runner.temp }}/ferun-evidence/native-refusal
             ${{ runner.temp }}/ferun-evidence/shard.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload per-invocation evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ferun-invocations-${{ matrix.platform }}-${{ matrix.fs }}-${{ matrix.seed }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/ferun-invocation-evidence
           if-no-files-found: warn
           retention-days: 14
       - name: Clean up filesystem (Unix)
