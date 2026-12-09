@@ -558,6 +558,8 @@ class FerunRunner:
             "process_id": result.pid,
             "killed": result.killed,
             "cancelled": result.cancelled,
+            "cancel_requested": result.cancel_requested,
+            "cancel_race": result.cancel_race,
             "alive_at_kill": result.alive_at_kill,
             "activity_observed": result.activity_observed,
             "kill_trigger": result.kill_trigger,

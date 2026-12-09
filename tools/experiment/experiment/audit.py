@@ -117,44 +117,95 @@ def _zero_appended_bytes(
     records: Sequence[dict],
     invocation: Dict[str, Any],
 ) -> bool:
-    """Prove zero audit append from filesystem identity, not an empty parse.
+    """Prove zero audit append from file identity *and* the live validator.
 
-    A caller may pass the live :class:`AuditRecords` (with fd snapshots) or an
-    invocation carrying pre/post audit-file states.  An empty Python list with
-    no such proof is deliberately not enough.
+    The invocation's pre/post file states and the validator's slice path must
+    describe the same audit file.  When the live read opened an existing file,
+    its fd identity/size must match as well.  A missing live read must not be
+    used as proof the file never existed; the pre/post evidence still decides.
     """
+    audit_path = _trusted_absolute_path(invocation.get("audit_path"))
+    if not audit_path:
+        return False
+    report = invocation.get("report")
+    report_audit = report.get("audit_path") if isinstance(report, dict) else None
+    if not report_audit and isinstance(report, dict):
+        config = report.get("config")
+        if isinstance(config, dict):
+            report_audit = config.get("audit")
+    if report_audit is not None:
+        report_audit = _trusted_absolute_path(report_audit)
+        if not report_audit or _norm(report_audit) != _norm(audit_path):
+            return False
+    records_path = getattr(records, "path", None)
+    if records_path is not None:
+        records_path = _trusted_absolute_path(records_path)
+        if not records_path or _norm(records_path) != _norm(audit_path):
+            return False
     raw = getattr(records, "raw_bytes", None)
     if raw is not None and raw != b"":
         return False
     if len(records) != 0:
         return False
     growth = invocation.get("audit_growth_bytes")
-    if growth is not None and growth != 0:
+    if growth is not None and (type(growth) is not int or growth != 0):
         return False
     offset_before = invocation.get("audit_offset_before")
     offset_after = invocation.get("audit_offset_after")
     if offset_before is not None or offset_after is not None:
-        if offset_before != offset_after:
+        if type(offset_before) is not int or offset_before != offset_after:
             return False
     before = invocation.get("audit_file_before")
     after = invocation.get("audit_file_after")
-    if isinstance(before, dict) and isinstance(after, dict):
-        return _zero_state_pair(before, after)
-    missing = getattr(records, "missing", None)
-    offset = getattr(records, "offset", None)
-    if missing is True and offset == 0:
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return False
+    if before.get("exists") is False and after.get("exists") is False:
+        fd_before = getattr(records, "fd_before", None)
+        fd_after = getattr(records, "fd_after", None)
+        if isinstance(fd_before, dict) or isinstance(fd_after, dict):
+            return False
         return True
+    if not _zero_state_pair(before, after):
+        return False
+    # The file existed before and after with the same identity/size.  An
+    # absent live read must not override that evidence as if the file never
+    # existed.  When the validator did open it, the fd identity must match.
     fd_before = getattr(records, "fd_before", None)
     fd_after = getattr(records, "fd_after", None)
-    if isinstance(fd_before, dict) and isinstance(fd_after, dict):
+    if isinstance(fd_before, dict) or isinstance(fd_after, dict):
+        if not isinstance(fd_before, dict) or not isinstance(fd_after, dict):
+            return False
+        expected_size = before.get("size")
         return (
-            offset == 0
-            and fd_before.get("dev") == fd_after.get("dev")
-            and fd_before.get("ino") == fd_after.get("ino")
-            and fd_before.get("size") == 0
-            and fd_after.get("size") == 0
+            type(fd_before.get("dev")) is int
+            and type(fd_before.get("ino")) is int
+            and type(fd_before.get("size")) is int
+            and fd_before == fd_after
+            and fd_before.get("dev") == before.get("dev")
+            and fd_before.get("ino") == before.get("ino")
+            and fd_before.get("size") == expected_size
         )
-    return False
+    return True
+
+
+def _inventory_item_problem(index: int, item: dict) -> Optional[str]:
+    """Report-only inventory is distinct from eligible plan operations.
+
+    It may describe real scan evidence (for example the GC legacy/modern unit
+    inventory), but every row still has to be typed and attributable.  It does
+    not participate in the planned/skipped/evicted/failed counters.
+    """
+    if item.get("status") not in INVENTORY_ITEM_STATUSES:
+        return None
+    if not isinstance(item.get("action"), str) or not item.get("action"):
+        return f"report item {index} inventory row has no string action"
+    if not _trusted_absolute_path(item.get("path")):
+        return f"report item {index} inventory row path is not absolute and trusted"
+    if type(item.get("bytes")) is not int or item.get("bytes") < 0:
+        return f"report item {index} inventory row has an invalid byte count"
+    if not isinstance(item.get("reason"), str) or not item.get("reason"):
+        return f"report item {index} inventory row has no reason"
+    return None
 
 
 def _split_report_items(report_items: Sequence[dict]) -> tuple:
@@ -168,7 +219,11 @@ def _split_report_items(report_items: Sequence[dict]) -> tuple:
             continue
         status = item.get("status")
         if status in INVENTORY_ITEM_STATUSES:
-            inventory.append(item)
+            problem = _inventory_item_problem(index, item)
+            if problem:
+                malformed.append(problem)
+            else:
+                inventory.append(item)
         elif isinstance(status, str):
             operations.append(item)
         else:
@@ -206,13 +261,41 @@ def _expected_base_problem(
     report_uncertain = invocation.get("report_uncertain")
     if report_uncertain not in EXPECTED_REPORT_UNCERTAIN:
         return str(report_uncertain or "report carries an unexpected uncertainty")
-    audit_path = invocation.get("audit_path")
+    audit_path = _trusted_absolute_path(invocation.get("audit_path"))
+    if not audit_path:
+        return "expected concurrency outcome has no absolute invocation audit path"
     report_audit = report.get("audit_path")
-    if report_audit:
-        if not audit_path:
-            return "report names an audit file but the invocation has none"
-        if _norm(report_audit) != _norm(audit_path):
-            return "report audit_path does not match the invocation audit file"
+    if not report_audit:
+        config = report.get("config")
+        if isinstance(config, dict):
+            report_audit = config.get("audit")
+    if not report_audit:
+        return "expected concurrency outcome report does not name its audit file"
+    report_audit = _trusted_absolute_path(report_audit)
+    if not report_audit or _norm(report_audit) != _norm(audit_path):
+        return "expected concurrency outcome report audit path does not match the invocation"
+    return None
+
+
+PARTIAL_CONCURRENCY_KINDS = {
+    "background-maintenance",
+    "step-maintenance-background-overlap",
+    "concurrent-cargo-step",
+}
+
+
+def _partial_concurrency_problem(concurrent_partial: Any) -> Optional[str]:
+    """A partial dedupe is only a concurrency outcome with verified overlap."""
+    if not isinstance(concurrent_partial, dict):
+        return "partial dedupe has no verified concurrent-maintenance overlap"
+    if concurrent_partial.get("verified") is not True:
+        return "partial dedupe concurrency evidence is not verified"
+    if concurrent_partial.get("kind") not in PARTIAL_CONCURRENCY_KINDS:
+        return "partial dedupe concurrency kind is not a supported real-overlap mode"
+    overlap = concurrent_partial.get("overlap")
+    if concurrent_partial.get("kind") != "background-maintenance":
+        if not isinstance(overlap, list) or not overlap:
+            return "partial dedupe concurrency context has no overlapping invocation"
     return None
 
 
@@ -224,12 +307,15 @@ def _classify_expected_outcome(
     ok_records: Sequence[dict],
     attributed: int,
     counts: Dict[str, int],
+    concurrent_partial: Optional[dict] = None,
 ) -> Dict[str, Any]:
     """Classify a structured native refusal or a genuine partial dedupe.
 
     Only the exact forms observed from the real product are eligible.  Every
     other refused/incomplete report is returned as ``unexpected`` with a
-    concrete reason so the caller keeps it uncertain.
+    concrete reason so the caller keeps it uncertain.  A partial clone needs
+    verified concurrent-maintenance overlap; it is never a standalone,
+    dedupe-only, or fault-kill outcome.
     """
     result: Dict[str, Any] = {
         "handled": False,
@@ -237,6 +323,7 @@ def _classify_expected_outcome(
         "reasons": [],
         "native_refusal": None,
         "expected_partial": None,
+        "partial_context": concurrent_partial,
         "inventory_items": 0,
     }
     report = invocation.get("report")
@@ -299,20 +386,41 @@ def _classify_expected_outcome(
             or any(error != detail for error in errors)
         ):
             result["reasons"].append("refused report errors do not exactly echo the Cargo busy detail")
-        statuses = [str(item.get("status") or "") for item in operations]
-        if any(item_status != "skipped" for item_status in statuses):
-            result["reasons"].append("refused report contains an operation that was not skipped")
+        expected_skip_reason = None
+        if isinstance(detail, str) and detail.startswith("preflight lock failure: "):
+            expected_skip_reason = "skip locked: " + detail.removeprefix(
+                "preflight lock failure: "
+            )
+        statuses: List[str] = []
+        operation_bytes = 0
         for item in operations:
+            statuses.append(str(item.get("status") or ""))
             if not _trusted_absolute_path(item.get("path")):
                 result["reasons"].append("refused report operation path is not absolute and trusted")
-                break
+                continue
+            if not isinstance(item.get("action"), str) or not item.get("action"):
+                result["reasons"].append("refused report operation has no string action")
+                continue
+            if type(item.get("bytes")) is not int or item.get("bytes") < 0:
+                result["reasons"].append("refused report operation has an invalid byte count")
+                continue
+            operation_bytes += item.get("bytes")
             if not isinstance(item.get("reason"), str) or not item.get("reason"):
                 result["reasons"].append("refused report operation lacks a Ferun reason")
-                break
+            elif expected_skip_reason is not None and item.get("reason") != expected_skip_reason:
+                result["reasons"].append(
+                    "refused report operation reason does not match the native Cargo lock detail"
+                )
+        if any(item_status != "skipped" for item_status in statuses):
+            result["reasons"].append("refused report contains an operation that was not skipped")
         if planned[0] != skipped[0] or planned[1] != skipped[1]:
             result["reasons"].append("refused report planned and skipped counters differ")
         if len(operations) != planned[0]:
             result["reasons"].append("refused report eligible operation rows do not match planned items")
+        if operation_bytes != planned[1] or operation_bytes != skipped[1]:
+            result["reasons"].append(
+                "refused report operation bytes do not match planned/skipped byte counters"
+            )
         if evicted[0] != 0 or evicted[1] != 0 or failed[0] != 0 or failed[1] != 0:
             result["reasons"].append("refused report claims executed or failed operations")
         if not _zero_appended_bytes(records, invocation):
@@ -345,6 +453,9 @@ def _classify_expected_outcome(
     if command != "dedupe":
         result["reasons"].append("only dedupe may report an expected partial clone outcome")
         return result
+    concurrency_problem = _partial_concurrency_problem(concurrent_partial)
+    if concurrency_problem:
+        result["reasons"].append(concurrency_problem)
     errors = report.get("errors")
     if errors != [PARTIAL_DEDUPE_ERROR]:
         result["reasons"].append("incomplete report errors are not the exact partial-clone diagnostic")
@@ -380,6 +491,10 @@ def _classify_expected_outcome(
             result["reasons"].append(f"partial report operation has unexpected status {item_status!r}")
     if any(item_status not in ("evicted", "skipped") for item_status in statuses):
         result["reasons"].append("partial report contains a non-terminal operation row")
+    if evicted_rows < 1:
+        result["reasons"].append("partial report has no actually executed dedupe-clone item")
+    if skipped_rows < 1:
+        result["reasons"].append("partial report has no skipped destination-identity item")
     if planned[0] != evicted[0] + skipped[0]:
         result["reasons"].append("partial report planned counter is not evicted plus skipped")
     if planned[1] != evicted[1] + skipped[1]:
@@ -423,7 +538,7 @@ def _classify_expected_outcome(
         result["reasons"].append(
             "partial report evicted intents do not match audit action/path/source/bytes one-to-one"
         )
-    audit_bytes = sum(int(record.get("bytes") or 0) for record in ok_records)
+    audit_bytes = sum(record.get("bytes") for record in ok_records)
     if audit_bytes != evicted[1]:
         result["reasons"].append("partial report audit bytes do not match evicted byte counter")
     if result["reasons"]:
@@ -533,6 +648,7 @@ def validate_audit(
     *,
     expected_complete: bool = True,
     require_clone: bool = False,
+    concurrent_partial: Optional[dict] = None,
 ) -> Dict[str, Any]:
     """Validate records read from one invocation's audit slice.
 
@@ -541,6 +657,8 @@ def validate_audit(
     apply, killed/cancelled and the parsed report are used.  When
     ``require_clone`` is set, at least one attributed successful
     ``dedupe-clone`` record must be present (the dedupe-only control).
+    ``concurrent_partial`` must carry verified overlapping-maintenance
+    evidence before a destination-identity partial dedupe is accepted.
     """
     command = invocation.get("command")
     start = invocation.get("started_unix_ms")
@@ -592,10 +710,10 @@ def validate_audit(
             uncertain.append({"record": index, "reason": f"unknown status {status!r}"})
             continue
         ts = record.get("ts_unix_ms")
-        if not isinstance(ts, int):
+        if type(ts) is not int:
             uncertain.append({"record": index, "reason": "missing integer ts_unix_ms"})
             continue
-        if isinstance(start, int) and isinstance(end, int):
+        if type(start) is int and type(end) is int:
             if ts < start - 5000 or ts > end + 5000:
                 uncertain.append(
                     {
@@ -604,31 +722,27 @@ def validate_audit(
                     }
                 )
                 continue
-        path = record.get("path")
-        if not isinstance(path, str) or not path:
-            uncertain.append({"record": index, "reason": "missing path"})
+        path = _trusted_absolute_path(record.get("path"))
+        if not path:
+            uncertain.append({"record": index, "reason": "missing or untrusted path"})
             continue
-        if not os.path.isabs(path):
-            uncertain.append({"record": index, "reason": "audit path is not absolute", "path": path})
+        byte_count = record.get("bytes")
+        if type(byte_count) is not int or byte_count < 0:
+            uncertain.append({"record": index, "reason": "invalid non-integer bytes"})
             continue
-        try:
-            byte_count = int(record.get("bytes"))
-            if byte_count < 0:
-                raise ValueError
-        except (TypeError, ValueError):
-            uncertain.append({"record": index, "reason": "invalid bytes"})
+        reclaimable = record.get("reclaimable_bytes", 0)
+        if type(reclaimable) is not int or reclaimable < 0:
+            uncertain.append({"record": index, "reason": "invalid reclaimable_bytes"})
             continue
-        try:
-            reclaimable = int(record.get("reclaimable_bytes") or 0)
-            if reclaimable < 0:
-                raise ValueError
-        except (TypeError, ValueError):
-            reclaimable = 0
-        if status == "skipped" and not record.get("reason"):
-            uncertain.append({"record": index, "reason": "skipped record lacks reason"})
+        if status == "skipped" and (
+            not isinstance(record.get("reason"), str) or not record.get("reason")
+        ):
+            uncertain.append({"record": index, "reason": "skipped record lacks string reason"})
             continue
-        if status == "failed" and not record.get("error"):
-            uncertain.append({"record": index, "reason": "failed record lacks error"})
+        if status == "failed" and (
+            not isinstance(record.get("error"), str) or not record.get("error")
+        ):
+            uncertain.append({"record": index, "reason": "failed record lacks string error"})
             continue
         if status == "ok" and action in REMOVAL_ACTIONS:
             if Path(path).exists():
@@ -714,6 +828,7 @@ def validate_audit(
         ok_records=ok_records,
         attributed=attributed,
         counts=counts,
+        concurrent_partial=concurrent_partial,
     )
     if classification["handled"]:
         if classification["outcome"]:
@@ -794,6 +909,7 @@ def validate_audit(
         "expected": bool(classification["outcome"]),
         "native_refusal": classification["native_refusal"],
         "expected_partial": classification["expected_partial"],
+        "partial_context": classification["partial_context"],
         "native_refusals": 1 if classification["outcome"] == "expected_refusal" else 0,
         "inventory_items": classification["inventory_items"],
         "records": len(records),

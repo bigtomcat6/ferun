@@ -287,6 +287,8 @@ class ProcessResult:
     timed_out: bool = False
     killed: bool = False
     cancelled: bool = False
+    cancel_requested: bool = False
+    cancel_race: bool = False
     alive_at_kill: Optional[bool] = None
     activity_observed: Optional[bool] = None
     kill_method: Optional[str] = None
@@ -314,6 +316,8 @@ class ProcessResult:
             "timed_out": self.timed_out,
             "killed": self.killed,
             "cancelled": self.cancelled,
+            "cancel_requested": self.cancel_requested,
+            "cancel_race": self.cancel_race,
             "alive_at_kill": self.alive_at_kill,
             "activity_observed": self.activity_observed,
             "kill_method": self.kill_method,
@@ -415,6 +419,8 @@ class RunningProcess:
                 self._exited = True
         self.killed = False
         self.cancelled = False
+        self.cancel_requested = False
+        self.cancel_race = False
         self.alive_at_kill: Optional[bool] = None
         self.activity_observed: Optional[bool] = None
         self.kill_method: Optional[str] = None
@@ -629,12 +635,16 @@ class RunningProcess:
     def kill(self, *, cancel: bool = False) -> bool:
         """Stop the pinned group even if its leader already exited."""
         with self._kill_lock:
+            if cancel:
+                # A request is only an intent.  ``cancelled`` is reserved for
+                # a verified forced terminal outcome below; a natural exit
+                # that races the signal remains a normal terminal run.
+                self.cancel_requested = True
             if self.stopped:
                 return False  # Never signal a PGID after releasing its identity.
             if self._group_stopped():
                 self._reap()
                 return False
-            self.cancelled |= cancel
             self.alive_at_kill = not self.exited()
             if cancel or self.kill_trigger is None:
                 self.kill_trigger = "cancel" if cancel else "manual"
@@ -663,10 +673,20 @@ class RunningProcess:
                 and os.name == "posix"
                 and code == -signal.SIGKILL
             )
+            # Distinguish a verified cancellation kill from a request that
+            # lost the race to a natural terminal exit.  Only the former may
+            # remove the invocation from audit/accounting.
+            signal_sent = self.kill_method is not None
+            if os.name != "nt":
+                self.killed = forced
+            else:
+                self.killed = bool(signal_sent and self.stopped)
+            self.cancelled = bool(cancel and forced)
+            self.cancel_race = bool(cancel and not forced)
             self.termination = {
                 "confirmed": forced,
                 "natural_exit": False,
-                "signal_sent": self.killed,
+                "signal_sent": signal_sent,
                 "pid": self.pid,
                 "returncode": code,
                 "group_extinct": self.stopped,
@@ -708,14 +728,18 @@ class RunningProcess:
         termination = dict(self.termination)
         if not self.killed:
             # Never retain a stale kill termination on a natural exit.
+            self.cancelled = False
+            self.cancel_race = bool(self.cancel_requested)
             termination = {
                 "confirmed": code is not None,
                 "natural_exit": True,
-                "signal_sent": False,
+                "signal_sent": bool(self.kill_method is not None),
                 "pid": self.pid,
                 "returncode": code,
                 "group_extinct": None,
                 "timed_out": code is None,
+                "cancel_requested": self.cancel_requested,
+                "cancel_race": self.cancel_race,
             }
         return ProcessResult(
             argv=list(self.argv),
@@ -729,6 +753,8 @@ class RunningProcess:
             stderr_path=str(self.stderr_path) if self.stderr_path is not None else None,
             killed=self.killed,
             cancelled=self.cancelled,
+            cancel_requested=self.cancel_requested,
+            cancel_race=self.cancel_race,
             alive_at_kill=self.alive_at_kill,
             activity_observed=self.activity_observed,
             kill_method=self.kill_method,

@@ -355,6 +355,8 @@ class CargoRunner:
         parsed["process_id"] = result.pid
         parsed["killed"] = result.killed
         parsed["cancelled"] = result.cancelled
+        parsed["cancel_requested"] = result.cancel_requested
+        parsed["cancel_race"] = result.cancel_race
         parsed["alive_at_kill"] = result.alive_at_kill
         parsed["activity_observed"] = result.activity_observed
         parsed["kill_trigger"] = result.kill_trigger

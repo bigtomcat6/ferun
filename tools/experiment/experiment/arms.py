@@ -6,6 +6,7 @@ import contextlib
 import os
 import platform
 import re
+import stat
 import threading
 import time
 from pathlib import Path
@@ -14,7 +15,12 @@ from typing import Any, Dict, List, Optional, Sequence
 from . import EXPERIMENT_SCHEMA
 from .audit import validate_audit
 from .cargo import CargoRunner, cargo_evidence_problem, cargo_step_invocations
-from .ferun_cli import FerunRunner, apply_capability, read_audit_slice
+from .ferun_cli import (
+    FerunRunner,
+    apply_capability,
+    read_audit_slice,
+    verify_staged_checkpoint,
+)
 from .fixture_protocol import capture_fixture_toolchain, verify_legacy_initial_locks
 from .invocation_evidence import InvocationEvidence
 from .process import ProcessRegistry, RootBarrier, confirmed_interruption
@@ -148,6 +154,239 @@ def counted_background_invocations(results: Sequence[dict]) -> List[dict]:
     ]
 
 
+def _path_key(path: Any) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def destination_snapshot(paths: Sequence[os.PathLike]) -> List[dict]:
+    """Capture identity and content of the destinations a kill may interrupt."""
+    out: List[dict] = []
+    for path in paths:
+        p = Path(path)
+        try:
+            info = p.lstat()
+        except OSError as err:
+            out.append({"path": str(p), "exists": False, "error": str(err)})
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            out.append(
+                {
+                    "path": str(p),
+                    "exists": True,
+                    "regular": False,
+                    "dev": int(info.st_dev),
+                    "ino": int(info.st_ino),
+                    "size": int(info.st_size),
+                    "mtime_ns": int(info.st_mtime_ns),
+                }
+            )
+            continue
+        try:
+            digest = sha256_file(p)
+        except OSError as err:
+            out.append({"path": str(p), "exists": True, "regular": True, "error": str(err)})
+            continue
+        out.append(
+            {
+                "path": str(p),
+                "exists": True,
+                "regular": True,
+                "dev": int(info.st_dev),
+                "ino": int(info.st_ino),
+                "size": int(info.st_size),
+                "mtime_ns": int(info.st_mtime_ns),
+                "sha256": digest,
+            }
+        )
+    return out
+
+
+def destination_recovery(
+    before: Sequence[dict],
+    after: Sequence[dict],
+    committed: Sequence[str] = (),
+    *,
+    checkpoint_parent: Optional[os.PathLike] = None,
+) -> Dict[str, Any]:
+    """Verify every not-yet-committed planned destination survived the kill.
+
+    A committed clone legitimately owns a new destination identity.  The
+    staged destination (and any later plan item the kill prevented from
+    running) must still be the original file, by inode identity and content.
+    """
+    committed_keys = {_path_key(path) for path in committed}
+    after_by_key = {
+        _path_key(item.get("path")): item
+        for item in after
+        if isinstance(item, dict) and item.get("path")
+    }
+    parent_key = _path_key(checkpoint_parent) if checkpoint_parent is not None else None
+    checked = 0
+    parent_checked = 0
+    changed: List[dict] = []
+    fields = ("exists", "regular", "dev", "ino", "size", "mtime_ns", "sha256")
+    for item in before:
+        if not isinstance(item, dict) or not item.get("path"):
+            changed.append({"path": None, "reason": "malformed destination snapshot"})
+            continue
+        key = _path_key(item.get("path"))
+        if key in committed_keys:
+            continue
+        checked += 1
+        if parent_key is not None and _path_key(Path(str(item["path"])).parent) == parent_key:
+            parent_checked += 1
+        if item.get("exists") is not True or item.get("regular") is not True:
+            changed.append(
+                {
+                    "path": item["path"],
+                    "reason": "planned destination was not a regular original file",
+                }
+            )
+            continue
+        current = after_by_key.get(key)
+        if current is None:
+            changed.append({"path": item["path"], "reason": "destination missing after kill"})
+            continue
+        mismatch = [field for field in fields if item.get(field) != current.get(field)]
+        if mismatch:
+            changed.append(
+                {
+                    "path": item["path"],
+                    "reason": "destination identity/content changed after kill",
+                    "fields": mismatch,
+                }
+            )
+    ok = checked >= 1 and not changed and (parent_key is None or parent_checked >= 1)
+    return {
+        "ok": ok,
+        "checked": checked,
+        "checkpoint_parent_checked": parent_checked,
+        "committed": sorted(committed_keys),
+        "changed": changed,
+    }
+
+
+def zero_rebuild_evidence(result: Any) -> Dict[str, Any]:
+    """Evidence from real Cargo JSON messages that no compiler ran."""
+    if not isinstance(result, dict):
+        return {"ok": False, "reason": "missing recovery Cargo result"}
+    messages = result.get("cargo_messages")
+    if not isinstance(messages, dict):
+        return {"ok": False, "reason": "missing Cargo JSON message stream"}
+    artifacts = messages.get("artifacts")
+    fresh = messages.get("fresh_artifacts")
+    compiled = messages.get("compiled_artifacts")
+    finished = messages.get("finished")
+    errors = messages.get("errors") or []
+    compilations = messages.get("compilations") or []
+    exact_ints = all(type(value) is int and value >= 0 for value in (artifacts, fresh, compiled))
+    ok = bool(
+        result.get("exit_code") == 0
+        and exact_ints
+        and compiled == 0
+        and artifacts > 0
+        and fresh + compiled == artifacts
+        and not errors
+        and isinstance(finished, dict)
+        and finished.get("success") is True
+    )
+    compiled_units = [
+        item
+        for item in compilations
+        if isinstance(item, dict) and item.get("fresh") is False
+    ]
+    return {
+        "ok": ok,
+        "command": result.get("command_name") or result.get("cargo_name"),
+        "argv": result.get("argv"),
+        "exit_code": result.get("exit_code"),
+        "artifacts": artifacts,
+        "fresh_artifacts": fresh,
+        "compiled_artifacts": compiled,
+        "compiled_units": compiled_units,
+        "errors": errors,
+        "finished": finished,
+    }
+
+
+def overlapping_window(first: Dict[str, Any], second: Dict[str, Any]) -> Dict[str, Any]:
+    """Actual wall-clock overlap between two invocation/window records."""
+    first_start = first.get("started_unix_ms")
+    first_end = first.get("ended_unix_ms")
+    second_start = second.get("started_unix_ms")
+    second_end = second.get("ended_unix_ms")
+    if not all(type(value) is int for value in (first_start, first_end, second_start, second_end)):
+        return {
+            "overlapped": False,
+            "reason": "missing integer invocation windows",
+            "first": [first_start, first_end],
+            "second": [second_start, second_end],
+        }
+    start = max(first_start, second_start)
+    end = min(first_end, second_end)
+    return {
+        "overlapped": end > start,
+        "overlap_ms": max(0, end - start),
+        "overlap_start_unix_ms": start,
+        "overlap_end_unix_ms": end,
+        "first": [first_start, first_end],
+        "second": [second_start, second_end],
+    }
+
+
+def dedupe_kill_credit(
+    invoked: Dict[str, Any],
+    recovery: Dict[str, Any],
+    isolation: Dict[str, Any],
+) -> Dict[str, Any]:
+    """A dedupe kill is credit only after checkpoint, destination, worktree,
+    and no-rebuild recovery all pass inside a fully drained window."""
+    staged = any(
+        isinstance(item, dict) and item.get("kind") == "macos-staged-clone"
+        for item in (invoked.get("progress_evidence") or [])
+    )
+    checkpoint = recovery.get("checkpoint") if isinstance(recovery, dict) else None
+    checkpoint_ok = bool(
+        isinstance(checkpoint, dict)
+        and checkpoint.get("ok") is True
+        and checkpoint.get("unchanged") is True
+        and (checkpoint.get("after_build") or {}).get("ok") is True
+    ) if staged else True
+    destinations = recovery.get("destinations") if isinstance(recovery, dict) else None
+    destinations_ok = bool(
+        isinstance(destinations, dict) and destinations.get("ok") is True
+    )
+    warm = recovery.get("warm_build") if isinstance(recovery, dict) else None
+    warm_ok = bool(isinstance(warm, dict) and warm.get("ok") is True)
+    drained = bool(
+        isolation.get("drained") is True
+        and isolation.get("drained_after") is True
+        and isolation.get("background_paused") is True
+    )
+    fault = fault_landed(invoked)
+    ok = fault and checkpoint_ok and destinations_ok and warm_ok and drained
+    reasons: List[str] = []
+    if not fault:
+        reasons.append("fault checkpoint/SIGKILL not verified")
+    if not checkpoint_ok:
+        reasons.append("staged mutant identity/content did not survive recovery")
+    if not destinations_ok:
+        reasons.append("original affected destination identity/content changed")
+    if not warm_ok:
+        reasons.append("same-worktree recovery build was not an actual zero-rebuild")
+    if not drained:
+        reasons.append("competing work was not drained for the whole fault window")
+    return {
+        "ok": ok,
+        "reasons": reasons,
+        "fault": fault,
+        "checkpoint": checkpoint,
+        "destinations": destinations,
+        "warm_build": warm,
+        "isolation": dict(isolation),
+    }
+
+
 def maintenance_costs(
     invocations: Sequence[dict],
     concurrent_invocations: Sequence[dict] = (),
@@ -197,26 +436,29 @@ def maintenance_costs(
     }
 
 
+def _zero_rebuild_item_ok(item: dict) -> bool:
+    zero = item.get("zero_rebuild")
+    if not isinstance(zero, dict) or zero.get("ok") is not True:
+        return False
+    compiled = zero.get("compiled_artifacts")
+    artifacts = zero.get("artifacts")
+    return bool(
+        item.get("exit_code") == 0
+        and type(compiled) is int
+        and compiled == 0
+        and type(artifacts) is int
+        and artifacts > 0
+    )
+
+
 def dedupe_only_verdict(
     baseline: Sequence[dict],
     dedupe: Dict[str, Any],
     after: Sequence[dict],
 ) -> Dict[str, Any]:
     """Validate dedupe-only zero-rebuild evidence without accepting a no-op."""
-    baseline_warm = bool(baseline) and all(
-        item.get("exit_code") == 0
-        and (item.get("zero_rebuild") or {}).get("ok") is True
-        and int((item.get("zero_rebuild") or {}).get("compiled_artifacts") or 0) == 0
-        and int((item.get("zero_rebuild") or {}).get("artifacts") or 0) > 0
-        for item in baseline
-    )
-    zero_after = bool(after) and all(
-        item.get("exit_code") == 0
-        and (item.get("zero_rebuild") or {}).get("ok") is True
-        and int((item.get("zero_rebuild") or {}).get("compiled_artifacts") or 0) == 0
-        and int((item.get("zero_rebuild") or {}).get("artifacts") or 0) > 0
-        for item in after
-    )
+    baseline_warm = bool(baseline) and all(_zero_rebuild_item_ok(item) for item in baseline)
+    zero_after = bool(after) and all(_zero_rebuild_item_ok(item) for item in after)
     audit = dedupe.get("audit") or {}
     audited_clones = int(audit.get("clones") or 0)
     audit_ok = audit.get("ok") is True
@@ -324,11 +566,48 @@ class BackgroundMaintenance(threading.Thread):
         self.pause_count = 0
         self.counter = 0
         self.results: List[dict] = []
+        self._intervals: List[dict] = []
+        self._active_interval: Optional[dict] = None
+        self._work_lock = threading.Lock()
+        self._work_windows: List[dict] = []
         self.stop_status: Dict[str, Any] = {
             "stopped": False,
             "joined": False,
             "cancelled": 0,
         }
+
+    def begin_work(self, kind: str, index: Any) -> None:
+        """Mark one scheduled arm work window that maintenance may overlap."""
+        with self._work_lock:
+            self._work_windows.append(
+                {
+                    "kind": kind,
+                    "index": index,
+                    "started_unix_ms": now_unix_ms(),
+                    "ended_unix_ms": None,
+                }
+            )
+
+    def end_work(self) -> None:
+        with self._work_lock:
+            for window in reversed(self._work_windows):
+                if window.get("ended_unix_ms") is None:
+                    window["ended_unix_ms"] = now_unix_ms()
+                    break
+
+    def overlapping_work(self, started_unix_ms: Any, ended_unix_ms: Any) -> List[dict]:
+        if type(started_unix_ms) is not int or type(ended_unix_ms) is not int:
+            return []
+        now = now_unix_ms()
+        with self._work_lock:
+            windows = [dict(window) for window in self._work_windows]
+        return [
+            window
+            for window in windows
+            if type(window.get("started_unix_ms")) is int
+            and window.get("started_unix_ms") < ended_unix_ms
+            and started_unix_ms < (window.get("ended_unix_ms") or now)
+        ]
 
     def _invoke(self, command: str) -> dict:
         with (
@@ -342,6 +621,13 @@ class BackgroundMaintenance(threading.Thread):
         with self._lock:
             self.counter += 1
             counter = self.counter
+            active = {
+                "counter": counter,
+                "command": command,
+                "started_unix_ms": now_unix_ms(),
+                "ended_unix_ms": None,
+            }
+            self._active_interval = active
         audit = self.results_dir / "audit" / f"concurrent-{counter:04d}-{now_unix_ms()}-{command}.jsonl"
         try:
             invoked = self.runner.mutate(
@@ -355,10 +641,18 @@ class BackgroundMaintenance(threading.Thread):
                 call_site="maintenance-background",
             )
             records = read_audit_slice(audit, 0)
+            work_overlap = self.overlapping_work(
+                invoked.get("started_unix_ms"), invoked.get("ended_unix_ms")
+            )
             invoked["audit"] = validate_audit(
                 records,
                 invoked,
                 expected_complete=not invoked.get("cancelled"),
+                concurrent_partial={
+                    "kind": "background-maintenance",
+                    "verified": bool(work_overlap),
+                    "overlap": work_overlap,
+                },
             )
             if getattr(self.runner, "evidence", None) is not None:
                 self.runner.evidence.attach_audit(
@@ -375,6 +669,32 @@ class BackgroundMaintenance(threading.Thread):
                 "audit_uncertain": not cancelled,
                 "cancelled": cancelled,
             }
+        finally:
+            with self._lock:
+                interval = dict(active)
+                interval["ended_unix_ms"] = now_unix_ms()
+                self._intervals.append(interval)
+                if self._active_interval is active:
+                    self._active_interval = None
+
+    def overlapping(self, started_unix_ms: Any, ended_unix_ms: Any) -> List[dict]:
+        """Background invocations whose real interval overlaps the request."""
+        if type(started_unix_ms) is not int or type(ended_unix_ms) is not int:
+            return []
+        if ended_unix_ms < started_unix_ms:
+            return []
+        now = now_unix_ms()
+        with self._lock:
+            intervals = list(self._intervals)
+            if self._active_interval is not None:
+                intervals.append(dict(self._active_interval))
+        out: List[dict] = []
+        for item in intervals:
+            start = item.get("started_unix_ms")
+            end = item.get("ended_unix_ms") or now
+            if type(start) is int and type(end) is int and start < ended_unix_ms and started_unix_ms < end:
+                out.append(dict(item))
+        return out
 
     def pause(self) -> None:
         """Wait until the current audited invocation and its children finish.
@@ -725,6 +1045,7 @@ def _maintenance(
     *,
     phase: str,
     barrier: Optional[RootBarrier] = None,
+    background: Optional["BackgroundMaintenance"] = None,
 ) -> List[dict]:
     out: List[dict] = []
     for command in ("gc", "dedupe"):
@@ -751,7 +1072,26 @@ def _maintenance(
                     call_site=f"maintenance-{phase}",
                 )
                 records = read_audit_slice(audit, 0)
-                invoked["audit"] = validate_audit(records, invoked)
+                overlaps = (
+                    background.overlapping(
+                        invoked.get("started_unix_ms"),
+                        invoked.get("ended_unix_ms"),
+                    )
+                    if background is not None
+                    else []
+                )
+                partial_context = (
+                    {
+                        "kind": "step-maintenance-background-overlap",
+                        "verified": True,
+                        "overlap": overlaps,
+                    }
+                    if overlaps
+                    else None
+                )
+                invoked["audit"] = validate_audit(
+                    records, invoked, concurrent_partial=partial_context
+                )
                 if getattr(runner, "evidence", None) is not None:
                     runner.evidence.attach_audit(
                         invoked, invoked["audit"], audit_records=records
@@ -1137,6 +1477,12 @@ def run_arm(
     killed_faults_certified = bool(schedule.get("faults", {}).get("certified", True))
     dedupe_candidates = schedule["faults"]["dedupe_kills"]["candidates"]
     build_candidates = schedule["faults"]["build_kills"]["candidates"]
+    overlap_control = schedule.get("faults", {}).get("overlap_control")
+    if isinstance(overlap_control, dict):
+        overlap_control_step = int(overlap_control.get("step"))
+    else:
+        overlap_control_step = None
+    scheduled_overlap: Optional[dict] = None
     dedupe_required = (
         schedule["faults"]["dedupe_kills"]["required"]
         if killed_faults_certified
@@ -1213,15 +1559,28 @@ def run_arm(
             concurrent: Optional[dict] = None
             concurrent_thread_handle = None
             step_kill = None
+            is_overlap_control = bool(
+                arm == "b"
+                and ferun is not None
+                and overlap_control_step is not None
+                and index == overlap_control_step
+                and step.get("concurrent_dedupe")
+            )
+            candidate_steps = {c["step"] for c in dedupe_candidates}
             if (
                 arm == "b"
                 and ferun is not None
                 and step.get("concurrent_dedupe")
-                and index in {c["step"] for c in dedupe_candidates}
+                and (index in candidate_steps or is_overlap_control)
             ):
-                candidate = next(c for c in dedupe_candidates if c["step"] == index)
-                should_kill = (
-                    killed_faults_certified
+                candidate = (
+                    next(c for c in dedupe_candidates if c["step"] == index)
+                    if index in candidate_steps
+                    else {"step": index, "delay_ms": 0, "activity_timeout_s": 30}
+                )
+                should_kill = bool(
+                    index in candidate_steps
+                    and killed_faults_certified
                     and kill_capability["supported"]
                     and dedupe_landed < dedupe_required
                 )
@@ -1237,8 +1596,13 @@ def run_arm(
                 local_mode = mode == "local"
                 audit_progress = should_kill and local_mode
                 staging_scan = should_kill and not local_mode
+                started_event = threading.Event()
 
-                isolation: Dict[str, Any] = {"required": bool(should_kill)}
+                isolation: Dict[str, Any] = {
+                    "required": bool(should_kill),
+                    "step_deferred_until_recovery": bool(should_kill),
+                    "overlap_control": bool(is_overlap_control),
+                }
 
                 def run_concurrent(
                     should_kill: bool = should_kill,
@@ -1247,7 +1611,45 @@ def run_arm(
                 ) -> None:
                     nonlocal dedupe_landed, concurrent
                     try:
+                        plan_report: Dict[str, Any] = {}
+                        plan_destinations: List[str] = []
+                        destination_before: List[dict] = []
                         with barrier.shared(roots):
+                            if not should_kill:
+                                started_event.set()
+                            if should_kill and staging_scan:
+                                # A read-only plan is the only existing way to
+                                # name the destination the staged mutant would
+                                # replace.  It runs in the drained window and
+                                # never writes audit or product state.
+                                plan_audit = (
+                                    results_dir
+                                    / "audit"
+                                    / f"plan-dedupe-{index:03d}-{now_unix_ms()}.jsonl"
+                                )
+                                plan = ferun.mutate(
+                                    "dedupe",
+                                    roots,
+                                    plan_audit,
+                                    step_index=index,
+                                    arm="b",
+                                    apply=False,
+                                    label=f"plan-dedupe-{index}",
+                                    call_site="dedupe-fault-plan",
+                                )
+                                plan_report = plan.get("report") if isinstance(plan.get("report"), dict) else {}
+                                for item in plan_report.get("items") or []:
+                                    if not isinstance(item, dict):
+                                        continue
+                                    if item.get("status") != "planned" or item.get("action") != "dedupe-clone":
+                                        continue
+                                    item_path = item.get("path")
+                                    if not isinstance(item_path, str):
+                                        continue
+                                    parent = Path(item_path).parent
+                                    if parent in staging_dirs:
+                                        plan_destinations.append(item_path)
+                                destination_before = destination_snapshot(plan_destinations)
                             # An intent marker alone is written before clonefile.
                             invoked = ferun.mutate(
                                 "dedupe",
@@ -1277,13 +1679,153 @@ def run_arm(
                                     invoked, invoked["audit"], audit_records=records
                                 )
                         if should_kill:
-                            landed = fault_landed(invoked)
-                            if landed:
+                            if not staging_scan:
+                                credit = {
+                                    "ok": fault_landed(invoked),
+                                    "reason": "local test double has no staged macOS checkpoint",
+                                    "isolation": dict(isolation),
+                                }
+                            else:
+                                staged_item = next(
+                                    (
+                                        item
+                                        for item in (invoked.get("progress_evidence") or [])
+                                        if isinstance(item, dict)
+                                        and item.get("kind") == "macos-staged-clone"
+                                    ),
+                                    None,
+                                )
+                                checkpoint_parent = (
+                                    Path(staged_item["path"]).parent
+                                    if isinstance(staged_item, dict)
+                                    else None
+                                )
+                                visited = [
+                                    item.get("path")
+                                    for item in destination_before
+                                    if isinstance(item, dict) and isinstance(item.get("path"), str)
+                                ]
+                                destination_after = destination_snapshot(visited)
+                                committed = [
+                                    str(record.get("path"))
+                                    for record in records
+                                    if isinstance(record, dict)
+                                    and record.get("action") == "dedupe-clone"
+                                    and record.get("status") == "ok"
+                                    and isinstance(record.get("path"), str)
+                                ]
+                                destinations = destination_recovery(
+                                    destination_before,
+                                    destination_after,
+                                    committed,
+                                    checkpoint_parent=checkpoint_parent,
+                                )
+                                checkpoint = dict(invoked.get("checkpoint_integrity") or {})
+                                checkpoint_after: Dict[str, Any] = {}
+                                warm: Dict[str, Any] = {
+                                    "ok": False,
+                                    "reason": "affected worktree could not be derived from the staged checkpoint",
+                                }
+                                if checkpoint_parent is not None:
+                                    root_index = next(
+                                        (
+                                            position
+                                            for position, root in enumerate(roots)
+                                            if checkpoint_parent.is_relative_to(root)
+                                        ),
+                                        None,
+                                    )
+                                    if root_index is not None:
+                                        root = roots[root_index]
+                                        relative = checkpoint_parent.relative_to(root)
+                                        profile = relative.parts[0] if relative.parts else ""
+                                        expected_profile = (
+                                            "release" if step["kind"] == "release" else "debug"
+                                        )
+                                        recovery_command = (
+                                            "release"
+                                            if profile == "release"
+                                            else ("check" if step["kind"] == "check" else "build")
+                                        )
+                                        worktree = root.parent
+                                        if profile != expected_profile:
+                                            warm = {
+                                                "ok": False,
+                                                "reason": (
+                                                    "staged destination profile does not match the "
+                                                    "scheduled step's original profile"
+                                                ),
+                                                "profile": profile,
+                                                "expected_profile": expected_profile,
+                                                "command": recovery_command,
+                                                "worktree": str(worktree),
+                                                "worktree_index": root_index,
+                                            }
+                                        else:
+                                            warm_result = cargo.run(
+                                                index,
+                                                "b",
+                                                root_index,
+                                                recovery_command,
+                                                worktree,
+                                                message_format="json-render-diagnostics",
+                                                timeout_s=3600.0,
+                                                log_label=f"recovery-{recovery_command}",
+                                                command_name=recovery_command,
+                                            )
+                                            warm = zero_rebuild_evidence(warm_result)
+                                            warm.update(
+                                                {
+                                                    "command": recovery_command,
+                                                    "profile": profile,
+                                                    "worktree": str(worktree),
+                                                    "worktree_index": root_index,
+                                                    "started_unix_ms": warm_result.get("started_unix_ms"),
+                                                    "ended_unix_ms": warm_result.get("ended_unix_ms"),
+                                                }
+                                            )
+                                        if isinstance(staged_item, dict):
+                                            checkpoint_after = verify_staged_checkpoint(
+                                                staged_item, roots=staging_dirs
+                                            )
+                                drain_after = registry.drain(timeout=30.0)
+                                isolation["drain_after"] = drain_after
+                                isolation["drained_after"] = bool(
+                                    drain_after.get("idle")
+                                    and drain_after.get("cancelled") == 0
+                                    and drain_after.get("remaining") == 0
+                                )
+                                recovery = {
+                                    "plan": {
+                                        "status": plan_report.get("status"),
+                                        "planned_destinations": len(plan_destinations),
+                                        "snapshotted": len(destination_before),
+                                    },
+                                    "checkpoint": {**checkpoint, "after_build": checkpoint_after},
+                                    "staged_mutant": {
+                                        "marker_path": checkpoint.get("marker_path"),
+                                        "staged_id": checkpoint.get("staged_id"),
+                                        "staged_sha256": checkpoint.get("staged_sha256"),
+                                        "ok_before_build": checkpoint.get("ok") is True
+                                        and checkpoint.get("unchanged") is True,
+                                        "ok_after_build": checkpoint_after.get("ok") is True
+                                        and checkpoint_after.get("unchanged") is True,
+                                    },
+                                    "destinations": destinations,
+                                    "affected_worktree": {
+                                        "path": warm.get("worktree"),
+                                        "index": warm.get("worktree_index"),
+                                        "profile": warm.get("profile"),
+                                    },
+                                    "warm_build": warm,
+                                }
+                                credit = dedupe_kill_credit(invoked, recovery, isolation)
+                            if credit["ok"]:
                                 dedupe_landed += 1
                             dedupe_attempts.append(
                                 {
                                     "step": index,
-                                    "landed": landed,
+                                    "landed": credit["ok"],
                                     "alive_at_kill": invoked.get("alive_at_kill"),
                                     "killed": invoked.get("killed"),
                                     "activity_observed": invoked.get("activity_observed"),
@@ -1298,6 +1840,7 @@ def run_arm(
                                     "audit_outcome": invoked["audit"].get("outcome"),
                                     "audit_uncertain": not invoked["audit"].get("ok", False),
                                     "isolation": dict(isolation),
+                                    "recovery": credit,
                                 }
                             )
                         concurrent = invoked
@@ -1315,8 +1858,11 @@ def run_arm(
 
                 if should_kill:
                     # Dedicated fault windows are isolated from background
-                    # applies and from the step's own Cargo process.  Ordinary
-                    # (non-kill) dedupe continues to overlap the step.
+                    # applies and from the step's own Cargo process.  The step
+                    # is deferred until the kill, original-destination check,
+                    # staged-mutant check, and same-worktree zero-rebuild all
+                    # complete; ordinary (non-kill) dedupe continues to
+                    # overlap its own scheduled step.
                     if concurrent_thread is not None:
                         concurrent_thread.pause()
                         isolation["background_paused"] = True
@@ -1347,6 +1893,9 @@ def run_arm(
                         target=run_concurrent, name=f"dedupe-kill-{index}", daemon=True
                     )
                     concurrent_thread_handle.start()
+                    if is_overlap_control:
+                        started_event.wait(timeout=30.0)
+                        isolation["control_started"] = started_event.is_set()
             if (
                 killed_faults_certified
                 and arm in ("a", "b")
@@ -1357,22 +1906,74 @@ def run_arm(
             ):
                 candidate = next(c for c in build_candidates if c["step"] == index)
                 step_kill = candidate
-            result = execute_step(
-                context,
-                step,
-                cargo,
-                run,
-                results_dir,
-                arm=arm,
-                kill_build=step_kill,
-                barrier=barrier,
-            )
+            if concurrent_thread is not None:
+                concurrent_thread.begin_work("step", index)
+            try:
+                result = execute_step(
+                    context,
+                    step,
+                    cargo,
+                    run,
+                    results_dir,
+                    arm=arm,
+                    kill_build=step_kill,
+                    barrier=barrier,
+                )
+            finally:
+                if concurrent_thread is not None:
+                    concurrent_thread.end_work()
             if concurrent_thread_handle is not None:
                 concurrent_thread_handle.join(timeout=1800)
                 if concurrent_thread_handle.is_alive():
                     raise ExperimentError("concurrent dedupe did not stop; refusing another restore")
                 if concurrent is None:
                     concurrent = {"error": "concurrent dedupe did not report"}
+                if concurrent.get("error") is None and concurrent.get("audit") is not None:
+                    overlap = overlapping_window(concurrent, result)
+                    partial_context = (
+                        {
+                            "kind": "concurrent-cargo-step",
+                            "verified": True,
+                            "overlap": [overlap],
+                        }
+                        if overlap.get("overlapped") is True
+                        else None
+                    )
+                    records = read_audit_slice(
+                        Path(str(concurrent.get("audit_path"))) if concurrent.get("audit_path") else audit,
+                        0,
+                    )
+                    concurrent["audit"] = validate_audit(
+                        records,
+                        concurrent,
+                        expected_complete=True,
+                        concurrent_partial=partial_context,
+                    )
+                    if ferun.evidence is not None:
+                        ferun.evidence.attach_audit(
+                            concurrent, concurrent["audit"], audit_records=records
+                        )
+                if is_overlap_control:
+                    overlap = overlapping_window(concurrent, result)
+                    inner = (result.get("result") or {}) if isinstance(result.get("result"), dict) else {}
+                    control_audit = concurrent.get("audit") or {}
+                    control_ok = bool(
+                        overlap.get("overlapped") is True
+                        and isolation.get("control_started") is True
+                        and inner.get("exit_code") == 0
+                        and control_audit.get("ok") is True
+                    )
+                    scheduled_overlap = {
+                        "step": index,
+                        "kind": step["kind"],
+                        "worktree": step.get("worktree"),
+                        "reserved_control": True,
+                        "overlap": overlap,
+                        "cargo_exit_code": inner.get("exit_code"),
+                        "dedupe_outcome": control_audit.get("outcome"),
+                        "dedupe_audit_ok": control_audit.get("ok"),
+                        "ok": control_ok,
+                    }
             if step_kill is not None:
                 inner = (result.get("result") or {}) if isinstance(result.get("result"), dict) else {}
                 landed = fault_landed(inner)
@@ -1397,16 +1998,25 @@ def run_arm(
             if concurrent is not None:
                 result["concurrent_dedupe"] = concurrent
                 add_audit(concurrent.get("audit") or {})
+            if scheduled_overlap is not None and scheduled_overlap.get("step") == index:
+                result["scheduled_dedupe_overlap"] = scheduled_overlap
             if arm == "b" and ferun is not None:
-                result["maintenance"] = _maintenance(
-                    ferun,
-                    roots,
-                    results_dir,
-                    index,
-                    maintenance_counter,
-                    phase="between",
-                    barrier=barrier,
-                )
+                if concurrent_thread is not None:
+                    concurrent_thread.begin_work("maintenance", index)
+                try:
+                    result["maintenance"] = _maintenance(
+                        ferun,
+                        roots,
+                        results_dir,
+                        index,
+                        maintenance_counter,
+                        phase="between",
+                        barrier=barrier,
+                        background=concurrent_thread,
+                    )
+                finally:
+                    if concurrent_thread is not None:
+                        concurrent_thread.end_work()
                 for maintenance in result["maintenance"]:
                     between_maintenance.append(maintenance)
                     add_audit(maintenance.get("audit") or {})
@@ -1440,6 +2050,9 @@ def run_arm(
                     "call_site": invocation.get("call_site"),
                     "exit_code": invocation.get("exit_code"),
                     "error": invocation.get("error"),
+                    "cancelled": invocation.get("cancelled"),
+                    "cancel_requested": invocation.get("cancel_requested"),
+                    "cancel_race": invocation.get("cancel_race"),
                     "audit_outcome": audit.get("outcome"),
                     "audit_ok": audit.get("ok"),
                     "audit_records": audit.get("records"),
@@ -1520,6 +2133,15 @@ def run_arm(
                 uncertainties.append(
                     f"dedupe kill at step {attempt.get('step')} produced uncertain audit evidence"
                 )
+    if arm == "b" and overlap_control_step is not None:
+        if scheduled_overlap is None:
+            uncertainties.append(
+                "the reserved ordinary Cargo/dedupe overlap control did not execute"
+            )
+        elif not scheduled_overlap.get("ok"):
+            uncertainties.append(
+                "the reserved ordinary Cargo/dedupe overlap control was not a real overlap"
+            )
     build_faults: dict
     if not killed_faults_certified:
         dedupe_faults = {
@@ -1664,6 +2286,7 @@ def run_arm(
         "maintenance_invocations": maintenance_counter[0],
         "concurrent_maintenance": len(concurrent_thread.results) if concurrent_thread else 0,
         "concurrent_maintenance_results": background_measurements,
+        "scheduled_dedupe_overlap": scheduled_overlap,
     }
     if not killed_faults_certified:
         arm_result["faults_not_certified"] = list(

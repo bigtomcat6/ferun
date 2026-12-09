@@ -213,6 +213,52 @@ def _redact_fault(fault: Optional[dict]) -> Optional[dict]:
                 for item in evidence
                 if isinstance(item, dict)
             ]
+        recovery = clean.get("recovery")
+        if isinstance(recovery, dict):
+            redacted = dict(recovery)
+            checkpoint = redacted.get("checkpoint")
+            if isinstance(checkpoint, dict):
+                checkpoint = dict(checkpoint)
+                if checkpoint.get("marker_path"):
+                    checkpoint["marker_path"] = Path(str(checkpoint["marker_path"])).name
+                after_build = checkpoint.get("after_build")
+                if isinstance(after_build, dict) and after_build.get("marker_path"):
+                    after_build = dict(after_build)
+                    after_build["marker_path"] = Path(str(after_build["marker_path"])).name
+                    checkpoint["after_build"] = after_build
+                redacted["checkpoint"] = checkpoint
+            mutant = redacted.get("staged_mutant")
+            if isinstance(mutant, dict) and mutant.get("marker_path"):
+                mutant = dict(mutant)
+                mutant["marker_path"] = Path(str(mutant["marker_path"])).name
+                redacted["staged_mutant"] = mutant
+            affected = redacted.get("affected_worktree")
+            if isinstance(affected, dict) and affected.get("path"):
+                affected = dict(affected)
+                affected["path"] = Path(str(affected["path"])).name
+                redacted["affected_worktree"] = affected
+            destinations = redacted.get("destinations")
+            if isinstance(destinations, dict):
+                destinations = dict(destinations)
+                for key in ("committed", "changed"):
+                    value = destinations.get(key)
+                    if isinstance(value, list):
+                        destinations[key] = [
+                            Path(str(item)).name if not isinstance(item, dict) else
+                            {**item, "path": Path(str(item.get("path") or "")).name}
+                            for item in value
+                        ]
+                redacted["destinations"] = destinations
+            warm = redacted.get("warm_build")
+            if isinstance(warm, dict):
+                warm = dict(warm)
+                argv = warm.get("argv")
+                if isinstance(argv, list):
+                    warm["argv"] = [Path(str(item)).name for item in argv]
+                if warm.get("worktree"):
+                    warm["worktree"] = Path(str(warm["worktree"])).name
+                redacted["warm_build"] = warm
+            clean["recovery"] = redacted
         attempts.append(clean)
     result["attempts"] = attempts
     return result
@@ -349,6 +395,7 @@ def _arm_metrics(arm: dict) -> dict:
         "maintenance_invocations": arm.get("maintenance_invocations"),
         "concurrent_maintenance": arm.get("concurrent_maintenance"),
         "concurrent_maintenance_results": len(background),
+        "scheduled_dedupe_overlap": arm.get("scheduled_dedupe_overlap"),
         "audit_outcomes": (arm.get("audit_totals") or {}).get("outcomes") or {},
         "native_refusals": (arm.get("audit_totals") or {}).get("native_refusals") or 0,
         "concurrent_maintenance_stop": arm.get("concurrent_maintenance_stop"),
@@ -451,6 +498,15 @@ def _compare_pair(a: Optional[dict], b: Optional[dict]) -> dict:
                 "detail": "dedupe-kill cell did not land the required checkpoints",
             }
         )
+    for label, metrics in (("A", am), ("B", bm)):
+        control = metrics.get("scheduled_dedupe_overlap")
+        if isinstance(control, dict) and control.get("ok") is not True:
+            regressions.append(
+                {
+                    "metric": "dedupe_overlap_control",
+                    "detail": f"{label} scheduled ordinary Cargo/dedupe overlap was not real: {control}",
+                }
+            )
     if bm["audit_uncertain"]:
         regressions.append(
             {
@@ -527,7 +583,13 @@ def build_summary(context: Dict[str, Any], arms: Sequence[dict], dedupe_only: Op
         for regression in (pair.get("regressions") or [])
         if str(regression.get("metric")) == "command_series_sha256"
         or str(regression.get("metric")).startswith(
-            ("command_series.", "build_kill_match", "audit_uncertain", "arm_failure")
+            (
+                "command_series.",
+                "build_kill_match",
+                "audit_uncertain",
+                "arm_failure",
+                "dedupe_overlap_control",
+            )
         )
         or str(regression.get("metric")) == "dedupe_fault_cell"
     ]

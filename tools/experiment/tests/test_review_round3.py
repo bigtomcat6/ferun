@@ -29,6 +29,8 @@ from experiment.audit import (
     PARTIAL_DEDUPE_REASON,
     validate_audit,
 )
+
+CONCURRENT_PARTIAL = {"kind": "background-maintenance", "verified": True}
 from experiment.ferun_cli import AuditRecords, staged_clone_checkpoint, verify_staged_checkpoint
 from experiment.process import ProcessRegistry, RootBarrier, run_process
 from experiment.report import _arm_metrics, build_summary
@@ -72,6 +74,7 @@ def _refusal_invocation(root: Path, **overrides) -> dict:
             "detail": detail,
         },
         "errors": [detail],
+        "config": {"audit": str(root / "audit.jsonl")},
         "totals": _totals(planned=1, skipped=1),
         "items": [item],
     }
@@ -334,7 +337,7 @@ class PartialDedupeClassificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             invocation, records, report, _ = _partial_fixture(root)
-            verdict = validate_audit(records, invocation)
+            verdict = validate_audit(records, invocation, concurrent_partial=CONCURRENT_PARTIAL)
             self.assertTrue(verdict["ok"], verdict["uncertain"])
             self.assertEqual(verdict["outcome"], "expected_partial")
             self.assertTrue(verdict["expected"])
@@ -374,12 +377,12 @@ class PartialDedupeClassificationTests(unittest.TestCase):
             cases["relative source"] = relative_source
             for name, fixture in cases.items():
                 with self.subTest(name=name):
-                    verdict = validate_audit(fixture[1], fixture[0])
+                    verdict = validate_audit(fixture[1], fixture[0], concurrent_partial=CONCURRENT_PARTIAL)
                     self.assertFalse(verdict["ok"], (name, verdict))
                     self.assertTrue(verdict["uncertain"], name)
             missing = _partial_fixture(root)
             Path(missing[1][0]["path"]).unlink()
-            verdict = validate_audit(missing[1], missing[0])
+            verdict = validate_audit(missing[1], missing[0], concurrent_partial=CONCURRENT_PARTIAL)
             self.assertFalse(verdict["ok"], verdict)
             self.assertTrue(
                 any("endpoint missing" in json.dumps(item) for item in verdict["uncertain"]),
