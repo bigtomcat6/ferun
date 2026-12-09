@@ -141,13 +141,33 @@ file, so concurrent records cannot be attributed to the wrong operation.
 Fault injection is driven by schedule candidates, not ad-hoc timing:
 
 - **Dedupe kill** — at a concurrent-dedupe candidate, Arm B starts
-  `dedupe --apply`, waits for observed activity, then sends a process-tree
-  kill. The harness samples liveness immediately before the signal and
-  records the result. It retries later candidates until two kills are
-  verified; a kill of an exited process is never counted.
+  `dedupe --apply` against its own independently materialized warm fixture,
+  never the measured A/B worktrees. On macOS the first cheap staged-marker
+  sighting freezes the exact unreaped child PID, revalidates the staged
+  transaction identity and bytes while stopped, and only then sends the real
+  process-tree `SIGKILL`. A lost checkpoint resumes and re-arms under a
+  bounded attempt/time budget, and cleanup or late kills are never counted.
+  The harness samples liveness immediately before the signal and records the
+  result. It retries later candidates until two kills are verified; a kill of
+  an exited process is never counted. On Linux x86_64 XFS one unprivileged
+  own-child `PTRACE_SYSCALL`/`PTRACE_GET_SYSCALL_INFO` witness observes live
+  `FIDEDUPERANGE` ioctls, proves one whole-file audited completion and a
+  distinct later syscall entry, then sends the real `SIGKILL`; chunks are not
+  counted as operations, and only a native ptrace permission/availability
+  errno is a blocked gate, not a retry. A lost child or ownership/ABI failure
+  remains a hard evidence failure.
+  The final measured `df` sample is taken after measured maintenance stops and
+  before the fixture's private Cargo home, worktrees, or warm snapshot are
+  allocated. Calibration records separate before/after disk diagnostics and
+  reclaims its owned tree only after confirmed process shutdown. If shutdown
+  is unproven, the harness retains the tree and refuses another restore.
+  Calibration Cargo logs are written directly off-volume and bundled.
 - **Build kill** — at the same build/release candidate index, both arms
   start the build and kill it after observed activity. Both arms use the
-  same candidate order; the landed step indices are recorded.
+  same candidate order; the landed step indices are recorded. Measured Cargo
+  stderr carries the fingerprint trace to the off-volume artifact staging
+  sibling when that existing artifact root is configured, for both arms; JSON
+  stdout and the metric definition are unchanged.
 
 Audit records are validated strictly against the provisional
 `ferun.audit/v1` contract:
@@ -185,6 +205,54 @@ the dedupe pass is a zero-rebuild failure.
 - Cargo observations are self-contained (`cargo_messages` summaries plus
   raw JSONL paths) because the Ferun report schema is still provisional.
 
+### Per-invocation evidence (short regression and formal Unix cells)
+
+`FERUN_INVOCATION_EVIDENCE_ROOT` enables a one-record-per-invocation ledger
+for every real `gc`/`dedupe` process. The short regression and the formal Unix
+cell set it to `$RUNNER_TEMP/ferun-invocation-evidence`, which is outside the
+measured APFS or loop-volume fixture; the short regression uploads it as its
+own artifact with `if: always()`. The harness refuses a root that is inside
+(or contains) the measured tree or that shares its device, so the writer
+cannot inflate the measured volume. The formal Linux witness requires this
+off-volume root for its dedicated fault evidence directory.
+
+Each record has a unique ID and carries the seed, platform label, arm, repeat,
+step, call-site (`maintenance-between`, `maintenance-background`,
+`concurrent-dedupe`, or `dedupe-only`), command, full argv, process exit/kill
+and termination evidence, the parsed `ferun.report/v1` object (or `null` for a
+malformed report), Ferun's own structured `refusal` object when present
+(never inferred), byte-exact stdout/stderr, and the observed audit file
+identity plus the actual retained `[offset, length)` JSONL slice
+(`audit/<invocation>.jsonl`) with its SHA-256 and path-reuse/overlap/no-op
+flags. When the evidence session is usable, the process stdout/stderr are
+spooled directly into unique files under the evidence root; the measured
+APFS/loop volume is not used as a temporary stream location. An audit slice is
+attributed only when the open fd's
+device/inode matches both recorded snapshots. Overlapping slices, replacements,
+short reads, and live-validation/retained-byte mismatches are marked
+`uncertain` rather than guessed.
+
+Only after live validation does the ledger write audit evidence. It records
+the exact input read to EOF with its source fd identity and byte bounds,
+retaining it separately if it differs from the observed slice. These records
+are diagnostic only and do not change audit validation or experiment gates.
+If the session cannot start, free space falls below the 64 MiB reserve, or
+a stream file cannot be opened, the harness reads stdout in memory for its
+report and discards stderr rather than writing streams on the measured
+volume. The evidence is explicitly incomplete. The session summary tracks
+incomplete invocation IDs, including reservations without a process outcome,
+separately from the experiment verdict.
+
+The hosted `all` command also writes the artifact bundle directly to
+`FERUN_EXPERIMENT_ARTIFACT_ROOT` (the workflow sets
+`$RUNNER_TEMP/ferun-evidence/artifact`). The harness rejects an explicit bundle
+inside the measured tree or on the measured device before creating it, and
+publishes a `bundle-status.json` plus any already-written results/logs when the
+run fails before a summary exists. If standalone `prepare` fails before `all`
+can publish, always-run staging packages the partial results/logs at the same
+off-volume destination. Leaving the variable unset preserves the
+legacy in-root `artifact/` location for uninstrumented callers.
+
 The report schema is not final. The audit contract is pinned to
 `ferun.audit/v1`; the report reader only insists on the fields the experiment
 needs and reports a mismatch rather than guessing. The user should pin the
@@ -213,9 +281,17 @@ seeds; the short xcode smoke never enters that aggregate.
 The workflow is manual (`workflow_dispatch`) for formal/regression runs and
 uses pinned action SHAs, no secrets, no `pull_request_target`, and no push
 trigger. It also has a path-filtered `pull_request` short regression for
-changes to `src/gc.rs`, `src/dedupe.rs`, or `src/*/*.rs`; that PR path runs
-three 20 x 1 mini cells and never the full matrix. It provisions Linux loop
-volumes and a Windows ReFS VHDX with `tools/experiment/scripts/`.
+changes to `src/gc.rs`, `src/dedupe.rs`, `src/*/*.rs`, the experiment
+workflow, or the experiment harness; that PR path runs three 20 x 1 mini cells
+and never the full matrix. It provisions Linux loop volumes and a Windows ReFS
+VHDX with `tools/experiment/scripts/`.
+
+The regression Linux XFS loop is sized at 32 GiB (the formal cells keep their
+separate 10 GiB budget). Run 48065215834 exhausted the previous 8 GiB loop
+during the five-worktree warm snapshot while the host still had ~87 GiB free.
+The provision script now proves the mounted capacity is at least 95% of the
+requested image size before the harness starts, so a silently smaller volume
+cannot pass.
 `xcode-27` is optional, explicitly selected, and separate from the default
 matrix; it uses the ordinary runner-temp root, not a provisioned volume.
 
@@ -226,8 +302,33 @@ intentionally limited to three short platforms: `macos-26-intel` (APFS),
 `ubuntu-latest` (XFS), and `windows-latest` (ReFS). The same three cells run
 automatically on the path-filtered `pull_request` trigger. Each runs 20
 iterations x 1 repeat. The full matrix is not a PR gate, and the xcode smoke
-is not a PR gate either. Windows `--apply` remains blocked by design, so the
-PR aggregate surfaces an explicit blocked status rather than a Windows pass.
+is not a PR gate either. Windows `--apply` remains blocked by design: the
+Windows job executes the native refusal on an inert ReFS fixture, requires the
+exact exit status/reason and no side effects, snapshots the actual
+LocalAppData `ferun/audit.jsonl` known-folder path to prove it is unchanged,
+and marks the paired space experiment NOT RUN. The PR aggregate surfaces that
+explicit blocked status (without a Windows pass); the formal Windows job
+uploads its evidence and artifact and then fails closed after that upload,
+while formal dispatch stays strictly blocked because the paired experiment
+was not run.
+
+The runnable Unix short cells also install an ephemeral Rust 1.91.1 toolchain
+(`minimal` plus `clippy`) and pass its absolute `cargo`, matching `rustc`, and
+`cargo-clippy` only to the fixture `prepare`/`all` subprocesses. The product
+`ferun` binary is still built by the runner's ambient Cargo first; the pin
+does not touch the product build, the repository toolchain, or Cargo config.
+The fixture runs with `--require-cargo-version 1.91.1` and
+`--require-legacy-initial-locks`: the harness re-reads the effective toolchain
+versions and proves every initial `target/debug` profile carries only the
+legacy `.cargo-lock`, with no `.cargo-build-lock`, `.cargo-target-lock`, or
+`.cargo-artifact-lock`. That keeps the short regression on the same positive
+legacy era as the native fixture tests instead of asking v0.1 to mutate an
+unsupported three-lock layout. The effective versions and per-worktree lock
+inventory are published in `summary.json`, `summary.md`, and the regression
+artifact. The Windows cell keeps its exact native refusal / `NOT RUN` path and
+does not install or use this pin. Rust 1.91.1 compatibility with the pinned
+Leptos sample is pending a hosted run; this change does not switch the product
+toolchain.
 
 ## Local smoke
 
@@ -324,6 +425,12 @@ absolute paths under the generated experiment root; no user project,
   more than one repeat exists, but the host page cache cannot be purged
   without elevated host control. The summary reports order and timing; it
   does not claim a cache-purged cold measurement.
+- **Short-regression fixture pin is pending hosted verification.** The
+  runnable Unix short cells are wired to Rust 1.91.1 (Cargo/rustc/clippy) and
+  require a legacy-only initial `.cargo-lock` inventory. The exact version is
+  asserted before the fixture runs, but the end-to-end 1.91.1 build of the
+  pinned Leptos sample has not been observed on a hosted runner yet. The
+  product binary continues to use the runner's ambient Cargo.
 - **No real `--apply` locally.** The local generated smoke uses a stub and
   temporary directories. Real mutations are only performed inside the
   ephemeral experiment worktrees on a hosted runner (formal or the separate
@@ -341,6 +448,7 @@ tools/experiment/
     materialize.py           CoW snapshots, mtime/link preservation
     schedule.py              deterministic operation/fault schedule
     cargo.py                 Cargo commands, JSON freshness, test counts
+    fixture_protocol.py      fixture toolchain + initial legacy-lock evidence
     ferun_cli.py             provisional Ferun CLI/report wrapper
     audit.py                 strict ferun.audit/v1 attribution
     arms.py                  prepare, A/B execution, maintenance, faults

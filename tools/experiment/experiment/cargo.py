@@ -10,11 +10,54 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from .process import ProcessRegistry, ProcessResult, confirmed_interruption, run_process
 from .repos import PinSet
-from .util import read_jsonl, tail_text, write_json
+from .util import read_jsonl, sha256_file, tail_text, write_json
 
 TEST_RESULT_RE = re.compile(
     r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored"
 )
+
+# Cargo's fingerprint trace is diagnostic evidence only.  It is enabled for
+# the measured A/B commands, written directly to an off-volume stderr file, and
+# never parsed into the artifact counts or the command series.
+CARGO_FINGERPRINT_FILTER = "cargo::core::compiler::fingerprint=info"
+CARGO_FINGERPRINT_ENV = "CARGO_LOG"
+ARTIFACT_ROOT_ENV = "FERUN_EXPERIMENT_ARTIFACT_ROOT"
+
+
+def cargo_fingerprint_staging_root(artifact_root: os.PathLike) -> Path:
+    """Existing off-volume artifact staging area for fingerprint logs.
+
+    The bundle directory is replaced when reports are written, so the genuine
+    process stderr files live in a sibling staging directory and are copied
+    into the bundle afterwards.
+    """
+    root = Path(artifact_root)
+    return root.parent / f"{root.name}-cargo-fingerprint"
+
+
+def cargo_fingerprint_root(context: Dict[str, Any]) -> tuple[Optional[Path], Optional[str]]:
+    """Resolve the off-volume fingerprint staging root without new config.
+
+    ``FERUN_EXPERIMENT_ARTIFACT_ROOT`` is the existing off-volume artifact
+    destination.  Its device/containment rules are reused unchanged; when it
+    is absent or unsafe, measured stderr stays on the existing logs path and
+    the reason is recorded instead of pretending a capture happened.
+    """
+    raw = os.environ.get(ARTIFACT_ROOT_ENV)
+    if not raw:
+        return None, (
+            "FERUN_EXPERIMENT_ARTIFACT_ROOT is not set; Cargo fingerprint "
+            "logging is unavailable off the measured volume"
+        )
+    staging = cargo_fingerprint_staging_root(raw)
+    try:
+        # Import lazily: report imports this module for evidence helpers.
+        from .report import validate_artifact_destination
+
+        resolved = validate_artifact_destination(staging, context["root"])
+    except Exception as err:
+        return None, f"off-volume Cargo fingerprint staging is unavailable: {err}"
+    return resolved, None
 
 # Environment that must not leak from the user's Cargo configuration into the
 # measurement.  External compile caches (sccache, cargo wrapper, a global
@@ -25,6 +68,7 @@ SCRUB_ENV = (
     "CARGO_TARGET_DIR",
     "CARGO_BUILD_TARGET",
     "CARGO_BUILD_TARGET_DIR",
+    "CARGO_LOG",
     "SCCACHE_DIR",
     "SCCACHE_SERVER_PORT",
     "SCCACHE_IDLE_TIMEOUT",
@@ -217,6 +261,7 @@ class CargoRunner:
         offline: bool,
         jobs: int = 4,
         registry: Optional[ProcessRegistry] = None,
+        fingerprint_root: Optional[os.PathLike] = None,
     ) -> None:
         self.pins = pins
         self.cargo_bin = cargo_bin
@@ -225,6 +270,10 @@ class CargoRunner:
         self.offline = offline
         self.jobs = jobs
         self.registry = registry
+        self.fingerprint_root = (
+            Path(fingerprint_root) if fingerprint_root is not None else None
+        )
+        self.fingerprint_records: List[dict] = []
         self.env = cargo_env(cargo_home, offline=offline, jobs=jobs)
 
     def env_for(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
@@ -259,6 +308,7 @@ class CargoRunner:
         kill_activity_timeout_s: float = 30.0,
         extra_env: Optional[Dict[str, str]] = None,
         log_label: Optional[str] = None,
+        fingerprint: bool = True,
     ) -> Dict[str, Any]:
         argv = self.command(command_name)
         if message_format:
@@ -281,6 +331,7 @@ class CargoRunner:
             log_label=log_label or command_name,
             parse_messages=bool(message_format and message_format.startswith("json")),
             command_name=command_name,
+            fingerprint=fingerprint,
         )
 
     def run_argv(
@@ -303,18 +354,32 @@ class CargoRunner:
         log_label: str = "command",
         parse_messages: bool = False,
         command_name: Optional[str] = None,
+        fingerprint: bool = True,
     ) -> Dict[str, Any]:
         argv = [str(a) for a in argv]
         prefix = self.logs_dir / arm / f"step-{step_index:03d}-wt-{worktree_index:02d}-{log_label}"
         prefix.parent.mkdir(parents=True, exist_ok=True)
         stdout_path = prefix.with_suffix(".stdout")
         stderr_path = prefix.with_suffix(".stderr")
+        fingerprint_path: Optional[Path] = None
+        if self.fingerprint_root is not None and fingerprint:
+            fingerprint_path = (
+                self.fingerprint_root / arm / f"step-{step_index:03d}-wt-{worktree_index:02d}-{log_label}.stderr"
+            )
+            fingerprint_path.parent.mkdir(parents=True, exist_ok=True)
+        run_env = self.env_for(extra_env)
+        if fingerprint_path is not None:
+            # Genuine process stderr, written directly to the off-volume
+            # artifact staging file.  Cargo's JSON stdout and the metric
+            # definition are untouched.
+            run_env = dict(run_env)
+            run_env[CARGO_FINGERPRINT_ENV] = CARGO_FINGERPRINT_FILTER
         result = run_process(
             argv,
             worktree,
-            self.env_for(extra_env),
+            run_env,
             stdout_path,
-            stderr_path,
+            fingerprint_path if fingerprint_path is not None else stderr_path,
             timeout_s=timeout_s,
             kill_after_ms=kill_after_ms,
             kill_after_activity_ms=kill_after_activity_ms,
@@ -324,9 +389,33 @@ class CargoRunner:
             activity_max_depth=activity_max_depth,
             kill_activity_timeout_s=kill_activity_timeout_s,
             registry=self.registry,
-            extra={"command_name": command_name or log_label, "worktree_index": worktree_index},
+            extra={"command_name": command_name or log_label, "worktree_index": worktree_index,
+                   "overlap_role": "cargo"},
         )
         parsed: Dict[str, Any] = {"cargo": result.as_dict()}
+        if fingerprint_path is not None:
+            record: Dict[str, Any] = {
+                "status": "captured",
+                "path": str(fingerprint_path),
+                "relative": str(fingerprint_path.relative_to(self.fingerprint_root)),
+                "filter": CARGO_FINGERPRINT_FILTER,
+                "env": CARGO_FINGERPRINT_ENV,
+                "arm": arm,
+                "step": step_index,
+                "worktree": worktree_index,
+                "command": command_name or log_label,
+                "bytes": None,
+                "sha256": None,
+                "error": None,
+            }
+            try:
+                info = fingerprint_path.stat()
+                record["bytes"] = int(info.st_size)
+                record["sha256"] = sha256_file(fingerprint_path)
+            except OSError as err:
+                record.update(status="unavailable", error=str(err))
+            parsed["cargo_fingerprint_log"] = record
+            self.fingerprint_records.append(record)
         if parse_messages:
             json_path = prefix.with_suffix(".jsonl")
             try:
@@ -352,8 +441,11 @@ class CargoRunner:
             )
         parsed["exit_code"] = result.exit_code
         parsed["duration_ms"] = result.duration_ms
+        parsed["process_id"] = result.pid
         parsed["killed"] = result.killed
         parsed["cancelled"] = result.cancelled
+        parsed["cancel_requested"] = result.cancel_requested
+        parsed["cancel_race"] = result.cancel_race
         parsed["alive_at_kill"] = result.alive_at_kill
         parsed["activity_observed"] = result.activity_observed
         parsed["kill_trigger"] = result.kill_trigger

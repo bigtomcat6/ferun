@@ -69,6 +69,16 @@ sudo mount -t "$fs" "$loop" "$root"
 sudo chown "$(id -u):$(id -g)" "$root"
 actual="$(stat -f -c '%T' "$root")"
 [[ "$actual" == "$fs" ]] || fail "mounted '$actual', expected '$fs'"
+# The loop image loses a little capacity to filesystem metadata.  Prove the
+# mounted fixture really received the requested size instead of merely echoing
+# the environment value; allow the normal metadata overhead but no silent
+# fallback to a smaller volume.
+requested_bytes="$(numfmt --from=iec "$size")"
+capacity_bytes="$(df -B1 --output=size "$root" | tail -n 1 | tr -d '[:space:]')"
+[[ "$capacity_bytes" =~ ^[0-9]+$ ]] || fail "cannot read mounted capacity for $root"
+minimum_capacity=$(( requested_bytes * 95 / 100 ))
+(( capacity_bytes >= minimum_capacity )) || \
+  fail "mounted capacity $capacity_bytes bytes is below 95% of requested $requested_bytes bytes ($size)"
 if [[ "$fs" == "xfs" ]]; then
   xfs_info "$root" | grep -q 'reflink=1' || fail "XFS reflink=1 not reported"
   xfs_info "$root" | sed 's/^/xfs_info: /'
@@ -92,6 +102,9 @@ echo "cp_reflink_always=$reflink"
 echo "image=$image"
 echo "loop=$loop"
 echo "root=$root"
+echo "image_size=$size"
+echo "requested_bytes=$requested_bytes"
+echo "capacity_bytes=$capacity_bytes"
 [[ "$reflink" == "yes" ]] || fail "$fs did not provide the required reflink capability"
 trap - EXIT
 if [[ -n "${GITHUB_ENV:-}" ]]; then

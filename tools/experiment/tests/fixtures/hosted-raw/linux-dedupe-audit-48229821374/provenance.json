@@ -1,0 +1,57 @@
+{
+  "schema": "ferun.hosted-sample-provenance/v1",
+  "sample": {
+    "path": "audit/00076-2c7f5e796390.jsonl",
+    "bytes": 372325,
+    "sha256": "9c6bc20545a2688f57aac1df17cef94728900c34171898f0e07c20f3b1494c9f",
+    "records": 360,
+    "source_path": "session-20261209T044320Z-30051-f32f53e2/audit/00076-2c7f5e796390.jsonl",
+    "source_audit_path": "/home/runner/work/_temp/ferun-experiment/xfs/root/experiment/results/repeat-000/b/audit/concurrent-0030-1796791635218-dedupe.jsonl",
+    "source_invocation": "session-20261209T044320Z-30051-f32f53e2/invocations/00076-2c7f5e796390.json",
+    "source_invocation_sha256": "9a5bac27a96903e6dcf2e19bbb702177f0efe14964c242296714d465188fc364",
+    "slice_sha256": "9c6bc20545a2688f57aac1df17cef94728900c34171898f0e07c20f3b1494c9f"
+  },
+  "run": {
+    "repository": "bigtomcat6/ferun",
+    "workflow": "experiment",
+    "job": "regression-linux-xfs",
+    "job_id": "148050637812",
+    "run_id": "48229821374",
+    "run_attempt": "1",
+    "sha": "154b70783786b964829937484a6d425c5c6faf6f",
+    "artifact": "ferun-invocations-linux-xfs-xfs-20261203-48229821374"
+  },
+  "command": [
+    "/home/runner/work/ferun/ferun/target/release/ferun",
+    "dedupe",
+    "--json",
+    "--config",
+    "/home/runner/work/_temp/ferun-experiment/xfs/root/experiment/run/ferun-config.toml",
+    "--apply",
+    "--audit",
+    "/home/runner/work/_temp/ferun-experiment/xfs/root/experiment/results/repeat-000/b/audit/concurrent-0030-1796791635218-dedupe.jsonl",
+    "/home/runner/work/_temp/ferun-experiment/xfs/root/experiment/run/worktrees/wt-00/target",
+    "/home/runner/work/_temp/ferun-experiment/xfs/root/experiment/run/worktrees/wt-01/target",
+    "/home/runner/work/_temp/ferun-experiment/xfs/root/experiment/run/worktrees/wt-02/target",
+    "/home/runner/work/_temp/ferun-experiment/xfs/root/experiment/run/worktrees/wt-03/target",
+    "/home/runner/work/_temp/ferun-experiment/xfs/root/experiment/run/worktrees/wt-04/target"
+  ],
+  "platform": {
+    "platform": "linux-xfs",
+    "runner": "GitHub Actions 1000008722",
+    "runner_os": "Linux",
+    "runner_arch": "X64",
+    "image_os": "ubuntu26",
+    "image": "ubuntu-26.04",
+    "image_version": "20261129.15.1",
+    "kernel": "7.0.0-1020-azure #21-Ubuntu SMP PREEMPT Tue Oct 27 22:34:38 UTC 2026 x86_64"
+  },
+  "redaction": {
+    "withheld": false,
+    "reason": null,
+    "notes": "The exact audit stream contains only Ferun.audit/v1 dedupe-clone rows and absolute runner workspace paths. It contains no host-inherited environment, credentials, SSH material, or launchd print environment. The file was copied byte-for-byte from the uploaded invocation artifact; no byte was hand-written, normalized, or edited."
+  },
+  "selection": {
+    "notes": "One entire captured per-invocation audit stream is retained because it is the smallest dedupe-bearing audit file in the uploaded artifact. The replay test selects the first complete row in test code; the fixture itself remains the exact captured bytes. The invocation metadata records the same 372325-byte length and SHA-256 for the audit slice."
+  }
+}

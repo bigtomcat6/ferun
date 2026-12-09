@@ -21,15 +21,24 @@ from .arms import (
     run_dedupe_only,
 )
 from .ferun_cli import FerunError
-from .report import load_results, write_reports
+from .report import load_results, publish_failed_bundle, write_reports
 from .seed_cases import CASE_NAMES, DEFAULT_TIMEOUT_S as DEFAULT_SEED_TIMEOUT_S
 from .seed_cases import run_seed_cases
 from .spec import capture_spec
 from .util import now_unix_ms, read_json, utc_now_iso, write_json
+from .windows_refusal import (
+    WINDOWS_BLOCKED_REASON,
+    run_hosted_refusal,
+    validate_native_refusal_evidence,
+)
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_PINS = HERE.parent / "pins.json"
 APPLY_ENV = "FERUN_EXPERIMENT_APPLY"
+# Hosted jobs point this at runner temp so the bundle is written directly off
+# the measured APFS/loop volume.  When unset, the legacy in-root artifact path
+# is preserved for uninstrumented callers.
+ARTIFACT_ROOT_ENV = "FERUN_EXPERIMENT_ARTIFACT_ROOT"
 
 
 def _print_json(value: Any) -> None:
@@ -62,6 +71,32 @@ def cmd_spec(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_windows_refusal(args: argparse.Namespace) -> int:
+    shard = run_hosted_refusal(
+        Path(args.root),
+        Path(args.ferun_bin),
+        Path(args.out),
+        kind=args.kind,
+        platform=args.platform,
+        fs=args.fs,
+        seed=args.seed,
+        iterations=args.iterations,
+        repeats=args.repeats,
+        runner_spec_base=args.runner_spec_base,
+        runner_spec_volume=args.runner_spec_volume,
+    )
+    _print_json(
+        {
+            "status": shard["status"],
+            "reason": shard["reason"],
+            "native_refusal": shard["native_refusal"]["status"],
+            "paired_space_experiment": shard["paired_space_experiment"]["status"],
+            "out": str(Path(args.out).resolve()),
+        }
+    )
+    return 0
+
+
 def cmd_prepare(args: argparse.Namespace) -> int:
     mode = args.mode
     context = prepare_experiment(
@@ -74,6 +109,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         jobs=args.jobs,
         require_updates=(mode == "formal" and not args.allow_missing_updates),
         mode=mode,
+        require_cargo_version=args.require_cargo_version,
+        require_legacy_initial_locks=args.require_legacy_initial_locks,
     )
     _print_json(
         {
@@ -81,6 +118,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             "root": context["root"],
             "schedule_sha256": context["schedule_sha256"],
             "snapshot_method": context["snapshot_method"],
+            "fixture_toolchain": context.get("fixture_toolchain"),
+            "initial_lock_protocol": context.get("initial_lock_protocol"),
         }
     )
     return 0
@@ -103,42 +142,69 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
 
 def cmd_all(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
-    if not (root / "experiment.json").exists():
-        mode = args.mode
-        prepare_experiment(
+    raw_artifact_root = os.environ.get(ARTIFACT_ROOT_ENV)
+    artifact_root = Path(raw_artifact_root) if raw_artifact_root else None
+    context: Dict[str, Any] = {"root": str(root)}
+    try:
+        if not (root / "experiment.json").exists():
+            mode = args.mode
+            prepare_experiment(
+                root,
+                Path(args.pins or DEFAULT_PINS),
+                seed=args.seed,
+                iterations=args.iterations,
+                repeats=args.repeats,
+                cargo_bin=args.cargo_bin,
+                jobs=args.jobs,
+                require_updates=(mode == "formal" and not args.allow_missing_updates),
+                mode=mode,
+                require_cargo_version=args.require_cargo_version,
+                require_legacy_initial_locks=args.require_legacy_initial_locks,
+            )
+        context = load_context(root)
+        mode = context.get("mode") or "local"
+        if mode == "formal" and not args.ferun_bin:
+            raise ExperimentError("formal mode requires --ferun-bin")
+        if mode == "formal" and not args.allow_apply:
+            raise ExperimentError(
+                "formal mode requires --allow-apply (and FERUN_EXPERIMENT_APPLY=1)"
+            )
+        allow = _apply_allowed(args.allow_apply, mode)
+        result = run_all(
             root,
-            Path(args.pins or DEFAULT_PINS),
-            seed=args.seed,
-            iterations=args.iterations,
-            repeats=args.repeats,
-            cargo_bin=args.cargo_bin,
-            jobs=args.jobs,
-            require_updates=(mode == "formal" and not args.allow_missing_updates),
-            mode=mode,
+            ferun_bin=args.ferun_bin,
+            allow_apply=allow,
+            repeats_override=args.repeats_override,
+            iterations_override=args.iterations_override,
         )
-    context = load_context(root)
-    mode = context.get("mode") or "local"
-    if mode == "formal" and not args.ferun_bin:
-        raise ExperimentError("formal mode requires --ferun-bin")
-    if mode == "formal" and not args.allow_apply:
-        raise ExperimentError(
-            "formal mode requires --allow-apply (and FERUN_EXPERIMENT_APPLY=1)"
+        summary = write_reports(
+            context,
+            result["arms"],
+            result["dedupe_only"],
+            artifact=True,
+            artifact_root=artifact_root,
         )
-    allow = _apply_allowed(args.allow_apply, mode)
-    result = run_all(
-        root,
-        ferun_bin=args.ferun_bin,
-        allow_apply=allow,
-        repeats_override=args.repeats_override,
-        iterations_override=args.iterations_override,
-    )
-    summary = write_reports(context, result["arms"], result["dedupe_only"], artifact=True)
+    except BaseException as err:
+        if artifact_root is not None:
+            try:
+                # Publish whatever exists even when the run fails before it can
+                # write a summary.  This bundle is diagnostic only.
+                publish_failed_bundle(context, err, artifact_root)
+            except Exception as bundle_err:  # never mask the experiment failure
+                print(
+                    f"warning: failed to publish available bundle: {bundle_err}",
+                    file=sys.stderr,
+                )
+        raise
     _print_json(
         {
             "status": summary.get("status"),
             "root": context["root"],
             "summary": str(root / "summary.json"),
-            "artifact": str(root / "artifact"),
+            "artifact": (
+                (summary.get("artifact") or {}).get("root")
+                or str(root / "artifact")
+            ),
         }
     )
     if summary.get("status") == "ok":
@@ -148,8 +214,14 @@ def cmd_all(args: argparse.Namespace) -> int:
 
 def cmd_summarize(args: argparse.Namespace) -> int:
     context, arms, dedupe = load_results(args.root)
+    raw_artifact_root = os.environ.get(ARTIFACT_ROOT_ENV)
+    artifact_root = Path(raw_artifact_root) if raw_artifact_root else None
     summary = write_reports(
-        context, arms, dedupe, artifact=not args.no_artifact
+        context,
+        arms,
+        dedupe,
+        artifact=not args.no_artifact,
+        artifact_root=artifact_root,
     )
     _print_json(
         {
@@ -723,7 +795,12 @@ MATRIX_CELLS = {
             "runner": "ubuntu-latest",
             "fs": "xfs",
             "provision": "linux",
-            "size": "8G",
+            # Observed run 48065215834 exhausted the old 8G loop during the
+            # five-worktree warm snapshot (ficlone ENOSPC) while the host had
+            # ~87G free.  Keep the formal cells unchanged; this regression
+            # fixture gets 4x the failed capacity and the provision script
+            # proves the mounted volume actually has it.
+            "size": "32G",
         },
         {
             "kind": "regression",
@@ -1020,6 +1097,35 @@ def _is_sha256(value: Any) -> bool:
     return isinstance(value, str) and SHA256_HEX.fullmatch(value) is not None
 
 
+def _is_real_int(value: Any) -> bool:
+    """Reject JSON booleans where the contract requires an integer.
+
+    Python's ``bool`` is an ``int`` subclass, so ``True == 1`` silently accepts
+    a boolean ``repeats``/``repeat`` field.  Every numeric field that affects
+    shard identity or acceptance goes through this predicate.
+    """
+
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _fatal_regressions(regressions: Any) -> List[Any]:
+    """Return fatal metric entries from a regression list.
+
+    Non-list and non-object entries are rejected by the callers; this helper
+    only classifies well-formed entries so a fatal audit_uncertain or identity
+    regression cannot hide at either the summary or paired-comparison level.
+    """
+
+    if not isinstance(regressions, list):
+        return []
+    return [
+        regression
+        for regression in regressions
+        if isinstance(regression, dict)
+        and str(regression.get("metric", "")).startswith(FATAL_REGRESSION_METRICS)
+    ]
+
+
 def _validate_summary(summary: Any, spec: dict) -> Tuple[str, List[str]]:
     issues: List[str] = []
     if not isinstance(summary, dict):
@@ -1040,14 +1146,24 @@ def _validate_summary(summary: Any, spec: dict) -> Tuple[str, List[str]]:
         issues.append(
             f"{spec['platform']}: summary mode {summary.get('mode')!r} is not 'formal'"
         )
-    if summary.get("iterations") != spec["iterations"]:
+    summary_iterations = summary.get("iterations")
+    if not _is_real_int(summary_iterations):
         issues.append(
-            f"{spec['platform']}: iterations {summary.get('iterations')!r} "
+            f"{spec['platform']}: iterations {summary_iterations!r} is not an integer"
+        )
+    elif summary_iterations != spec["iterations"]:
+        issues.append(
+            f"{spec['platform']}: iterations {summary_iterations!r} "
             f"!= expected {spec['iterations']}"
         )
-    if summary.get("repeats") != spec["repeats"]:
+    summary_repeats = summary.get("repeats")
+    if not _is_real_int(summary_repeats):
         issues.append(
-            f"{spec['platform']}: repeats {summary.get('repeats')!r} "
+            f"{spec['platform']}: repeats {summary_repeats!r} is not an integer"
+        )
+    elif summary_repeats != spec["repeats"]:
+        issues.append(
+            f"{spec['platform']}: repeats {summary_repeats!r} "
             f"!= expected {spec['repeats']}"
         )
     status = str(summary.get("status"))
@@ -1142,12 +1258,72 @@ def _validate_summary(summary: Any, spec: dict) -> Tuple[str, List[str]]:
                 issues.append(f"{spec['platform']}: paired comparison is not an object")
                 continue
             repeat = pair.get("repeat")
-            if repeat != index:
+            if not _is_real_int(repeat):
                 issues.append(
                     f"{spec['platform']}: paired comparison repeat {repeat!r} "
-                    f"!= expected {index}"
+                    "is not an integer"
                 )
-            repeat_indices.add(repeat)
+            else:
+                if repeat != index:
+                    issues.append(
+                        f"{spec['platform']}: paired comparison repeat {repeat!r} "
+                        f"!= expected {index}"
+                    )
+                repeat_indices.add(repeat)
+            # Fatal evidence must be absent at both levels.  The summary
+            # builder flattens pair regressions into ``summary.regressions``,
+            # but accepting only the flattened copy lets a forged summary
+            # tuck audit_uncertain exclusively inside a pair.  Reject every
+            # pair-level fatal regression, uncertainty, and blocked cell here
+            # as well as at the summary level below.
+            pair_regressions = pair.get("regressions")
+            if pair_regressions is not None:
+                if not isinstance(pair_regressions, list):
+                    issues.append(
+                        f"{spec['platform']}: paired comparison {repeat!r} "
+                        "regressions are not a list"
+                    )
+                else:
+                    pair_fatal = _fatal_regressions(pair_regressions)
+                    invalid_pair_regressions = [
+                        regression
+                        for regression in pair_regressions
+                        if not isinstance(regression, dict)
+                    ]
+                    if invalid_pair_regressions:
+                        issues.append(
+                            f"{spec['platform']}: paired comparison {repeat!r} has "
+                            "a non-object regression entry"
+                        )
+                    if pair_fatal:
+                        issues.append(
+                            f"{spec['platform']}: paired comparison {repeat!r} lists "
+                            f"{len(pair_fatal)} fatal identity/outcome regression(s)"
+                        )
+            pair_uncertain = pair.get("uncertain")
+            if pair_uncertain is not None:
+                if not isinstance(pair_uncertain, list):
+                    issues.append(
+                        f"{spec['platform']}: paired comparison {repeat!r} uncertain "
+                        "evidence is not a list"
+                    )
+                elif pair_uncertain:
+                    issues.append(
+                        f"{spec['platform']}: paired comparison {repeat!r} lists "
+                        f"{len(pair_uncertain)} uncertain record(s)"
+                    )
+            pair_blocked = pair.get("blocked_cells")
+            if pair_blocked is not None:
+                if not isinstance(pair_blocked, list):
+                    issues.append(
+                        f"{spec['platform']}: paired comparison {repeat!r} blocked "
+                        "cells are not a list"
+                    )
+                elif pair_blocked:
+                    issues.append(
+                        f"{spec['platform']}: paired comparison {repeat!r} lists "
+                        "blocked mutation cell(s)"
+                    )
             if pair.get("available") is not True:
                 issues.append(
                     f"{spec['platform']}: paired comparison {repeat!r} is unavailable"
@@ -1166,14 +1342,26 @@ def _validate_summary(summary: Any, spec: dict) -> Tuple[str, List[str]]:
                     f"{spec['platform']}: paired comparison {repeat!r} arms are "
                     f"{a.get('arm')!r}/{b.get('arm')!r}, not 'a'/'b'"
                 )
-            if a.get("repeat") != repeat or b.get("repeat") != repeat:
+            a_repeat = a.get("repeat")
+            b_repeat = b.get("repeat")
+            if not _is_real_int(a_repeat) or not _is_real_int(b_repeat):
+                issues.append(
+                    f"{spec['platform']}: paired comparison {repeat!r} arm repeat "
+                    f"indices {a_repeat!r}/{b_repeat!r} are not integers"
+                )
+            elif a_repeat != repeat or b_repeat != repeat:
                 issues.append(
                     f"{spec['platform']}: paired comparison {repeat!r} arm repeat "
                     "indices do not match the pair"
                 )
             a_steps = a.get("step_count")
             b_steps = b.get("step_count")
-            if a_steps != spec["iterations"] or b_steps != spec["iterations"]:
+            if not _is_real_int(a_steps) or not _is_real_int(b_steps):
+                issues.append(
+                    f"{spec['platform']}: paired step count {a_steps!r}/{b_steps!r} "
+                    "is not an integer"
+                )
+            elif a_steps != spec["iterations"] or b_steps != spec["iterations"]:
                 issues.append(
                     f"{spec['platform']}: paired step count {a_steps!r}/{b_steps!r} "
                     f"!= expected {spec['iterations']}"
@@ -1234,39 +1422,70 @@ def _validate_summary(summary: Any, spec: dict) -> Tuple[str, List[str]]:
                 f"do not match expected 0..{spec['repeats'] - 1}"
             )
 
-    if summary.get("regressions"):
-        fatal = [
-            regression
-            for regression in summary.get("regressions") or []
-            if str(regression.get("metric", "")).startswith(FATAL_REGRESSION_METRICS)
-        ]
-        if fatal:
+    summary_regressions = summary.get("regressions")
+    if summary_regressions is not None:
+        if not isinstance(summary_regressions, list):
             issues.append(
-                f"{spec['platform']}: report lists {len(fatal)} fatal "
-                "identity/outcome regression(s)"
+                f"{spec['platform']}: report regressions is not a list"
             )
-    if summary.get("uncertain"):
-        issues.append(
-            f"{spec['platform']}: report lists {len(summary['uncertain'])} uncertain record(s)"
-        )
-    if summary.get("blocked_cells"):
-        issues.append(f"{spec['platform']}: report lists blocked mutation cell(s)")
+        else:
+            invalid_regressions = [
+                regression
+                for regression in summary_regressions
+                if not isinstance(regression, dict)
+            ]
+            if invalid_regressions:
+                issues.append(
+                    f"{spec['platform']}: report has a non-object regression entry"
+                )
+            fatal = _fatal_regressions(summary_regressions)
+            if fatal:
+                issues.append(
+                    f"{spec['platform']}: report lists {len(fatal)} fatal "
+                    "identity/outcome regression(s)"
+                )
+    summary_uncertain = summary.get("uncertain")
+    if summary_uncertain is not None:
+        if not isinstance(summary_uncertain, list):
+            issues.append(
+                f"{spec['platform']}: report uncertain is not a list"
+            )
+        elif summary_uncertain:
+            issues.append(
+                f"{spec['platform']}: report lists {len(summary_uncertain)} uncertain record(s)"
+            )
+    summary_blocked = summary.get("blocked_cells")
+    if summary_blocked is not None:
+        if not isinstance(summary_blocked, list):
+            issues.append(
+                f"{spec['platform']}: report blocked_cells is not a list"
+            )
+        elif summary_blocked:
+            issues.append(f"{spec['platform']}: report lists blocked mutation cell(s)")
     if summary.get("dedupe_only_ok") is not True:
         issues.append(f"{spec['platform']}: dedupe-only zero-rebuild evidence is not ok")
     return ("failed" if issues else "ok"), issues
 
 
-def _validate_blocker(blocker: Any, spec: dict) -> Tuple[str, List[str], str]:
+def _validate_blocker(
+    blocker: Any, spec: dict
+) -> Tuple[str, List[str], str, bool]:
+    """Validate an explicit shard blocker.
+
+    A blocker is not a general escape hatch.  Only the Windows ReFS shard has
+    an approved expected refusal, and that refusal must carry the exact native
+    status/reason/no-side-effect evidence plus an explicitly NOT RUN paired
+    experiment.  Every other platform must provide a validated summary.
+    """
+
     issues: List[str] = []
     if not isinstance(blocker, dict):
-        return "failed", ["shard blocker is not a JSON object"], ""
+        return "failed", ["shard blocker is not a JSON object"], "", False
     checks = {
         "schema": SHARD_SCHEMA,
         "kind": spec["kind"],
         "platform": spec["platform"],
         "fs": spec["fs"],
-        "iterations": spec["iterations"],
-        "repeats": spec["repeats"],
         "status": "blocked",
     }
     for field, expected in checks.items():
@@ -1275,8 +1494,19 @@ def _validate_blocker(blocker: Any, spec: dict) -> Tuple[str, List[str], str]:
                 f"{spec['platform']}: blocker {field} {blocker.get(field)!r} "
                 f"!= expected {expected!r}"
             )
+    for field in ("iterations", "repeats"):
+        value = blocker.get(field)
+        if not _is_real_int(value):
+            issues.append(
+                f"{spec['platform']}: blocker {field} {value!r} is not an integer"
+            )
+        elif value != spec[field]:
+            issues.append(
+                f"{spec['platform']}: blocker {field} {value!r} "
+                f"!= expected {spec[field]!r}"
+            )
     blocker_seed = blocker.get("seed")
-    if not isinstance(blocker_seed, int) or isinstance(blocker_seed, bool):
+    if not _is_real_int(blocker_seed):
         issues.append(f"{spec['platform']}: blocker lacks an integer seed")
     elif blocker_seed != spec["seed"]:
         issues.append(
@@ -1293,9 +1523,28 @@ def _validate_blocker(blocker: Any, spec: dict) -> Tuple[str, List[str], str]:
             f"{spec['platform']}: blocker build_outcome is {build_outcome!r}, "
             "not a successfully built blocked state"
         )
+    expected_refusal = False
+    if spec["platform"] == "windows-refs":
+        expected_refusal = True
+        if reason != WINDOWS_BLOCKED_REASON:
+            issues.append(
+                f"{spec['platform']}: blocker reason is not the exact Windows "
+                "NOT RUN expected-refusal reason"
+            )
+        issues.extend(
+            validate_native_refusal_evidence(
+                blocker.get("native_refusal"),
+                blocker.get("paired_space_experiment"),
+            )
+        )
+    else:
+        issues.append(
+            f"{spec['platform']}: only the Windows ReFS expected refusal may be "
+            "an explicit blocker"
+        )
     if issues:
-        return "failed", issues, ""
-    return "blocked", [], reason
+        return "failed", issues, "", False
+    return "blocked", [], reason, expected_refusal
 
 
 def merge_artifact_shards(
@@ -1368,6 +1617,7 @@ def merge_artifact_shards(
             "schedule_sha256": None,
             "artifact": artifact.name,
             "status": "incomplete",
+            "expected_refusal": False,
             "issues": [],
         }
         if summary_path:
@@ -1387,7 +1637,7 @@ def merge_artifact_shards(
                 entry["schedule_sha256"] = summary.get("schedule_sha256")
                 entry["summary"] = summary
                 runs.append(summary)
-                if isinstance(summary.get("seed"), int):
+                if _is_real_int(summary.get("seed")):
                     observed_seeds.append(int(summary["seed"]))
                 if status == "blocked":
                     blockers = (
@@ -1412,15 +1662,19 @@ def merge_artifact_shards(
                     f"{spec['platform']}: unreadable shard.json: {read_error}"
                 ]
                 reason = ""
+                expected_refusal = False
             else:
-                status, blocker_issues, reason = _validate_blocker(blocker, spec)
+                status, blocker_issues, reason, expected_refusal = _validate_blocker(
+                    blocker, spec
+                )
             entry["status"] = status
             entry["issues"] = blocker_issues
+            entry["expected_refusal"] = expected_refusal
             issues.extend(blocker_issues)
             if isinstance(blocker, dict):
                 entry["seed"] = blocker.get("seed")
                 entry["blocker"] = blocker
-                if isinstance(blocker.get("seed"), int):
+                if _is_real_int(blocker.get("seed")):
                     observed_seeds.append(int(blocker["seed"]))
             if status == "blocked":
                 blocked.append(
@@ -1499,7 +1753,22 @@ def merge_artifact_shards(
     elif status == "failed":
         exit_code = 1
     elif status == "blocked":
-        exit_code = 2
+        # The PR regression has exactly one approved expected refusal: the
+        # Windows ReFS shard proves the native --apply refusal and explicitly
+        # does not run the paired space experiment.  Accepting that assertion
+        # keeps the short regression meaningful without claiming a Windows
+        # pass.  Formal dispatch stays strict (exit 2) because the paired
+        # experiment is not run and no formal acceptance can be claimed.
+        expected_only = (
+            profile == "regression"
+            and bool(shards)
+            and all(
+                shard["status"] == "ok" or shard.get("expected_refusal")
+                for shard in shards
+            )
+            and any(shard.get("expected_refusal") for shard in shards)
+        )
+        exit_code = 0 if expected_only else 2
     elif status == "uncertain":
         exit_code = 3
     else:
@@ -1603,6 +1872,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out")
     p.set_defaults(func=cmd_spec)
 
+    p = sub.add_parser(
+        "windows-refusal",
+        help="verify the native Windows --apply refusal on an inert ReFS fixture",
+    )
+    p.add_argument("--root", required=True)
+    p.add_argument("--ferun-bin", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--kind", choices=("experiment", "regression"), required=True)
+    p.add_argument("--platform", default="windows-refs")
+    p.add_argument("--fs", default="refs")
+    p.add_argument("--seed", type=int, required=True)
+    p.add_argument("--iterations", type=int, required=True)
+    p.add_argument("--repeats", type=int, required=True)
+    p.add_argument("--runner-spec-base")
+    p.add_argument("--runner-spec-volume")
+    p.set_defaults(func=cmd_windows_refusal)
+
     p = sub.add_parser("prepare", help="clone pins, warm worktrees, make the initial snapshot")
     p.add_argument("--root", required=True)
     p.add_argument("--pins", default=str(DEFAULT_PINS))
@@ -1613,6 +1899,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--jobs", type=int, default=4)
     p.add_argument("--mode", choices=("formal", "local"), default="local")
     p.add_argument("--allow-missing-updates", action="store_true")
+    p.add_argument(
+        "--require-cargo-version",
+        default=None,
+        help="fail unless the effective fixture Cargo and rustc report exactly this version",
+    )
+    p.add_argument(
+        "--require-legacy-initial-locks",
+        action="store_true",
+        help="fail unless every initial target profile carries only .cargo-lock",
+    )
     p.set_defaults(func=cmd_prepare)
 
     p = sub.add_parser("run-arm", help="run one arm/repeat from a prepared snapshot")
@@ -1638,6 +1934,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ferun-bin")
     p.add_argument("--allow-apply", action="store_true")
     p.add_argument("--allow-missing-updates", action="store_true")
+    p.add_argument(
+        "--require-cargo-version",
+        default=None,
+        help="when preparing, fail unless the effective fixture Cargo/rustc is exactly this version",
+    )
+    p.add_argument(
+        "--require-legacy-initial-locks",
+        action="store_true",
+        help="when preparing, fail unless every initial target profile carries only .cargo-lock",
+    )
     p.set_defaults(func=cmd_all)
 
     p = sub.add_parser("summarize", help="write summary/artifact/regression reports")

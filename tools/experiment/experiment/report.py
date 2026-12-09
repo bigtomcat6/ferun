@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from . import EXPERIMENT_SCHEMA
-from .cargo import cargo_evidence_problem, cargo_step_invocations
+from .cargo import cargo_evidence_problem, cargo_fingerprint_staging_root, cargo_step_invocations
 from .util import (
     human_bytes,
     median,
@@ -189,6 +189,35 @@ def _command_mismatches(a: dict, b: dict) -> List[dict]:
     return mismatches
 
 
+def _redact_paths(value: Any) -> Any:
+    """Recursively shorten path-valued fields for a packaged summary."""
+    if isinstance(value, dict):
+        return {
+            key: (
+                Path(str(item)).name
+                if key in (
+                    "path",
+                    "worktree",
+                    "run",
+                    "snapshot",
+                    "source_snapshot",
+                    "isolated_from",
+                    "root",
+                )
+                and isinstance(item, str)
+                else (
+                    [Path(str(part)).name for part in item]
+                    if key == "argv" and isinstance(item, list)
+                    else _redact_paths(item)
+                )
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_paths(item) for item in value]
+    return value
+
+
 def _redact_fault(fault: Optional[dict]) -> Optional[dict]:
     """Strip absolute local paths from fault evidence in packaged summaries."""
     if not isinstance(fault, dict):
@@ -199,6 +228,32 @@ def _redact_fault(fault: Optional[dict]) -> Optional[dict]:
         if not isinstance(attempt, dict):
             continue
         clean = dict(attempt)
+        if isinstance(clean.get("freeze"), dict):
+            clean["freeze"] = _redact_paths(clean["freeze"])
+        if isinstance(clean.get("fixture"), dict):
+            clean["fixture"] = _redact_paths(clean["fixture"])
+        if isinstance(clean.get("calibration"), dict):
+            calibration = _redact_paths(clean["calibration"])
+            owned = calibration.get("owned_paths")
+            if isinstance(owned, list):
+                calibration["owned_paths"] = [
+                    Path(str(path)).name for path in owned
+                ]
+            clean["calibration"] = calibration
+        isolation = clean.get("isolation")
+        if isinstance(isolation, dict):
+            isolation = dict(isolation)
+            if isinstance(isolation.get("calibration"), dict):
+                isolation_calibration = _redact_paths(
+                    isolation["calibration"]
+                )
+                owned = isolation_calibration.get("owned_paths")
+                if isinstance(owned, list):
+                    isolation_calibration["owned_paths"] = [
+                        Path(str(path)).name for path in owned
+                    ]
+                isolation["calibration"] = isolation_calibration
+            clean["isolation"] = isolation
         argv = clean.get("argv")
         if isinstance(argv, list):
             clean["argv"] = [Path(str(item)).name for item in argv]
@@ -213,6 +268,58 @@ def _redact_fault(fault: Optional[dict]) -> Optional[dict]:
                 for item in evidence
                 if isinstance(item, dict)
             ]
+        recovery = clean.get("recovery")
+        if isinstance(recovery, dict):
+            redacted = dict(recovery)
+            if isinstance(redacted.get("fixture"), dict):
+                redacted["fixture"] = _redact_paths(redacted["fixture"])
+            if isinstance(redacted.get("freeze"), dict):
+                redacted["freeze"] = _redact_paths(redacted["freeze"])
+            checkpoint = redacted.get("checkpoint")
+            if isinstance(checkpoint, dict):
+                checkpoint = dict(checkpoint)
+                if checkpoint.get("marker_path"):
+                    checkpoint["marker_path"] = Path(str(checkpoint["marker_path"])).name
+                after_build = checkpoint.get("after_build")
+                if isinstance(after_build, dict) and after_build.get("marker_path"):
+                    after_build = dict(after_build)
+                    after_build["marker_path"] = Path(str(after_build["marker_path"])).name
+                    checkpoint["after_build"] = after_build
+                redacted["checkpoint"] = checkpoint
+            mutant = redacted.get("staged_mutant")
+            if isinstance(mutant, dict) and mutant.get("marker_path"):
+                mutant = dict(mutant)
+                mutant["marker_path"] = Path(str(mutant["marker_path"])).name
+                redacted["staged_mutant"] = mutant
+            affected = redacted.get("affected_worktree")
+            if isinstance(affected, dict) and affected.get("path"):
+                affected = dict(affected)
+                affected["path"] = Path(str(affected["path"])).name
+                redacted["affected_worktree"] = affected
+            destinations = redacted.get("destinations")
+            if isinstance(destinations, dict):
+                destinations = dict(destinations)
+                for key in ("committed", "changed"):
+                    value = destinations.get(key)
+                    if isinstance(value, list):
+                        destinations[key] = [
+                            Path(str(item)).name if not isinstance(item, dict) else
+                            {**item, "path": Path(str(item.get("path") or "")).name}
+                            for item in value
+                        ]
+                redacted["destinations"] = destinations
+            for key in ("baseline_build", "warm_build"):
+                build = redacted.get(key)
+                if not isinstance(build, dict):
+                    continue
+                build = dict(build)
+                argv = build.get("argv")
+                if isinstance(argv, list):
+                    build["argv"] = [Path(str(item)).name for item in argv]
+                if build.get("worktree"):
+                    build["worktree"] = Path(str(build["worktree"])).name
+                redacted[key] = build
+            clean["recovery"] = redacted
         attempts.append(clean)
     result["attempts"] = attempts
     return result
@@ -251,6 +358,21 @@ def _arm_metrics(arm: dict) -> dict:
                         "uncertain": audit.get("uncertain"),
                     }
                 )
+    background = arm.get("concurrent_maintenance_results") or []
+    for item in background:
+        if not isinstance(item, dict):
+            continue
+        if item.get("error") or item.get("audit_ok") is not True:
+            audit_uncertain.append(
+                {
+                    "step": item.get("sequence"),
+                    "command": item.get("command"),
+                    "scope": "maintenance-background",
+                    "invocation_id": item.get("invocation_id"),
+                    "error": item.get("error"),
+                    "uncertain": item.get("audit_uncertain"),
+                }
+            )
     total = sum(_step_duration(s) for s in steps)
     tests_passed = 0
     tests_failed = 0
@@ -333,6 +455,10 @@ def _arm_metrics(arm: dict) -> dict:
         "build_faults": _redact_fault(arm.get("build_faults")),
         "maintenance_invocations": arm.get("maintenance_invocations"),
         "concurrent_maintenance": arm.get("concurrent_maintenance"),
+        "concurrent_maintenance_results": len(background),
+        "scheduled_dedupe_overlap": arm.get("scheduled_dedupe_overlap"),
+        "audit_outcomes": (arm.get("audit_totals") or {}).get("outcomes") or {},
+        "native_refusals": (arm.get("audit_totals") or {}).get("native_refusals") or 0,
         "concurrent_maintenance_stop": arm.get("concurrent_maintenance_stop"),
         "apply_capability": arm.get("apply_capability"),
         "audit_uncertain": audit_uncertain,
@@ -433,6 +559,15 @@ def _compare_pair(a: Optional[dict], b: Optional[dict]) -> dict:
                 "detail": "dedupe-kill cell did not land the required checkpoints",
             }
         )
+    for label, metrics in (("A", am), ("B", bm)):
+        control = metrics.get("scheduled_dedupe_overlap")
+        if isinstance(control, dict) and control.get("ok") is not True:
+            regressions.append(
+                {
+                    "metric": "dedupe_overlap_control",
+                    "detail": f"{label} scheduled ordinary Cargo/dedupe overlap was not real: {control}",
+                }
+            )
     if bm["audit_uncertain"]:
         regressions.append(
             {
@@ -487,7 +622,13 @@ def build_summary(context: Dict[str, Any], arms: Sequence[dict], dedupe_only: Op
         for regression in (pair.get("regressions") or [])
         if str(regression.get("metric")) == "command_series_sha256"
         or str(regression.get("metric")).startswith(
-            ("command_series.", "build_kill_match", "audit_uncertain", "arm_failure")
+            (
+                "command_series.",
+                "build_kill_match",
+                "audit_uncertain",
+                "arm_failure",
+                "dedupe_overlap_control",
+            )
         )
         or str(regression.get("metric")) == "dedupe_fault_cell"
     ]
@@ -530,6 +671,8 @@ def build_summary(context: Dict[str, Any], arms: Sequence[dict], dedupe_only: Op
                 )
             )
         ]
+    fixture_toolchain = context.get("fixture_toolchain")
+    initial_lock_protocol = context.get("initial_lock_protocol")
     mode = context.get("mode") or "unspecified"
     if mode in ("formal", "smoke"):
         blockers = [
@@ -589,6 +732,10 @@ def build_summary(context: Dict[str, Any], arms: Sequence[dict], dedupe_only: Op
             "logs": str(Path(context["root"]) / "logs"),
         },
     }
+    if fixture_toolchain:
+        summary["fixture_toolchain"] = fixture_toolchain
+    if initial_lock_protocol:
+        summary["initial_lock_protocol"] = initial_lock_protocol
     return summary
 
 
@@ -603,6 +750,21 @@ def render_summary_markdown(summary: dict) -> str:
     lines.append(f"- Schedule SHA-256: `{summary.get('schedule_sha256')}`")
     snap = summary.get("snapshot") or {}
     lines.append(f"- Initial snapshot: `{snap.get('method')}` ({snap.get('counts')})")
+    fixture = summary.get("fixture_toolchain") or {}
+    if fixture:
+        cargo_line = str((fixture.get("cargo") or {}).get("stdout") or "missing")
+        rustc_line = str((fixture.get("rustc") or {}).get("stdout") or "missing")
+        clippy_line = str((fixture.get("clippy") or {}).get("stdout") or "missing")
+        lines.append(f"- Fixture Cargo: `{cargo_line.splitlines()[0]}` (`{fixture.get('cargo_bin')}`)")
+        lines.append(f"- Fixture rustc: `{rustc_line.splitlines()[0]}` (`{fixture.get('rustc_bin')}`)")
+        lines.append(f"- Fixture clippy: `{clippy_line.splitlines()[0]}` (`{fixture.get('clippy_bin')}`)")
+    protocol = summary.get("initial_lock_protocol") or {}
+    if protocol:
+        lines.append(
+            f"- Initial fixture lock protocol: `{protocol.get('kind')}` across "
+            f"{protocol.get('profile_count')} profile(s); "
+            f"no transitional companion locks"
+        )
     lines.append("")
     lines.append("## Arms\n")
     lines.append("| Repeat | Arm | Status | Steps | Step wall (s) | Maint. (s) | Tests pass/fail | Fresh/compiled artifacts | DF peak / final |")
@@ -678,6 +840,19 @@ def render_summary_markdown(summary: dict) -> str:
             )
     lines.append("")
     lines.append("## Audit attribution\n")
+    native_refusals = sum(
+        int((arm.get("native_refusals") or 0))
+        for arm in summary.get("arms") or []
+    )
+    background_invocations = sum(
+        int((arm.get("concurrent_maintenance_results") or 0))
+        for arm in summary.get("arms") or []
+    )
+    lines.append(
+        f"- Native Cargo-busy refusals (expected, not executions/audit operations): "
+        f"{native_refusals}"
+    )
+    lines.append(f"- Background maintenance invocations accounted: {background_invocations}")
     if not summary.get("uncertain"):
         lines.append("No uncertain or unattributed audit records.\n")
     else:
@@ -732,6 +907,28 @@ def render_repro_markdown(summary: dict) -> str:
         f"- Schedule SHA-256: `{summary.get('schedule_sha256')}`",
         f"- Schedule file: `{ctx.get('schedule')}`",
         "",
+    ]
+    fixture = summary.get("fixture_toolchain") or {}
+    protocol = summary.get("initial_lock_protocol") or {}
+    if fixture or protocol:
+        lines += ["## Fixture toolchain and initial lock protocol", ""]
+        if fixture:
+            cargo_line = str((fixture.get("cargo") or {}).get("stdout") or "missing")
+            rustc_line = str((fixture.get("rustc") or {}).get("stdout") or "missing")
+            clippy_line = str((fixture.get("clippy") or {}).get("stdout") or "missing")
+            lines += [
+                f"- Cargo: `{cargo_line.splitlines()[0]}` (`{fixture.get('cargo_bin')}`)",
+                f"- rustc: `{rustc_line.splitlines()[0]}` (`{fixture.get('rustc_bin')}`)",
+                f"- clippy: `{clippy_line.splitlines()[0]}` (`{fixture.get('clippy_bin')}`)",
+            ]
+        if protocol:
+            lines += [
+                f"- Initial lock protocol: `{protocol.get('kind')}` across "
+                f"{protocol.get('profile_count')} profile(s); every recorded profile "
+                "carries only `.cargo-lock`",
+            ]
+        lines.append("")
+    lines += [
         "## Local smoke (generated temporary directory only)",
         "",
         "```bash",
@@ -778,12 +975,178 @@ def render_repro_markdown(summary: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+ARTIFACT_SCHEMA = "ferun.experiment.artifact/v1"
+ARTIFACT_BUNDLE_STATUS_SCHEMA = "ferun.experiment.bundle-status/v1"
+
+
+def _device(path: Path) -> int:
+    return path.stat().st_dev
+
+
+def _open_ancestor(path: Path) -> Path:
+    current = path
+    while True:
+        try:
+            current.lstat()
+            return current
+        except FileNotFoundError:
+            parent = current.parent
+            if parent == current:
+                raise
+            current = parent
+
+
+def validate_artifact_destination(
+    destination: os.PathLike,
+    measured_root: os.PathLike,
+) -> Path:
+    """Validate an explicit off-run artifact bundle before creating it.
+
+    The bundle must not be inside the measured experiment tree, must not
+    contain it, and must be created on an independent device so packaging
+    cannot inflate the measured APFS/loop volume.
+    """
+    raw = Path(destination).absolute()
+    if any(part == ".." for part in raw.parts):
+        raise RuntimeError(f"artifact bundle path contains a '..' component: {raw}")
+    measured = Path(measured_root).resolve(strict=True)
+    try:
+        ancestor = _open_ancestor(raw)
+        resolved_ancestor = ancestor.resolve(strict=True)
+    except OSError as err:
+        raise RuntimeError(
+            f"cannot resolve the artifact bundle destination {raw}: {err}"
+        ) from err
+    if raw == ancestor:
+        intended = resolved_ancestor
+    else:
+        intended = resolved_ancestor / raw.relative_to(ancestor)
+    if intended == measured or intended.is_relative_to(measured):
+        raise RuntimeError(
+            "artifact bundle must be outside the measured experiment tree: "
+            f"{intended} is inside {measured}"
+        )
+    if measured.is_relative_to(intended):
+        raise RuntimeError(
+            "artifact bundle must not contain the measured experiment tree: "
+            f"{intended} contains {measured}"
+        )
+    try:
+        if _device(resolved_ancestor) == _device(measured):
+            raise RuntimeError(
+                "artifact bundle is on the measured device; refusing to create "
+                f"packaging copies there ({intended})"
+            )
+    except OSError as err:
+        raise RuntimeError(
+            f"cannot inspect the artifact bundle filesystem: {err}"
+        ) from err
+    if intended.is_symlink():
+        raise RuntimeError(f"artifact bundle destination is a symlink: {intended}")
+    if intended.exists() and not intended.is_dir():
+        raise RuntimeError(
+            f"artifact bundle destination is not a directory: {intended}"
+        )
+    return intended
+
+
+def _prepare_artifact_dir(artifact_dir: Path) -> None:
+    if artifact_dir.is_symlink():
+        raise RuntimeError(f"artifact directory is a symlink: {artifact_dir}")
+    if artifact_dir.exists() and not artifact_dir.is_dir():
+        raise RuntimeError(f"artifact path is not a directory: {artifact_dir}")
+    if artifact_dir.exists():
+        shutil.rmtree(artifact_dir)
+    artifact_dir.mkdir(parents=True)
+
+
+def _populate_artifact(
+    artifact_dir: Path,
+    root: Path,
+    *,
+    fingerprint_staging: Optional[Path] = None,
+) -> None:
+    for rel in (
+        "summary.json",
+        "summary.md",
+        "repro.md",
+        "regression-repro.md",
+        "experiment.json",
+        "prepare.json",
+        "schedule.json",
+        "pins.json",
+    ):
+        src = root / rel
+        if src.exists():
+            shutil.copy2(src, artifact_dir / rel)
+    for sub in ("specs", "results"):
+        src = root / sub
+        if src.exists():
+            dst = artifact_dir / sub
+            shutil.copytree(src, dst, symlinks=True)
+    # Raw logs can be large; keep only a bounded tail per file and the
+    # complete audit JSONL files.
+    logs_src = root / "logs"
+    logs_dst = artifact_dir / "logs"
+    if logs_src.exists():
+        for path in logs_src.rglob("*"):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(logs_src)
+            dest = logs_dst / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if path.suffix.lower() in (".jsonl", ".log") or path.name.endswith(
+                (".stdout", ".stderr")
+            ):
+                # Keep the artifact bounded; complete audit JSONL lives
+                # under results/ and is copied in full there.
+                if path.stat().st_size > 512 * 1024:
+                    with path.open("rb") as handle:
+                        handle.seek(-256 * 1024, 2)
+                        data = b"[truncated tail]\n" + handle.read()
+                    dest.write_bytes(data)
+                else:
+                    shutil.copy2(path, dest)
+    # Measured Cargo fingerprint traces and calibration Cargo logs were
+    # written off-volume. Copy that staging tree into the prepared bundle.
+    if fingerprint_staging is not None and fingerprint_staging.is_dir():
+        shutil.copytree(
+            fingerprint_staging,
+            artifact_dir / "cargo-fingerprint",
+            symlinks=True,
+        )
+
+
+def _write_artifact_manifest(artifact_dir: Path) -> List[dict]:
+    manifest_entries = []
+    for path in sorted(artifact_dir.rglob("*")):
+        if path.is_file():
+            manifest_entries.append(
+                {
+                    "path": str(path.relative_to(artifact_dir)),
+                    "size": path.stat().st_size,
+                    "sha256": sha256_file(path),
+                }
+            )
+    write_json(
+        artifact_dir / "artifact-manifest.json",
+        {
+            "schema": ARTIFACT_SCHEMA,
+            "generated_at": utc_now_iso(),
+            "root": str(artifact_dir),
+            "files": manifest_entries,
+        },
+    )
+    return manifest_entries
+
+
 def write_reports(
     context: Dict[str, Any],
     arms: Sequence[dict],
     dedupe_only: Optional[dict],
     *,
     artifact: bool = True,
+    artifact_root: Optional[os.PathLike] = None,
 ) -> dict:
     root = Path(context["root"])
     summary = build_summary(context, arms, dedupe_only)
@@ -792,77 +1155,75 @@ def write_reports(
     (root / "regression-repro.md").write_text(render_repro_markdown(summary), encoding="utf-8")
     (root / "repro.md").write_text(render_repro_markdown(summary), encoding="utf-8")
     if artifact:
-        artifact_dir = root / "artifact"
-        if artifact_dir.exists():
-            shutil.rmtree(artifact_dir)
-        artifact_dir.mkdir(parents=True)
-        for rel in (
-            "summary.json",
-            "summary.md",
-            "repro.md",
-            "regression-repro.md",
-            "experiment.json",
-            "prepare.json",
-            "schedule.json",
-            "pins.json",
-        ):
-            src = root / rel
-            if src.exists():
-                shutil.copy2(src, artifact_dir / rel)
-        for sub in ("specs", "results"):
-            src = root / sub
-            if src.exists():
-                dst = artifact_dir / sub
-                shutil.copytree(src, dst, symlinks=True)
-        # Raw logs can be large; keep only a bounded tail per file and the
-        # complete audit JSONL files.
-        logs_src = root / "logs"
-        logs_dst = artifact_dir / "logs"
-        if logs_src.exists():
-            for path in logs_src.rglob("*"):
-                if not path.is_file():
-                    continue
-                rel = path.relative_to(logs_src)
-                dest = logs_dst / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                if path.suffix.lower() in (".jsonl", ".log") or path.name.endswith(
-                    (".stdout", ".stderr")
-                ):
-                    # Keep the artifact bounded; complete audit JSONL lives
-                    # under results/ and is copied in full there.
-                    if path.stat().st_size > 512 * 1024:
-                        with path.open("rb") as handle:
-                            handle.seek(-256 * 1024, 2)
-                            data = b"[truncated tail]\n" + handle.read()
-                        dest.write_bytes(data)
-                    else:
-                        shutil.copy2(path, dest)
-        manifest_entries = []
-        for path in sorted(artifact_dir.rglob("*")):
-            if path.is_file():
-                manifest_entries.append(
-                    {
-                        "path": str(path.relative_to(artifact_dir)),
-                        "size": path.stat().st_size,
-                        "sha256": sha256_file(path),
-                    }
-                )
-        write_json(
-            artifact_dir / "artifact-manifest.json",
-            {
-                "schema": "ferun.experiment.artifact/v1",
-                "generated_at": utc_now_iso(),
-                "root": str(artifact_dir),
-                "files": manifest_entries,
-            },
+        if artifact_root is None:
+            artifact_dir = root / "artifact"
+        else:
+            artifact_dir = validate_artifact_destination(artifact_root, root)
+        _prepare_artifact_dir(artifact_dir)
+        fingerprint_staging = (
+            cargo_fingerprint_staging_root(artifact_root)
+            if artifact_root is not None
+            else None
+        )
+        _populate_artifact(
+            artifact_dir, root, fingerprint_staging=fingerprint_staging
         )
         summary["artifact"] = {
             "root": str(artifact_dir),
             "manifest": str(artifact_dir / "artifact-manifest.json"),
-            "files": len(manifest_entries),
+            "files": 0,
         }
         write_json(root / "summary.json", summary)
+        if (artifact_dir / "summary.json").exists():
+            write_json(artifact_dir / "summary.json", summary)
+        manifest_entries = _write_artifact_manifest(artifact_dir)
+        summary["artifact"]["files"] = len(manifest_entries)
+        write_json(root / "summary.json", summary)
+        if (artifact_dir / "summary.json").exists():
+            write_json(artifact_dir / "summary.json", summary)
+            # Keep the manifest consistent with the rewritten summary.
+            _write_artifact_manifest(artifact_dir)
     return summary
+
+
+def publish_failed_bundle(
+    context: Dict[str, Any],
+    error: BaseException,
+    artifact_root: os.PathLike,
+) -> Dict[str, Any]:
+    """Publish whatever evidence exists even when ``all`` fails early.
+
+    The bundle is created directly on the caller-supplied off-volume
+    destination.  No summary is fabricated: a bundle-status record states the
+    failure, and any already-written results/logs/specs are copied for
+    inspection.
+    """
+    root = Path(context["root"])
+    artifact_dir = validate_artifact_destination(artifact_root, root)
+    _prepare_artifact_dir(artifact_dir)
+    status = {
+        "schema": ARTIFACT_BUNDLE_STATUS_SCHEMA,
+        "status": "failed",
+        "generated_at": utc_now_iso(),
+        "error": str(error),
+        "root": str(artifact_dir),
+        "measured_root": str(root),
+    }
+    write_json(artifact_dir / "bundle-status.json", status)
+    _populate_artifact(
+        artifact_dir,
+        root,
+        fingerprint_staging=cargo_fingerprint_staging_root(artifact_root),
+    )
+    manifest_entries = _write_artifact_manifest(artifact_dir)
+    return {
+        "schema": ARTIFACT_BUNDLE_STATUS_SCHEMA,
+        "status": "failed",
+        "error": str(error),
+        "root": str(artifact_dir),
+        "manifest": str(artifact_dir / "artifact-manifest.json"),
+        "files": len(manifest_entries),
+    }
 
 
 def load_results(root: os.PathLike) -> tuple[dict, List[dict], Optional[dict]]:
