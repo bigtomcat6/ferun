@@ -1,0 +1,295 @@
+# Hosted measurement of the Cargo maintenance wait.
+#
+# Measurement-only: this workflow itself never runs Ferun install, seed,
+# maintain, apply, or a launchd/systemd scheduler. It builds the unchanged
+# Ferun binary in release mode with the exact Rust 1.100.1 host toolchain and
+# then runs `tools/maintenance-wait/measure.py` once on a GitHub-hosted Intel
+# macOS runner.
+#
+# The single job is restricted to a draft pull request from the exact
+# first-party measurement branch into main, and only in this repository. Fork
+# and unrelated pull requests are excluded by the head-repo/head-ref guards.
+# There are no secrets, no pull_request_target trigger, no repository-write
+# permissions, and actions are pinned to full commit SHAs. Raw measurement
+# output is uploaded with `if: always()` so partial records survive a failed or
+# timed-out benchmark. The measurement (including TERM grace) ends 12 minutes
+# before the first-step deadline estimate to allow for runner setup, summary,
+# and upload.
+
+name: cargo-maintenance-wait
+
+on:
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-maintenance-wait:
+    name: cargo-maintenance-wait
+    if: >-
+      github.repository == 'bigtomcat6/ferun' &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'measure/cargo-maintenance-wait' &&
+      github.event.pull_request.draft == true
+    runs-on: macos-26-intel
+    timeout-minutes: 65
+    steps:
+      - name: Runner info (first step)
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'MEASURE_JOB_DEADLINE_EPOCH=%s\n' "$(( $(date +%s) + 64 * 60 ))" >>"$GITHUB_ENV"
+          echo "runner=${RUNNER_NAME:-unknown} os=${RUNNER_OS:-unknown} arch=${RUNNER_ARCH:-unknown} image=${ImageOS:-unknown}"
+          uname -a
+          sw_vers || true
+          sysctl -n hw.ncpu hw.memsize || true
+          df -kP /
+          df -kP "$RUNNER_TEMP"
+          test "$(uname -m)" = "x86_64"
+
+      - name: Require the exact measurement branch
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          head_repo="${{ github.event.pull_request.head.repo.full_name }}"
+          draft="${{ github.event.pull_request.draft }}"
+          printf 'event=%s repository=%s head_ref=%s base_ref=%s head_repo=%s draft=%s\n' \
+            "${GITHUB_EVENT_NAME:-<unset>}" \
+            "${GITHUB_REPOSITORY:-<unset>}" \
+            "${GITHUB_HEAD_REF:-<unset>}" \
+            "${GITHUB_BASE_REF:-<unset>}" \
+            "$head_repo" \
+            "$draft"
+          if ! [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" ]]; then
+            echo "::error::refusing to measure event '${GITHUB_EVENT_NAME:-<unset>}': expected 'pull_request'"
+            exit 1
+          fi
+          if ! [[ "${GITHUB_REPOSITORY:-}" == "bigtomcat6/ferun" ]]; then
+            echo "::error::refusing to measure repository '${GITHUB_REPOSITORY:-<unset>}': expected exactly 'bigtomcat6/ferun'"
+            exit 1
+          fi
+          if ! [[ "$head_repo" == "${GITHUB_REPOSITORY:-}" ]]; then
+            echo "::error::refusing to measure cross-repository head '$head_repo': expected '${GITHUB_REPOSITORY:-<unset>}'"
+            exit 1
+          fi
+          if ! [[ "${GITHUB_HEAD_REF:-}" == "measure/cargo-maintenance-wait" ]]; then
+            echo "::error::refusing to measure branch '${GITHUB_HEAD_REF:-<unset>}': expected exactly 'measure/cargo-maintenance-wait' (case-sensitive)"
+            exit 1
+          fi
+          if ! [[ "${GITHUB_BASE_REF:-}" == "main" ]]; then
+            echo "::error::refusing to measure into base '${GITHUB_BASE_REF:-<unset>}': expected 'main'"
+            exit 1
+          fi
+
+      - name: Check out the pull-request head
+        timeout-minutes: 3
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Install exact Rust 1.100.1
+        timeout-minutes: 7
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          cargo_bin="$(rustup which --toolchain 1.100.1 cargo)"
+          rustc_bin="$(rustup which --toolchain 1.100.1 rustc)"
+          case "$cargo_bin" in
+            /*) ;;
+            *) echo "::error::cargo path is not absolute: $cargo_bin"; exit 1 ;;
+          esac
+          case "$rustc_bin" in
+            /*) ;;
+            *) echo "::error::rustc path is not absolute: $rustc_bin"; exit 1 ;;
+          esac
+          cargo_version="$("$cargo_bin" --version)"
+          rustc_version="$("$rustc_bin" -vV)"
+          printf '%s\n' "$cargo_version"
+          printf '%s\n' "$rustc_version"
+          case "$cargo_version" in
+            "cargo 1.100.1 "*) ;;
+            *)
+              echo "::error::expected cargo 1.100.1, got: $cargo_version"
+              exit 1
+              ;;
+          esac
+          case "$rustc_version" in
+            *"release: 1.100.1"*) ;;
+            *)
+              echo "::error::expected rustc 1.100.1"
+              exit 1
+              ;;
+          esac
+          host="$(printf '%s\n' "$rustc_version" | awk -F': ' '/^host: / {print $2}' | head -n 1)"
+          test "$host" = "x86_64-apple-darwin"
+          {
+            printf 'MEASURE_CARGO=%s\n' "$cargo_bin"
+            printf 'MEASURE_RUSTC=%s\n' "$rustc_bin"
+          } >>"$GITHUB_ENV"
+
+      - name: Verify the locked workspace with the exact Cargo
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset CI
+          unset RUSTC_BOOTSTRAP RUSTUP_HOME RUSTUP_TOOLCHAIN
+          unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+          unset CARGO_BUILD_RUSTFLAGS CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTDOC
+          unset CARGO_TARGET_DIR CARGO_BUILD_TARGET CARGO_BUILD_BUILD_DIR CARGO_INCREMENTAL
+          # `--no-deps` validates the manifest and lock under the exact
+          # toolchain without duplicating the dependency fetch performed by
+          # the build below.
+          "$MEASURE_CARGO" metadata --locked --no-deps --format-version 1 >/dev/null
+
+      - name: Build the unchanged Ferun binary (release)
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset CI
+          unset RUSTC_BOOTSTRAP RUSTUP_HOME RUSTUP_TOOLCHAIN
+          unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+          unset CARGO_BUILD_RUSTFLAGS CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTDOC
+          unset CARGO_TARGET_DIR CARGO_BUILD_TARGET CARGO_BUILD_BUILD_DIR CARGO_INCREMENTAL
+          cargo_bin_dir="$(dirname "$MEASURE_CARGO")"
+          toolchain_bin="$(dirname "$MEASURE_RUSTC")"
+          export PATH="$cargo_bin_dir:$toolchain_bin:$PATH"
+          export RUSTC="$MEASURE_RUSTC"
+          export RUSTDOC="$toolchain_bin/rustdoc"
+          "$MEASURE_CARGO" build --locked --release --bin ferun
+          binary="$GITHUB_WORKSPACE/target/release/ferun"
+          test -f "$binary"
+          test -x "$binary"
+          file "$binary"
+          shasum -a 256 "$binary"
+
+      - name: Prepare fresh measurement directories
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/cargo-maintenance-wait" \
+            "$RUNNER_TEMP/cargo-maintenance-wait-results"
+          mkdir -p "$RUNNER_TEMP/cargo-maintenance-wait-results"
+          du -sh "$RUNNER_TEMP/cargo-maintenance-wait-results"
+
+      - name: Measure the Cargo maintenance wait
+        id: measure
+        timeout-minutes: 42
+        shell: bash
+        env:
+          MEASURE_FERUN: ${{ github.workspace }}/target/release/ferun
+          MEASURE_ROOT: ${{ runner.temp }}/cargo-maintenance-wait
+          MEASURE_OUT: ${{ runner.temp }}/cargo-maintenance-wait-results
+        run: |
+          set -euo pipefail
+          : "${MEASURE_CARGO:?MEASURE_CARGO is missing}"
+          : "${MEASURE_RUSTC:?MEASURE_RUSTC is missing}"
+          case "$MEASURE_CARGO" in
+            /*) ;;
+            *) echo "::error::MEASURE_CARGO is not absolute: $MEASURE_CARGO"; exit 1 ;;
+          esac
+          case "$MEASURE_RUSTC" in
+            /*) ;;
+            *) echo "::error::MEASURE_RUSTC is not absolute: $MEASURE_RUSTC"; exit 1 ;;
+          esac
+          test -x "$MEASURE_FERUN"
+          unset CI
+          unset RUSTC_BOOTSTRAP RUSTUP_HOME RUSTUP_TOOLCHAIN
+          unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+          unset CARGO_BUILD_RUSTFLAGS CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTDOC
+          unset CARGO_TARGET_DIR CARGO_BUILD_TARGET CARGO_BUILD_BUILD_DIR CARGO_INCREMENTAL
+          cargo_bin_dir="$(dirname "$MEASURE_CARGO")"
+          toolchain_bin="$(dirname "$MEASURE_RUSTC")"
+          export PATH="$cargo_bin_dir:$toolchain_bin:$PATH"
+          export RUSTC="$MEASURE_RUSTC"
+          export RUSTDOC="$toolchain_bin/rustdoc"
+          mkdir -p "$MEASURE_OUT"
+          # The 64-minute estimate is set after runner setup; budget 7 minutes
+          # for summary/upload and 5 more for the setup offset and overhead.
+          deadline="${MEASURE_JOB_DEADLINE_EPOCH:?MEASURE_JOB_DEADLINE_EPOCH is missing}"
+          now="$(date +%s)"
+          reserve_seconds=$((12 * 60))
+          term_grace_seconds=30
+          max_measure_seconds=$((40 * 60))
+          remaining=$((deadline - now - reserve_seconds))
+          if [ "$remaining" -lt "$((60 + term_grace_seconds))" ]; then
+            echo "::error::only $((deadline - now))s remain before the estimated job deadline; need ${reserve_seconds}s for post-steps plus measurement and TERM grace"
+            exit 1
+          fi
+          if [ "$remaining" -gt "$max_measure_seconds" ]; then
+            budget="$max_measure_seconds"
+          else
+            budget="$remaining"
+          fi
+          echo "measurement budget: ${budget}s (including TERM grace); estimated job deadline in $((deadline - now))s; reserve ${reserve_seconds}s"
+          python3 - "$((now + budget))" "$term_grace_seconds" <<'PY'
+          import os
+          import subprocess
+          import sys
+          import time
+
+          stop_at = time.monotonic() + (int(sys.argv[1]) - time.time())
+          term_grace = int(sys.argv[2])
+          child_env = dict(os.environ)
+          child_env["MEASURE_WRAPPER_STOP_EPOCH"] = str(int(sys.argv[1]))
+          process = subprocess.Popen(
+              [sys.executable, "tools/maintenance-wait/measure.py"],
+              stdin=subprocess.DEVNULL,
+              env=child_env,
+          )
+          try:
+              returncode = process.wait(timeout=max(0, stop_at - term_grace - time.monotonic()))
+          except subprocess.TimeoutExpired:
+              print(
+                  "measurement reached its TERM deadline; sending SIGTERM",
+                  file=sys.stderr,
+              )
+              process.terminate()
+              try:
+                  process.wait(timeout=max(0, stop_at - time.monotonic()))
+              except subprocess.TimeoutExpired:
+                  print(
+                      "measurement ignored SIGTERM; sending SIGKILL",
+                      file=sys.stderr,
+                  )
+                  process.kill()
+              sys.exit(124)
+          sys.exit(returncode)
+          PY
+
+      - name: Publish the measurement summary
+        if: always()
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          summary="$RUNNER_TEMP/cargo-maintenance-wait-results/summary.md"
+          if [ -f "$summary" ]; then
+            cat "$summary" >>"$GITHUB_STEP_SUMMARY"
+          else
+            printf 'No summary.md was produced; inspect the uploaded raw records.\n' \
+              >>"$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload measurement artifacts
+        if: always()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cargo-maintenance-wait-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cargo-maintenance-wait-results
+          if-no-files-found: warn
+          retention-days: 30
