@@ -268,13 +268,38 @@ def parse_one_json(text: str) -> Any:
     stripped = text.strip()
     if not stripped:
         return None
-    value, end = decoder.raw_decode(stripped)
+    try:
+        value, end = decoder.raw_decode(stripped)
+    except json.JSONDecodeError:
+        raise MeasureError(
+            "artifact is not one complete JSON value; "
+            f"observed {observed_text(stripped)}"
+        ) from None
     if stripped[end:].strip():
         raise MeasureError(
             "artifact contains more than one JSON value; "
             f"observed {observed_text(stripped)}"
         )
     return value
+
+
+def finalize_stdout_snapshot(
+    path: str, stdout: bytes
+) -> tuple[Optional[Any], Optional[str]]:
+    """Persist the owned final stdout, then validate it as one JSON value.
+
+    The raw bytes are written *before* parsing so a malformed, truncated, or
+    appended final object still leaves the exact observed stream on disk for
+    bounded diagnostics; validation itself stays fail-closed.  Callers must
+    re-read the verified owned log and pass those bytes here after the process
+    exits instead of trusting a prefix cached during polling.
+    """
+
+    atomic_write(path, stdout, 0o600)
+    try:
+        return parse_one_json(stdout.decode("utf-8", "replace")), None
+    except MeasureError as parse_error:
+        return None, str(parse_error)
 
 
 def parse_maybe_complete(text: str) -> Optional[Any]:
@@ -2730,36 +2755,43 @@ class MaintenanceController:
                     maintenance_timed_out = True
                     break
                 time.sleep(0.05)
-            if envelope is None:
-                # One final read after process exit.
-                appended, read_error = read_appended_log(
-                    self.install.stdout_path, stdout_identity, stdout_prefix_size
-                )
-                if appended is not None:
-                    stdout_appended = appended
-                if read_error is not None:
-                    error = read_error
-                else:
-                    try:
-                        envelope = parse_one_json(stdout_appended.decode("utf-8", "replace"))
-                    except MeasureError as parse_error:
-                        error = str(parse_error)
+            # Always re-read the final owned stdout after the process exits.
+            # Polling may have observed a complete envelope and then the
+            # process appended bytes before the liveness check; the final
+            # snapshot is the authority for sample eligibility, so never trust
+            # a prefix cached during polling.
+            appended, read_error = read_appended_log(
+                self.install.stdout_path, stdout_identity, stdout_prefix_size
+            )
+            if appended is not None:
+                stdout_appended = appended
             stderr_appended, stderr_error = read_appended_log(
                 self.install.stderr_path, stderr_identity, stderr_prefix_size
             )
-            if stderr_error is not None and error is None:
-                error = stderr_error
             if stderr_appended is None:
                 stderr_appended = b""
-            # Persist safe raw launchd streams.
-            atomic_write(store_path, stdout_appended, 0o600)
+            # Persist owned raw streams before any terminal validation so a
+            # malformed final object still leaves the observed bytes on disk.
             atomic_write(store_stderr, stderr_appended, 0o600)
+            if read_error is None:
+                envelope, final_error = finalize_stdout_snapshot(
+                    store_path, stdout_appended
+                )
+            else:
+                atomic_write(store_path, stdout_appended, 0o600)
+                envelope, final_error = None, read_error
+            if final_error is not None:
+                error = final_error
             if envelope is not None:
+                if envelope_monotonic_ns is None:
+                    envelope_monotonic_ns = now_ns()
                 validate_maintenance_envelope(envelope, target, audit_path)
                 self.recorder.json(
                     f"raw/maintenance/run-{run_id:03d}.json",
                     envelope,
                 )
+            if stderr_error is not None and error is None:
+                error = stderr_error
             if error is None and envelope is None:
                 error = (
                     "launchd stdout contained no complete ferun.maintenance/v1 "
@@ -4430,6 +4462,49 @@ def run_self_test() -> int:
         check(
             '{"a":1} {"b":2}' in str(error),
             f"parse_one_json error must quote observed input: {error}",
+        )
+    # A malformed final object must fail closed with the observed bytes, not a
+    # raw JSONDecodeError.  Synthetic malformed-only example: no captured raw
+    # evidence is implied.
+    try:
+        parse_one_json('{"a":}')
+        check(False, "parse_one_json malformed value must fail")
+    except MeasureError as error:
+        check(
+            '{"a":}' in str(error),
+            f"parse_one_json malformed error must quote observed input: {error}",
+        )
+    # Final-after-append: a cached valid envelope must not survive bytes
+    # appended before exit, and the owned final stream must still be persisted
+    # before validation rejects it.
+    with tempfile.TemporaryDirectory() as raw_dir:
+        final_path = os.path.join(raw_dir, "run-000.stdout.log")
+        mixed = b'{"schema":"ferun.maintenance/v1"}\n{"late":}'
+        final_envelope, final_error = finalize_stdout_snapshot(final_path, mixed)
+        check(final_envelope is None, "final stdout with appended garbage is rejected")
+        check(
+            final_error is not None and '"late":}' in final_error,
+            f"final reject must quote the appended tail: {final_error}",
+        )
+        with open(final_path, "rb") as handle:
+            persisted = handle.read()
+        check(
+            persisted == mixed,
+            f"final owned stdout must be persisted before validation: {persisted!r}",
+        )
+        truncated_envelope, truncated_error = finalize_stdout_snapshot(
+            final_path, b'{"schema":"ferun.maintenance/v1"'
+        )
+        check(
+            truncated_envelope is None and truncated_error is not None,
+            f"truncated final stdout must fail closed: {truncated_error}",
+        )
+        valid_envelope, valid_error = finalize_stdout_snapshot(
+            final_path, b'{"ok":true}'
+        )
+        check(
+            valid_envelope == {"ok": True} and valid_error is None,
+            f"complete final stdout parses: {valid_envelope!r} {valid_error!r}",
         )
 
     # Review-fix targeted checks.
