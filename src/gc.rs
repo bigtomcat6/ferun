@@ -1979,9 +1979,9 @@ enum LooseLoadables<'a> {
 /// The walk is expensive (it probes every file and parses every loadable), so
 /// the held path observes it once before the first mutation of its single
 /// bound profile and reuses it for every planned loose-object removal while
-/// the same complete lock set still guards the run. An earlier directory
-/// mutation invalidates the observation: later loose removals are refused
-/// rather than rescanned or validated against weakened evidence.
+/// the same scope and complete lock set still guard the run. A directory
+/// mutation or an observed scope/lock failure invalidates the observation:
+/// later loose removals are refused rather than rescanned.
 enum HeldLoadables {
     /// The held plan contains no modern loose-object removal.
     NotNeeded,
@@ -1989,8 +1989,7 @@ enum HeldLoadables {
     Fresh(Vec<LoadableEvidence>),
     /// The one fresh observation could not be completed.
     Unavailable(String),
-    /// An earlier directory mutation could have changed the inventory or its
-    /// N_OSO reference resolution.
+    /// A directory mutation or loss of scope/lock trust retired the observation.
     Invalidated,
 }
 
@@ -2019,7 +2018,8 @@ impl HeldLoadables {
             Self::Unavailable(reason) => LooseLoadables::Refused(reason),
             Self::Invalidated => LooseLoadables::Refused(
                 "managed loadable inventory can no longer be proven unchanged after an \
-                 earlier mutation; loose object removal withheld without rescanning",
+                 earlier mutation or loss of scope or lock evidence; loose object removal \
+                 withheld without rescanning",
             ),
             Self::NotNeeded => LooseLoadables::Observe,
         }
@@ -3788,20 +3788,21 @@ struct LoadableEvidence {
     osos: Vec<OsoForm>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 thread_local! {
     /// Per-thread count of full managed-loadable observations. Tests assert
     /// that the held apply path performs exactly one, without observing other
-    /// tests running in parallel.
+    /// tests running in parallel. Only the macOS held-apply tests use it, so
+    /// it is not compiled on other platforms where it would be dead code.
     static MANAGED_LOADABLE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 fn reset_managed_loadable_scan_count() {
     MANAGED_LOADABLE_SCANS.with(|count| count.set(0));
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 fn managed_loadable_scan_count() -> usize {
     MANAGED_LOADABLE_SCANS.with(std::cell::Cell::get)
 }
@@ -3813,7 +3814,7 @@ fn managed_loadable_scan_count() -> usize {
 /// Mach-O file this reader cannot fully understand is an error so the caller
 /// refuses modern loose-object mutation for the profile.
 fn managed_loadables(profile: &Path) -> Result<Vec<LoadableEvidence>, String> {
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     MANAGED_LOADABLE_SCANS.with(|count| count.set(count.get() + 1));
     let mut loadables = Vec::new();
     for path in scan_regular_files(profile)? {
@@ -4765,6 +4766,27 @@ fn apply_plan(
         None => HeldLoadables::NotNeeded,
     };
 
+    // Compare every planned modern loose stamp list before a mixed plan can
+    // mutate a directory and retire the observation. This comparison does not
+    // depend on the loose path still being resolvable; the per-item checks keep
+    // their original order and still validate the N_OSO references.
+    let mut loose_precheck: BTreeMap<PathBuf, String> = BTreeMap::new();
+    if let HeldLoadables::Fresh(loadables) = &held_loadables {
+        for item in plan.iter().filter(|item| {
+            item.report.status == "planned" && item.action == ActionKind::LooseObject
+        }) {
+            let Some(loose) = &item.loose else {
+                continue;
+            };
+            let Some(proof) = &loose.archive else {
+                continue;
+            };
+            if let Err(reason) = validate_loadable_stamps(proof, loadables) {
+                loose_precheck.insert(item.report.path.clone(), reason);
+            }
+        }
+    }
+
     let mut created_bases = BTreeMap::new();
     let mut failed = false;
     let mut skipped = false;
@@ -4773,7 +4795,10 @@ fn apply_plan(
             continue;
         }
         let loose_loadables = if scope.held().is_some() && item.action == ActionKind::LooseObject {
-            held_loadables.source()
+            match loose_precheck.get(&item.report.path) {
+                Some(reason) => LooseLoadables::Refused(reason.as_str()),
+                None => held_loadables.source(),
+            }
         } else {
             LooseLoadables::Observe
         };
@@ -4807,6 +4832,11 @@ fn apply_plan(
         // this write. A proof that no longer matches the carried exact
         // binding refuses the item; no scanned path is used to run Cargo.
         if let Err(reason) = revalidate_item_scope(item, planned_evidence, scope) {
+            // An observed scope trust failure retires the single loadable
+            // observation for the rest of this apply. It is never rescanned,
+            // and a later restored pathname cannot revive it. The item keeps
+            // its original refusal reason.
+            held_loadables.invalidate();
             item.report.status = "skipped".to_owned();
             item.report.reason = Some(format!("scope evidence changed before mutation: {reason}"));
             report.totals.skipped.add(item.report.bytes);
@@ -4818,6 +4848,11 @@ fn apply_plan(
         // immediately before the write. A lock that appeared, disappeared, or
         // was replaced refuses this item; no fallback or lock creation.
         if let Err(error) = revalidate_held_set_before_write(locks) {
+            // An observed held-lock trust failure retires the single loadable
+            // observation for the rest of this apply. It is never rescanned,
+            // and a later restored pathname cannot revive it. The item keeps
+            // its original refusal reason.
+            held_loadables.invalidate();
             item.report.status = "skipped".to_owned();
             item.report.reason = Some(format!("lock evidence changed before mutation: {error}"));
             report.totals.skipped.add(item.report.bytes);
@@ -4826,16 +4861,31 @@ fn apply_plan(
         }
 
         let result = match item.action {
-            ActionKind::LooseObject => revalidate_mutation_boundary(
-                item,
-                planned_evidence,
-                scope,
-                locks,
-                config,
-                loose_loadables,
-            )
-            .map_err(|reason| quarantine_refusal(format!("mutation boundary refused: {reason}")))
-            .and_then(|()| remove_loose(item)),
+            ActionKind::LooseObject => {
+                match revalidate_mutation_boundary(
+                    item,
+                    planned_evidence,
+                    scope,
+                    locks,
+                    config,
+                    loose_loadables,
+                ) {
+                    Ok(()) => remove_loose(item),
+                    Err(refusal) => {
+                        if refusal.trust_broken {
+                            // Either final boundary observed a scope or
+                            // held-lock trust failure. The observation is
+                            // retired irreversibly for this apply even if a
+                            // lock pathname is restored later; no rescan.
+                            held_loadables.invalidate();
+                        }
+                        Err(quarantine_refusal(format!(
+                            "mutation boundary refused: {}",
+                            refusal.reason
+                        )))
+                    }
+                }
+            }
             ActionKind::ModernUnit | ActionKind::Incremental => match item.snapshot.as_ref() {
                 Some((proof, dest)) => {
                     let boundary = || {
@@ -4847,6 +4897,7 @@ fn apply_plan(
                             config,
                             LooseLoadables::Observe,
                         )
+                        .map_err(|refusal| refusal.reason)
                     };
                     quarantine_delete(QuarantineDeleteRequest {
                         profile: &item.profile,
@@ -5234,6 +5285,33 @@ fn revalidate_item_with_loadables(
     }
 }
 
+/// A refused final mutation boundary.
+#[derive(Debug)]
+struct BoundaryRefusal {
+    reason: String,
+    /// True when scope or held-lock trust no longer holds. The single
+    /// managed-loadable observation can never be trusted again for this apply,
+    /// even if the lock pathname is later restored, so the caller retires it
+    /// without rescanning.
+    trust_broken: bool,
+}
+
+impl BoundaryRefusal {
+    fn item(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            trust_broken: false,
+        }
+    }
+
+    fn trust(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            trust_broken: true,
+        }
+    }
+}
+
 /// Final mutation-boundary check for the existing planner.
 ///
 /// This repeats the candidate identity, scope binding, and actual held lock-ID
@@ -5247,25 +5325,30 @@ fn revalidate_mutation_boundary(
     locks: &[ProfileLock],
     config: &Config,
     loose_loadables: LooseLoadables<'_>,
-) -> Result<(), String> {
-    revalidate_item_with_loadables(item, config, loose_loadables)?;
+) -> Result<(), BoundaryRefusal> {
+    revalidate_item_with_loadables(item, config, loose_loadables).map_err(BoundaryRefusal::item)?;
     if let Some(expected) = planned
         .get(&item.profile)
         .and_then(|planned| planned.scope.as_ref())
     {
         match scope {
             ScopeMode::Held(held) => {
-                revalidate_held_scope_profile(&item.profile, expected, held)?;
+                revalidate_held_scope_profile(&item.profile, expected, held)
+                    .map_err(BoundaryRefusal::trust)?;
             }
             ScopeMode::Scoped(proof) => {
-                revalidate_scope_profile_static(&item.profile, expected, proof)?;
+                revalidate_scope_profile_static(&item.profile, expected, proof)
+                    .map_err(BoundaryRefusal::trust)?;
             }
             ScopeMode::Ordinary => {
-                return Err("scoped plan evidence has no scope proof".to_owned());
+                return Err(BoundaryRefusal::trust(
+                    "scoped plan evidence has no scope proof",
+                ));
             }
         }
     }
-    revalidate_held_set_before_write(locks).map_err(|error| error.to_string())
+    revalidate_held_set_before_write(locks)
+        .map_err(|error| BoundaryRefusal::trust(error.to_string()))
 }
 
 /// Revalidate the complete modern archive/loadable proof immediately before
@@ -5330,10 +5413,8 @@ fn validate_modern_loose_archive_with(
     if object.kind != MachoKind::Object || !object.apple64 {
         return Err("loose object is no longer a supported Apple Mach-O object".to_owned());
     }
-    let path_bytes = loose.path.as_os_str().as_encoded_bytes().to_vec();
     let canonical = fs::canonicalize(&loose.path)
         .map_err(|error| format!("canonicalize loose object: {error}"))?;
-    let canonical_bytes = canonical.as_os_str().as_encoded_bytes().to_vec();
     let observed = match loadables {
         LooseLoadables::Observe => Some(managed_loadables(profile)?),
         LooseLoadables::Refused(reason) => return Err(reason.to_owned()),
@@ -5343,13 +5424,9 @@ fn validate_modern_loose_archive_with(
         LooseLoadables::Held(fresh) => fresh,
         _ => observed.as_deref().unwrap_or_default(),
     };
-    let fresh_stamps: Vec<(PathBuf, FileKey)> = fresh
-        .iter()
-        .map(|loadable| (loadable.path.clone(), loadable.stamp.key))
-        .collect();
-    if fresh_stamps != proof.loadable_stamps {
-        return Err("managed loadable inventory changed before mutation".to_owned());
-    }
+    validate_loadable_stamps(proof, fresh)?;
+    let path_bytes = loose.path.as_os_str().as_encoded_bytes().to_vec();
+    let canonical_bytes = canonical.as_os_str().as_encoded_bytes().to_vec();
     for loadable in fresh {
         if !loadable.stamp.regular() {
             return Err(format!(
@@ -5365,6 +5442,20 @@ fn validate_modern_loose_archive_with(
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_loadable_stamps(
+    proof: &ArchiveProof,
+    fresh: &[LoadableEvidence],
+) -> Result<(), String> {
+    let fresh_stamps = fresh
+        .iter()
+        .map(|loadable| (&loadable.path, loadable.stamp.key));
+    let planned_stamps = proof.loadable_stamps.iter().map(|(path, key)| (path, *key));
+    if !fresh_stamps.eq(planned_stamps) {
+        return Err("managed loadable inventory changed before mutation".to_owned());
     }
     Ok(())
 }
@@ -8015,14 +8106,28 @@ mod tests {
     /// evidence apply uses, without running the Ferun CLI or a scheduler.
     #[cfg(target_os = "macos")]
     fn plan_held_loose(fixture: &HeldLooseApplyFixture) -> HeldLoosePlan {
+        plan_held(fixture, false)
+    }
+
+    /// Same as [`plan_held_loose`], but also plans the fixture's real
+    /// incremental cache first, matching `plan_profile`'s incremental-before-
+    /// loose order. The idle window is zero so the fresh cache is eligible.
+    #[cfg(target_os = "macos")]
+    fn plan_held_mixed(fixture: &HeldLooseApplyFixture) -> HeldLoosePlan {
+        plan_held(fixture, true)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn plan_held(fixture: &HeldLooseApplyFixture, include_incremental: bool) -> HeldLoosePlan {
         let resolved = ResolvedRoots {
             targets: vec![fixture.target.clone()],
             unresolved: Vec::new(),
         };
         let config = Config {
             roots: vec![fixture.fixture.workspace.clone()],
-            // Keep the real Cargo incremental cache out of this plan.
-            idle_days: 3_650,
+            // Keep the real Cargo incremental cache out of the loose-only plan;
+            // the mixed plan deliberately admits it to exercise ordering.
+            idle_days: if include_incremental { 0 } else { 3_650 },
             stale_days: 3_650,
             ..Config::default()
         };
@@ -8037,17 +8142,6 @@ mod tests {
             .iter()
             .find(|profile| profile.path == fixture.profile)
             .expect("fixture profile was discovered");
-        let mut report = synthetic_report(&fixture.target, &config);
-        let mut plan = Vec::new();
-        plan_modern_loose_objects(
-            &mut plan,
-            &mut report,
-            target,
-            profile,
-            &config,
-            SystemTime::now(),
-            false,
-        );
 
         let evidence = crate::lock::inspect(&fixture.profile).unwrap();
         assert_eq!(
@@ -8059,6 +8153,35 @@ mod tests {
             crate::lock::lock_complete_profile_with_evidence(&fixture.profile, &evidence).unwrap(),
         ];
         let profile_identity = DirectoryIdentity::of_dir(&fixture.profile).unwrap();
+        let scope = ScopeProfileEvidence {
+            binding: fixture.fixture.proof.binding(),
+            profile_identity,
+        };
+
+        let mut report = synthetic_report(&fixture.target, &config);
+        let mut plan = Vec::new();
+        if include_incremental {
+            plan_incremental(
+                &mut plan,
+                &mut report,
+                target,
+                profile,
+                &config,
+                SystemTime::now(),
+                false,
+                Some(&scope),
+            );
+        }
+        plan_modern_loose_objects(
+            &mut plan,
+            &mut report,
+            target,
+            profile,
+            &config,
+            SystemTime::now(),
+            false,
+        );
+
         let held = HeldScope {
             proof: fixture.fixture.proof.clone(),
             target: CheckedTarget {
@@ -8075,10 +8198,7 @@ mod tests {
             fixture.profile.clone(),
             PlannedProfile {
                 locks: evidence,
-                scope: Some(ScopeProfileEvidence {
-                    binding: fixture.fixture.proof.binding(),
-                    profile_identity,
-                }),
+                scope: Some(scope),
             },
         )]);
         let audit = fixture.fixture._dir.path().join("held-loose-audit.jsonl");
@@ -8227,6 +8347,146 @@ mod tests {
                 .contains("managed loadable inventory changed before mutation"),
             "{report:#?}"
         );
+    }
+
+    /// Mixed-plan regression: `plan_profile` emits the incremental item before
+    /// the loose items, so an incremental mutation executes first. Every loose
+    /// proof must still be compared against the single fresh inventory before
+    /// that mutation, keeping the specific refusal instead of a generic
+    /// "observation retired" reason, and with no second scan.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn held_apply_compares_every_loose_proof_before_an_earlier_incremental_mutation() {
+        let Some(fixture) = held_loose_apply_fixture(2).unwrap_or_else(|error| panic!("{error}"))
+        else {
+            eprintln!("skipping: no Cargo 1.100.x producer with complete locks available");
+            return;
+        };
+        let planned = plan_held_mixed(&fixture);
+        let first_planned = planned
+            .plan
+            .iter()
+            .find(|item| item.report.status == "planned")
+            .expect("fixture must plan at least one item");
+        assert_eq!(
+            first_planned.action,
+            ActionKind::Incremental,
+            "the incremental item must precede the loose items: {:#?}",
+            planned.report
+        );
+        let loose = planned
+            .plan
+            .iter()
+            .filter(|item| {
+                item.report.status == "planned" && item.action == ActionKind::LooseObject
+            })
+            .count();
+        assert_eq!(loose, 2, "{:#?}", planned.report);
+
+        // Diverge the loadable inventory after planning so the eager
+        // pre-mutation comparison has a concrete reason for every loose proof.
+        fs::write(
+            fixture.target.join("debug/inserted-executable"),
+            synthetic_apple_loadable(b"/unrelated/object.o"),
+        )
+        .unwrap();
+
+        let report = apply_held_loose(planned);
+        assert_eq!(
+            managed_loadable_scan_count(),
+            1,
+            "the eager comparison must reuse the single observation: {report:#?}"
+        );
+        // The earlier incremental item still executes.
+        let incremental = report
+            .items
+            .iter()
+            .find(|item| item.action == "evict-incremental")
+            .expect("incremental report item");
+        assert_eq!(incremental.status, "evicted", "{report:#?}");
+        // The loose proofs were compared before that mutation, so their
+        // specific reason survives the later retirement.
+        for object in &fixture.objects {
+            assert!(
+                object.exists(),
+                "loose object was not withheld: {}",
+                object.display()
+            );
+        }
+        let loose_items: Vec<_> = report
+            .items
+            .iter()
+            .filter(|item| item.action == "remove-loose-object")
+            .collect();
+        assert_eq!(loose_items.len(), 2, "{report:#?}");
+        for item in loose_items {
+            assert_eq!(item.status, "skipped", "{report:#?}");
+            assert!(
+                item.reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("managed loadable inventory changed before mutation"),
+                "{report:#?}"
+            );
+        }
+    }
+
+    /// A temporary held-lock drift observed at a write boundary retires the
+    /// single observation irreversibly. Restoring the lock pathname afterwards
+    /// (with a new file identity) must not revive it, and the boundary stays
+    /// refused without any rescan-based acceptance.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn boundary_lock_drift_retires_held_loadables_even_after_path_restores() {
+        let Some(fixture) = held_loose_apply_fixture(1).unwrap_or_else(|error| panic!("{error}"))
+        else {
+            eprintln!("skipping: no Cargo 1.100.x producer with complete locks available");
+            return;
+        };
+        let planned = plan_held_loose(&fixture);
+        let loose = planned
+            .plan
+            .iter()
+            .find(|item| item.action == ActionKind::LooseObject)
+            .expect("planned loose object");
+        let mut held = HeldLoadables::collect(&fixture.profile, &planned.plan);
+        assert!(matches!(held, HeldLoadables::Fresh(_)));
+
+        let lock_path = fixture.profile.join(".cargo-lock");
+        let original = fs::read(&lock_path).unwrap();
+        // Temporary drift: the lock pathname disappears at the write boundary.
+        fs::remove_file(&lock_path).unwrap();
+        let refusal = revalidate_mutation_boundary(
+            loose,
+            &planned.planned,
+            ScopeMode::Held(&planned.held),
+            &planned.held.locks,
+            &planned.config,
+            held.source(),
+        )
+        .expect_err("a disappeared held lock must refuse the boundary");
+        assert!(refusal.trust_broken, "{refusal:?}");
+        // This is what apply_plan does on a trust failure: retire the single
+        // observation for the rest of the apply.
+        held.invalidate();
+        assert!(matches!(held.source(), LooseLoadables::Refused(_)));
+
+        // Restore the pathname. The file identity differs from the carried
+        // evidence, so a fresh boundary still refuses; the retired observation
+        // also stays retired even though the pathname looks valid again.
+        fs::write(&lock_path, &original).unwrap();
+        assert!(lock_path.is_file());
+        assert!(matches!(held.source(), LooseLoadables::Refused(_)));
+        let again = revalidate_mutation_boundary(
+            loose,
+            &planned.planned,
+            ScopeMode::Held(&planned.held),
+            &planned.held.locks,
+            &planned.config,
+            LooseLoadables::Observe,
+        )
+        .expect_err("a replaced held lock must still refuse the boundary");
+        assert!(again.trust_broken, "{again:?}");
     }
 
     #[test]
