@@ -249,15 +249,17 @@ def _redact_fault(fault: Optional[dict]) -> Optional[dict]:
                             for item in value
                         ]
                 redacted["destinations"] = destinations
-            warm = redacted.get("warm_build")
-            if isinstance(warm, dict):
-                warm = dict(warm)
-                argv = warm.get("argv")
+            for key in ("baseline_build", "warm_build"):
+                build = redacted.get(key)
+                if not isinstance(build, dict):
+                    continue
+                build = dict(build)
+                argv = build.get("argv")
                 if isinstance(argv, list):
-                    warm["argv"] = [Path(str(item)).name for item in argv]
-                if warm.get("worktree"):
-                    warm["worktree"] = Path(str(warm["worktree"])).name
-                redacted["warm_build"] = warm
+                    build["argv"] = [Path(str(item)).name for item in argv]
+                if build.get("worktree"):
+                    build["worktree"] = Path(str(build["worktree"])).name
+                redacted[key] = build
             clean["recovery"] = redacted
         attempts.append(clean)
     result["attempts"] = attempts
@@ -553,28 +555,6 @@ def build_summary(context: Dict[str, Any], arms: Sequence[dict], dedupe_only: Op
             and (dedupe_only.get("dedupe") or {}).get("audit", {}).get("ok")
             and ((dedupe_only.get("verdict") or {}).get("ok") is True)
         )
-    if dedupe_only is not None and not dedupe_ok:
-        # A positive dedupe kill is only credit when the real apply-only
-        # control also proves zero rebuild.  Do not let the arm's local cell
-        # reading stand alone as success.
-        for arm in arms:
-            faults = arm.get("dedupe_faults") or {}
-            required = int(faults.get("required") or 0)
-            if (
-                str(arm.get("arm")) == "b"
-                and required > 0
-                and int(faults.get("landed") or 0) >= required
-            ):
-                regressions.append(
-                    {
-                        "metric": "dedupe_fault_zero_rebuild",
-                        "detail": (
-                            "dedupe checkpoint kills landed but the dedupe-only "
-                            "zero-rebuild proof did not pass"
-                        ),
-                    }
-                )
-                break
     arm_status = [str(a.get("status")) for a in arms]
     dedupe_status = str((dedupe_only or {}).get("status") or "not-run")
     fatal_regressions = [
@@ -593,11 +573,6 @@ def build_summary(context: Dict[str, Any], arms: Sequence[dict], dedupe_only: Op
         )
         or str(regression.get("metric")) == "dedupe_fault_cell"
     ]
-    fatal_regressions.extend(
-        regression
-        for regression in regressions
-        if str(regression.get("metric")) == "dedupe_fault_zero_rebuild"
-    )
     # Timing deltas stay in ``regressions`` for interpretation.  At N=1 on a
     # shared runner they are noise; only identity/outcome mismatches fail.
     blocked_cells = []

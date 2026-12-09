@@ -499,6 +499,7 @@ class FerunRunner:
         activity_probe: Optional[Any] = None,
         activity_recheck: bool = False,
         activity_poll_s: float = 0.01,
+        overlap_role: Optional[str] = None,
     ) -> Dict[str, Any]:
         if reservation is not None and reservation.get("status") == "reserved":
             # The evidence session already proved this destination is outside
@@ -534,7 +535,7 @@ class FerunRunner:
             activity_poll_s=activity_poll_s,
             kill_activity_timeout_s=kill_activity_timeout_s,
             registry=self.registry,
-            extra={"ferun_label": label},
+            extra={"ferun_label": label, "overlap_role": overlap_role},
             memory_on_stream_error=off_volume_streams,
         )
         if result.stream_open_error and reservation is not None:
@@ -556,6 +557,7 @@ class FerunRunner:
             "duration_ms": result.duration_ms,
             "exit_code": result.exit_code,
             "process_id": result.pid,
+            "process_window": result.process_window,
             "killed": result.killed,
             "cancelled": result.cancelled,
             "cancel_requested": result.cancel_requested,
@@ -710,6 +712,9 @@ class FerunRunner:
             kill_activity_timeout_s=kill_activity_timeout_s,
             activity_probe=probe,
             activity_recheck=activity_recheck,
+            overlap_role=call_site if apply and call_site in (
+                "maintenance-background", "maintenance-between"
+            ) else None,
         )
         after_state = audit_file_state(audit)
         after = int(after_state["size"]) if after_state.get("exists") is True else before
@@ -819,7 +824,9 @@ def _audit_fd_state(handle) -> Optional[dict]:
 
 def read_audit_slice(audit_path: os.PathLike, offset: int) -> AuditRecords:
     p = Path(audit_path)
-    if not p.exists():
+    try:
+        p.lstat()
+    except FileNotFoundError:
         return AuditRecords([], raw_bytes=b"", path=str(p), offset=offset, missing=True)
     with p.open("rb") as handle:
         handle.seek(offset)

@@ -324,7 +324,8 @@ class CargoRunner:
             activity_max_depth=activity_max_depth,
             kill_activity_timeout_s=kill_activity_timeout_s,
             registry=self.registry,
-            extra={"command_name": command_name or log_label, "worktree_index": worktree_index},
+            extra={"command_name": command_name or log_label, "worktree_index": worktree_index,
+                   "overlap_role": "cargo"},
         )
         parsed: Dict[str, Any] = {"cargo": result.as_dict()}
         if parse_messages:

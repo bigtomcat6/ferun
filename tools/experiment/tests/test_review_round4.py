@@ -7,12 +7,15 @@ injected fixtures only.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import signal
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,6 +26,7 @@ from experiment.arms import (
     destination_recovery,
     destination_snapshot,
     overlapping_window,
+    run_arm,
     zero_rebuild_evidence,
 )
 from experiment.audit import (
@@ -30,12 +34,16 @@ from experiment.audit import (
     PARTIAL_DEDUPE_REASON,
     validate_audit,
 )
-from experiment.ferun_cli import AuditRecords
-from experiment.process import RunningProcess
+from experiment.ferun_cli import AuditRecords, read_audit_slice
+from experiment.invocation_evidence import audit_file_state
+from experiment.process import ProcessRegistry, ProcessResult, RunningProcess, run_process
 from experiment.repos import PinCommit, PinSet
 from experiment.schedule import generate_schedule
 
-CONCURRENT_PARTIAL = {"kind": "background-maintenance", "verified": True}
+CONCURRENT_PARTIAL = {
+    "kind": "background-maintenance", "verified": True,
+    "overlap": [{"overlapped": True, "overlap_ms": 5}],
+}
 
 
 def _pins() -> PinSet:
@@ -417,25 +425,33 @@ class LockBusyEvidenceTests(unittest.TestCase):
                 verdict["uncertain"],
             )
 
-    def test_absent_live_read_does_not_override_existing_audit_evidence(self):
+    def test_existing_snapshots_require_matching_live_fd_and_bounds(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state = {"exists": True, "size": 0, "dev": 7, "ino": 11}
+            path = root / "audit.jsonl"
+            path.write_bytes(b"previous audit bytes\n")
+            state = audit_file_state(path)
+            size = state["size"]
             invocation = _refusal(
-                root, audit_file_before=state, audit_file_after=dict(state)
+                root, audit_file_before=state, audit_file_after=dict(state),
+                audit_offset_before=size, audit_offset_after=size,
             )
-            verdict = validate_audit(_empty_audit(root), invocation)
-            self.assertTrue(verdict["ok"], verdict["uncertain"])
-            mismatched = _refusal(
-                root, audit_file_before=state, audit_file_after=dict(state)
-            )
-            records = _empty_audit(
-                root,
-                fd_before={"dev": 7, "ino": 11, "size": 0},
-                fd_after={"dev": 7, "ino": 12, "size": 0},
-            )
-            verdict = validate_audit(records, mismatched)
-            self.assertFalse(verdict["ok"], verdict)
+            self.assertTrue(validate_audit(read_audit_slice(path, size), invocation)["ok"])
+            self.assertFalse(validate_audit(read_audit_slice(path, size + 1), invocation)["ok"])
+            path.rename(root / "old-audit.jsonl")
+            self.assertFalse(validate_audit(read_audit_slice(path, size), invocation)["ok"])
+            path.write_bytes(b"previous audit bytes\n")
+            self.assertFalse(validate_audit(read_audit_slice(path, size), invocation)["ok"])
+
+    def test_absent_snapshots_need_a_live_missing_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "audit.jsonl"
+            invocation = _refusal(root)
+            self.assertTrue(validate_audit(read_audit_slice(path, 0), invocation)["ok"])
+            self.assertFalse(validate_audit([], invocation)["ok"])
+            path.touch()
+            self.assertFalse(validate_audit(read_audit_slice(path, 0), invocation)["ok"])
 
     def test_audit_record_types_are_not_coerced(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -463,6 +479,48 @@ class LockBusyEvidenceTests(unittest.TestCase):
 
 
 class ScheduledOverlapTests(unittest.TestCase):
+    def test_registry_only_reports_observed_subprocess_overlap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            registry = ProcessRegistry()
+
+            def run(label, argv):
+                return run_process(
+                    [sys.executable, "-c", argv], root, os.environ.copy(),
+                    root / f"{label}.out", root / f"{label}.err", registry=registry,
+                    extra={"overlap_role": label}, timeout_s=5,
+                ).as_dict()
+
+            # Writing a file in the wrapper is not a Cargo process.
+            early = run("background", "import time; time.sleep(0.04)")
+            (root / "edit").touch()
+            run("cargo", "import time; time.sleep(0.04)")
+            self.assertEqual(registry.overlaps(early["process_window"], {"cargo"}), [])
+
+            # Keep a real peer alive until the actual foreground child exits.
+            ready, done = root / "ready", root / "done"
+            peer = threading.Thread(target=run, args=("cargo", (
+                "import time; from pathlib import Path\n"
+                "Path('ready').touch()\n"
+                "while not Path('done').exists(): time.sleep(0.01)\n"
+            )))
+            peer.start()
+            try:
+                foreground = run("background", (
+                    "import time; from pathlib import Path\n"
+                    "while not Path('ready').exists(): time.sleep(0.01)\n"
+                    "time.sleep(0.05)\n"
+                ))
+                overlaps = registry.overlaps(foreground["process_window"], {"cargo"})
+                self.assertEqual(len(overlaps), 1, overlaps)
+                self.assertGreater(overlaps[0]["overlap_ms"], 0)
+                self.assertEqual(registry.overlaps(foreground["process_window"], {"between"}), [])
+            finally:
+                done.touch()
+                peer.join(timeout=7)
+            self.assertFalse(peer.is_alive())
+            self.assertEqual(len(registry.overlaps(foreground["process_window"], {"cargo"})), 1)
+
     def test_schedule_reserves_a_non_kill_check_overlap_control(self):
         schedule = generate_schedule(
             _pins(), seed=11, iterations=60, repeats=1, update_plans={}
@@ -515,11 +573,114 @@ class ScheduledOverlapTests(unittest.TestCase):
 
 
 class DedupeKillRecoveryTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "requires POSIX kill evidence")
+    def test_arm_brackets_kill_with_real_cargo_runner_without_warming_build_kill(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp).resolve()
+            run = root / "run"
+            protected = run / "worktrees" / "wt-00"
+            affected = run / "worktrees" / "wt-01"
+            parent = affected / "target" / "debug" / "deps"
+            parent.mkdir(parents=True)
+            protected_dest = protected / "target" / "debug" / "deps" / "lib.rlib"
+            protected_dest.parent.mkdir(parents=True)
+            protected_dest.write_bytes(b"old artifact")
+            dest = parent / "lib.rlib"
+            dest.write_bytes(b"old artifact")
+            schedule = {"steps": [
+                {"index": 1, "kind": "check", "worktree": 0, "concurrent_dedupe": True},
+                {"index": 2, "kind": "build", "worktree": 0},
+                {"index": 3, "kind": "check", "worktree": 0, "concurrent_dedupe": True},
+            ], "faults": {
+                "dedupe_kills": {"required": 2, "candidates": [{"step": 1, "delay_ms": 0}]},
+                "build_kills": {"required": 1, "candidates": [{"step": 2, "delay_ms": 0}]},
+                "overlap_control": {"step": 3},
+            }}
+            context = dict(root=str(root), run=str(run), logs=str(root / "logs"),
+                           results=str(root / "results"), config_path=str(root / "config"),
+                           pins_path=str(root / "pins"), cargo_bin="fake-cargo",
+                           cargo_home=str(root / "cargo-home"), mode="formal")
+            events = []
+
+            def cargo_process(argv, cwd, env, stdout, stderr, **kwargs):
+                fault = kwargs["kill_after_activity_ms"] is not None
+                events.append((tuple(argv), cwd, fault))
+                start = {1: 10, 3: 210}.get(len(events), 260)
+                stdout.touch()
+                stderr.touch()
+                process_window = (dict(started_unix_ms=111, ended_unix_ms=140)
+                                  if "step-003-" in stdout.name else {})
+                return ProcessResult(argv, str(cwd), start, start + 10, 10, 0,
+                                     str(stdout), str(stderr), pid=2345, process_window=process_window)
+
+            def mutate(command, roots, audit, **kwargs):
+                if kwargs["call_site"] == "dedupe-fault-plan":
+                    return {"exit_code": 0, "report_fresh": True, "report": {
+                        "status": "dry-run", "complete": True, "items": [
+                            {"status": "planned", "action": "dedupe-clone", "path": str(path)}
+                            for path in (protected_dest, dest)
+                    ]}}
+                if kwargs["call_site"] != "concurrent-dedupe":
+                    return {"command": command}
+                if kwargs["step_index"] == 3:
+                    invoked = _refusal(audit.parent, audit_path=str(audit))
+                    invoked["report"]["config"]["audit"] = str(audit)
+                    invoked["process_window"] = dict(started_unix_ms=101, ended_unix_ms=145)
+                    return invoked
+                events.append("dedupe-kill")
+                invoked = self._invoked()
+                invoked.update(command=command, apply=True)
+                invoked["progress_evidence"][0]["path"] = str(parent / "marker.owner")
+                invoked["progress_evidence"][0]["staged_sha256"] = hashlib.sha256(dest.read_bytes()).hexdigest()
+                return invoked
+
+            values = {
+                "load_pins": _pins(), "load_schedule": schedule,
+                "reset_run": {"structural_equal": True},
+                "dedupe_fault_capability": {"supported": True},
+                "apply_capability": {"supported": True},
+                "verify_staged_checkpoint": {"ok": True, "unchanged": True},
+                "git": {"stdout": ""}, "tree_usage": {},
+                "BackgroundMaintenance.start": None,
+                "BackgroundMaintenance.stop": {"stopped": True},
+                "DiskSampler.start": None, "DiskSampler.stop": None,
+                "InvocationEvidence.from_context": None,
+            }
+            for name, value in values.items():
+                stack.enter_context(patch(f"experiment.arms.{name}", return_value=value))
+            ferun = stack.enter_context(patch("experiment.arms.FerunRunner")).return_value
+            ferun.evidence = None
+            ferun.registry = None
+            ferun.mutate.side_effect = mutate
+            ferun.probe.return_value = {"help_exit": 0, "help_stdout": "du gc dedupe"}
+            stack.enter_context(patch("experiment.cargo.run_process", side_effect=cargo_process))
+            validate = stack.enter_context(patch("experiment.arms.validate_audit", wraps=validate_audit))
+            stack.enter_context(patch("experiment.cargo.parse_cargo_json", return_value={
+                "artifacts": 1, "fresh_artifacts": 1, "compiled_artifacts": 0,
+                "finished": {"success": True}, "errors": [],
+                "compilations": [{"fresh": True}],
+            }))
+            result = run_arm(context, "b", repeat_index=0, ferun_bin="unused", allow_apply=True)
+            attempt = result["dedupe_faults"]["attempts"][0]
+            self.assertTrue(attempt["landed"], attempt)
+            argv = ("fake-cargo", "build", "--message-format", "json-render-diagnostics")
+            self.assertEqual(events[:3], [(argv, affected, False), "dedupe-kill", (argv, affected, False)])
+            self.assertEqual([e for e in events if isinstance(e, tuple) and e[:2] == (argv, protected)],
+                             [(argv, protected, True)])
+            control = result["scheduled_dedupe_overlap"]
+            self.assertTrue(control["ok"], control)
+            self.assertEqual(control["overlap"]["overlap_ms"], 29)
+            self.assertEqual(control["dedupe_outcome"], "expected_refusal")
+            self.assertEqual(sum("kill-dedupe-003-" in call.args[1].get("audit_path", "")
+                                 for call in validate.call_args_list), 1)
+
     def _invoked(self) -> dict:
         return {
             "alive_at_kill": True,
             "killed": True,
             "exit_code": -signal.SIGKILL,
+            "started_unix_ms": 100,
+            "ended_unix_ms": 200,
             "process_id": 1234,
             "kill_trigger": "activity",
             "cancelled": False,
@@ -541,6 +702,10 @@ class DedupeKillRecoveryTests(unittest.TestCase):
         }
 
     def _recovery(self) -> dict:
+        workload = {
+            "ok": True, "compiled_artifacts": 0, "artifacts": 5,
+            "argv": ["cargo", "build"], "worktree": "/tmp/wt-00", "profile": "debug",
+        }
         return {
             "checkpoint": {
                 "ok": True,
@@ -548,7 +713,8 @@ class DedupeKillRecoveryTests(unittest.TestCase):
                 "after_build": {"ok": True, "unchanged": True},
             },
             "destinations": {"ok": True, "checked": 2, "changed": []},
-            "warm_build": {"ok": True, "compiled_artifacts": 0, "artifacts": 5},
+            "baseline_build": dict(workload, started_unix_ms=10, ended_unix_ms=90),
+            "warm_build": dict(workload, started_unix_ms=210, ended_unix_ms=250),
         }
 
     def _isolation(self) -> dict:
@@ -575,6 +741,11 @@ class DedupeKillRecoveryTests(unittest.TestCase):
             "warm_build": lambda r: r["warm_build"].update(
                 ok=False, compiled_artifacts=1
             ),
+            "baseline_missing": lambda r: r.pop("baseline_build"),
+            "baseline_compiled": lambda r: r["baseline_build"].update(ok=False, compiled_artifacts=1),
+            "baseline_after_kill": lambda r: r["baseline_build"].update(ended_unix_ms=110),
+            "wrong_workload": lambda r: r["warm_build"].update(argv=["cargo", "check"]),
+            "wrong_worktree": lambda r: r["warm_build"].update(worktree="/tmp/wt-01"),
         }
         for name, mutate in cases.items():
             with self.subTest(name=name):
@@ -611,6 +782,9 @@ class DedupeKillRecoveryTests(unittest.TestCase):
             self.assertTrue(verdict["ok"], verdict)
             self.assertEqual(verdict["checked"], 2)
             self.assertEqual(verdict["checkpoint_parent_checked"], 2)
+            self.assertFalse(destination_recovery(
+                before, after, checkpoint_parent=one.parent, checkpoint_sha256="0" * 64,
+            )["ok"])
 
             two.write_bytes(b"TWO")
             verdict = destination_recovery(

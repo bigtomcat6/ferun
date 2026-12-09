@@ -137,21 +137,52 @@ def find_progress(
     return found
 
 
+def overlapping_window(first: dict, second: dict) -> dict:
+    first_start, first_end = first.get("started_unix_ms"), first.get("ended_unix_ms")
+    second_start, second_end = second.get("started_unix_ms"), second.get("ended_unix_ms")
+    bounds = {"first": [first_start, first_end], "second": [second_start, second_end]}
+    if not all(type(value) is int for window in bounds.values() for value in window):
+        return {**bounds, "overlapped": False, "reason": "missing integer process windows"}
+    start, end = max(first_start, second_start), min(first_end, second_end)
+    return {
+        **bounds, "overlapped": end > start, "overlap_ms": max(0, end - start),
+        "overlap_start_unix_ms": start, "overlap_end_unix_ms": end,
+    }
+
+
 class ProcessRegistry:
     """Thread-safe registry used to stop in-flight maintenance before restore."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._processes: List["RunningProcess"] = []
+        self._windows: List[dict] = []
 
-    def add(self, process: "RunningProcess") -> None:
+    def add(self, process: "RunningProcess", *, overlap_role: Optional[str] = None) -> None:
         with self._lock:
+            process.overlap_role = overlap_role
             self._processes.append(process)
 
     def remove(self, process: "RunningProcess") -> None:
         with self._lock:
             if process.stopped and process in self._processes:
+                if process.overlap_role:
+                    self._windows.append(process.process_window())
                 self._processes.remove(process)
+
+    def overlaps(self, window: dict, roles: set) -> List[dict]:
+        with self._lock:
+            peers = [peer for peer in self._windows if peer["role"] in roles]
+            for process in self._processes:
+                if process.overlap_role in roles:
+                    process.exited()  # Extend the interval only if still alive now.
+                    peers.append(process.process_window())
+        overlaps = []
+        for peer in peers:
+            overlap = overlapping_window(window, peer)
+            if overlap["overlapped"]:
+                overlaps.append({**overlap, "peer_pid": peer["pid"], "peer_role": peer["role"]})
+        return overlaps
 
     def active(self) -> List["RunningProcess"]:
         with self._lock:
@@ -301,10 +332,12 @@ class ProcessResult:
     stdout_bytes: Optional[bytes] = field(default=None, repr=False)
     stream_open_error: Optional[str] = None
     pid: Optional[int] = None
+    process_window: Dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict:
         return {
             "pid": self.pid,
+            "process_window": self.process_window,
             "argv": self.argv,
             "cwd": self.cwd,
             "started_unix_ms": self.started_unix_ms,
@@ -405,6 +438,9 @@ class RunningProcess:
         self._kill_lock = threading.Lock()
         self._exit_lock = threading.Lock()
         self._exited = False
+        self.overlap_role: Optional[str] = None
+        self._first_live_ms: Optional[int] = None
+        self._last_live_ms: Optional[int] = None
         self.stopped = False
         self._group_signalled = False
         self._exit_queue = None
@@ -453,13 +489,24 @@ class RunningProcess:
         with self._exit_lock:
             if self._exited:
                 return True
+            observed_at = now_unix_ms()
             if os.name == "nt":
                 self._exited = self.popen.poll() is not None
             elif self._exit_queue is not None:
                 self._exited = bool(self._exit_queue.control([], 1, 0))
             else:
                 self._exited = os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+            if not self._exited:
+                if self._first_live_ms is None:
+                    self._first_live_ms = observed_at
+                self._last_live_ms = observed_at
             return self._exited
+
+    def process_window(self) -> dict:
+        """Bound the child lifetime by successful liveness observations, not wrapper time."""
+        with self._exit_lock:
+            return {"pid": self.pid, "role": self.overlap_role,
+                    "started_unix_ms": self._first_live_ms, "ended_unix_ms": self._last_live_ms}
 
     def _wait_exit(self, timeout: float) -> bool:
         deadline = time.monotonic() + timeout
@@ -749,6 +796,7 @@ class RunningProcess:
             duration_ms=duration_ms,
             exit_code=code,
             pid=self.pid,
+            process_window=self.process_window(),
             stdout_path=str(self.stdout_path) if self.stdout_path is not None else None,
             stderr_path=str(self.stderr_path) if self.stderr_path is not None else None,
             killed=self.killed,
@@ -806,7 +854,7 @@ def run_process(
         memory_on_stream_error=memory_on_stream_error,
     )
     if registry is not None:
-        registry.add(proc)
+        registry.add(proc, overlap_role=(extra or {}).get("overlap_role"))
     killer: Optional[threading.Thread] = None
 
     def do_kill() -> None:

@@ -30,7 +30,10 @@ from experiment.audit import (
     validate_audit,
 )
 
-CONCURRENT_PARTIAL = {"kind": "background-maintenance", "verified": True}
+CONCURRENT_PARTIAL = {
+    "kind": "background-maintenance", "verified": True,
+    "overlap": [{"overlapped": True, "overlap_ms": 5}],
+}
 from experiment.ferun_cli import AuditRecords, staged_clone_checkpoint, verify_staged_checkpoint
 from experiment.process import ProcessRegistry, RootBarrier, run_process
 from experiment.report import _arm_metrics, build_summary
@@ -241,7 +244,7 @@ class NativeRefusalClassificationTests(unittest.TestCase):
             self.assertEqual(verdict["attributed"], 0)
             self.assertEqual(verdict["executed"], 0)
 
-    def test_zero_byte_audit_file_with_same_identity_is_proven_zero(self):
+    def test_unchanged_existing_audit_requires_live_fd(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state = {"exists": True, "size": 0, "dev": 7, "ino": 11}
@@ -251,7 +254,7 @@ class NativeRefusalClassificationTests(unittest.TestCase):
                 audit_file_after=dict(state),
             )
             verdict = validate_audit(_empty_audit(root), invocation)
-            self.assertTrue(verdict["ok"], verdict["uncertain"])
+            self.assertFalse(verdict["ok"], verdict)
 
     def test_missing_or_inconsistent_evidence_stays_uncertain(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -668,24 +671,21 @@ class BackgroundAccountingTests(unittest.TestCase):
             "uncertainties": [],
         }
 
-    def test_dedupe_kill_credit_requires_real_zero_rebuild(self):
+    def test_dedupe_only_failure_stays_separate_from_credited_kills(self):
         summary = build_summary(
             {"root": "/tmp/experiment"},
             [self._fault_arm("a"), self._fault_arm("b")],
             {
+                "status": "failed",
                 "all_zero_rebuild": False,
                 "dedupe": {"audit": {"ok": True}},
                 "verdict": {"ok": False},
             },
         )
         self.assertEqual(summary["status"], "failed", summary["regressions"])
-        self.assertTrue(
-            any(
-                item.get("metric") == "dedupe_fault_zero_rebuild"
-                for item in summary["regressions"]
-            ),
-            summary["regressions"],
-        )
+        self.assertFalse(summary["dedupe_only_ok"])
+        self.assertEqual(summary["pairs"][0]["b"]["dedupe_faults"]["landed"], 2)
+        self.assertNotIn("dedupe_fault_zero_rebuild", [r["metric"] for r in summary["regressions"]])
 
 
 if __name__ == "__main__":

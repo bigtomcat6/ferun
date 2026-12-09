@@ -95,35 +95,11 @@ def _typed_bucket(totals: Any, name: str) -> Optional[tuple]:
     return items, byte_count
 
 
-def _zero_state_pair(before: Any, after: Any) -> bool:
-    """Both snapshots prove the same audit file did not gain bytes."""
-    if not isinstance(before, dict) or not isinstance(after, dict):
-        return False
-    if before.get("exists") is False and after.get("exists") is False:
-        return True
-    if before.get("exists") is not True or after.get("exists") is not True:
-        return False
-    return (
-        type(before.get("dev")) is int
-        and before.get("dev") == after.get("dev")
-        and type(before.get("ino")) is int
-        and before.get("ino") == after.get("ino")
-        and type(before.get("size")) is int
-        and before.get("size") == after.get("size")
-    )
-
-
 def _zero_appended_bytes(
     records: Sequence[dict],
     invocation: Dict[str, Any],
 ) -> bool:
-    """Prove zero audit append from file identity *and* the live validator.
-
-    The invocation's pre/post file states and the validator's slice path must
-    describe the same audit file.  When the live read opened an existing file,
-    its fd identity/size must match as well.  A missing live read must not be
-    used as proof the file never existed; the pre/post evidence still decides.
-    """
+    """Require agreement between both snapshots and the live read to EOF."""
     audit_path = _trusted_absolute_path(invocation.get("audit_path"))
     if not audit_path:
         return False
@@ -137,55 +113,39 @@ def _zero_appended_bytes(
         report_audit = _trusted_absolute_path(report_audit)
         if not report_audit or _norm(report_audit) != _norm(audit_path):
             return False
-    records_path = getattr(records, "path", None)
-    if records_path is not None:
-        records_path = _trusted_absolute_path(records_path)
-        if not records_path or _norm(records_path) != _norm(audit_path):
-            return False
-    raw = getattr(records, "raw_bytes", None)
-    if raw is not None and raw != b"":
+    records_path = _trusted_absolute_path(getattr(records, "path", None))
+    if not records_path or _norm(records_path) != _norm(audit_path):
         return False
-    if len(records) != 0:
+    if records or getattr(records, "raw_bytes", None) != b"":
         return False
     growth = invocation.get("audit_growth_bytes")
     if growth is not None and (type(growth) is not int or growth != 0):
         return False
     offset_before = invocation.get("audit_offset_before")
     offset_after = invocation.get("audit_offset_after")
-    if offset_before is not None or offset_after is not None:
-        if type(offset_before) is not int or offset_before != offset_after:
-            return False
+    offset_live = getattr(records, "offset", None)
+    if not all(type(offset) is int and offset >= 0 for offset in (offset_before, offset_after, offset_live)):
+        return False
+    if not offset_before == offset_after == offset_live:
+        return False
     before = invocation.get("audit_file_before")
     after = invocation.get("audit_file_after")
     if not isinstance(before, dict) or not isinstance(after, dict):
         return False
-    if before.get("exists") is False and after.get("exists") is False:
-        fd_before = getattr(records, "fd_before", None)
-        fd_after = getattr(records, "fd_after", None)
-        if isinstance(fd_before, dict) or isinstance(fd_after, dict):
-            return False
-        return True
-    if not _zero_state_pair(before, after):
-        return False
-    # The file existed before and after with the same identity/size.  An
-    # absent live read must not override that evidence as if the file never
-    # existed.  When the validator did open it, the fd identity must match.
+    missing = getattr(records, "missing", None)
     fd_before = getattr(records, "fd_before", None)
     fd_after = getattr(records, "fd_after", None)
-    if isinstance(fd_before, dict) or isinstance(fd_after, dict):
-        if not isinstance(fd_before, dict) or not isinstance(fd_after, dict):
-            return False
-        expected_size = before.get("size")
-        return (
-            type(fd_before.get("dev")) is int
-            and type(fd_before.get("ino")) is int
-            and type(fd_before.get("size")) is int
-            and fd_before == fd_after
-            and fd_before.get("dev") == before.get("dev")
-            and fd_before.get("ino") == before.get("ino")
-            and fd_before.get("size") == expected_size
-        )
-    return True
+    if before.get("exists") is False and after.get("exists") is False:
+        return missing is True and fd_before is None and fd_after is None and offset_live == 0
+    if missing is not False or before.get("exists") is not True or after.get("exists") is not True:
+        return False
+    states = (before, after, fd_before, fd_after)
+    if not all(isinstance(state, dict) for state in states):
+        return False
+    return before.get("size") == offset_live and all(
+        type(state.get(key)) is int and state[key] == before.get(key)
+        for state in states for key in ("dev", "ino", "size")
+    )
 
 
 def _inventory_item_problem(index: int, item: dict) -> Optional[str]:
@@ -293,9 +253,12 @@ def _partial_concurrency_problem(concurrent_partial: Any) -> Optional[str]:
     if concurrent_partial.get("kind") not in PARTIAL_CONCURRENCY_KINDS:
         return "partial dedupe concurrency kind is not a supported real-overlap mode"
     overlap = concurrent_partial.get("overlap")
-    if concurrent_partial.get("kind") != "background-maintenance":
-        if not isinstance(overlap, list) or not overlap:
-            return "partial dedupe concurrency context has no overlapping invocation"
+    if not isinstance(overlap, list) or not any(
+        isinstance(peer, dict) and peer.get("overlapped") is True
+        and type(peer.get("overlap_ms")) is int and peer["overlap_ms"] > 0
+        for peer in overlap
+    ):
+        return "partial dedupe concurrency context has no overlapping invocation"
     return None
 
 
