@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -848,6 +849,47 @@ class GenuineLinuxAuditSampleTests(unittest.TestCase):
         self.assertEqual(selected["path"], replay_record["path"])
         self.assertEqual(selected["source"], replay_record["source"])
         self.assertEqual(selected["bytes"], replay_record["bytes"])
+
+
+class ImportSafetyTests(unittest.TestCase):
+    """The Linux-only witness must stay importable where SIGTRAP is absent."""
+
+    def test_syscall_stop_preserves_sigtrap_when_present(self) -> None:
+        if not hasattr(signal, "SIGTRAP"):
+            self.skipTest("host signal module has no SIGTRAP")
+        self.assertEqual(fault.SYSCALL_STOP, signal.SIGTRAP | 0x80)
+
+    def test_import_chain_is_safe_when_signal_has_no_sigtrap(self) -> None:
+        # Windows' signal module has no SIGTRAP.  ``run.py spec`` still
+        # imports the witness through ``experiment.cli``; the exact Windows
+        # refusal relies on the same chain.  Delete the attribute in a child
+        # interpreter so this stays inert and never touches the host module.
+        script = "\n".join(
+            [
+                "import signal, sys",
+                "from pathlib import Path",
+                "sys.path.insert(0, str(Path(sys.argv[1])))",
+                "if hasattr(signal, 'SIGTRAP'):",
+                "    del signal.SIGTRAP",
+                "from experiment import linux_dedupe_fault as fault",
+                "import experiment.cli  # noqa: F401",
+                "assert fault.SYSCALL_STOP is None",
+                "print('ok')",
+            ]
+        )
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                script,
+                str(Path(__file__).resolve().parents[1]),
+            ],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "ok")
 
 
 class HostAndMountTests(unittest.TestCase):

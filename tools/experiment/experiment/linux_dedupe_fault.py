@@ -143,7 +143,12 @@ SYSCALL_INFO_NONE = 0
 SYSCALL_INFO_ENTRY = 1
 SYSCALL_INFO_EXIT = 2
 SYSCALL_INFO_SECCOMP = 3
-SYSCALL_STOP = signal.SIGTRAP | 0x80
+# ``signal`` exposes SIGTRAP on Linux and macOS but not on Windows.  The
+# witness is Linux-only at runtime, yet every hosted job imports its module
+# through ``run.py spec`` and the exact Windows refusal path, so keep the
+# import safe instead of fabricating a signal value the host cannot deliver.
+_SIGTRAP = getattr(signal, "SIGTRAP", None)
+SYSCALL_STOP = _SIGTRAP | 0x80 if _SIGTRAP is not None else None
 
 XFS_SUPER_MAGIC = 0x58465342
 AUDIT_WINDOW_SLACK_MS = 5000
