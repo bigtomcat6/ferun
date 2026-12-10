@@ -200,56 +200,76 @@ fn truncate_output(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_RUSTUP_OUTPUT_BYTES)]).into_owned()
 }
 
-/// Resolve `proxy` to the real `rustup` program it represents. A rustup cargo
-/// proxy dispatches to Cargo for every argument, so the resolver must invoke the
-/// rustup binary itself (whose argv[0] is `rustup`) rather than the proxy path.
+/// Resolve `proxy` to the installed `rustup` spelling. The path is deliberately
+/// not canonicalized: GitHub's Homebrew rustup installs the real executable as
+/// `rustup-init` and exposes it through a symlink named `rustup`. Rustup selects
+/// its CLI versus installer behaviour from argv[0], so the resolver must execute
+/// the `rustup`-named spelling; canonicalizing would invoke the installer.
 fn rustup_proxy(proxy: &Path) -> Result<Option<PathBuf>, String> {
-    let resolved = fs::canonicalize(proxy)
-        .map_err(|error| format!("cannot resolve rustup proxy {}: {error}", proxy.display()))?;
-    let metadata = fs::symlink_metadata(&resolved).map_err(|error| {
-        format!(
-            "cannot inspect rustup proxy {}: {error}",
-            resolved.display()
-        )
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Ok(None);
-    }
-    let is_rustup_name = |candidate: &OsStr| {
-        candidate
-            .to_str()
-            .is_some_and(|name| RUSTUP_PROGRAMS.contains(&name))
-    };
-    if resolved.file_name().is_some_and(is_rustup_name) {
-        return Ok(Some(resolved));
-    }
-    // Hard-linked proxies keep their own `cargo`/`rustc` name, so compare the
-    // installed `rustup` sibling's file identity with the resolved proxy.
-    let Some(parent) = resolved.parent() else {
+    let Some(parent) = proxy.parent() else {
         return Ok(None);
     };
     let sibling = parent.join("rustup");
-    let Ok(sibling_metadata) = fs::metadata(&sibling) else {
-        return Ok(None);
-    };
-    if metadata.dev() != sibling_metadata.dev() || metadata.ino() != sibling_metadata.ino() {
-        return Ok(None);
+    if sibling.is_file() {
+        let proxy_metadata = fs::metadata(proxy)
+            .map_err(|error| format!("cannot inspect rustup proxy {}: {error}", proxy.display()))?;
+        let sibling_metadata = fs::metadata(&sibling).map_err(|error| {
+            format!(
+                "cannot inspect rustup sibling {}: {error}",
+                sibling.display()
+            )
+        })?;
+        if proxy_metadata.dev() == sibling_metadata.dev()
+            && proxy_metadata.ino() == sibling_metadata.ino()
+        {
+            validate_rustup_spelling(proxy, &sibling)?;
+            return Ok(Some(sibling));
+        }
     }
-    let rustup = fs::canonicalize(&sibling).map_err(|error| {
-        format!(
-            "cannot resolve rustup sibling {} for proxy {}: {error}",
-            sibling.display(),
-            proxy.display()
-        )
-    })?;
-    if !rustup.file_name().is_some_and(is_rustup_name) {
+    // A proxy linked directly at a rustup-named file in another directory has
+    // no sibling. Any other resolved name (notably `rustup-init`) is rejected
+    // because it would not dispatch the rustup CLI.
+    let resolved = fs::canonicalize(proxy)
+        .map_err(|error| format!("cannot resolve rustup proxy {}: {error}", proxy.display()))?;
+    if resolved.file_name() == Some(OsStr::new("rustup")) && resolved.is_file() {
+        validate_rustup_spelling(proxy, &resolved)?;
+        return Ok(Some(resolved));
+    }
+    Ok(None)
+}
+
+/// Accept only a `rustup`-named executable target. The final symlink may remain
+/// (argv[0] is what matters), but it must resolve to a real executable file.
+fn validate_rustup_spelling(proxy: &Path, rustup: &Path) -> Result<(), String> {
+    if rustup.file_name() != Some(OsStr::new("rustup")) {
         return Err(format!(
             "rustup proxy {} resolves to {}, which is not named rustup",
             proxy.display(),
             rustup.display()
         ));
     }
-    Ok(Some(rustup))
+    let target = fs::canonicalize(rustup).map_err(|error| {
+        format!(
+            "cannot resolve rustup {} selected by proxy {}: {error}",
+            rustup.display(),
+            proxy.display()
+        )
+    })?;
+    let metadata = fs::metadata(&target).map_err(|error| {
+        format!(
+            "cannot inspect rustup {} selected by proxy {}: {error}",
+            target.display(),
+            proxy.display()
+        )
+    })?;
+    if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
+        return Err(format!(
+            "rustup {} selected by proxy {} is not an executable file",
+            target.display(),
+            proxy.display()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

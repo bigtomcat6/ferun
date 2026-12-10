@@ -434,14 +434,19 @@ impl<'a> Fixture<'a> {
     fn symlink_proxy(&self, rustup: &Path) -> PathBuf {
         let dir = self.root.join("proxies/symlink");
         fs::create_dir_all(&dir).unwrap_or_else(|error| panic!("create proxy dir: {error}"));
+        let rustup_link = dir.join("rustup");
+        if !rustup_link.exists() {
+            std::os::unix::fs::symlink(rustup, &rustup_link)
+                .unwrap_or_else(|error| panic!("symlink rustup spelling: {error}"));
+        }
         for tool in PROXY_TOOLS {
             let link = dir.join(tool);
             if !link.exists() {
-                std::os::unix::fs::symlink(rustup, &link).unwrap_or_else(|error| {
+                std::os::unix::fs::symlink(&rustup_link, &link).unwrap_or_else(|error| {
                     panic!(
                         "symlink {} -> {}: {error}",
                         link.display(),
-                        rustup.display()
+                        rustup_link.display()
                     )
                 });
             }
