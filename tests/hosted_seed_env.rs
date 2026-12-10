@@ -1,8 +1,12 @@
 //! Explicit hosted regressions for member seeding of build inputs.
 //!
-//! This file compiles only on macOS. Every test is `#[ignore]`d so an ordinary
-//! suite run never touches them. An explicit invocation must supply a
-//! dedicated APFS mount point and a real Cargo 1.100.1 binary, for example:
+//! This file compiles only on macOS. The explicit member cases are
+//! `#[ignore]`d so an ordinary suite run never touches them; the strict
+//! user-Cargo-home wrapper case is ordinary and uses the APFS fixture and
+//! pinned modern Cargo exported by the existing macOS verify lane, skipping
+//! when neither explicit hosted fixture pair is present. An explicit invocation
+//! must supply a dedicated APFS mount point and a real Cargo 1.100.1 binary, for
+//! example:
 //!
 //! ```sh
 //! FERUN_HOSTED_TEST_VOLUME=/Volumes/FerunSeedEnv \
@@ -459,6 +463,11 @@ struct HostedFixture {
     root: tempfile::TempDir,
     cargo: PathBuf,
     cargo_home: PathBuf,
+    /// Dedicated HOME for wrapper cases. Existing cases leave this absent and
+    /// keep their inherited HOME while pinning CARGO_HOME.
+    home: Option<PathBuf>,
+    /// Owner of the dedicated HOME temp tree.
+    user_home: Option<tempfile::TempDir>,
     path_env: OsString,
     rustc: Option<PathBuf>,
     rustdoc: Option<PathBuf>,
@@ -471,11 +480,38 @@ impl HostedFixture {
             VOLUME_ENV,
             "point it at the dedicated APFS mount point created for this run",
         );
-        require_dedicated_apfs_mount(&volume);
         let cargo = required_canonical_executable(
             CARGO_ENV,
             "point it at the absolute real Cargo 1.100.1 executable",
         );
+        Self::prepare_from(volume, cargo)
+    }
+
+    /// Prepare from either the explicit hosted fixture variables or the APFS
+    /// fixture and pinned modern Cargo that the existing macOS verify lane
+    /// exports. The latter is how the ordinary (non-ignored) wrapper case runs
+    /// in hosted CI; a development machine with neither pair skips it.
+    fn prepare_optional() -> Option<Self> {
+        if std::env::var_os(VOLUME_ENV).is_some() || std::env::var_os(CARGO_ENV).is_some() {
+            return Some(Self::prepare());
+        }
+        let volume = std::env::var_os("FERUN_FIXTURE_ROOT");
+        let cargo = std::env::var_os("FERUN_FIXTURE_MODERN_CARGO");
+        let (Some(volume), Some(cargo)) = (volume, cargo) else {
+            eprintln!(
+                "hosted_seed_env: skipping wrapper case: set {VOLUME_ENV}/{CARGO_ENV} or \
+                 FERUN_FIXTURE_ROOT/FERUN_FIXTURE_MODERN_CARGO"
+            );
+            return None;
+        };
+        Some(Self::prepare_from(
+            required_canonical_dir_value("FERUN_FIXTURE_ROOT", volume),
+            required_canonical_executable_value("FERUN_FIXTURE_MODERN_CARGO", cargo),
+        ))
+    }
+
+    fn prepare_from(volume: PathBuf, cargo: PathBuf) -> Self {
+        require_dedicated_apfs_mount(&volume);
         let ferun = hosted_binary();
 
         let mut root = tempfile::Builder::new()
@@ -509,6 +545,8 @@ impl HostedFixture {
             root,
             cargo,
             cargo_home,
+            home: None,
+            user_home: None,
             path_env,
             rustc,
             rustdoc,
@@ -519,12 +557,80 @@ impl HostedFixture {
         fixture
     }
 
+    /// Install a dedicated HOME whose actual Cargo home selects one direct-exec
+    /// rustc wrapper. This mirrors a real user config at
+    /// `$HOME/.cargo/config.toml`; no discovery path is guessed.
+    fn enable_user_wrapper(&mut self) -> PathBuf {
+        // The user wrapper path must be strictly owner-controlled from `/`
+        // down with **no** extended ACL on any component, including the
+        // platform deny ACL the default hosted account HOME may carry. Choose
+        // an existing hosted path whose actual ancestors are ACL-free; never
+        // relax the product check or touch the account HOME.
+        let mut candidates = vec![self.root().to_path_buf(), std::env::temp_dir()];
+        if let Some(runner_temp) = std::env::var_os("RUNNER_TEMP")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        {
+            candidates.push(runner_temp);
+        }
+        let parent = candidates
+            .into_iter()
+            .filter_map(|path| fs::canonicalize(&path).ok())
+            .find(|path| strict_ancestor_chain(path))
+            .unwrap_or_else(|| {
+                panic!(
+                    "no eligible hosted path with ACL-free ancestors for the strict user wrapper HOME; \
+                     checked the fixture root, TMPDIR and RUNNER_TEMP"
+                )
+            });
+        let user_home = tempfile::Builder::new()
+            .prefix("ferun-hosted-user-home-")
+            .tempdir_in(&parent)
+            .unwrap_or_else(|error| panic!("create user HOME in {}: {error}", parent.display()));
+        let home = user_home
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("canonicalize {}: {error}", user_home.path().display()));
+        let cargo_home = home.join(".cargo");
+        let bin = cargo_home.join("bin");
+        fs::create_dir_all(&bin)
+            .unwrap_or_else(|error| panic!("create {}: {error}", bin.display()));
+        for directory in [&home, &cargo_home, &bin] {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o755))
+                .unwrap_or_else(|error| panic!("chmod {}: {error}", directory.display()));
+        }
+        let wrapper = bin.join("direct-exec-wrapper");
+        fs::write(
+            &wrapper,
+            "#!/bin/sh\nprintf '%s\\n' \"${CARGO_HOME:-<unset>}\" >> \"${0}.used\"\nexec \"$@\"\n",
+        )
+        .unwrap_or_else(|error| panic!("write wrapper {}: {error}", wrapper.display()));
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|error| panic!("chmod wrapper {}: {error}", wrapper.display()));
+        let config = cargo_home.join("config.toml");
+        fs::write(
+            &config,
+            format!(
+                "[build]\nrustc-wrapper = \"{}\"\n",
+                wrapper.to_str().expect("UTF-8 wrapper path")
+            ),
+        )
+        .unwrap_or_else(|error| panic!("write {}: {error}", config.display()));
+        self.user_home = Some(user_home);
+        self.home = Some(home);
+        self.cargo_home = cargo_home;
+        wrapper
+    }
+
     fn root(&self) -> &Path {
         self.root.path()
     }
 
     fn command(&self, program: &Path) -> Command {
         let mut command = common::command(program);
+        if let Some(home) = &self.home {
+            command.env("HOME", home);
+        }
         command
             .env("CARGO_HOME", &self.cargo_home)
             .env("CARGO_INCREMENTAL", "0")
@@ -894,13 +1000,8 @@ impl HostedFixture {
         target
     }
 
-    /// Invoke the ordinary member-seed interface and return its JSON.
-    fn seed_members(&self, donor: &Path, destination: &Path, extra_env: &[(&str, &str)]) -> Value {
-        assert!(
-            !destination.join("target").exists() && !destination.join("target").is_symlink(),
-            "fixture invalid: destination target existed before seed: {}",
-            destination.join("target").display()
-        );
+    /// Run the ordinary member-seed interface without asserting success.
+    fn seed_output(&self, donor: &Path, destination: &Path, extra_env: &[(&str, &str)]) -> Output {
         let mut command = self.command(&self.ferun);
         command
             .current_dir(self.root())
@@ -914,9 +1015,19 @@ impl HostedFixture {
         for (key, value) in extra_env {
             command.env(key, value);
         }
-        let output = command
+        command
             .output()
-            .unwrap_or_else(|error| panic!("run ferun seed: {error}"));
+            .unwrap_or_else(|error| panic!("run ferun seed: {error}"))
+    }
+
+    /// Invoke the ordinary member-seed interface and return its JSON.
+    fn seed_members(&self, donor: &Path, destination: &Path, extra_env: &[(&str, &str)]) -> Value {
+        assert!(
+            !destination.join("target").exists() && !destination.join("target").is_symlink(),
+            "fixture invalid: destination target existed before seed: {}",
+            destination.join("target").display()
+        );
+        let output = self.seed_output(donor, destination, extra_env);
         assert_success(&output, "ferun seed ...");
         eprintln!(
             "hosted_seed_env: seed stdout: {}",
@@ -958,6 +1069,28 @@ impl HostedFixture {
         command
             .output()
             .unwrap_or_else(|error| panic!("run recipient cargo test: {error}"))
+    }
+
+    /// Build one package with Cargo's real JSON artifacts. Freshness is read
+    /// from Cargo's own `compiler-artifact` messages, never inferred.
+    fn cargo_build_json(&self, destination: &Path, extra_env: &[(&str, &str)]) -> Output {
+        let mut command = self.cargo_in(
+            destination,
+            &[
+                "build",
+                "-p",
+                "app",
+                "--locked",
+                "--offline",
+                "--message-format=json",
+            ],
+        );
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
+        command
+            .output()
+            .unwrap_or_else(|error| panic!("run recipient cargo build: {error}"))
     }
 }
 
@@ -1708,6 +1841,350 @@ fn member_seed_common_timestamp_reuses_worktree_added_recipient_and_rebuilds_new
     );
 }
 
+/// A strict user Cargo-home `config.toml` selects one absolute, direct-exec
+/// rustc wrapper. Seeding must accept that actual user config, preserve the
+/// wrapper selection Cargo reads, and leave the recipient genuinely fresh.
+/// Toggling the wrapper off and on again with `CARGO_BUILD_RUSTC_WRAPPER=""`
+/// must also leave Cargo's own fingerprint fresh in both directions; Ferun
+/// neither strips nor invents the wrapper input.
+///
+/// The same fixture then proves the refusal boundary: a repository
+/// `.cargo/config.toml`, a group-writable or symlinked wrapper, a
+/// repository-directory alias to the user config, and a granting extended ACL
+/// all fail with the exact path and reason before any recipient target exists.
+#[test]
+fn member_seed_accepts_direct_exec_home_wrapper_and_refuses_untrusted_variants() {
+    // The existing macOS verify lane exports the APFS fixture root and the
+    // pinned modern Cargo, so this ordinary test runs there. A development
+    // machine without either explicit hosted fixture pair skips it rather than
+    // inventing a volume.
+    let Some(mut fixture) = HostedFixture::prepare_optional() else {
+        return;
+    };
+    let wrapper = fixture.enable_user_wrapper();
+    let wrapper_used = PathBuf::from(format!("{}.used", wrapper.display()));
+    let wrapper_home = fixture.home.clone().expect("wrapper HOME");
+    let user_config = wrapper_home.join(".cargo/config.toml");
+
+    let repo = fixture.root().join("repo");
+    fixture.write_files(
+        &repo,
+        &[
+            ("Cargo.toml", TIMESTAMP_ROOT_MANIFEST),
+            ("Cargo.lock", TIMESTAMP_CARGO_LOCK),
+            (".gitignore", GITIGNORE),
+            ("src/lib.rs", TIMESTAMP_APP_SOURCE),
+            ("leaf/Cargo.toml", leaf_manifest()),
+            ("leaf/src/lib.rs", LEAF_SOURCE),
+        ],
+    );
+    fixture.git(&repo, &["init", "-q", "-b", "main"]);
+    fixture.git(&repo, &["add", "-A"]);
+    fixture.git(
+        &repo,
+        &["commit", "-q", "-m", "test(fixture): hosted user wrapper"],
+    );
+    let donor = fixture.root().join("donor");
+    fixture.git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "donor",
+            path_str(&donor),
+            "HEAD",
+        ],
+    );
+    // Build the donor first, then create the recipient. Its checked-out
+    // sources are newer than every donor artifact, the shape already proven
+    // to keep both local units fresh after a member seed.
+    fixture.build_donor(&donor, &[]);
+    assert_wrapper_used(&wrapper_used, 0, "donor build with the user wrapper");
+    let destination = fixture.root().join("dst");
+    fixture.git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "dst",
+            path_str(&destination),
+            "HEAD",
+        ],
+    );
+
+    let before_seed = wrapper_uses(&wrapper_used);
+    let seed = fixture.seed_members(&donor, &destination, &[]);
+    assert_member_seed_published(&seed, &destination);
+    assert_eq!(
+        seed["member"]["report"]["admitted_count"].as_u64(),
+        Some(2),
+        "both pure local units must be admitted with a trusted wrapper: {seed}"
+    );
+    // The seed's metadata probes legitimately execute the user wrapper under
+    // the effective user Cargo home. The package-inventory scratch replaces
+    // CARGO_HOME with one empty directory and must stay wrapper-free: no
+    // invocation may see that scratch home in its environment.
+    assert_wrapper_used(&wrapper_used, before_seed, "seed metadata probes");
+    assert!(
+        wrapper_homes(&wrapper_used)
+            .iter()
+            .all(|home| home == fixture.cargo_home.to_str().unwrap()),
+        "the seed executed the wrapper outside the effective user Cargo home: {:?}",
+        wrapper_homes(&wrapper_used)
+    );
+
+    // Real Cargo JSON is the freshness measurement. The wrapper must be in
+    // effect for this run, and Cargo must report both libraries fresh.
+    let before = wrapper_uses(&wrapper_used);
+    let output = fixture.cargo_build_json(&destination, &[]);
+    assert_success(&output, "recipient cargo build (wrapper active)");
+    let (artifacts, finished) = parse_messages(&output.stdout);
+    assert_eq!(finished, Some(true), "{artifacts:#?}");
+    assert_lib_fresh(&artifacts, "leaf", true);
+    assert_lib_fresh(&artifacts, "app", true);
+    assert_wrapper_used(&wrapper_used, before, "recipient build with the wrapper");
+
+    // Empty CARGO_BUILD_RUSTC_WRAPPER is the neutralizer member_trial.rs
+    // uses. Real Cargo 1.100.1 must produce zero wrapper calls, and the seeded
+    // artifacts stay fresh (Cargo fingerprints compiled inputs, not the
+    // wrapper).
+    let before = wrapper_uses(&wrapper_used);
+    let output = fixture.cargo_build_json(&destination, &[("CARGO_BUILD_RUSTC_WRAPPER", "")]);
+    assert_success(&output, "recipient cargo build (wrapper empty)");
+    let (artifacts, finished) = parse_messages(&output.stdout);
+    assert_eq!(finished, Some(true), "{artifacts:#?}");
+    assert_lib_fresh(&artifacts, "leaf", true);
+    assert_lib_fresh(&artifacts, "app", true);
+    assert_eq!(
+        wrapper_uses(&wrapper_used),
+        before,
+        "an empty CARGO_BUILD_RUSTC_WRAPPER must produce zero wrapper calls"
+    );
+
+    // Restore the wrapper: still fresh and the wrapper runs again.
+    let before = wrapper_uses(&wrapper_used);
+    let output = fixture.cargo_build_json(&destination, &[]);
+    assert_success(&output, "recipient cargo build (wrapper restored)");
+    let (artifacts, finished) = parse_messages(&output.stdout);
+    assert_eq!(finished, Some(true), "{artifacts:#?}");
+    assert_lib_fresh(&artifacts, "leaf", true);
+    assert_lib_fresh(&artifacts, "app", true);
+    assert_wrapper_used(&wrapper_used, before, "restored wrapper build");
+
+    // Toggle empty once more to prove both directions of the same boundary.
+    let before = wrapper_uses(&wrapper_used);
+    let output = fixture.cargo_build_json(&destination, &[("CARGO_BUILD_RUSTC_WRAPPER", "")]);
+    assert_success(&output, "recipient cargo build (wrapper empty again)");
+    let (artifacts, finished) = parse_messages(&output.stdout);
+    assert_eq!(finished, Some(true), "{artifacts:#?}");
+    assert_lib_fresh(&artifacts, "leaf", true);
+    assert_lib_fresh(&artifacts, "app", true);
+    assert_eq!(
+        wrapper_uses(&wrapper_used),
+        before,
+        "the second empty CARGO_BUILD_RUSTC_WRAPPER build must produce zero wrapper calls"
+    );
+
+    // Every refusal below uses a fresh destination with no target.
+    let negative = fixture.root().join("dst-negative");
+    fixture.git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "dst-negative",
+            path_str(&negative),
+            "HEAD",
+        ],
+    );
+
+    // 1. Repository Cargo config: identical bytes do not make it user config.
+    let repository_config = donor.join(".cargo/config.toml");
+    fixture.write_files(
+        &donor,
+        &[(".cargo/config.toml", &user_config_text(&user_config))],
+    );
+    assert_seed_refused(
+        &fixture,
+        &donor,
+        &negative,
+        &repository_config,
+        "outside the trusted user Cargo-home",
+        "repository config",
+    );
+    fs::remove_file(&repository_config).unwrap();
+    let _ = fs::remove_dir(donor.join(".cargo"));
+
+    // 2. Repository directory alias to the actual user config: the final leaf
+    // is regular, but the alias component is not the trusted user path.
+    let repository_alias = donor.join(".cargo");
+    std::os::unix::fs::symlink(wrapper_home.join(".cargo"), &repository_alias).unwrap();
+    assert_seed_refused(
+        &fixture,
+        &donor,
+        &negative,
+        &repository_alias.join("config.toml"),
+        "outside the trusted user Cargo-home",
+        "repository alias",
+    );
+    fs::remove_file(&repository_alias).unwrap();
+
+    // 3. Group-writable wrapper directory.
+    let bin = wrapper.parent().expect("wrapper parent").to_path_buf();
+    let original_mode = fs::metadata(&bin).unwrap().permissions().mode() & 0o7777;
+    fs::set_permissions(&bin, fs::Permissions::from_mode(original_mode | 0o020)).unwrap();
+    assert_seed_refused(
+        &fixture,
+        &donor,
+        &negative,
+        &bin,
+        "writable by group or others",
+        "group-writable wrapper directory",
+    );
+    fs::set_permissions(&bin, fs::Permissions::from_mode(original_mode)).unwrap();
+
+    // 4. Symlinked wrapper leaf.
+    let real_wrapper = bin.join("real-wrapper");
+    fs::rename(&wrapper, &real_wrapper).unwrap();
+    std::os::unix::fs::symlink(&real_wrapper, &wrapper).unwrap();
+    assert_seed_refused(
+        &fixture,
+        &donor,
+        &negative,
+        &wrapper,
+        "symlink",
+        "symlinked wrapper",
+    );
+    fs::remove_file(&wrapper).unwrap();
+    fs::rename(&real_wrapper, &wrapper).unwrap();
+
+    // 5. Granting extended ACL on the wrapper leaf.
+    let status = common::command("/bin/chmod")
+        .arg("+a")
+        .arg("everyone allow read")
+        .arg(&wrapper)
+        .status()
+        .unwrap();
+    assert!(status.success(), "install fixture ACL: {status:?}");
+    assert_seed_refused(
+        &fixture,
+        &donor,
+        &negative,
+        &wrapper,
+        "ACL",
+        "wrapper with a granting ACL",
+    );
+    assert!(
+        !negative.join("target").exists() && !negative.join("target").is_symlink(),
+        "a refused seed must not create the destination target"
+    );
+}
+
+fn user_config_text(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+}
+
+/// Whether `path` currently carries any extended ACL. A missing ACL is the
+/// only accepted state; any lookup error is treated as uninspectable.
+fn has_acl(path: &Path) -> bool {
+    use std::ffi::{CString, c_char, c_int, c_void};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    unsafe extern "C" {
+        fn acl_get_link_np(path: *const c_char, kind: c_int) -> *mut c_void;
+        fn acl_free(object: *mut c_void) -> c_int;
+    }
+    const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+    let name = match CString::new(path.as_os_str().as_bytes()) {
+        Ok(name) => name,
+        Err(_) => return true,
+    };
+    // SAFETY: `name` is a valid NUL-terminated path and any returned ACL is
+    // owned by this call.
+    let acl = unsafe { acl_get_link_np(name.as_ptr(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        return io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT);
+    }
+    // SAFETY: `acl` came from `acl_get_link_np` and is not used afterwards.
+    unsafe {
+        acl_free(acl);
+    }
+    true
+}
+
+/// Every ancestor of `path` must satisfy the same strict owner/mode/no-symlink
+/// and no-ACL conditions the product applies to a user wrapper path.
+fn strict_ancestor_chain(path: &Path) -> bool {
+    path.ancestors().all(|ancestor| {
+        let Ok(metadata) = fs::symlink_metadata(ancestor) else {
+            return false;
+        };
+        metadata.is_dir()
+            && !metadata.file_type().is_symlink()
+            && (metadata.uid() == unsafe { libc::geteuid() } || metadata.uid() == 0)
+            && metadata.mode() & 0o022 == 0
+            && !has_acl(ancestor)
+    })
+}
+
+fn wrapper_uses(path: &Path) -> u64 {
+    wrapper_homes(path).len() as u64
+}
+
+fn wrapper_homes(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .map(|text| text.lines().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+fn assert_wrapper_used(path: &Path, before: u64, what: &str) {
+    let after = wrapper_uses(path);
+    assert!(
+        after > before,
+        "{what} did not execute the direct-exec wrapper {} (uses {before} -> {after})",
+        path.display()
+    );
+}
+
+fn assert_seed_refused(
+    fixture: &HostedFixture,
+    donor: &Path,
+    destination: &Path,
+    expected_path: &Path,
+    expected_reason: &str,
+    what: &str,
+) {
+    assert!(
+        !destination.join("target").exists() && !destination.join("target").is_symlink(),
+        "fixture invalid: {what} destination target existed before seed"
+    );
+    let output = fixture.seed_output(donor, destination, &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "{what} unexpectedly succeeded\nstdout:\n{}\nstderr:\n{}",
+        preview(&output.stdout),
+        preview(&output.stderr)
+    );
+    assert!(
+        stderr.contains(expected_reason),
+        "{what} refusal did not name the exact reason {expected_reason:?}; stderr:\n{}",
+        preview(&output.stderr)
+    );
+    assert!(
+        stderr.contains(&expected_path.display().to_string()),
+        "{what} refusal did not name the exact path {}; stderr:\n{}",
+        expected_path.display(),
+        preview(&output.stderr)
+    );
+}
+
 fn system_time_from_unix_nanos(nanos: i128) -> SystemTime {
     UNIX_EPOCH
         + Duration::from_nanos(
@@ -2179,6 +2656,10 @@ fn required_canonical_dir(name: &str, hint: &str) -> PathBuf {
              cargo test --test hosted_seed_env -- --ignored --nocapture"
         )
     });
+    required_canonical_dir_value(name, raw)
+}
+
+fn required_canonical_dir_value(name: &str, raw: OsString) -> PathBuf {
     let path = PathBuf::from(raw);
     assert!(
         path.is_absolute(),
@@ -2206,6 +2687,10 @@ fn required_canonical_executable(name: &str, hint: &str) -> PathBuf {
     let raw = std::env::var_os(name).unwrap_or_else(|| {
         panic!("{name} is required for this explicit hosted regression: {hint}")
     });
+    required_canonical_executable_value(name, raw)
+}
+
+fn required_canonical_executable_value(name: &str, raw: OsString) -> PathBuf {
     let path = PathBuf::from(raw);
     assert!(
         path.is_absolute(),
