@@ -863,6 +863,7 @@ fn select_probe_tools(
     Ok((rustc, rustdoc))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_probe_inputs(
     invocation: &CargoInvocation,
     (rustc, rustdoc): (PathBuf, Option<PathBuf>),
