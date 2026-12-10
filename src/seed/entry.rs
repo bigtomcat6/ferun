@@ -804,6 +804,7 @@ fn revalidate_user_config_trust(trust: &UserConfigTrust) -> Result<(), String> {
 
 /// Observe the producer invocation without executing Cargo, then bind every
 /// executable and config input that could run before the first probe.
+#[allow(clippy::too_many_arguments)]
 fn validate_probe_inputs(
     invocation: &CargoInvocation,
     selection: Option<&rustup_proxy::Selection>,
