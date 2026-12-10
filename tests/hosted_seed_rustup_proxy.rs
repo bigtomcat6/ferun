@@ -677,6 +677,10 @@ impl Fixture<'_> {
         let output = self
             .command(&cargo, isolated, proxy_dir, None)
             .current_dir(cwd)
+            // A user running `cargo` from PATH hands the proxy an argv[0] of
+            // `cargo`; keep that spelling even when the test uses an absolute
+            // fixture path because rustup dispatches on argv[0].
+            .arg0("cargo")
             .args(args)
             .output()
             .unwrap_or_else(|error| panic!("run proxy cargo {}: {error}", args.join(" ")));
