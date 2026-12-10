@@ -366,8 +366,12 @@ fn trusted_settings_stamp(rustup_home: &Path) -> Result<FileStamp, String> {
     check_trusted_dir_chain("effective rustup home", rustup_home)?;
     let settings = rustup_home.join("settings.toml");
     check_trusted_file("rustup settings", &settings, false)?;
-    FileStamp::of_file(&settings)
-        .map_err(|error| format!("cannot stamp rustup settings {}: {error}", settings.display()))
+    FileStamp::of_file(&settings).map_err(|error| {
+        format!(
+            "cannot stamp rustup settings {}: {error}",
+            settings.display()
+        )
+    })
 }
 
 fn require_settings_stamp(rustup_home: &Path, expected: FileStamp) -> Result<(), String> {
@@ -384,7 +388,10 @@ fn require_stamp(role: &str, path: &Path, expected: FileStamp) -> Result<(), Str
     let current = FileStamp::of_file(path)
         .map_err(|error| format!("cannot stamp {role} {}: {error}", path.display()))?;
     if current != expected {
-        return Err(format!("{role} {} changed after validation", path.display()));
+        return Err(format!(
+            "{role} {} changed after validation",
+            path.display()
+        ));
     }
     Ok(())
 }
