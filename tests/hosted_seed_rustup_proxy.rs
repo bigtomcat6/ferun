@@ -352,13 +352,13 @@ impl<'a> Fixture<'a> {
         for tool in PROXY_TOOLS {
             let link = dir.join(tool);
             if !link.exists() {
-                std::os::unix::fs::symlink(&rustup_link, &link).unwrap_or_else(|error| {
-                    panic!("symlink installed {}: {error}", link.display())
+                fs::hard_link(&rustup_link, &link).unwrap_or_else(|error| {
+                    panic!("hard link installed {}: {error}", link.display())
                 });
             }
         }
         eprintln!(
-            "hosted_seed_rustup: the runner exposed no installed proxy; created {} from {}",
+            "hosted_seed_rustup: the runner exposed no installed proxy; created the hard-link              fixture proxy {} from {}",
             dir.join("cargo").display(),
             rustup.display()
         );
