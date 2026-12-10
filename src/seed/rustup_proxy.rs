@@ -7,19 +7,30 @@
 //! `rust-toolchain`/`rust-toolchain.toml`, the directory override database, or
 //! the default toolchain. Selecting the proxy's sibling `rustc` would silently
 //! bypass a worktree toolchain pin, so the proxy is resolved once with
-//! `rustup which` in the donor worktree, using the same environment the seed
-//! probes replay.
+//! `rustup which` in each worktree, using the same environment the seed probes
+//! replay.
 //!
-//! Only a link whose resolved target is the installed `rustup` program is
-//! recognised. Everything else keeps the existing absolute-real-Cargo
-//! requirement, and `RUSTUP_TOOLCHAIN`/`RUSTUP_HOME` remain refused by the
-//! caller's observation contract.
+//! Resolution is deliberately fail-closed:
+//! * the selected tools must come from one installed toolchain directory under
+//!   the effective default rustup home (`$HOME/.rustup/toolchains/<name>`);
+//!   a `rust-toolchain` `path` pin outside that directory is refused before its
+//!   binaries run;
+//! * the rustup executable is checked against the existing owner/mode/ACL trust
+//!   rules and stamped before it is invoked, and the stamp is rechecked after
+//!   resolution;
+//! * resolver children receive a private, empty `CARGO_HOME`, because rustup
+//!   1.29 startup cleanup can remove `$CARGO_HOME/bin/rustup-init`. The
+//!   observed `CARGO_HOME` is only read, never passed to rustup;
+//! * `RUSTUP_AUTO_INSTALL=0` prevents network installation.
+//!
+//! `RUSTUP_TOOLCHAIN` and `RUSTUP_HOME` remain refused by the caller's
+//! observation contract.
 
 use crate::cargo_scope::{EnvironmentSnapshot, FileStamp};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const MAX_RUSTUP_OUTPUT_BYTES: usize = 8 * 1024;
@@ -27,26 +38,42 @@ const MAX_RUSTUP_OUTPUT_BYTES: usize = 8 * 1024;
 /// One rustup-resolved concrete toolchain program.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ResolvedTool {
-    /// Lexically absolute, normalized path printed by `rustup which`.
+    /// Canonical path to the concrete tool.
     pub path: PathBuf,
-    /// Identity of the printed path captured immediately after resolution.
+    /// Identity of the concrete tool captured immediately after resolution.
     pub stamp: FileStamp,
 }
 
-/// The concrete toolchain selected by one rustup proxy in the donor worktree.
+/// The concrete toolchain selected by one rustup proxy in one worktree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Selection {
+    /// Canonical rustup executable used for resolution.
+    pub rustup: ResolvedTool,
     pub cargo: ResolvedTool,
     pub rustc: ResolvedTool,
     pub rustdoc: Option<ResolvedTool>,
 }
 
+/// The installed `rustup` spelling and its verified canonical target.
+#[derive(Clone, Debug)]
+struct BoundRustup {
+    /// `.../bin/rustup` spelling; rustup dispatches CLI mode from argv[0].
+    spelling: PathBuf,
+    /// Verified regular target behind the spelling.
+    target: PathBuf,
+    stamp: FileStamp,
+}
+
 /// Resolve `proxy` when it is a rustup proxy; `None` means the caller must keep
 /// the existing absolute-real-Cargo path unchanged.
+///
+/// `resolution_cargo_home` is a private empty directory used only for the
+/// resolver children. It is never the observed user `CARGO_HOME`.
 pub(crate) fn resolve_selection(
     proxy: &Path,
     cwd: &Path,
     environment: &EnvironmentSnapshot,
+    resolution_cargo_home: &Path,
 ) -> Result<Option<Selection>, String> {
     let Some(rustup) = rustup_proxy(proxy)? else {
         return Ok(None);
@@ -57,35 +84,112 @@ pub(crate) fn resolve_selection(
             proxy.display()
         ));
     }
-    Ok(Some(Selection {
-        cargo: resolve_tool(&rustup, "cargo", cwd, environment)?,
-        rustc: resolve_tool(&rustup, "rustc", cwd, environment)?,
-        rustdoc: resolve_rustdoc(&rustup, cwd, environment)?,
-    }))
-}
-
-fn resolve_rustdoc(
-    rustup: &Path,
-    cwd: &Path,
-    environment: &EnvironmentSnapshot,
-) -> Result<Option<ResolvedTool>, String> {
-    match resolve_tool(rustup, "rustdoc", cwd, environment) {
-        Ok(tool) => Ok(Some(tool)),
+    let rustup_home = effective_rustup_home(environment)?;
+    let (cargo, cargo_root) = resolve_tool(
+        &rustup,
+        "cargo",
+        cwd,
+        environment,
+        resolution_cargo_home,
+        &rustup_home,
+    )?;
+    let (rustc, rustc_root) = resolve_tool(
+        &rustup,
+        "rustc",
+        cwd,
+        environment,
+        resolution_cargo_home,
+        &rustup_home,
+    )?;
+    if cargo_root != rustc_root {
+        return Err(format!(
+            "rustup selected Cargo from {} and rustc from {}; one installed toolchain is required",
+            cargo_root.display(),
+            rustc_root.display()
+        ));
+    }
+    let rustdoc = match resolve_tool(
+        &rustup,
+        "rustdoc",
+        cwd,
+        environment,
+        resolution_cargo_home,
+        &rustup_home,
+    ) {
+        Ok((tool, root)) if root == cargo_root => Some(tool),
         // A toolchain without the rustc component has no rustdoc. Keep the
         // existing optional-rustdoc behavior; every other rustup failure is
         // fatal.
-        Err(error) if error.contains("is not installed for the toolchain") => Ok(None),
-        Err(error) => Err(error),
+        Err(error) if error.contains("is not installed for the toolchain") => None,
+        Ok((_tool, root)) => {
+            return Err(format!(
+                "rustup selected rustdoc from {}, not the Cargo/rustc toolchain {}",
+                root.display(),
+                cargo_root.display()
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    let rustup_stamp = FileStamp::of_file(&rustup.target).map_err(|error| {
+        format!(
+            "cannot restamp rustup {} after resolution: {error}",
+            rustup.target.display()
+        )
+    })?;
+    if rustup_stamp != rustup.stamp {
+        return Err(format!(
+            "rustup executable {} changed while it resolved the toolchain",
+            rustup.target.display()
+        ));
     }
+    Ok(Some(Selection {
+        rustup: ResolvedTool {
+            path: rustup.target,
+            stamp: rustup.stamp,
+        },
+        cargo: cargo.0,
+        rustc,
+        rustdoc,
+    }))
 }
 
 fn resolve_tool(
-    rustup: &Path,
+    rustup: &BoundRustup,
     tool: &str,
     cwd: &Path,
     environment: &EnvironmentSnapshot,
-) -> Result<ResolvedTool, String> {
-    let mut command = Command::new(rustup);
+    resolution_cargo_home: &Path,
+    rustup_home: &Path,
+) -> Result<(ResolvedTool, PathBuf), String> {
+    // Recheck the exact `rustup` spelling and target immediately before each
+    // invocation. This catches a retargeted proxy spelling or replaced target.
+    let canonical = fs::canonicalize(&rustup.spelling).map_err(|error| {
+        format!(
+            "cannot resolve pinned rustup {}: {error}",
+            rustup.spelling.display()
+        )
+    })?;
+    if canonical != rustup.target {
+        return Err(format!(
+            "pinned rustup {} changed target from {} to {}",
+            rustup.spelling.display(),
+            rustup.target.display(),
+            canonical.display()
+        ));
+    }
+    let current_stamp = FileStamp::of_file(&canonical).map_err(|error| {
+        format!(
+            "cannot stamp pinned rustup {}: {error}",
+            canonical.display()
+        )
+    })?;
+    if current_stamp != rustup.stamp {
+        return Err(format!(
+            "pinned rustup executable {} changed before invocation",
+            canonical.display()
+        ));
+    }
+    let mut command = Command::new(&rustup.spelling);
     command
         .current_dir(cwd)
         .arg("which")
@@ -97,12 +201,16 @@ fn resolve_tool(
     for (key, value) in environment.iter() {
         command.env(key, value);
     }
-    // Resolution must never install a toolchain behind the caller's back.
+    // rustup 1.29 startup cleanup removes `$CARGO_HOME/bin/rustup-init`; never
+    // point it at the observed Cargo home. The private scratch also absorbs
+    // any other resolver bookkeeping.
+    command.env("CARGO_HOME", resolution_cargo_home);
+    command.env("CARGO_NET_OFFLINE", "true");
     command.env("RUSTUP_AUTO_INSTALL", "0");
     let output = command.output().map_err(|error| {
         format!(
             "cannot run rustup {} which {tool}: {error}",
-            rustup.display()
+            rustup.spelling.display()
         )
     })?;
     if !output.status.success() {
@@ -111,44 +219,13 @@ fn resolve_tool(
              stderr: {:?}",
             cwd.display(),
             output.status,
-            rustup.display(),
+            rustup.spelling.display(),
             truncate_output(&output.stdout),
             truncate_output(&output.stderr)
         ));
     }
-    let path = parse_which_path(&output.stdout, tool, cwd, rustup, &output.stderr)?;
-    let canonical = fs::canonicalize(&path).map_err(|error| {
-        format!(
-            "cannot resolve rustup-selected {tool} {}: {error}",
-            path.display()
-        )
-    })?;
-    let metadata = fs::symlink_metadata(&canonical).map_err(|error| {
-        format!(
-            "cannot inspect rustup-selected {tool} {}: {error}",
-            canonical.display()
-        )
-    })?;
-    let path = canonical;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(format!(
-            "rustup-selected {tool} {} is not a regular resolved file",
-            path.display()
-        ));
-    }
-    if metadata.mode() & 0o111 == 0 {
-        return Err(format!(
-            "rustup-selected {tool} {} is not executable",
-            path.display()
-        ));
-    }
-    let stamp = FileStamp::of_file(&path).map_err(|error| {
-        format!(
-            "cannot stamp rustup-selected {tool} {}: {error}",
-            path.display()
-        )
-    })?;
-    Ok(ResolvedTool { path, stamp })
+    let path = parse_which_path(&output.stdout, tool, cwd, &rustup.spelling, &output.stderr)?;
+    anchor_tool(&path, tool, rustup_home)
 }
 
 /// Parse the single absolute path `rustup which` prints, then require it to be
@@ -178,7 +255,7 @@ fn parse_which_path(
         || path.components().any(|component| {
             matches!(
                 component,
-                std::path::Component::ParentDir | std::path::Component::CurDir
+                Component::ParentDir | Component::CurDir
             )
         })
         || path.file_name() != Some(OsStr::new(tool))
@@ -195,81 +272,259 @@ fn parse_which_path(
     Ok(path)
 }
 
-fn truncate_output(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_RUSTUP_OUTPUT_BYTES)]).into_owned()
-}
-
-/// Resolve `proxy` to the installed `rustup` spelling. The path is deliberately
-/// not canonicalized: GitHub's Homebrew rustup installs the real executable as
-/// `rustup-init` and exposes it through a symlink named `rustup`. Rustup selects
-/// its CLI versus installer behaviour from argv[0], so the resolver must execute
-/// the `rustup`-named spelling; canonicalizing would invoke the installer.
-fn rustup_proxy(proxy: &Path) -> Result<Option<PathBuf>, String> {
-    let Some(parent) = proxy.parent() else {
-        return Ok(None);
-    };
-    let sibling = parent.join("rustup");
-    if sibling.is_file() {
-        let proxy_metadata = fs::metadata(proxy)
-            .map_err(|error| format!("cannot inspect rustup proxy {}: {error}", proxy.display()))?;
-        let sibling_metadata = fs::metadata(&sibling).map_err(|error| {
-            format!(
-                "cannot inspect rustup sibling {}: {error}",
-                sibling.display()
-            )
-        })?;
-        if proxy_metadata.dev() == sibling_metadata.dev()
-            && proxy_metadata.ino() == sibling_metadata.ino()
-        {
-            validate_rustup_spelling(proxy, &sibling)?;
-            return Ok(Some(sibling));
-        }
-    }
-    // A proxy linked directly at a rustup-named file in another directory has
-    // no sibling. Any other resolved name (notably `rustup-init`) is rejected
-    // because it would not dispatch the rustup CLI.
-    let Ok(resolved) = fs::canonicalize(proxy) else {
-        return Ok(None);
-    };
-    if resolved.file_name() == Some(OsStr::new("rustup")) && resolved.is_file() {
-        validate_rustup_spelling(proxy, &resolved)?;
-        return Ok(Some(resolved));
-    }
-    Ok(None)
-}
-
-/// Accept only a `rustup`-named executable target. The final symlink may remain
-/// (argv[0] is what matters), but it must resolve to a real executable file.
-fn validate_rustup_spelling(proxy: &Path, rustup: &Path) -> Result<(), String> {
-    if rustup.file_name() != Some(OsStr::new("rustup")) {
-        return Err(format!(
-            "rustup proxy {} resolves to {}, which is not named rustup",
-            proxy.display(),
-            rustup.display()
-        ));
-    }
-    let target = fs::canonicalize(rustup).map_err(|error| {
+/// Anchor the selected tool to exactly one installed toolchain entry below the
+/// effective rustup home's `toolchains` directory.
+fn anchor_tool(
+    path: &Path,
+    tool: &str,
+    rustup_home: &Path,
+) -> Result<(ResolvedTool, PathBuf), String> {
+    let toolchains = rustup_home.join("toolchains");
+    let relative = path.strip_prefix(&toolchains).map_err(|_| {
         format!(
-            "cannot resolve rustup {} selected by proxy {}: {error}",
-            rustup.display(),
-            proxy.display()
+            "rustup selected {tool} {} outside the effective rustup home toolchains directory \
+             {}; `rust-toolchain` path toolchains are not trusted",
+            path.display(),
+            toolchains.display()
         )
     })?;
-    let metadata = fs::metadata(&target).map_err(|error| {
+    let components: Vec<_> = relative.components().collect();
+    let [Component::Normal(name), Component::Normal(bin), Component::Normal(leaf)] =
+        components.as_slice()
+    else {
+        return Err(format!(
+            "rustup selected {tool} {} is not one toolchain entry under {}",
+            path.display(),
+            toolchains.display()
+        ));
+    };
+    if *bin != OsStr::new("bin") || *leaf != OsStr::new(tool) {
+        return Err(format!(
+            "rustup selected {tool} {} is not a <toolchain>/bin/{tool} path",
+            path.display()
+        ));
+    }
+    let entry = toolchains.join(name);
+    let root = fs::canonicalize(&entry).map_err(|error| {
         format!(
-            "cannot inspect rustup {} selected by proxy {}: {error}",
-            target.display(),
-            proxy.display()
+            "cannot resolve selected rustup toolchain {}: {error}",
+            entry.display()
+        )
+    })?;
+    let root_metadata = fs::metadata(&root).map_err(|error| {
+        format!(
+            "cannot inspect selected rustup toolchain {}: {error}",
+            root.display()
+        )
+    })?;
+    if !root_metadata.is_dir() {
+        return Err(format!(
+            "selected rustup toolchain {} is not a directory",
+            root.display()
+        ));
+    }
+    let canonical = fs::canonicalize(path).map_err(|error| {
+        format!(
+            "cannot resolve rustup-selected {tool} {}: {error}",
+            path.display()
+        )
+    })?;
+    let expected = root.join("bin").join(tool);
+    if canonical != expected {
+        return Err(format!(
+            "rustup-selected {tool} {} does not resolve to {}",
+            path.display(),
+            expected.display()
+        ));
+    }
+    let metadata = fs::symlink_metadata(&canonical).map_err(|error| {
+        format!(
+            "cannot inspect rustup-selected {tool} {}: {error}",
+            canonical.display()
         )
     })?;
     if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
         return Err(format!(
-            "rustup {} selected by proxy {} is not an executable file",
-            target.display(),
+            "rustup-selected {tool} {} is not an executable regular file",
+            canonical.display()
+        ));
+    }
+    let stamp = FileStamp::of_file(&canonical).map_err(|error| {
+        format!(
+            "cannot stamp rustup-selected {tool} {}: {error}",
+            canonical.display()
+        )
+    })?;
+    Ok((ResolvedTool { path: canonical, stamp }, root))
+}
+
+/// Derive the effective default rustup home without `RUSTUP_HOME` (which the
+/// caller refuses). The home and its `toolchains` directory must be real,
+/// owner-controlled directories.
+fn effective_rustup_home(environment: &EnvironmentSnapshot) -> Result<PathBuf, String> {
+    let home = environment
+        .get("HOME")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "cannot resolve a rustup proxy without HOME".to_owned())?;
+    let home = Path::new(home);
+    if !home.is_absolute() || has_relative_components(home) {
+        return Err(format!(
+            "HOME must be an absolute normalized directory to resolve a rustup proxy, got {}",
+            home.display()
+        ));
+    }
+    let rustup_home = home.join(".rustup");
+    check_trusted_dir_chain("effective rustup home", &rustup_home)?;
+    let toolchains = rustup_home.join("toolchains");
+    check_trusted_dir_chain("effective rustup toolchains", &toolchains)?;
+    Ok(rustup_home)
+}
+
+fn check_trusted_dir_chain(role: &str, path: &Path) -> Result<(), String> {
+    for ancestor in path.ancestors() {
+        check_trusted_directory(role, ancestor)?;
+    }
+    Ok(())
+}
+
+fn check_trusted_directory(role: &str, path: &Path) -> Result<(), String> {
+    if !path.is_absolute() || has_relative_components(path) {
+        return Err(format!(
+            "{role} {} must be an absolute normalized path",
+            path.display()
+        ));
+    }
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        format!("cannot inspect {role} {}: {error}", path.display())
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(format!("{role} {} is not a real directory", path.display()));
+    }
+    if metadata.uid() != unsafe { libc::geteuid() } && metadata.uid() != 0 {
+        return Err(format!(
+            "{role} {} is not owned by the effective user or root",
+            path.display()
+        ));
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err(format!(
+            "{role} {} is writable by group or others",
+            path.display()
+        ));
+    }
+    crate::install::check_acl(path).map_err(|error| {
+        format!("{role} {} has an untrusted extended ACL: {error}", path.display())
+    })?;
+    Ok(())
+}
+
+/// Resolve `proxy` to its installed `rustup` spelling and verify the target.
+///
+/// The path is deliberately not canonicalized for execution: Homebrew exposes
+/// the real executable as `rustup-init` and rustup selects CLI versus installer
+/// behavior from argv[0]. The spelling is validated against its canonical
+/// target, which is trust-checked and stamped.
+fn rustup_proxy(proxy: &Path) -> Result<Option<BoundRustup>, String> {
+    let Some(parent) = proxy.parent() else {
+        return Ok(None);
+    };
+    let sibling = parent.join("rustup");
+    let spelling = if sibling.is_file() && same_file(proxy, &sibling)? {
+        sibling
+    } else {
+        let Ok(resolved) = fs::canonicalize(proxy) else {
+            return Ok(None);
+        };
+        if resolved.file_name() != Some(OsStr::new("rustup")) || !resolved.is_file() {
+            return Ok(None);
+        }
+        resolved
+    };
+    if spelling.file_name() != Some(OsStr::new("rustup")) {
+        return Err(format!(
+            "rustup proxy {} must resolve to a rustup-named executable",
             proxy.display()
         ));
     }
+    check_trusted_spelling_parents(proxy, &spelling)?;
+    let target = fs::canonicalize(&spelling).map_err(|error| {
+        format!("cannot resolve rustup {}: {error}", spelling.display())
+    })?;
+    let target_metadata = fs::symlink_metadata(&target).map_err(|error| {
+        format!("cannot inspect rustup target {}: {error}", target.display())
+    })?;
+    if target_metadata.file_type().is_symlink() || !target_metadata.is_file() {
+        return Err(format!(
+            "rustup target {} is not a regular resolved file",
+            target.display()
+        ));
+    }
+    if let Some(parent) = target.parent() {
+        check_trusted_dir_chain("rustup target ancestor", parent)?;
+    }
+    check_trusted_executable("rustup target", &target)?;
+    let stamp = FileStamp::of_file(&target).map_err(|error| {
+        format!("cannot stamp rustup target {}: {error}", target.display())
+    })?;
+    Ok(Some(BoundRustup {
+        spelling,
+        target,
+        stamp,
+    }))
+}
+
+fn check_trusted_spelling_parents(proxy: &Path, spelling: &Path) -> Result<(), String> {
+    let Some(parent) = spelling.parent() else {
+        return Err(format!(
+            "rustup proxy {} has no parent directory",
+            proxy.display()
+        ));
+    };
+    check_trusted_dir_chain("rustup proxy spelling ancestor", parent)
+}
+
+fn check_trusted_executable(role: &str, path: &Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        format!("cannot inspect {role} {}: {error}", path.display())
+    })?;
+    if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
+        return Err(format!("{role} {} is not an executable regular file", path.display()));
+    }
+    if metadata.uid() != unsafe { libc::geteuid() } && metadata.uid() != 0 {
+        return Err(format!(
+            "{role} {} is not owned by the effective user or root",
+            path.display()
+        ));
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err(format!(
+            "{role} {} is writable by group or others",
+            path.display()
+        ));
+    }
+    crate::install::check_acl(path).map_err(|error| {
+        format!("{role} {} has an untrusted extended ACL: {error}", path.display())
+    })?;
     Ok(())
+}
+
+fn same_file(left: &Path, right: &Path) -> Result<bool, String> {
+    let left_meta = fs::metadata(left).map_err(|error| {
+        format!("cannot inspect {}: {error}", left.display())
+    })?;
+    let right_meta = fs::metadata(right).map_err(|error| {
+        format!("cannot inspect {}: {error}", right.display())
+    })?;
+    Ok(left_meta.dev() == right_meta.dev() && left_meta.ino() == right_meta.ino())
+}
+
+fn truncate_output(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_RUSTUP_OUTPUT_BYTES)]).into_owned()
+}
+
+fn has_relative_components(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
 }
 
 #[cfg(test)]
@@ -281,6 +536,51 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/hosted-output/macos-26.6.1/rustup-which-cargo.txt"
     ));
+
+    fn executable(path: &Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn fake_layout(root: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let home = root.join("home");
+        let toolchain = home.join(".rustup/toolchains/fake-tc");
+        let cargo = toolchain.join("bin/cargo");
+        let rustc = toolchain.join("bin/rustc");
+        let rustdoc = toolchain.join("bin/rustdoc");
+        for path in [&cargo, &rustc, &rustdoc] {
+            executable(path, "#!/bin/sh\nexit 0\n");
+        }
+        let rustup = root.join("tools/rustup");
+        executable(
+            &rustup,
+            &format!(
+                "#!/bin/sh\n\
+                 case \"$1:$2\" in\n\
+                 which:cargo) printf '%s\\n' '{}';;\n\
+                 which:rustc) printf '%s\\n' '{}';;\n\
+                 which:rustdoc) printf '%s\\n' '{}';;\n\
+                 *) exit 9;;\n\
+                 esac\n",
+                cargo.display(),
+                rustc.display(),
+                rustdoc.display()
+            ),
+        );
+        (home, rustup, cargo, rustc)
+    }
+
+    fn environment(home: &Path, cargo_home: &Path) -> EnvironmentSnapshot {
+        EnvironmentSnapshot::from_pairs([
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            ("HOME".to_owned(), home.to_string_lossy().into_owned()),
+            ("CARGO_HOME".to_owned(), cargo_home.to_string_lossy().into_owned()),
+        ])
+        .unwrap()
+    }
 
     #[test]
     fn which_parser_accepts_actual_hosted_rustup_output() {
@@ -305,29 +605,8 @@ mod tests {
         );
     }
 
-    fn executable(path: &Path, body: &str) {
-        fs::write(path, body).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
     #[test]
-    fn which_output_parser_accepts_the_documented_single_path() {
-        let parsed = parse_which_path(
-            b"/Users/runner/.rustup/toolchains/1.100.1-x86_64-apple-darwin/bin/cargo\n",
-            "cargo",
-            Path::new("/fixture/donor"),
-            Path::new("/fixture/cargo-home/bin/cargo"),
-            b"",
-        )
-        .expect("documented rustup which output is one normalized absolute path");
-        assert_eq!(
-            parsed,
-            Path::new("/Users/runner/.rustup/toolchains/1.100.1-x86_64-apple-darwin/bin/cargo")
-        );
-    }
-
-    #[test]
-    fn which_output_parser_rejects_empty_relative_and_multi_line_output() {
+    fn which_parser_rejects_empty_relative_and_multi_line_output() {
         let cwd = Path::new("/fixture/donor");
         let proxy = Path::new("/fixture/cargo-home/bin/cargo");
         for (stdout, expected) in [
@@ -364,111 +643,114 @@ mod tests {
     }
 
     #[test]
-    fn only_rustup_symlinks_and_hardlinks_count_as_proxies() {
-        let root = tempfile::TempDir::new().unwrap();
-        let root = root.path().canonicalize().unwrap();
-        let other = root.join("cargo");
-        executable(&other, "#!/bin/sh\nexit 0\n");
-        assert_eq!(rustup_proxy(&other).unwrap(), None);
-
-        // The installed rustup proxy shape: `$CARGO_HOME/bin/cargo` linked to
-        // the `rustup` executable in the same directory.
-        let bin = root.join("bin");
-        fs::create_dir(&bin).unwrap();
-        let rustup = bin.join("rustup");
-        executable(&rustup, "#!/bin/sh\nexit 0\n");
-        let hard_cargo = bin.join("cargo");
-        fs::hard_link(&rustup, &hard_cargo).unwrap();
-        assert_eq!(rustup_proxy(&hard_cargo).unwrap(), Some(rustup.clone()));
-        let symlink_rustc = bin.join("rustc");
-        std::os::unix::fs::symlink(&rustup, &symlink_rustc).unwrap();
-        assert_eq!(rustup_proxy(&symlink_rustc).unwrap(), Some(rustup.clone()));
-
-        // A hard link without the sibling `rustup` name is indistinguishable
-        // from a standalone Cargo binary and keeps the old path.
-        let lonely = root.join("lonely");
-        fs::create_dir(&lonely).unwrap();
-        let lonely_cargo = lonely.join("cargo");
-        fs::hard_link(&rustup, &lonely_cargo).unwrap();
-        assert_eq!(rustup_proxy(&lonely_cargo).unwrap(), None);
-    }
-
-    #[test]
     fn symlink_and_hardlink_proxies_resolve_the_selected_concrete_tools() {
         let root = tempfile::TempDir::new().unwrap();
         let root = root.path().canonicalize().unwrap();
         let donor = root.join("donor");
         fs::create_dir(&donor).unwrap();
-        let concrete = root.join("concrete/bin");
-        fs::create_dir_all(&concrete).unwrap();
-        let cargo = concrete.join("cargo");
-        let rustc = concrete.join("rustc");
-        let rustdoc = concrete.join("rustdoc");
-        for path in [&cargo, &rustc, &rustdoc] {
-            executable(path, "#!/bin/sh\nexit 0\n");
-        }
-        let rustup = root.join("tools/rustup");
-        fs::create_dir_all(rustup.parent().unwrap()).unwrap();
-        executable(
-            &rustup,
-            "#!/bin/sh\n\
-             case \"$1:$2\" in\n\
-             which:cargo) printf '%s\\n' \"$FAKE_CARGO\";;\n\
-             which:rustc) printf '%s\\n' \"$FAKE_RUSTC\";;\n\
-             which:rustdoc) printf '%s\\n' \"$FAKE_RUSTDOC\";;\n\
-             *) exit 9;;\n\
-             esac\n",
-        );
-        let environment = EnvironmentSnapshot::from_pairs([
-            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
-            (
-                "HOME".to_owned(),
-                root.join("home").to_string_lossy().into_owned(),
-            ),
-            (
-                "FAKE_CARGO".to_owned(),
-                cargo.to_string_lossy().into_owned(),
-            ),
-            (
-                "FAKE_RUSTC".to_owned(),
-                rustc.to_string_lossy().into_owned(),
-            ),
-            (
-                "FAKE_RUSTDOC".to_owned(),
-                rustdoc.to_string_lossy().into_owned(),
-            ),
-        ])
-        .unwrap();
+        let scratch = root.join("resolution-cargo-home");
+        fs::create_dir(&scratch).unwrap();
+        let (home, rustup, cargo, rustc) = fake_layout(&root);
+        let environment = environment(&home, &scratch);
 
         let symlink_bin = root.join("symlink-bin");
         fs::create_dir(&symlink_bin).unwrap();
         std::os::unix::fs::symlink(&rustup, symlink_bin.join("rustup")).unwrap();
         std::os::unix::fs::symlink(&rustup, symlink_bin.join("cargo")).unwrap();
-        let selection = resolve_selection(&symlink_bin.join("cargo"), &donor, &environment)
+        let selection = resolve_selection(&symlink_bin.join("cargo"), &donor, &environment, &scratch)
             .expect("symlink proxy resolution")
             .expect("a symlink proxy is selected");
         assert_eq!(selection.cargo.path, cargo);
         assert_eq!(selection.rustc.path, rustc);
         assert_eq!(
             selection.rustdoc.as_ref().map(|tool| tool.path.clone()),
-            Some(rustdoc)
+            Some(root.join("home/.rustup/toolchains/fake-tc/bin/rustdoc"))
         );
 
         let hardlink_bin = root.join("hardlink-bin");
         fs::create_dir(&hardlink_bin).unwrap();
         fs::hard_link(&rustup, hardlink_bin.join("rustup")).unwrap();
         fs::hard_link(&rustup, hardlink_bin.join("cargo")).unwrap();
-        let selection = resolve_selection(&hardlink_bin.join("cargo"), &donor, &environment)
+        let selection = resolve_selection(&hardlink_bin.join("cargo"), &donor, &environment, &scratch)
             .expect("hardlink proxy resolution")
             .expect("a hardlink proxy is selected");
         assert_eq!(selection.cargo.path, cargo);
         assert_eq!(selection.rustc.path, rustc);
 
         assert!(
-            resolve_selection(&cargo, &donor, &environment)
+            resolve_selection(&cargo, &donor, &environment, &scratch)
                 .unwrap()
                 .is_none(),
             "a concrete Cargo keeps the existing path"
+        );
+    }
+
+    #[test]
+    fn path_toolchain_outside_the_rustup_home_is_refused_before_any_tool_runs() {
+        let root = tempfile::TempDir::new().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let donor = root.join("donor");
+        fs::create_dir(&donor).unwrap();
+        let scratch = root.join("resolution-cargo-home");
+        fs::create_dir(&scratch).unwrap();
+        let (home, _rustup, _cargo, _rustc) = fake_layout(&root);
+        let outside = root.join("repo-local-toolchain/bin");
+        let marker = root.join("outside-ran");
+        executable(
+            &outside.join("cargo"),
+            &format!("#!/bin/sh\ntouch {}\nexit 0\n", marker.display()),
+        );
+        let rustup = root.join("tools/rustup");
+        executable(
+            &rustup,
+            &format!(
+                "#!/bin/sh\n\
+                 case \"$1:$2\" in\n\
+                 which:cargo) printf '%s\\n' '{}';;\n\
+                 *) exit 9;;\n\
+                 esac\n",
+                outside.join("cargo").display()
+            ),
+        );
+        let bin = root.join("symlink-bin");
+        fs::create_dir(&bin).unwrap();
+        std::os::unix::fs::symlink(&rustup, bin.join("rustup")).unwrap();
+        std::os::unix::fs::symlink(&rustup, bin.join("cargo")).unwrap();
+        let environment = environment(&home, &scratch);
+        let error = resolve_selection(&bin.join("cargo"), &donor, &environment, &scratch)
+            .expect_err("outside path toolchain must be refused");
+        assert!(
+            error.contains("outside the effective rustup home toolchains directory"),
+            "expected a path-toolchain refusal, got: {error}"
+        );
+        assert!(!marker.exists(), "resolver must not execute a path toolchain");
+    }
+
+    #[test]
+    fn a_group_writable_rustup_target_is_refused() {
+        let root = tempfile::TempDir::new().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let donor = root.join("donor");
+        fs::create_dir(&donor).unwrap();
+        let scratch = root.join("resolution-cargo-home");
+        fs::create_dir(&scratch).unwrap();
+        let (home, _rustup, _cargo, _rustc) = fake_layout(&root);
+        let writable = root.join("writable");
+        fs::create_dir(&writable).unwrap();
+        fs::set_permissions(&writable, fs::Permissions::from_mode(0o777)).unwrap();
+        let rustup = writable.join("rustup");
+        executable(&rustup, "#!/bin/sh\nexit 0\n");
+        let bin = root.join("symlink-bin");
+        fs::create_dir(&bin).unwrap();
+        std::os::unix::fs::symlink(&rustup, bin.join("rustup")).unwrap();
+        std::os::unix::fs::symlink(&rustup, bin.join("cargo")).unwrap();
+        let environment = environment(&home, &scratch);
+        let error = resolve_selection(&bin.join("cargo"), &donor, &environment, &scratch)
+            .expect_err("a group-writable rustup target must be refused");
+        assert!(
+            error.contains("writable by group or others")
+                || error.contains("not a trusted directory"),
+            "expected a trust refusal, got: {error}"
         );
     }
 }

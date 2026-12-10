@@ -854,7 +854,7 @@ pub(super) fn list_package_inventory_with_staging(
     Ok(inventory)
 }
 
-fn require_pinned_cargo(
+pub(crate) fn require_pinned_cargo(
     cargo: &Path,
     cwd: &Path,
     environment: &[(OsString, OsString)],
