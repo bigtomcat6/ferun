@@ -49,9 +49,9 @@ pub(crate) fn resolve_selection(
     cwd: &Path,
     environment: &EnvironmentSnapshot,
 ) -> Result<Option<Selection>, String> {
-    if !is_rustup_proxy(proxy) {
+    let Some(rustup) = rustup_proxy(proxy)? else {
         return Ok(None);
-    }
+    };
     if proxy.file_name() != Some(OsStr::new("cargo")) {
         return Err(format!(
             "rustup proxy Cargo {} must be named `cargo` so rustup dispatches to Cargo",
@@ -59,18 +59,18 @@ pub(crate) fn resolve_selection(
         ));
     }
     Ok(Some(Selection {
-        cargo: resolve_tool(proxy, "cargo", cwd, environment)?,
-        rustc: resolve_tool(proxy, "rustc", cwd, environment)?,
-        rustdoc: resolve_rustdoc(proxy, cwd, environment)?,
+        cargo: resolve_tool(&rustup, "cargo", cwd, environment)?,
+        rustc: resolve_tool(&rustup, "rustc", cwd, environment)?,
+        rustdoc: resolve_rustdoc(&rustup, cwd, environment)?,
     }))
 }
 
 fn resolve_rustdoc(
-    proxy: &Path,
+    rustup: &Path,
     cwd: &Path,
     environment: &EnvironmentSnapshot,
 ) -> Result<Option<ResolvedTool>, String> {
-    match resolve_tool(proxy, "rustdoc", cwd, environment) {
+    match resolve_tool(rustup, "rustdoc", cwd, environment) {
         Ok(tool) => Ok(Some(tool)),
         // A toolchain without the rustc component has no rustdoc. Keep the
         // existing optional-rustdoc behavior; every other rustup failure is
@@ -81,12 +81,12 @@ fn resolve_rustdoc(
 }
 
 fn resolve_tool(
-    proxy: &Path,
+    rustup: &Path,
     tool: &str,
     cwd: &Path,
     environment: &EnvironmentSnapshot,
 ) -> Result<ResolvedTool, String> {
-    let mut command = Command::new(proxy);
+    let mut command = Command::new(rustup);
     command
         .current_dir(cwd)
         .arg("which")
@@ -102,8 +102,8 @@ fn resolve_tool(
     command.env("RUSTUP_AUTO_INSTALL", "0");
     let output = command.output().map_err(|error| {
         format!(
-            "cannot run rustup proxy {} which {tool}: {error}",
-            proxy.display()
+            "cannot run rustup {} which {tool}: {error}",
+            rustup.display()
         )
     })?;
     if !output.status.success() {
@@ -112,12 +112,12 @@ fn resolve_tool(
              stderr: {:?}",
             cwd.display(),
             output.status,
-            proxy.display(),
+            rustup.display(),
             truncate_output(&output.stdout),
             truncate_output(&output.stderr)
         ));
     }
-    let path = parse_which_path(&output.stdout, tool, cwd, proxy, &output.stderr)?;
+    let path = parse_which_path(&output.stdout, tool, cwd, rustup, &output.stderr)?;
     let canonical = fs::canonicalize(&path).map_err(|error| {
         format!(
             "cannot resolve rustup-selected {tool} {}: {error}",
@@ -158,7 +158,7 @@ fn parse_which_path(
     stdout: &[u8],
     tool: &str,
     cwd: &Path,
-    proxy: &Path,
+    rustup: &Path,
     stderr: &[u8],
 ) -> Result<PathBuf, String> {
     let text = std::str::from_utf8(stdout).map_err(|error| {
@@ -189,7 +189,7 @@ fn parse_which_path(
             "rustup which {tool} printed an unusable path {:?} via {} in {}; expected exactly \
              one normalized absolute toolchain path",
             line,
-            proxy.display(),
+            rustup.display(),
             cwd.display()
         ));
     }
@@ -200,17 +200,20 @@ fn truncate_output(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_RUSTUP_OUTPUT_BYTES)]).into_owned()
 }
 
-/// True only when `path` is a rustup proxy: a rustup-named symlink target, or
-/// the installed `rustup` sibling's exact file identity (a hard link).
-fn is_rustup_proxy(path: &Path) -> bool {
-    let Ok(resolved) = fs::canonicalize(path) else {
-        return false;
-    };
-    let Ok(metadata) = fs::symlink_metadata(&resolved) else {
-        return false;
-    };
+/// Resolve `proxy` to the real `rustup` program it represents. A rustup cargo
+/// proxy dispatches to Cargo for every argument, so the resolver must invoke the
+/// rustup binary itself (whose argv[0] is `rustup`) rather than the proxy path.
+fn rustup_proxy(proxy: &Path) -> Result<Option<PathBuf>, String> {
+    let resolved = fs::canonicalize(proxy)
+        .map_err(|error| format!("cannot resolve rustup proxy {}: {error}", proxy.display()))?;
+    let metadata = fs::symlink_metadata(&resolved).map_err(|error| {
+        format!(
+            "cannot inspect rustup proxy {}: {error}",
+            resolved.display()
+        )
+    })?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return false;
+        return Ok(None);
     }
     let is_rustup_name = |candidate: &OsStr| {
         candidate
@@ -218,16 +221,35 @@ fn is_rustup_proxy(path: &Path) -> bool {
             .is_some_and(|name| RUSTUP_PROGRAMS.contains(&name))
     };
     if resolved.file_name().is_some_and(is_rustup_name) {
-        return true;
+        return Ok(Some(resolved));
     }
+    // Hard-linked proxies keep their own `cargo`/`rustc` name, so compare the
+    // installed `rustup` sibling's file identity with the resolved proxy.
     let Some(parent) = resolved.parent() else {
-        return false;
+        return Ok(None);
     };
     let sibling = parent.join("rustup");
     let Ok(sibling_metadata) = fs::metadata(&sibling) else {
-        return false;
+        return Ok(None);
     };
-    metadata.dev() == sibling_metadata.dev() && metadata.ino() == sibling_metadata.ino()
+    if metadata.dev() != sibling_metadata.dev() || metadata.ino() != sibling_metadata.ino() {
+        return Ok(None);
+    }
+    let rustup = fs::canonicalize(&sibling).map_err(|error| {
+        format!(
+            "cannot resolve rustup sibling {} for proxy {}: {error}",
+            sibling.display(),
+            proxy.display()
+        )
+    })?;
+    if !rustup.file_name().is_some_and(is_rustup_name) {
+        return Err(format!(
+            "rustup proxy {} resolves to {}, which is not named rustup",
+            proxy.display(),
+            rustup.display()
+        ));
+    }
+    Ok(Some(rustup))
 }
 
 #[cfg(test)]
@@ -327,7 +349,7 @@ mod tests {
         let root = root.path().canonicalize().unwrap();
         let other = root.join("cargo");
         executable(&other, "#!/bin/sh\nexit 0\n");
-        assert!(!is_rustup_proxy(&other));
+        assert_eq!(rustup_proxy(&other).unwrap(), None);
 
         // The installed rustup proxy shape: `$CARGO_HOME/bin/cargo` linked to
         // the `rustup` executable in the same directory.
@@ -337,10 +359,10 @@ mod tests {
         executable(&rustup, "#!/bin/sh\nexit 0\n");
         let hard_cargo = bin.join("cargo");
         fs::hard_link(&rustup, &hard_cargo).unwrap();
-        assert!(is_rustup_proxy(&hard_cargo));
+        assert_eq!(rustup_proxy(&hard_cargo).unwrap(), Some(rustup.clone()));
         let symlink_rustc = bin.join("rustc");
         std::os::unix::fs::symlink(&rustup, &symlink_rustc).unwrap();
-        assert!(is_rustup_proxy(&symlink_rustc));
+        assert_eq!(rustup_proxy(&symlink_rustc).unwrap(), Some(rustup.clone()));
 
         // A hard link without the sibling `rustup` name is indistinguishable
         // from a standalone Cargo binary and keeps the old path.
@@ -348,7 +370,7 @@ mod tests {
         fs::create_dir(&lonely).unwrap();
         let lonely_cargo = lonely.join("cargo");
         fs::hard_link(&rustup, &lonely_cargo).unwrap();
-        assert!(!is_rustup_proxy(&lonely_cargo));
+        assert_eq!(rustup_proxy(&lonely_cargo).unwrap(), None);
     }
 
     #[test]
