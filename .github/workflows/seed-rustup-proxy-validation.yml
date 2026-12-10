@@ -58,6 +58,16 @@ jobs:
       - name: Provision APFS fixture
         shell: bash
         run: bash .github/scripts/macos-fixture.sh provision
+      - name: Diagnose rustup installation
+        shell: bash
+        run: |
+          printf 'HOME=%s CARGO_HOME=%s\n' "$HOME" "${CARGO_HOME-<unset>}"
+          ls -la "$HOME/.cargo/bin" 2>&1 || true
+          command -v rustup
+          readlink "$(command -v rustup)" || true
+          readlink -f "$(command -v rustup)" || true
+          ls -la /usr/local/bin/rustup* 2>&1 || true
+          rustup --version
       - name: Check formatting and compile every target
         shell: bash
         run: |

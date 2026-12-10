@@ -343,8 +343,12 @@ impl<'a> Fixture<'a> {
         let dir = self.root.join("proxies/installed");
         fs::create_dir_all(&dir).unwrap_or_else(|error| panic!("create installed proxy: {error}"));
         let rustup_link = dir.join("rustup");
-        std::os::unix::fs::symlink(&rustup, &rustup_link)
-            .unwrap_or_else(|error| panic!("symlink installed rustup: {error}"));
+        if !rustup_link.exists() {
+            fs::copy(&rustup, &rustup_link)
+                .unwrap_or_else(|error| panic!("copy rustup into the fixture: {error}"));
+            fs::set_permissions(&rustup_link, fs::Permissions::from_mode(0o755))
+                .unwrap_or_else(|error| panic!("chmod fixture rustup: {error}"));
+        }
         for tool in PROXY_TOOLS {
             let link = dir.join(tool);
             if !link.exists() {
@@ -454,8 +458,10 @@ impl<'a> Fixture<'a> {
         fs::create_dir_all(&dir).unwrap_or_else(|error| panic!("create proxy dir: {error}"));
         let rustup_link = dir.join("rustup");
         if !rustup_link.exists() {
-            std::os::unix::fs::symlink(rustup, &rustup_link)
-                .unwrap_or_else(|error| panic!("symlink rustup spelling: {error}"));
+            fs::copy(rustup, &rustup_link)
+                .unwrap_or_else(|error| panic!("copy rustup for the symlink proxy: {error}"));
+            fs::set_permissions(&rustup_link, fs::Permissions::from_mode(0o755))
+                .unwrap_or_else(|error| panic!("chmod symlink-proxy rustup: {error}"));
         }
         for tool in PROXY_TOOLS {
             let link = dir.join(tool);
