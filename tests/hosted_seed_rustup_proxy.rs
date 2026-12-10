@@ -997,7 +997,15 @@ impl Fixture<'_> {
             proxy_dir,
             gitconfig,
             repo,
-            &["worktree", "add", "-q", "-b", branch, path_str(path), "HEAD"],
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                branch,
+                path_str(path),
+                "HEAD",
+            ],
         );
     }
 
@@ -1029,7 +1037,13 @@ impl Fixture<'_> {
             format!("[toolchain]\npath = \"{}\"\n", local.display()),
         )
         .unwrap_or_else(|error| panic!("write path toolchain pin: {error}"));
-        self.git(&isolated, proxy_dir, &gitconfig, &repo, &["init", "-q", "-b", "main"]);
+        self.git(
+            &isolated,
+            proxy_dir,
+            &gitconfig,
+            &repo,
+            &["init", "-q", "-b", "main"],
+        );
         self.git(&isolated, proxy_dir, &gitconfig, &repo, &["add", "-A"]);
         self.git(
             &isolated,
@@ -1100,14 +1114,7 @@ impl Fixture<'_> {
             self.prepare("differing", Toolchain::Modern, Toolchain::Old);
         let proxy_dir = proxy.parent().expect("proxy has a parent");
         let gitconfig = isolated.case.join("gitconfig");
-        self.add_worktree(
-            &isolated,
-            proxy_dir,
-            &gitconfig,
-            &repo,
-            "dst",
-            &destination,
-        );
+        self.add_worktree(&isolated, proxy_dir, &gitconfig, &repo, "dst", &destination);
         self.write_settings_with_overrides(
             &isolated,
             Toolchain::Old,
@@ -1149,14 +1156,7 @@ impl Fixture<'_> {
             self.prepare("overlap", Toolchain::Modern, Toolchain::Old);
         let proxy_dir = proxy.parent().expect("proxy has a parent");
         let gitconfig = isolated.case.join("gitconfig");
-        self.add_worktree(
-            &isolated,
-            proxy_dir,
-            &gitconfig,
-            &repo,
-            "dst",
-            &destination,
-        );
+        self.add_worktree(&isolated, proxy_dir, &gitconfig, &repo, "dst", &destination);
         let build = self.cargo(
             &self.modern_cargo,
             &isolated,
@@ -1187,7 +1187,10 @@ impl Fixture<'_> {
             .env("CARGO_HOME", &observed)
             .output()
             .unwrap_or_else(|error| panic!("run overlap seed: {error}"));
-        assert!(!seed.status.success(), "an overlapping CARGO_HOME must be refused");
+        assert!(
+            !seed.status.success(),
+            "an overlapping CARGO_HOME must be refused"
+        );
         let stderr = String::from_utf8_lossy(&seed.stderr);
         assert!(
             stderr.contains("CARGO_HOME") && stderr.contains("overlaps"),
@@ -1234,7 +1237,13 @@ impl Fixture<'_> {
         fs::write(&gitconfig, "").expect("write gitconfig");
         let repo = case.join("repo");
         self.write_project(&repo, Toolchain::Modern);
-        self.git(&isolated, proxy_dir, &gitconfig, &repo, &["init", "-q", "-b", "main"]);
+        self.git(
+            &isolated,
+            proxy_dir,
+            &gitconfig,
+            &repo,
+            &["init", "-q", "-b", "main"],
+        );
         self.git(&isolated, proxy_dir, &gitconfig, &repo, &["add", "-A"]);
         self.git(
             &isolated,

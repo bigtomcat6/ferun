@@ -4511,4 +4511,88 @@ esac
             }
         })
     }
+
+    fn probe_tool(path: &Path) -> rustup_proxy::ResolvedTool {
+        rustup_proxy::ResolvedTool {
+            path: path.to_path_buf(),
+            stamp: FileStamp::of_file(path).unwrap(),
+        }
+    }
+
+    #[test]
+    fn explicit_rustc_and_rustdoc_are_independent_and_retargeted_symlinks_are_reobserved() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cargo = root.join("concrete/bin/cargo");
+        let sibling_rustc = root.join("concrete/bin/rustc");
+        let sibling_rustdoc = root.join("concrete/bin/rustdoc");
+        let selection_rustc = root.join("selected/bin/rustc");
+        let selection_rustdoc = root.join("selected/bin/rustdoc");
+        for path in [
+            &cargo,
+            &sibling_rustc,
+            &sibling_rustdoc,
+            &selection_rustc,
+            &selection_rustdoc,
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // The selection's rustup stamp is part of Selection equality but this
+        // test does not execute it.
+        let selected_rustup = root.join("selected/bin/rustup");
+        fs::write(&selected_rustup, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&selected_rustup, fs::Permissions::from_mode(0o755)).unwrap();
+        let selection = rustup_proxy::Selection {
+            rustup: probe_tool(&selected_rustup),
+            cargo: probe_tool(&cargo),
+            rustc: probe_tool(&selection_rustc),
+            rustdoc: Some(probe_tool(&selection_rustdoc)),
+        };
+        let base = EnvironmentSnapshot::from_pairs([("PATH".to_owned(), "/nonexistent".to_owned())])
+            .unwrap();
+
+        let rustc_only = base.with("RUSTC", selection_rustc.as_os_str());
+        let (rustc, rustdoc) =
+            select_probe_tools(&cargo, &rustc_only, Some(&selection)).unwrap();
+        assert_eq!(rustc, selection_rustc);
+        assert_eq!(rustdoc, Some(selection_rustdoc.clone()));
+
+        let rustdoc_only = base.with("RUSTDOC", selection_rustdoc.as_os_str());
+        let (rustc, rustdoc) =
+            select_probe_tools(&cargo, &rustdoc_only, Some(&selection)).unwrap();
+        assert_eq!(rustc, selection_rustc);
+        assert_eq!(rustdoc, Some(selection_rustdoc.clone()));
+
+        let explicit = base
+            .with("RUSTC", selection_rustc.as_os_str())
+            .with("RUSTDOC", selection_rustdoc.as_os_str());
+        let (rustc, rustdoc) = select_probe_tools(&cargo, &explicit, Some(&selection)).unwrap();
+        assert_eq!(rustc, selection_rustc);
+        assert_eq!(rustdoc, Some(selection_rustdoc));
+
+        // A symlink spelling that is retargeted between validation and
+        // revalidation must be observed again from the original environment.
+        let first = root.join("first-rustc");
+        let second = root.join("second-rustc");
+        for path in [&first, &second] {
+            fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let link = root.join("linked-rustc");
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        let linked = base.with("RUSTC", link.as_os_str());
+        let (initial, _) = select_probe_tools(&cargo, &linked, None).unwrap();
+        assert_eq!(initial, first);
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+        let (retargeted, _) = select_probe_tools(&cargo, &linked, None).unwrap();
+        assert_eq!(retargeted, second);
+        assert_ne!(
+            initial, retargeted,
+            "retargeted symlink must produce a new canonical compiler"
+        );
+    }
 }

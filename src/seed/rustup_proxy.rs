@@ -573,6 +573,7 @@ mod tests {
             &rustup,
             &format!(
                 "#!/bin/sh\n\
+                 if [ \"${1-}\" = \"--quiet\" ]; then shift; fi\n\
                  case \"$1:$2\" in\n\
                  which:cargo) printf '%s\\n' '{}';;\n\
                  which:rustc) printf '%s\\n' '{}';;\n\
@@ -705,6 +706,39 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_rustup_target_changes_the_selection_stamp() {
+        let root = tempfile::TempDir::new().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let donor = root.join("donor");
+        fs::create_dir(&donor).unwrap();
+        let scratch = root.join("resolution-cargo-home");
+        fs::create_dir(&scratch).unwrap();
+        let (home, rustup, _cargo, _rustc) = fake_layout(&root);
+        let environment = environment(&home, &scratch);
+        let bin = root.join("proxy-bin");
+        fs::create_dir(&bin).unwrap();
+        std::os::unix::fs::symlink(&rustup, bin.join("rustup")).unwrap();
+        std::os::unix::fs::symlink(&rustup, bin.join("cargo")).unwrap();
+        let first = resolve_selection(&bin.join("cargo"), &donor, &environment, &scratch)
+            .expect("first resolution")
+            .expect("proxy selected");
+        let mut script = fs::read(&rustup).expect("read fake rustup");
+        script.extend_from_slice(b"\n# replaced\n");
+        fs::write(&rustup, script).expect("replace fake rustup target");
+        let second = resolve_selection(&bin.join("cargo"), &donor, &environment, &scratch)
+            .expect("second resolution")
+            .expect("proxy selected");
+        assert_ne!(
+            first.rustup.stamp, second.rustup.stamp,
+            "publication revalidation must observe a replaced rustup executable"
+        );
+        assert_ne!(
+            first, second,
+            "selection equality carries the original rustup stamp"
+        );
+    }
+
+    #[test]
     fn path_toolchain_outside_the_rustup_home_is_refused_before_any_tool_runs() {
         let root = tempfile::TempDir::new().unwrap();
         let root = root.path().canonicalize().unwrap();
@@ -724,6 +758,7 @@ mod tests {
             &rustup,
             &format!(
                 "#!/bin/sh\n\
+                 if [ \"${1-}\" = \"--quiet\" ]; then shift; fi\n\
                  case \"$1:$2\" in\n\
                  which:cargo) printf '%s\\n' '{}';;\n\
                  *) exit 9;;\n\
