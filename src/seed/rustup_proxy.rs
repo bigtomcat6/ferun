@@ -22,7 +22,6 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const RUSTUP_PROGRAMS: [&str; 2] = ["rustup", "rustup-init"];
 const MAX_RUSTUP_OUTPUT_BYTES: usize = 8 * 1024;
 
 /// One rustup-resolved concrete toolchain program.
