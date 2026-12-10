@@ -329,21 +329,39 @@ impl<'a> Fixture<'a> {
     }
 
     fn discover_installed_rustup(&self) -> InstalledRustup {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .expect("the hosted runner must expose HOME");
-        let candidates = std::env::var_os("CARGO_HOME")
-            .map(PathBuf::from)
-            .into_iter()
-            .chain(std::iter::once(home.join(".cargo")));
-        for cargo_home in candidates {
-            let rustup = cargo_home.join("bin/rustup");
-            let cargo = cargo_home.join("bin/cargo");
-            if rustup.is_file() && cargo.is_file() {
-                return InstalledRustup { rustup, cargo };
+        let rustup = locate_rustup();
+        if let Some(cargo) = real_cargo_proxy(&rustup) {
+            eprintln!(
+                "hosted_seed_rustup: using the runner's installed proxy {}",
+                cargo.display()
+            );
+            return InstalledRustup { rustup, cargo };
+        }
+        // Some hosted images provide only the rustup binary and do not populate
+        // `$CARGO_HOME/bin` proxies. Create the same symlink shape from the real
+        // rustup binary so the receipt still pins an exact `bin/cargo` spelling.
+        let dir = self.root.join("proxies/installed");
+        fs::create_dir_all(&dir).unwrap_or_else(|error| panic!("create installed proxy: {error}"));
+        let rustup_link = dir.join("rustup");
+        std::os::unix::fs::symlink(&rustup, &rustup_link)
+            .unwrap_or_else(|error| panic!("symlink installed rustup: {error}"));
+        for tool in PROXY_TOOLS {
+            let link = dir.join(tool);
+            if !link.exists() {
+                std::os::unix::fs::symlink(&rustup_link, &link).unwrap_or_else(|error| {
+                    panic!("symlink installed {}: {error}", link.display())
+                });
             }
         }
-        panic!("the hosted runner must have a real rustup installation");
+        eprintln!(
+            "hosted_seed_rustup: the runner exposed no installed proxy; created {} from {}",
+            dir.join("cargo").display(),
+            rustup.display()
+        );
+        InstalledRustup {
+            rustup,
+            cargo: dir.join("cargo"),
+        }
     }
 
     fn isolate(&self, label: &str, ambient: Toolchain) -> Isolated {
@@ -485,6 +503,57 @@ struct Isolated {
     home: PathBuf,
     cargo_home: PathBuf,
     rustup_home: PathBuf,
+}
+
+fn locate_rustup() -> PathBuf {
+    let mut candidates = Vec::new();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME").map(PathBuf::from) {
+        candidates.push(cargo_home.join("bin/rustup"));
+    }
+    if let Some(home) = &home {
+        candidates.push(home.join(".cargo/bin/rustup"));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&path) {
+            candidates.push(directory.join("rustup"));
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+    // Prefer a directory that already carries the installed cargo proxy.
+    for candidate in &candidates {
+        if candidate.file_name() == Some(OsStr::new("rustup"))
+            && candidate.is_file()
+            && real_cargo_proxy(candidate).is_some()
+        {
+            return candidate.clone();
+        }
+    }
+    for candidate in candidates {
+        if candidate.file_name() == Some(OsStr::new("rustup"))
+            && candidate.is_file()
+            && fs::metadata(&candidate)
+                .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+        {
+            return candidate;
+        }
+    }
+    panic!("the hosted runner must expose a `rustup` executable");
+}
+
+/// The installed cargo proxy next to `rustup`, when the runner has one.
+fn real_cargo_proxy(rustup: &Path) -> Option<PathBuf> {
+    let cargo = rustup.parent()?.join("cargo");
+    if !cargo.is_file() {
+        return None;
+    }
+    let rustup_metadata = fs::metadata(rustup).ok()?;
+    let cargo_metadata = fs::metadata(&cargo).ok()?;
+    let same_identity = rustup_metadata.dev() == cargo_metadata.dev()
+        && rustup_metadata.ino() == cargo_metadata.ino();
+    let same_target = fs::canonicalize(&cargo).ok()? == fs::canonicalize(rustup).ok()?;
+    (same_identity || same_target).then_some(cargo)
 }
 
 fn real_rustup_home(concrete_cargo: &Path) -> Option<PathBuf> {
