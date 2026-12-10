@@ -981,20 +981,23 @@ installation_touched_artifacts() {
 # A real install must refuse every inputs path whose worktree, target, or audit
 # leaf resolves through an ancestor with either write bit set for group or
 # others. Refusal must name the exact offending path and reason, and must happen
-# before any owned artifact changes.
+# before any owned artifact changes, including the default Cargo profile edit.
 expect_install_refused_before_writes() {
   local label="$1"
   local inputs="$2"
   local offending="$3"
-  local before after exit_code stderr
+  local audit="$4"
+  local before after before_audit after_audit exit_code stderr
   offending="$(realpath "$offending")"
   before="$(manifest_now)"
+  before_audit="$(
+    if [[ -f "$audit" ]]; then hash_file "$audit"; elif [[ -e "$audit" || -L "$audit" ]]; then printf present; else printf absent; fi
+  )"
   set +e
   HOME="$ACCOUNT_HOME" "$FERUN_HOSTED_BIN" install \
     --inputs "$inputs" \
     --hook-root "$HOOK_ROOT" \
     --cargo "$LEGACY_CARGO" \
-    --no-slim-debuginfo \
     --json >"$ARTIFACT_DIR/preflight-$label.stdout" 2>"$ARTIFACT_DIR/preflight-$label.stderr"
   exit_code=$?
   set -e
@@ -1010,8 +1013,13 @@ expect_install_refused_before_writes() {
   [[ "$stderr" == *"ancestor is not a trusted directory"* ]] ||
     fail "install refusal for $label did not state the ancestor trust reason; stderr: $stderr"
   after="$(manifest_now)"
+  after_audit="$(
+    if [[ -f "$audit" ]]; then hash_file "$audit"; elif [[ -e "$audit" || -L "$audit" ]]; then printf present; else printf absent; fi
+  )"
   [[ "$after" == "$before" ]] ||
     fail "install refusal for $label changed the pre-install state despite refusing; see preflight-$label.*"
+  [[ "$after_audit" == "$before_audit" ]] ||
+    fail "install refusal for $label changed the audit fixture $audit despite refusing"
   log "preflight: refused $label ancestor $offending with no writes"
 }
 
@@ -1021,7 +1029,7 @@ expect_install_refused_before_writes() {
 # chmod so the regression cannot pass because of the process umask.
 run_install_preflight_regressions() {
   local base="$ROOT/preflight"
-  local mode label anchor inputs
+  local mode label anchor inputs audit
   mkdir -p "$base"
   chmod 700 "$base"
   for mode in 770 707; do
@@ -1038,10 +1046,13 @@ run_install_preflight_regressions() {
     chmod "$mode" "$anchor/writable"
     [[ "$(stat -c '%a' "$anchor/writable")" == "$mode" ]] ||
       fail "preflight fixture $anchor/writable did not keep mode $mode"
+    audit="$anchor/audit.jsonl"
+    printf '{"sentinel":"preflight"}\n' >"$audit"
+    chmod 600 "$audit"
     inputs="$anchor/inputs.json"
     write_maintenance_inputs "$inputs" "$anchor/writable/repo" \
-      "$anchor/writable/repo/target" "$LEGACY_CARGO" "$anchor/audit.jsonl"
-    expect_install_refused_before_writes "$label-worktree" "$inputs" "$anchor/writable"
+      "$anchor/writable/repo/target" "$LEGACY_CARGO" "$audit"
+    expect_install_refused_before_writes "$label-worktree" "$inputs" "$anchor/writable" "$audit"
 
     # Target ancestor: the worktree itself is trusted; only the target parent
     # carries the writable bit.
@@ -1051,10 +1062,13 @@ run_install_preflight_regressions() {
     chmod "$mode" "$anchor/repo/writable"
     [[ "$(stat -c '%a' "$anchor/repo/writable")" == "$mode" ]] ||
       fail "preflight fixture $anchor/repo/writable did not keep mode $mode"
+    audit="$anchor/audit.jsonl"
+    printf '{"sentinel":"preflight"}\n' >"$audit"
+    chmod 600 "$audit"
     inputs="$anchor/inputs.json"
     write_maintenance_inputs "$inputs" "$anchor/repo" \
-      "$anchor/repo/writable/target" "$LEGACY_CARGO" "$anchor/audit.jsonl"
-    expect_install_refused_before_writes "$label-target" "$inputs" "$anchor/repo/writable"
+      "$anchor/repo/writable/target" "$LEGACY_CARGO" "$audit"
+    expect_install_refused_before_writes "$label-target" "$inputs" "$anchor/repo/writable" "$audit"
 
     # Audit ancestor: both repository paths are trusted; only the audit parent
     # carries the writable bit.
@@ -1064,10 +1078,30 @@ run_install_preflight_regressions() {
     chmod "$mode" "$anchor/writable"
     [[ "$(stat -c '%a' "$anchor/writable")" == "$mode" ]] ||
       fail "preflight fixture $anchor/writable did not keep mode $mode"
+    audit="$anchor/writable/audit.jsonl"
+    printf '{"sentinel":"preflight"}\n' >"$audit"
+    chmod 600 "$audit"
     inputs="$anchor/inputs.json"
     write_maintenance_inputs "$inputs" "$anchor/repo" \
-      "$anchor/repo/target" "$LEGACY_CARGO" "$anchor/writable/audit.jsonl"
-    expect_install_refused_before_writes "$label-audit" "$inputs" "$anchor/writable"
+      "$anchor/repo/target" "$LEGACY_CARGO" "$audit"
+    expect_install_refused_before_writes "$label-audit" "$inputs" "$anchor/writable" "$audit"
+
+    # A missing worktree and target below an unsafe existing prefix must be
+    # rejected by the same trust walk, not admitted just because the suffix is
+    # absent.
+    anchor="$base/$label-missing-root"
+    mkdir -p "$anchor/writable"
+    chmod 700 "$anchor"
+    chmod "$mode" "$anchor/writable"
+    [[ "$(stat -c '%a' "$anchor/writable")" == "$mode" ]] ||
+      fail "preflight fixture $anchor/writable did not keep mode $mode"
+    audit="$anchor/audit.jsonl"
+    printf '{"sentinel":"preflight"}\n' >"$audit"
+    chmod 600 "$audit"
+    inputs="$anchor/inputs.json"
+    write_maintenance_inputs "$inputs" "$anchor/writable/missing-repo" \
+      "$anchor/writable/missing-repo/target" "$LEGACY_CARGO" "$audit"
+    expect_install_refused_before_writes "$label-missing-root" "$inputs" "$anchor/writable" "$audit"
   done
 }
 

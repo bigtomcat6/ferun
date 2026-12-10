@@ -79,38 +79,38 @@ pub(in crate::install) fn trusted_path(
     path: &Path,
     allow_missing: bool,
 ) -> Result<PathBuf, InputsError> {
-    resolve(path, allow_missing, false)
+    resolve_leaf(path, Leaf::File(allow_missing))
 }
 
 pub(in crate::install) fn trusted_directory(path: &Path) -> Result<PathBuf, InputsError> {
-    resolve(path, false, true)
+    resolve_leaf(path, Leaf::Directory)
 }
 
-fn resolve(path: &Path, allow_missing: bool, directory: bool) -> Result<PathBuf, InputsError> {
+/// A configured worktree or target root may not exist yet. Validate every
+/// existing component with the same trust walk as the inputs/audit paths, then
+/// admit the missing suffix only when its parent is not a root-owned sticky
+/// writable directory. The returned path is canonical for the existing prefix
+/// with the missing components appended; nothing is created.
+pub(in crate::install) fn trusted_directory_allow_missing(
+    path: &Path,
+) -> Result<PathBuf, InputsError> {
+    resolve_leaf(path, Leaf::MissingDirectory)
+}
+
+fn resolve_leaf(path: &Path, leaf: Leaf) -> Result<PathBuf, InputsError> {
     require_absolute(path, "owner-controlled path")
         .map_err(|()| unsafe_path(path, "expected absolute normalized UTF-8 path"))?;
     let root = Path::new("/");
     let root_meta = fs::symlink_metadata(root).map_err(|error| path_io(root, error))?;
     let uid = unsafe { libc::geteuid() };
     let sticky = check_dir(root, &root_meta, uid)?;
-    walk(
-        path,
-        root.to_owned(),
-        sticky,
-        uid,
-        if directory {
-            Leaf::Directory
-        } else {
-            Leaf::File(allow_missing)
-        },
-        &mut 0,
-    )
-    .map(|(path, _)| path)
+    walk(path, root.to_owned(), sticky, uid, leaf, &mut 0).map(|(path, _)| path)
 }
 
 #[derive(Clone, Copy)]
 enum Leaf {
     Directory,
+    MissingDirectory,
     File(bool),
 }
 
@@ -143,17 +143,37 @@ fn walk(
                 let last = components.peek().is_none();
                 let meta = match fs::symlink_metadata(&entry) {
                     Ok(meta) => meta,
-                    Err(error)
-                        if last
-                            && matches!(leaf, Leaf::File(true))
-                            && !sticky
-                            && error.kind() == io::ErrorKind::NotFound =>
-                    {
-                        let parent =
-                            fs::canonicalize(&resolved).map_err(|error| path_io(&entry, error))?;
-                        return Ok((parent.join(name), false));
-                    }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        if last && matches!(leaf, Leaf::File(true)) && !sticky {
+                            let parent = fs::canonicalize(&resolved)
+                                .map_err(|error| path_io(&entry, error))?;
+                            return Ok((parent.join(name), false));
+                        }
+                        if matches!(leaf, Leaf::MissingDirectory) {
+                            if sticky {
+                                return Err(unsafe_path(
+                                    &entry,
+                                    "missing directory is directly below a root-owned sticky \
+                                     writable directory",
+                                ));
+                            }
+                            let parent = fs::canonicalize(&resolved)
+                                .map_err(|error| path_io(&entry, error))?;
+                            let mut missing = parent.join(name);
+                            for component in components.by_ref() {
+                                match component {
+                                    Component::Normal(part) => missing.push(part),
+                                    Component::CurDir => {}
+                                    _ => {
+                                        return Err(unsafe_path(
+                                            &missing,
+                                            "unexpected component in missing directory suffix",
+                                        ));
+                                    }
+                                }
+                            }
+                            return Ok((missing, false));
+                        }
                         return Err(unsafe_path(
                             &entry,
                             "missing leaf or trusted existing parent",
@@ -185,15 +205,38 @@ fn walk(
                     }
                     let destination =
                         fs::read_link(&entry).map_err(|error| path_io(&entry, error))?;
-                    (resolved, sticky) =
+                    let (next_resolved, next_sticky) =
                         walk(&destination, resolved, sticky, uid, Leaf::Directory, hops)?;
+                    if last && matches!(leaf, Leaf::MissingDirectory) && next_sticky {
+                        return Err(unsafe_path(
+                            &next_resolved,
+                            "configured worktree or target is a root-owned group/world-writable \
+                             sticky directory",
+                        ));
+                    }
+                    resolved = next_resolved;
+                    sticky = next_sticky;
                 } else {
-                    sticky = check_dir(&entry, &meta, uid)?;
+                    let next_sticky = check_dir(&entry, &meta, uid)?;
+                    if last && matches!(leaf, Leaf::MissingDirectory) && next_sticky {
+                        return Err(unsafe_path(
+                            &entry,
+                            "configured worktree or target is a root-owned group/world-writable \
+                             sticky directory",
+                        ));
+                    }
+                    sticky = next_sticky;
                     resolved = entry;
                 }
             }
             Component::Prefix(_) => return Err(unsafe_path(path, "unsupported path prefix")),
         }
+    }
+    if matches!(leaf, Leaf::MissingDirectory) && sticky {
+        return Err(unsafe_path(
+            &resolved,
+            "configured worktree or target is a root-owned group/world-writable sticky directory",
+        ));
     }
     Ok((resolved, sticky))
 }

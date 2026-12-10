@@ -163,11 +163,12 @@ impl MaintenanceInputs {
             }
             // The inputs file is owner-controlled, so every repository path it
             // names must also resolve through ancestors this user (or root)
-            // controls without a group/other write bit. This is the same trust
-            // walk used for the inputs file and audit destination and runs
-            // before any install mutation or maintenance/seed effect.
-            trusted_directory(&target.worktree)?;
-            trusted_directory(&target.target)?;
+            // controls without a group/other write bit. A worktree or target
+            // that does not exist yet is still admitted through the same walk
+            // for its existing prefix, but only when the missing suffix is not
+            // directly below a root-owned sticky writable directory.
+            trusted_directory_allow_missing(&target.worktree)?;
+            trusted_directory_allow_missing(&target.target)?;
             worktrees.push(&target.worktree);
         }
         worktrees.sort();
@@ -304,7 +305,9 @@ fn path_io(path: &Path, source: io::Error) -> InputsError {
 #[cfg(unix)]
 mod trust;
 #[cfg(unix)]
-pub(super) use trust::{read_owned_file, trusted_directory, trusted_path};
+pub(super) use trust::{
+    read_owned_file, trusted_directory, trusted_directory_allow_missing, trusted_path,
+};
 
 #[cfg(not(unix))]
 pub(super) fn read_owned_file(path: &Path, _limit: u64) -> Result<(PathBuf, Vec<u8>), InputsError> {
@@ -325,6 +328,14 @@ pub(super) fn trusted_path(path: &Path, _allow_missing: bool) -> Result<PathBuf,
 #[cfg(not(unix))]
 pub(super) fn trusted_directory(path: &Path) -> Result<PathBuf, InputsError> {
     trusted_path(path, false)
+}
+
+#[cfg(not(unix))]
+pub(super) fn trusted_directory_allow_missing(path: &Path) -> Result<PathBuf, InputsError> {
+    Err(unsafe_path(
+        path,
+        "native owner and ancestor verification is unsupported on this platform",
+    ))
 }
 
 #[cfg(all(test, unix))]
@@ -592,6 +603,118 @@ mod tests {
             )
             .unwrap();
             assert_untrusted(MaintenanceInputs::load(&inputs).unwrap_err(), &writable);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trusted_absent_worktree_and_target_are_admitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let inputs = root.join("inputs.json");
+
+        // Neither the worktree nor its target exists yet.
+        let repo = root.join("repo");
+        fs::write(&inputs, contract(&repo, &root.join("audit.jsonl"))).unwrap();
+        let loaded = MaintenanceInputs::load(&inputs).unwrap();
+        assert_eq!(loaded.targets[0].worktree, repo);
+        assert_eq!(loaded.targets[0].target, repo.join("target"));
+
+        // The worktree exists but its target does not.
+        let repo = root.join("existing-repo");
+        fs::create_dir(&repo).unwrap();
+        set_mode(&repo, 0o700);
+        fs::write(&inputs, contract(&repo, &root.join("audit-2.jsonl"))).unwrap();
+        let loaded = MaintenanceInputs::load(&inputs).unwrap();
+        assert_eq!(loaded.targets[0].worktree, repo);
+        assert_eq!(loaded.targets[0].target, repo.join("target"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_worktree_or_target_rejects_an_untrusted_existing_prefix() {
+        for (label, mode) in [("group", 0o770), ("other", 0o707)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(dir.path()).unwrap();
+            let inputs = root.join("inputs.json");
+
+            // The worktree root itself is missing below a writable directory.
+            let shared = root.join("shared");
+            fs::create_dir(&shared).unwrap();
+            set_mode(&shared, mode);
+            let repo = shared.join("repo");
+            fs::write(
+                &inputs,
+                contract(&repo, &root.join(format!("audit-{label}.jsonl"))),
+            )
+            .unwrap();
+            assert_untrusted(MaintenanceInputs::load(&inputs).unwrap_err(), &shared);
+
+            // The worktree is trusted, but a missing target is below a writable
+            // directory inside it.
+            let worktree = root.join("repo");
+            fs::create_dir(&worktree).unwrap();
+            set_mode(&worktree, 0o700);
+            let writable = worktree.join("writable");
+            fs::create_dir(&writable).unwrap();
+            set_mode(&writable, mode);
+            let target = writable.join("target");
+            fs::write(
+                &inputs,
+                contract_paths(
+                    &worktree,
+                    &target,
+                    &root.join(format!("audit-target-{label}.jsonl")),
+                ),
+            )
+            .unwrap();
+            assert_untrusted(MaintenanceInputs::load(&inputs).unwrap_err(), &writable);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_alias_in_existing_prefix_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(root.join("missing"), &link).unwrap();
+        let worktree = link.join("repo");
+        let inputs = root.join("inputs.json");
+        fs::write(&inputs, contract(&worktree, &root.join("audit.jsonl"))).unwrap();
+        match MaintenanceInputs::load(&inputs).unwrap_err() {
+            InputsError::Invalid { path, message } => {
+                assert_eq!(path, root.join("missing"), "{message}");
+                assert!(message.contains("missing leaf"), "{message}");
+            }
+            other => panic!("expected Invalid dangling alias, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_root_rejects_a_root_owned_sticky_writable_directory() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = Path::new("/tmp");
+        let Ok(metadata) = fs::metadata(tmp) else {
+            return;
+        };
+        if metadata.uid() != 0 || metadata.mode() & 0o1000 == 0 || metadata.mode() & 0o022 == 0 {
+            return;
+        }
+        match trusted_directory_allow_missing(tmp).unwrap_err() {
+            InputsError::Invalid { message, .. } => {
+                assert!(message.contains("sticky"), "{message}")
+            }
+            other => panic!("expected Invalid sticky root, got {other:?}"),
+        }
+        let child = tmp.join(format!("ferun-missing-{}-{}", std::process::id(), line!()));
+        assert!(!child.exists(), "{} unexpectedly exists", child.display());
+        match trusted_directory_allow_missing(&child).unwrap_err() {
+            InputsError::Invalid { message, .. } => {
+                assert!(message.contains("sticky"), "{message}")
+            }
+            other => panic!("expected Invalid sticky missing suffix, got {other:?}"),
         }
     }
 }
