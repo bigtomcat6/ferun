@@ -19,6 +19,10 @@
 //!
 //! A separate target points its audit at a directory, so the real GC audit
 //! failure must remain non-zero and must not be reported as `refused-no-change`.
+//! A final three-target run inserts a real target with two complete-lock
+//! profiles between the legacy and modern fixtures: its GC must be recorded as
+//! `refused` with `ScopeProofUnavailable`, the other targets must still execute,
+//! and the complete report on stdout must accompany a non-zero exit.
 //!
 //! A second ignored case spawns the exact test executable as a guarded worker
 //! with dirty `CARGO_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`, and
@@ -57,7 +61,7 @@ const PARENT_ENV_MARKER: &str = concat!(
     "FERUN_HOSTED_MAINTENANCE_ENV_EVIDENCE status=passed ",
     "test=hosted_maintenance_ignores_parent_cargo_target_and_build_dirs ",
     "local_target=target locks=3 parent_target_untouched=true ",
-    "parent_build_untouched=true ferun_exit=0 test_exit=0"
+    "parent_build_untouched=true ferun_exit=1 test_exit=0"
 );
 
 #[test]
@@ -140,8 +144,22 @@ fn maintain_reports_positive_gc_and_proved_dedupe_refusal() {
     .unwrap();
 
     let output = run_maintain(&ferun, &cargo, &cargo_home, &inputs);
-    assert_success(&output, "ferun maintain modern+legacy");
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        !output.status.success(),
+        "a report-only dedupe refusal must make the completed run non-zero: {output:#?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("one or more maintenance targets were refused"),
+        "the non-zero exit must name the completed refusal: {output:#?}"
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "completed refusal run must emit one full JSON report: {error}\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
     assert_eq!(report["schema"], "ferun.maintenance/v1");
     let targets = report["targets"].as_array().unwrap();
     assert_eq!(targets.len(), 2);
@@ -253,11 +271,115 @@ fn maintain_reports_positive_gc_and_proved_dedupe_refusal() {
         !output.status.success(),
         "an unwritable real audit destination must stay non-zero: {output:#?}"
     );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "unwritable audit must still emit one full JSON report: {error}\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    let target = &report["targets"].as_array().unwrap()[0];
+    for operation in ["gc", "dedupe"] {
+        let outcome = target["outcomes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|outcome| outcome["operation"] == operation)
+            .unwrap_or_else(|| panic!("{operation} outcome missing: {report:#?}"));
+        assert_eq!(outcome["outcome"], "refused", "{report:#?}");
+        assert_eq!(
+            outcome["refusal"]["reason"], "audit-unavailable",
+            "{report:#?}"
+        );
+    }
+
+    // A middle target with two complete-lock profiles is the same real
+    // ScopeProofUnavailable refusal the user saw. The run must still complete
+    // all three targets, print the full report on stdout, and exit non-zero.
+    let refused = root.path().join("refused");
+    write_workspace(&refused);
+    build(&cargo, &cargo_home, &refused);
+    let refused_target = refused.join("target");
+    let refused_debug = refused_target.join("debug");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("audit")
-            || String::from_utf8_lossy(&output.stdout).contains("audit"),
-        "the failure must name the audit destination: {output:#?}"
+        refused_debug.join(".cargo-build-lock").is_file(),
+        "refused fixture must carry the complete three-lock protocol"
     );
+    copy_tree(&refused_debug, &refused_target.join("release"));
+    let refused_audit = root.path().join("refused-audit.jsonl");
+    let refused_inputs = root.path().join("refused-inputs.json");
+    fs::write(
+        &refused_inputs,
+        format!(
+            r#"{{"schema":"ferun.maintenance.inputs/v1","targets":[
+{{"worktree":"{}","target":"{}","cargo":"{}","audit":"{}"}},
+{{"worktree":"{}","target":"{}","cargo":"{}","audit":"{}"}},
+{{"worktree":"{}","target":"{}","cargo":"{}","audit":"{}"}}]}}"#,
+            modern.display(),
+            modern_target.display(),
+            cargo.display(),
+            modern_audit.display(),
+            refused.display(),
+            refused_target.display(),
+            cargo.display(),
+            refused_audit.display(),
+            legacy.display(),
+            legacy_target.display(),
+            cargo.display(),
+            legacy_audit.display()
+        ),
+    )
+    .unwrap();
+    let output = run_maintain(&ferun, &cargo, &cargo_home, &refused_inputs);
+    assert!(
+        !output.status.success(),
+        "a middle ScopeProofUnavailable refusal must make the completed run non-zero: {output:#?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("one or more maintenance targets were refused"),
+        "the non-zero exit must name the completed refusal: {output:#?}"
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "completed refusal run must emit one full JSON report: {error}\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    assert_eq!(report["schema"], "ferun.maintenance/v1");
+    let targets = report["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 3, "{report:#?}");
+    let middle = targets
+        .iter()
+        .find(|target| target["worktree"] == refused.to_string_lossy().as_ref())
+        .unwrap_or_else(|| panic!("middle target missing from report: {report:#?}"));
+    let gc = middle["outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|outcome| outcome["operation"] == "gc")
+        .unwrap();
+    assert_eq!(gc["outcome"], "refused", "{middle:#?}");
+    assert_eq!(
+        gc["refusal"]["reason"], "scope-proof-unavailable",
+        "{middle:#?}"
+    );
+    assert_eq!(gc["zero_change"]["equal"], true, "{middle:#?}");
+    for (label, worktree) in [("first", &modern), ("third", &legacy)] {
+        let target = targets
+            .iter()
+            .find(|target| target["worktree"] == worktree.to_string_lossy().as_ref())
+            .unwrap_or_else(|| panic!("{label} target missing from report: {report:#?}"));
+        assert!(
+            target["outcomes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|outcome| outcome["outcome"] == "executed"),
+            "{label} target must still execute: {target:#?}"
+        );
+    }
 }
 
 /// A parent harness can export dirty Cargo directory overrides. This test
@@ -445,12 +567,23 @@ fn run_parent_env_worker() {
     .unwrap();
     drop(file);
     let output = run_maintain(&ferun, &cargo, &cargo_home, &inputs);
-    assert_success(
-        &output,
-        "ferun maintain with genuinely inherited Cargo overrides",
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a report-only dedupe refusal must make the completed run non-zero: {output:#?}"
     );
-    assert_eq!(output.status.code(), Some(0), "maintenance must exit zero");
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("one or more maintenance targets were refused"),
+        "the non-zero exit must name the completed refusal: {output:#?}"
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "completed refusal run must emit one full JSON report: {error}\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
     assert_eq!(report["schema"], "ferun.maintenance/v1");
     let targets = report["targets"].as_array().unwrap();
     assert_eq!(targets.len(), 1, "{report:#?}");
@@ -460,6 +593,17 @@ fn run_parent_env_worker() {
         "{report:#?}"
     );
     assert_eq!(targets[0]["gc"]["status"], "applied", "{report:#?}");
+    assert!(
+        targets[0]["outcomes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|outcome| matches!(
+                outcome["outcome"].as_str(),
+                Some("refused" | "refused-no-change")
+            )),
+        "the non-zero status must come from a typed refusal: {report:#?}"
+    );
     assert!(
         !session.exists(),
         "the local modern GC must remove the aged complete session {}",
@@ -709,6 +853,20 @@ fn write_workspace(worktree: &Path) {
         "fn main() { println!(\"maintenance probe\"); }\n",
     )
     .unwrap();
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let destination = to.join(entry.file_name());
+        let metadata = entry.metadata().unwrap();
+        if metadata.is_dir() {
+            copy_tree(&entry.path(), &destination);
+        } else {
+            fs::copy(entry.path(), &destination).unwrap();
+        }
+    }
 }
 
 fn build(cargo: &Path, cargo_home: &Path, worktree: &Path) {

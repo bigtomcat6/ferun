@@ -605,7 +605,7 @@ class A3MaintenanceWiringTests(unittest.TestCase):
             'FERUN_HOSTED_MAINTENANCE_ENV_EVIDENCE status=passed '
             'test=hosted_maintenance_ignores_parent_cargo_target_and_build_dirs '
             'local_target=target locks=3 parent_target_untouched=true '
-            'parent_build_untouched=true ferun_exit=0 test_exit=0',
+            'parent_build_untouched=true ferun_exit=1 test_exit=0',
             text,
         )
         self.assertIn('"proof_supported": status == "passed"', text)
@@ -626,7 +626,7 @@ class A3MaintenanceWiringTests(unittest.TestCase):
                 "FERUN_HOSTED_MAINTENANCE_ENV_EVIDENCE status=passed "
                 f"test={case} local_target=target locks=3 "
                 "parent_target_untouched=true parent_build_untouched=true "
-                "ferun_exit=0 test_exit=0"
+                "ferun_exit=1 test_exit=0"
             )
             stderr.write_text("")
             for text, expected in (

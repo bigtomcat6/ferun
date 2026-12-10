@@ -4395,7 +4395,7 @@ HOSTED_MAINTENANCE_CASE="maintain_reports_positive_gc_and_proved_dedupe_refusal"
 # the same fixture phase, on the disposable fixture APFS volume, with the same
 # runner environment; no rebuild or separate workflow is used.
 HOSTED_MAINTENANCE_PARENT_PATHS_CASE="hosted_maintenance_ignores_parent_cargo_target_and_build_dirs"
-HOSTED_MAINTENANCE_ENV_EVIDENCE_MARKER="FERUN_HOSTED_MAINTENANCE_ENV_EVIDENCE status=passed test=hosted_maintenance_ignores_parent_cargo_target_and_build_dirs local_target=target locks=3 parent_target_untouched=true parent_build_untouched=true ferun_exit=0 test_exit=0"
+HOSTED_MAINTENANCE_ENV_EVIDENCE_MARKER="FERUN_HOSTED_MAINTENANCE_ENV_EVIDENCE status=passed test=hosted_maintenance_ignores_parent_cargo_target_and_build_dirs local_target=target locks=3 parent_target_untouched=true parent_build_untouched=true ferun_exit=1 test_exit=0"
 # The real test emits this exact literal and returns early when the caller did
 # not set GITHUB_ACTIONS=true.  Seeing it is an environment skip, never a pass.
 HOSTED_MAINTENANCE_SKIP="skipping: set GITHUB_ACTIONS=true to run the hosted maintenance regression"
