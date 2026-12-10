@@ -68,6 +68,18 @@ jobs:
           readlink -f "$(command -v rustup)" || true
           ls -la /usr/local/bin/rustup* 2>&1 || true
           rustup --version
+          sym="$RUNNER_TEMP/proxy-symlink-check"
+          rm -rf "$sym"
+          mkdir -p "$sym"
+          cp "$(readlink -f "$(command -v rustup)")" "$sym/rustup"
+          chmod 755 "$sym/rustup"
+          ln -s rustup "$sym/cargo"
+          ls -la "$sym"
+          "$sym/cargo" --version
+          cp "$(readlink -f "$(command -v rustup)")" "$sym/cargo-regular"
+          chmod 755 "$sym/cargo-regular"
+          "$sym/cargo-regular" --version
+          RUSTUP_FORCE_ARG0=cargo "$sym/rustup" --version
       - name: Check formatting and compile every target
         shell: bash
         run: |
