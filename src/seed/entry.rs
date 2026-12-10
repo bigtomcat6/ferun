@@ -1694,7 +1694,7 @@ fn run_seed_engine(request: SeedRunRequest<'_>) -> Result<SeedTrialReport, Trial
             // Pin the rustup-selected tools before the generic selector runs so
             // the probe environment, not the concrete Cargo's sibling lookup,
             // decides which compiler pair every child process observes.
-            let invocation = invocation.with_seed_probe_tools(
+            let invocation = invocation.clone().with_seed_probe_tools(
                 &selection.rustc.path,
                 selection.rustdoc.as_ref().map(|tool| tool.path.as_path()),
             );

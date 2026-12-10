@@ -336,7 +336,7 @@ mod tests {
         let rustup = bin.join("rustup");
         executable(&rustup, "#!/bin/sh\nexit 0\n");
         let hard_cargo = bin.join("cargo");
-        std::os::unix::fs::hard_link(&rustup, &hard_cargo).unwrap();
+        fs::hard_link(&rustup, &hard_cargo).unwrap();
         assert!(is_rustup_proxy(&hard_cargo));
         let symlink_rustc = bin.join("rustc");
         std::os::unix::fs::symlink(&rustup, &symlink_rustc).unwrap();
@@ -347,7 +347,7 @@ mod tests {
         let lonely = root.join("lonely");
         fs::create_dir(&lonely).unwrap();
         let lonely_cargo = lonely.join("cargo");
-        std::os::unix::fs::hard_link(&rustup, &lonely_cargo).unwrap();
+        fs::hard_link(&rustup, &lonely_cargo).unwrap();
         assert!(!is_rustup_proxy(&lonely_cargo));
     }
 
@@ -378,11 +378,23 @@ mod tests {
              esac\n",
         );
         let environment = EnvironmentSnapshot::from_pairs([
-            ("PATH", "/usr/bin:/bin"),
-            ("HOME", root.join("home").to_str().unwrap().to_owned()),
-            ("FAKE_CARGO", cargo.to_str().unwrap().to_owned()),
-            ("FAKE_RUSTC", rustc.to_str().unwrap().to_owned()),
-            ("FAKE_RUSTDOC", rustdoc.to_str().unwrap().to_owned()),
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            (
+                "HOME".to_owned(),
+                root.join("home").to_string_lossy().into_owned(),
+            ),
+            (
+                "FAKE_CARGO".to_owned(),
+                cargo.to_string_lossy().into_owned(),
+            ),
+            (
+                "FAKE_RUSTC".to_owned(),
+                rustc.to_string_lossy().into_owned(),
+            ),
+            (
+                "FAKE_RUSTDOC".to_owned(),
+                rustdoc.to_string_lossy().into_owned(),
+            ),
         ])
         .unwrap();
 
@@ -402,8 +414,8 @@ mod tests {
 
         let hardlink_bin = root.join("hardlink-bin");
         fs::create_dir(&hardlink_bin).unwrap();
-        std::os::unix::fs::hard_link(&rustup, hardlink_bin.join("rustup")).unwrap();
-        std::os::unix::fs::hard_link(&rustup, hardlink_bin.join("cargo")).unwrap();
+        fs::hard_link(&rustup, hardlink_bin.join("rustup")).unwrap();
+        fs::hard_link(&rustup, hardlink_bin.join("cargo")).unwrap();
         let selection = resolve_selection(&hardlink_bin.join("cargo"), &donor, &environment)
             .expect("hardlink proxy resolution")
             .expect("a hardlink proxy is selected");
