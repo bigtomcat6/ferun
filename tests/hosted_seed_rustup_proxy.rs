@@ -450,6 +450,8 @@ impl<'a> Fixture<'a> {
             .env("CARGO_HOME", &isolated.cargo_home)
             .env("CARGO_CACHE_RUSTC_INFO", "0")
             .env("CARGO_NET_OFFLINE", "true")
+            // Exact text assertions below need Cargo's plain status column.
+            .env("CARGO_TERM_COLOR", "never")
             .env("RUSTUP_AUTO_INSTALL", "0")
             .env("PATH", self.path_with(proxy_dir))
             .env("GIT_CONFIG_NOSYSTEM", "1")
