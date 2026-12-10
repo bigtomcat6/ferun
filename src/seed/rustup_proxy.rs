@@ -235,6 +235,34 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    const HOSTED_RUSTUP_WHICH_CARGO: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/hosted-output/macos-26.6.1/rustup-which-cargo.txt"
+    ));
+
+    #[test]
+    fn which_parser_accepts_actual_hosted_rustup_output() {
+        let parsed = parse_which_path(
+            HOSTED_RUSTUP_WHICH_CARGO,
+            "cargo",
+            Path::new("/Users/runner/work/ferun/apfs/leptos/wt-0"),
+            Path::new("/Users/runner/.cargo/bin/cargo"),
+            b"",
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "actual hosted rustup which output failed to parse: {error}\nobserved bytes:\n{}",
+                String::from_utf8_lossy(HOSTED_RUSTUP_WHICH_CARGO)
+            )
+        });
+        assert_eq!(
+            parsed,
+            Path::new("/Users/runner/.rustup/toolchains/1.100.1-x86_64-apple-darwin/bin/cargo"),
+            "expected the captured rustup path; observed output:\n{}",
+            String::from_utf8_lossy(HOSTED_RUSTUP_WHICH_CARGO)
+        );
+    }
+
     fn executable(path: &Path, body: &str) {
         fs::write(path, body).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
