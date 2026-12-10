@@ -6,10 +6,11 @@
 //! Cargo probe, instead of selecting the proxy's sibling `rustc` and silently
 //! using the ambient default toolchain.
 //!
-//! It is inert unless explicitly requested with `FERUN_HOSTED_SEED_RUSTUP=1`.
-//! Once requested it also requires `GITHUB_ACTIONS=true`, a dedicated APFS
-//! fixture volume, and two real toolchains (`FERUN_HOSTED_SEED_PROXY_CARGO` for
-//! 1.100.1 and `FERUN_HOSTED_SEED_PROXY_OLD_CARGO` for 1.91.1).
+//! It is inert when none of its fixture variables are present, so an ordinary
+//! desktop test run skips it. The hosted macOS verify lane exports
+//! `FERUN_FIXTURE_ROOT`, `FERUN_FIXTURE_MODERN_CARGO` (1.100.1), and
+//! `FERUN_FIXTURE_LEGACY_CARGO` (1.91.1), so the ordinary `cargo test` there
+//! runs the regression. Explicit invocation is also supported:
 //!
 //! ```sh
 //! FERUN_HOSTED_SEED_RUSTUP=1 GITHUB_ACTIONS=true \
@@ -19,6 +20,9 @@
 //! FERUN_HOSTED_SOURCE_ROOT="$PWD" FERUN_HOSTED_BINARY="$PWD/target/debug/ferun" \
 //! cargo test --test hosted_seed_rustup_proxy -- --nocapture
 //! ```
+//!
+//! An explicit request must also set `GITHUB_ACTIONS=true`; it cannot silently
+//! skip.
 //!
 //! Every phase builds its own disposable HOME whose private rustup home defaults
 //! to the *ambient* toolchain and symlinks the real installed toolchains. A
