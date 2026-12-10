@@ -14,8 +14,14 @@
 //! operation and target, and maintenance must independently prove the protected
 //! target/build tree unchanged (including roots and Cargo locks, with exact file
 //! bytes, device/inode/link/mtime identity, directory entries, and raw link
-//! targets). Only then is the operation reported as `refused-no-change` rather
-//! than `executed`. Unknown lock, audit, write, or proof errors stay non-zero.
+//! targets) before any refusal is recorded. A positively classified report-only
+//! refusal that proves unchanged is `refused-no-change`; every other typed
+//! pre-mutation refusal (scope proof unavailable, lock busy, audit failure, ...)
+//! is recorded as `refused` on that target, and later operations and targets
+//! still run. The run finishes with a complete report and exits non-zero if any
+//! target recorded either refusal status. Unknown reasons, malformed child
+//! output, changed protected paths, and a changed executable abort the whole
+//! run: those cannot be trusted or safely continued.
 //!
 //! A positively classified legacy layout is handed from the lock-first modern
 //! scope to a target-only ordinary GC run. No other refusal falls back.
@@ -29,11 +35,12 @@ use serde::Serialize;
 use serde_json::Value;
 use std::ffi::OsString;
 use std::fs;
-use std::io;
 #[cfg(unix)]
 use std::io::Write as _;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitStatus, Stdio};
+use std::time::SystemTime;
 
 /// Maintenance report schema.
 pub const SCHEMA: &str = "ferun.maintenance/v1";
@@ -48,6 +55,27 @@ pub const EVIDENCE_SUFFIX: &str = ".maintenance.jsonl";
 pub struct MaintenanceReport {
     pub schema: &'static str,
     pub targets: Vec<MaintenanceTargetReport>,
+}
+
+impl MaintenanceReport {
+    /// Whether any operation recorded a typed per-target refusal.
+    ///
+    /// Both `refused-no-change` (policy report-only, proven unchanged) and
+    /// `refused` (operational refusal, proven unchanged) mean the requested
+    /// operation did not execute. The run still completes every target, but the
+    /// process exits non-zero so a scheduled caller can observe the refusal.
+    #[must_use]
+    pub fn has_refusals(&self) -> bool {
+        self.targets
+            .iter()
+            .flat_map(|target| &target.outcomes)
+            .any(|outcome| {
+                matches!(
+                    outcome.outcome,
+                    OperationStatus::Refused | OperationStatus::RefusedNoChange
+                )
+            })
+    }
 }
 
 /// One target's embedded ordinary GC and dedupe reports, plus additive typed
@@ -68,8 +96,13 @@ pub enum OperationStatus {
     /// The ordinary command exited zero.
     Executed,
     /// A typed pre-mutation refusal was accepted because the protected tree was
-    /// proven unchanged. This is not `executed`.
+    /// proven unchanged. This is not `executed`; it is still a refusal and
+    /// makes the completed run non-zero.
     RefusedNoChange,
+    /// A typed pre-mutation refusal (scope proof unavailable, lock unavailable,
+    /// audit failure, ...) was recorded on this target. The protected tree was
+    /// proven unchanged, but the run must finish non-zero.
+    Refused,
 }
 
 /// One operation's retained outcome and, when applicable, its equality proof.
@@ -142,6 +175,14 @@ pub enum MaintenanceError {
         command: &'static str,
         worktree: PathBuf,
         message: String,
+    },
+    ExecutableChanged {
+        path: PathBuf,
+        detail: String,
+    },
+    RefusedTargets,
+    Report {
+        source: serde_json::Error,
     },
 }
 
@@ -232,6 +273,20 @@ impl std::fmt::Display for MaintenanceError {
                 "ferun {command} zero-change proof failed for {}: {message}",
                 worktree.display()
             ),
+            Self::ExecutableChanged { path, detail } => write!(
+                f,
+                "refusing to continue: ferun executable {} changed during maintenance \
+                 ({detail})",
+                path.display()
+            ),
+            Self::RefusedTargets => write!(
+                f,
+                "one or more maintenance targets were refused; the complete \
+                 ferun.maintenance/v1 report is on stdout"
+            ),
+            Self::Report { source } => {
+                write!(f, "cannot serialize maintenance report: {source}")
+            }
         }
     }
 }
@@ -248,7 +303,23 @@ impl From<InputsError> for MaintenanceError {
 pub fn run(inputs_path: &Path) -> Result<MaintenanceReport, MaintenanceError> {
     let inputs = MaintenanceInputs::load(inputs_path)?;
     let executable = std::env::current_exe().map_err(MaintenanceError::Executable)?;
-    run_executable(&inputs, &executable)
+    let report = run_executable(&inputs, &executable)?;
+    finish_report(report)
+}
+
+/// The CLI only prints an `Ok` report. A completed report with any typed
+/// per-target refusal must still be emitted, then surfaced as an error so the
+/// process exits non-zero. Printing here keeps the stdout contract exact: one
+/// complete `ferun.maintenance/v1` object, including the targets that did
+/// execute.
+fn finish_report(report: MaintenanceReport) -> Result<MaintenanceReport, MaintenanceError> {
+    if !report.has_refusals() {
+        return Ok(report);
+    }
+    let text = serde_json::to_string_pretty(&report)
+        .map_err(|source| MaintenanceError::Report { source })?;
+    println!("{text}");
+    Err(MaintenanceError::RefusedTargets)
 }
 
 /// One parsed child invocation.
@@ -257,6 +328,99 @@ struct ChildOutput {
     success: bool,
     stdout: String,
     status: ExitStatus,
+}
+
+/// Identity of the exact executable maintenance re-executes. A changed
+/// executable makes every later child and its report untrustworthy, so it
+/// aborts the run rather than being treated as a per-target refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExecutableFingerprint {
+    canonical: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mode: u32,
+    digest: [u8; 32],
+}
+
+struct ExecutableGuard {
+    path: PathBuf,
+    expected: ExecutableFingerprint,
+}
+
+impl ExecutableGuard {
+    fn capture(path: &Path) -> Result<Self, MaintenanceError> {
+        let expected = fingerprint(path).map_err(|error| MaintenanceError::ExecutableChanged {
+            path: path.to_path_buf(),
+            detail: format!("cannot establish executable identity: {error}"),
+        })?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            expected,
+        })
+    }
+
+    fn recheck(&self) -> Result<(), MaintenanceError> {
+        let current =
+            fingerprint(&self.path).map_err(|error| MaintenanceError::ExecutableChanged {
+                path: self.path.clone(),
+                detail: format!("cannot re-establish executable identity: {error}"),
+            })?;
+        if current != self.expected {
+            return Err(MaintenanceError::ExecutableChanged {
+                path: self.path.clone(),
+                detail: format!("identity changed from {:?} to {:?}", self.expected, current),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn fingerprint(path: &Path) -> io::Result<ExecutableFingerprint> {
+    let canonical = fs::canonicalize(path)?;
+    let metadata = fs::metadata(&canonical)?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "executable path is not a regular file",
+        ));
+    }
+    let mut file = fs::File::open(&canonical)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest = *hasher.finalize().as_bytes();
+    Ok(ExecutableFingerprint {
+        canonical,
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        #[cfg(unix)]
+        dev: {
+            use std::os::unix::fs::MetadataExt;
+            metadata.dev()
+        },
+        #[cfg(unix)]
+        ino: {
+            use std::os::unix::fs::MetadataExt;
+            metadata.ino()
+        },
+        #[cfg(unix)]
+        mode: {
+            use std::os::unix::fs::MetadataExt;
+            metadata.mode()
+        },
+        digest,
+    })
 }
 
 /// Result of one accepted operation.
@@ -273,6 +437,7 @@ fn run_executable(
     inputs: &MaintenanceInputs,
     executable: &Path,
 ) -> Result<MaintenanceReport, MaintenanceError> {
+    let guard = ExecutableGuard::capture(executable)?;
     let protected = inputs
         .targets
         .iter()
@@ -290,6 +455,7 @@ fn run_executable(
         .collect::<Vec<_>>();
     let mut targets = Vec::with_capacity(inputs.targets.len());
     for target in &inputs.targets {
+        guard.recheck()?;
         let root = canonical_target(target)?;
         let gc = run_operation(
             executable,
@@ -300,10 +466,12 @@ fn run_executable(
             Some(&gc_target_only_args(target)),
             None,
             &protected,
+            &guard,
         )?;
         // Rebaseline dedupe on the tree as GC left it. GC may have legitimately
         // evicted a complete incremental directory, so the original pre-GC
-        // snapshot must never be reused for dedupe's equality proof.
+        // snapshot must never be reused for dedupe's equality proof. This also
+        // holds after GC recorded a refusal: the proven tree is the fresh base.
         let dedupe = run_operation(
             executable,
             "dedupe",
@@ -313,7 +481,9 @@ fn run_executable(
             None,
             Some(gc.after.clone()),
             &protected,
+            &guard,
         )?;
+        guard.recheck()?;
         targets.push(MaintenanceTargetReport {
             worktree: target.worktree.clone(),
             target: target.target.clone(),
@@ -385,13 +555,16 @@ fn run_operation(
     legacy_fallback: Option<&[OsString]>,
     baseline: Option<proof::Snapshot>,
     protected: &[PathBuf],
+    guard: &ExecutableGuard,
 ) -> Result<OperationResult, MaintenanceError> {
     let mut before = match baseline {
         Some(snapshot) => snapshot,
         None => capture_proof(command, target, root)?,
     };
     let audit_before = audit_version(command, target)?;
+    guard.recheck()?;
     let mut attempt = run_child(executable, command, args, &target.worktree)?;
+    guard.recheck()?;
     if attempt.success {
         validate_success(command, &attempt.value, root, target)?;
         let after = capture_proof(command, target, root)?;
@@ -425,7 +598,9 @@ fn run_operation(
             }
         })?;
         before = after;
+        guard.recheck()?;
         attempt = run_child(executable, command, fallback, &target.worktree)?;
+        guard.recheck()?;
         if attempt.success {
             validate_success(command, &attempt.value, root, target)?;
             let after = capture_proof(command, target, root)?;
@@ -576,7 +751,12 @@ fn finish_refusal(
     refusal: RefusalReport,
     protected: &[PathBuf],
 ) -> Result<OperationResult, MaintenanceError> {
-    if !refusal.reason.is_known_benign_pre_mutation() {
+    // An unknown reason is not a trustworthy interpretation. It aborts rather
+    // than being recorded as a target result. In particular, the scoped GC
+    // path currently reports an actual lock-acquisition failure as Unknown;
+    // only the typed LockUnavailable reason is recoverable, and prose is never
+    // used to reclassify it.
+    if refusal.reason == RefusalReason::Unknown {
         return Err(MaintenanceError::Refused {
             command,
             worktree: target.worktree.clone(),
@@ -584,6 +764,8 @@ fn finish_refusal(
             detail: refusal.detail,
         });
     }
+    // Every recordable refusal still has to prove that the child made no
+    // change. A mismatch is tampering, not a per-target refusal.
     let after = capture_proof(command, target, root)?;
     let zero_change =
         proof::Snapshot::prove_equal(command, root, &before, &after).map_err(|message| {
@@ -593,7 +775,8 @@ fn finish_refusal(
                 message,
             }
         })?;
-    if zero_change.before.locks == 0 {
+    let benign = refusal.reason.is_known_benign_pre_mutation();
+    if benign && zero_change.before.locks == 0 {
         return Err(MaintenanceError::Proof {
             command,
             worktree: target.worktree.clone(),
@@ -604,15 +787,22 @@ fn finish_refusal(
             ),
         });
     }
-    let evidence_path = append_evidence(command, target, &refusal, &zero_change, protected)?;
+    let (outcome, evidence_path) = if benign {
+        let path = append_evidence(command, target, &refusal, &zero_change, protected)?;
+        (OperationStatus::RefusedNoChange, Some(path))
+    } else {
+        // Operational refusals are retained in the target report. They are not
+        // accepted no-change evidence, so no evidence line is appended.
+        (OperationStatus::Refused, None)
+    };
     Ok(OperationResult {
         value: attempt.value,
         outcome: OperationOutcome {
             operation: command,
-            outcome: OperationStatus::RefusedNoChange,
+            outcome,
             refusal: Some(refusal),
             zero_change: Some(zero_change),
-            evidence_path: Some(evidence_path),
+            evidence_path,
         },
         after,
     })
@@ -865,9 +1055,16 @@ fn typed_refusal(
             .get("bytes")
             .is_none_or(|value| value.as_u64() == Some(0))
     });
+    // `report_counts` already requires zero evicted/failed items. The
+    // reclaimed bucket is optional, but a present nonzero item count is still
+    // a recorded mutation claim and cannot authorize a refusal.
+    let no_reclaimed_items = attempt.value["totals"]["reclaimed"]
+        .get("items")
+        .is_none_or(|value| value.as_u64() == Some(0));
     if evicted != 0
         || failed != 0
         || !no_reported_bytes
+        || !no_reclaimed_items
         || !no_mutated_items
         || attempt.value.get("audit_path").is_some()
     {
@@ -949,12 +1146,93 @@ mod tests {
 
     #[cfg(unix)]
     fn success_report(command: &str, fixture: &Fixture) -> String {
+        success_report_for(command, &fixture.target, &fixture.audit)
+    }
+
+    #[cfg(unix)]
+    fn success_report_for(command: &str, target: &Path, audit: &Path) -> String {
         serde_json::json!({
             "schema": REPORT_SCHEMA, "command": command, "mode": "apply", "status": "applied",
-            "complete": true, "roots": [fixture.target], "audit_path": fixture.audit,
+            "complete": true, "roots": [target], "audit_path": audit,
             "totals": {"evicted": {"items": 0}, "failed": {"items": 0}}
         })
         .to_string()
+    }
+
+    #[cfg(unix)]
+    fn refusal_report_for(command: &str, target: &Path, reason: &str, detail: &str) -> String {
+        serde_json::json!({
+            "schema": REPORT_SCHEMA, "command": command, "mode": "apply", "status": "refused",
+            "complete": false, "roots": [target],
+            "refusal": {
+                "operation": command, "target": target, "reason": reason, "detail": detail
+            },
+            "totals": {"evicted": {"items": 0, "bytes": 0}, "failed": {"items": 0, "bytes": 0}}
+        })
+        .to_string()
+    }
+
+    /// Three independent targets whose inputs keep the documented order.
+    #[cfg(unix)]
+    struct MultiFixture {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        repos: Vec<PathBuf>,
+        targets: Vec<PathBuf>,
+        audits: Vec<PathBuf>,
+        inputs_path: PathBuf,
+    }
+
+    #[cfg(unix)]
+    fn multi_fixture(count: usize) -> MultiFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let cargo = root.join("cargo");
+        let mut repos = Vec::with_capacity(count);
+        let mut targets = Vec::with_capacity(count);
+        let mut audits = Vec::with_capacity(count);
+        for index in 0..count {
+            let repo = root.join(format!("repo-{index}"));
+            let target = repo.join("target");
+            fs::create_dir_all(target.join("debug")).unwrap();
+            fs::write(target.join("artifact"), format!("fixture-{index}")).unwrap();
+            fs::write(target.join("debug/.cargo-lock"), b"").unwrap();
+            audits.push(root.join(format!("audit-{index}.jsonl")));
+            repos.push(repo);
+            targets.push(target);
+        }
+        let inputs_path = root.join("inputs.json");
+        let targets_json = repos
+            .iter()
+            .zip(&targets)
+            .zip(&audits)
+            .map(|((repo, target), audit)| {
+                format!(
+                    r#"{{"worktree":"{}","target":"{}","cargo":"{}","audit":"{}"}}"#,
+                    repo.display(),
+                    target.display(),
+                    cargo.display(),
+                    audit.display()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        fs::write(
+            &inputs_path,
+            format!(
+                r#"{{"schema":"{}","targets":[{targets_json}]}}"#,
+                super::super::inputs::SCHEMA
+            ),
+        )
+        .unwrap();
+        MultiFixture {
+            _dir: dir,
+            root,
+            repos,
+            targets,
+            audits,
+            inputs_path,
+        }
     }
 
     #[cfg(unix)]
@@ -1136,7 +1414,7 @@ esac"#,
 
     #[cfg(unix)]
     #[test]
-    fn a_nonzero_child_without_typed_json_is_an_explicit_error_and_stops_the_target() {
+    fn a_nonzero_child_without_typed_json_is_an_explicit_error_and_aborts_the_run() {
         let fixture = fixture();
         let log = fixture.root.join("argv.log");
         let executable = fixture.root.join("fake-ferun");
@@ -1287,7 +1565,7 @@ esac"#,
 
     #[cfg(unix)]
     #[test]
-    fn typed_refusal_with_unchanged_tree_is_reported_as_refused_no_change() {
+    fn report_only_refusal_is_recorded_and_makes_the_run_nonzero() {
         let fixture = fixture();
         let executable = fixture.root.join("fake-ferun");
         fake_executable(
@@ -1328,6 +1606,11 @@ esac"#,
         assert_eq!(line["refusal"]["reason"], "report-only-modern-layout");
         assert_eq!(line["zero_change"]["equal"], true);
         assert!(!evidence.starts_with(&fixture.target));
+        assert!(report.has_refusals());
+        assert!(matches!(
+            finish_report(report),
+            Err(MaintenanceError::RefusedTargets)
+        ));
     }
 
     #[cfg(unix)]
@@ -1418,7 +1701,7 @@ esac"#,
 
     #[cfg(unix)]
     #[test]
-    fn unknown_refusal_reason_is_nonzero_even_when_the_tree_is_unchanged() {
+    fn unknown_refusal_reason_aborts_even_when_the_tree_is_unchanged() {
         let fixture = fixture();
         let executable = fixture.root.join("fake-ferun");
         fake_executable(
@@ -1427,7 +1710,7 @@ esac"#,
                 r#"case "$1" in
 gc) printf '%s\n' '{}' ;;
 dedupe)
-  printf '%s\n' '{{"schema":"{}","command":"dedupe","mode":"apply","status":"refused","complete":false,"roots":["{}"],"refusal":{{"operation":"dedupe","target":"{}","reason":"audit-unavailable","detail":"audit could not be opened"}},"totals":{{"evicted":{{"items":0}},"failed":{{"items":0}}}}}}'
+  printf '%s\n' '{{"schema":"{}","command":"dedupe","mode":"apply","status":"refused","complete":false,"roots":["{}"],"refusal":{{"operation":"dedupe","target":"{}","reason":"unknown","detail":"unclassified"}},"totals":{{"evicted":{{"items":0}},"failed":{{"items":0}}}}}}'
   exit 1
   ;;
 esac"#,
@@ -1443,41 +1726,318 @@ esac"#,
         assert!(matches!(
             error,
             MaintenanceError::Refused {
-                reason: RefusalReason::AuditUnavailable,
+                reason: RefusalReason::Unknown,
                 ..
             }
         ));
+        assert!(!maintenance_evidence_path(&fixture.audit).unwrap().exists());
     }
 
     #[cfg(unix)]
     #[test]
-    fn gc_audit_failure_stops_before_dedupe() {
+    fn refusal_claiming_reclaimed_items_aborts_before_later_spawns() {
+        let fixture = multi_fixture(2);
+        let log = fixture.root.join("argv.log");
+        let executable = fixture.root.join("fake-ferun");
+        let refusal = serde_json::json!({
+            "schema": REPORT_SCHEMA,
+            "command": "gc",
+            "mode": "apply",
+            "status": "refused",
+            "complete": false,
+            "roots": [fixture.targets[0]],
+            "refusal": {
+                "operation": "gc",
+                "target": fixture.targets[0],
+                "reason": "scope-proof-unavailable",
+                "detail": "claimed reclaimed items with zero bytes"
+            },
+            "totals": {
+                "evicted": {"items": 0, "bytes": 0},
+                "failed": {"items": 0, "bytes": 0},
+                "reclaimed": {"items": 1, "bytes": 0}
+            }
+        })
+        .to_string();
+        fake_executable(
+            &executable,
+            &format!(
+                r#"printf '%s %s\n' "$1" "$2" >> '{}'
+printf '%s\n' '{}'
+exit 1"#,
+                log.display(),
+                refusal
+            ),
+        );
+
+        let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
+        let error = run_executable(&inputs, &executable).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                MaintenanceError::InvalidOutcome { command: "gc", .. }
+            ),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("records a mutation or failure"),
+            "{error}"
+        );
+        let lines = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(lines, vec![format!("gc {}", fixture.targets[0].display())]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gc_audit_refusal_is_recorded_and_dedupe_still_runs() {
         let fixture = fixture();
         let log = fixture.root.join("argv.log");
         let executable = fixture.root.join("fake-ferun");
         fake_executable(
             &executable,
             &format!(
-                r#"printf '%s\n' "$@" >> '{}'
-printf '%s\n' '{{"schema":"{}","command":"gc","mode":"apply","status":"refused","complete":false,"roots":["{}"],"refusal":{{"operation":"gc","target":"{}","reason":"audit-unavailable","detail":"audit could not be opened"}},"totals":{{"evicted":{{"items":0}},"failed":{{"items":0}}}}}}'
-exit 1"#,
+                r#"printf '%s\n' "$1" >> '{}'
+case "$1" in
+gc)
+  printf '%s\n' '{}'
+  exit 1
+  ;;
+dedupe) printf '%s\n' '{}' ;;
+esac"#,
                 log.display(),
-                REPORT_SCHEMA,
-                fixture.target.display(),
-                fixture.target.display()
+                refusal_report_for(
+                    "gc",
+                    &fixture.target,
+                    "audit-unavailable",
+                    "audit could not be opened"
+                ),
+                success_report("dedupe", &fixture)
+            ),
+        );
+
+        let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
+        let report = run_executable(&inputs, &executable).unwrap();
+        assert_eq!(report.targets.len(), 1);
+        let gc = &report.targets[0].outcomes[0];
+        assert_eq!(gc.outcome, OperationStatus::Refused);
+        assert_eq!(
+            gc.refusal.as_ref().unwrap().reason,
+            RefusalReason::AuditUnavailable
+        );
+        assert!(gc.zero_change.as_ref().unwrap().equal);
+        assert!(gc.evidence_path.is_none());
+        assert_eq!(
+            report.targets[0].outcomes[1].outcome,
+            OperationStatus::Executed
+        );
+        assert!(report.has_refusals());
+        assert!(!maintenance_evidence_path(&fixture.audit).unwrap().exists());
+        let lines = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(lines, vec!["gc".to_owned(), "dedupe".to_owned()]);
+        assert!(matches!(
+            finish_report(report),
+            Err(MaintenanceError::RefusedTargets)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn middle_refusal_continues_with_full_report_and_nonzero_status() {
+        let fixture = multi_fixture(3);
+        let log = fixture.root.join("argv.log");
+        let executable = fixture.root.join("fake-ferun");
+        let mut audit_arms = String::new();
+        for (repo, audit) in fixture.repos.iter().zip(&fixture.audits) {
+            audit_arms.push_str(&format!(
+                "'{}') audit='{}' ;;\n",
+                repo.join("target").display(),
+                audit.display()
+            ));
+        }
+        fake_executable(
+            &executable,
+            &format!(
+                r#"printf '%s %s\n' "$1" "$2" >> '{}'
+case "$1:$2" in
+gc:'{}')
+  printf '%s\n' '{}'
+  exit 1
+  ;;
+esac
+case "$2" in
+{audit_arms}esac
+printf '{{"schema":"{}","command":"%s","mode":"apply","status":"applied","complete":true,"roots":["%s"],"audit_path":"%s","totals":{{"evicted":{{"items":0}},"failed":{{"items":0}}}}}}\n' "$1" "$2" "$audit""#,
+                log.display(),
+                fixture.targets[1].display(),
+                refusal_report_for(
+                    "gc",
+                    &fixture.targets[1],
+                    "scope-proof-unavailable",
+                    "multiple profiles carry the complete three-lock protocol"
+                ),
+                REPORT_SCHEMA
+            ),
+        );
+
+        let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
+        let report = run_executable(&inputs, &executable).unwrap();
+        assert_eq!(report.targets.len(), 3);
+        for index in [0, 2] {
+            assert_eq!(
+                report.targets[index].outcomes[0].outcome,
+                OperationStatus::Executed,
+                "target {index}: {:#?}",
+                report.targets[index]
+            );
+            assert_eq!(
+                report.targets[index].outcomes[1].outcome,
+                OperationStatus::Executed,
+                "target {index}: {:#?}",
+                report.targets[index]
+            );
+        }
+        let middle = &report.targets[1];
+        assert_eq!(middle.outcomes[0].outcome, OperationStatus::Refused);
+        assert_eq!(
+            middle.outcomes[0].refusal.as_ref().unwrap().reason,
+            RefusalReason::ScopeProofUnavailable
+        );
+        assert!(
+            middle.outcomes[0].zero_change.as_ref().unwrap().equal,
+            "{middle:#?}"
+        );
+        assert_eq!(middle.outcomes[1].outcome, OperationStatus::Executed);
+        assert!(report.has_refusals());
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["schema"], SCHEMA);
+        assert_eq!(value["targets"].as_array().unwrap().len(), 3);
+        assert_eq!(value["targets"][1]["outcomes"][0]["outcome"], "refused");
+        let lines = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            vec![
+                format!("gc {}", fixture.targets[0].display()),
+                format!("dedupe {}", fixture.targets[0].display()),
+                format!("gc {}", fixture.targets[1].display()),
+                format!("dedupe {}", fixture.targets[1].display()),
+                format!("gc {}", fixture.targets[2].display()),
+                format!("dedupe {}", fixture.targets[2].display()),
+            ]
+        );
+        assert!(matches!(
+            finish_report(report),
+            Err(MaintenanceError::RefusedTargets)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tampered_protected_tree_aborts_before_later_targets() {
+        let fixture = multi_fixture(3);
+        let log = fixture.root.join("argv.log");
+        let executable = fixture.root.join("fake-ferun");
+        let mut audit_arms = String::new();
+        for (repo, audit) in fixture.repos.iter().zip(&fixture.audits) {
+            audit_arms.push_str(&format!(
+                "'{}') audit='{}' ;;\n",
+                repo.join("target").display(),
+                audit.display()
+            ));
+        }
+        fake_executable(
+            &executable,
+            &format!(
+                r#"printf '%s %s\n' "$1" "$2" >> '{}'
+case "$1:$2" in
+gc:'{}')
+  printf '%s' tampered > '{}/mutated'
+  printf '%s\n' '{}'
+  exit 1
+  ;;
+esac
+case "$2" in
+{audit_arms}esac
+printf '{{"schema":"{}","command":"%s","mode":"apply","status":"applied","complete":true,"roots":["%s"],"audit_path":"%s","totals":{{"evicted":{{"items":0}},"failed":{{"items":0}}}}}}\n' "$1" "$2" "$audit""#,
+                log.display(),
+                fixture.targets[1].display(),
+                fixture.targets[1].display(),
+                refusal_report_for(
+                    "gc",
+                    &fixture.targets[1],
+                    "scope-proof-unavailable",
+                    "multiple profiles carry the complete three-lock protocol"
+                ),
+                REPORT_SCHEMA
             ),
         );
 
         let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
         let error = run_executable(&inputs, &executable).unwrap_err();
-        assert!(matches!(
-            error,
-            MaintenanceError::Refused {
-                reason: RefusalReason::AuditUnavailable,
-                ..
-            }
-        ));
+        assert!(matches!(error, MaintenanceError::Proof { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("changed the protected target/build tree"),
+            "{error}"
+        );
         let lines = fs::read_to_string(&log).unwrap();
-        assert!(!lines.lines().any(|line| line == "dedupe"), "{lines}");
+        assert!(lines.contains(&format!("gc {}", fixture.targets[0].display())));
+        assert!(lines.contains(&format!("dedupe {}", fixture.targets[0].display())));
+        assert!(lines.contains(&format!("gc {}", fixture.targets[1].display())));
+        assert!(
+            !lines.contains(&format!("dedupe {}", fixture.targets[1].display())),
+            "{lines}"
+        );
+        assert!(
+            !lines.contains(&format!("gc {}", fixture.targets[2].display())),
+            "{lines}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changed_executable_aborts_before_the_next_operation() {
+        let fixture = fixture();
+        let log = fixture.root.join("argv.log");
+        let executable = fixture.root.join("fake-ferun");
+        fake_executable(
+            &executable,
+            &format!(
+                r#"printf '%s\n' "$1" >> '{}'
+if [ "$1" = gc ]; then
+  printf '# tampered\n' >> "$0"
+  printf '%s\n' '{}'
+  exit 0
+fi
+exit 7"#,
+                log.display(),
+                success_report("gc", &fixture),
+            ),
+        );
+
+        let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
+        let error = run_executable(&inputs, &executable).unwrap_err();
+        assert!(
+            matches!(error, MaintenanceError::ExecutableChanged { .. }),
+            "{error}"
+        );
+        let lines = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(lines, vec!["gc".to_owned()]);
     }
 }
