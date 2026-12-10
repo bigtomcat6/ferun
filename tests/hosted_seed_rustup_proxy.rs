@@ -696,13 +696,6 @@ impl Fixture<'_> {
         cwd: &Path,
         expected: Toolchain,
     ) {
-        let cargo = proxy_dir.join("cargo");
-        eprintln!(
-            "hosted_seed_rustup: invoking proxy {} (symlink={:?}, canonical={:?})",
-            cargo.display(),
-            fs::read_link(&cargo).ok(),
-            fs::canonicalize(&cargo).ok()
-        );
         let output = self.cargo(isolated, proxy_dir, cwd, &["--version"]);
         let text = String::from_utf8_lossy(&output.stdout);
         assert_eq!(
