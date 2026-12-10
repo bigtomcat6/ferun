@@ -3639,6 +3639,58 @@ esac
         }
     }
 
+    /// Removes an all-deny fixture ACL on drop when a test assertion panics
+    /// before the explicit cleanup. The guard exists before `chmod +a` runs.
+    struct DenyAclFixture {
+        path: PathBuf,
+        armed: bool,
+    }
+
+    impl DenyAclFixture {
+        fn install(path: &Path) -> Self {
+            let guard = Self {
+                path: path.to_path_buf(),
+                armed: true,
+            };
+            let status = std::process::Command::new("/bin/chmod")
+                .args(["+a", "group:everyone deny delete"])
+                .arg(path)
+                .status()
+                .expect("run chmod +a for the deny-only fixture ACL");
+            assert!(
+                status.success(),
+                "install deny-only fixture ACL on {}: {status:?}",
+                path.display()
+            );
+            guard
+        }
+
+        fn clear(&mut self) {
+            let status = std::process::Command::new("/bin/chmod")
+                .arg("-N")
+                .arg(&self.path)
+                .status()
+                .expect("run chmod -N for the deny-only fixture ACL");
+            assert!(
+                status.success(),
+                "remove deny-only fixture ACL from {}: {status:?}",
+                self.path.display()
+            );
+            self.armed = false;
+        }
+    }
+
+    impl Drop for DenyAclFixture {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::process::Command::new("/bin/chmod")
+                    .arg("-N")
+                    .arg(&self.path)
+                    .status();
+            }
+        }
+    }
+
     fn discover_user_config(environment: &EnvironmentSnapshot) -> UserConfigTrust {
         let effective = cargo_home_path(environment).unwrap();
         UserConfigTrust::discover(environment, effective.as_ref())
@@ -3819,15 +3871,7 @@ esac
         let fixture = UserConfigFixture::new();
         // The default macOS HOME shape: an all-deny ACL on the directory
         // itself, not merely on the wrapper leaf.
-        let status = std::process::Command::new("/bin/chmod")
-            .args(["+a", "group:everyone deny delete"])
-            .arg(&fixture.home)
-            .status()
-            .unwrap();
-        assert!(
-            status.success(),
-            "install deny-only fixture ACL: {status:?}"
-        );
+        let mut acl = DenyAclFixture::install(&fixture.home);
         let trust = fixture.trust();
         assert_eq!(
             trust.wrapper().map(|wrapper| wrapper.path.clone()),
@@ -3835,12 +3879,7 @@ esac
             "the default deny-only HOME ACL must not reject a trusted wrapper: {trust:?}"
         );
         assert!(trust.rejected.is_none(), "{trust:?}");
-        let status = std::process::Command::new("/bin/chmod")
-            .arg("-N")
-            .arg(&fixture.home)
-            .status()
-            .unwrap();
-        assert!(status.success(), "remove deny-only fixture ACL: {status:?}");
+        acl.clear();
     }
 
     #[test]
@@ -3924,15 +3963,7 @@ esac
         assert!(error.contains("writable by group or others"), "{error}");
         fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let status = std::process::Command::new("/bin/chmod")
-            .args(["+a", "group:everyone deny delete"])
-            .arg(&real)
-            .status()
-            .unwrap();
-        assert!(
-            status.success(),
-            "install deny-only fixture ACL: {status:?}"
-        );
+        let mut acl = DenyAclFixture::install(&real);
         let resolved = resolve("CARGO_HOME", &real.join("missing"))
             .unwrap()
             .unwrap();
@@ -3942,12 +3973,7 @@ esac
             "the denied parent must remain trusted"
         );
         assert!(!real.join("missing").exists());
-        let status = std::process::Command::new("/bin/chmod")
-            .arg("-N")
-            .arg(&real)
-            .status()
-            .unwrap();
-        assert!(status.success(), "remove deny-only fixture ACL: {status:?}");
+        acl.clear();
     }
 
     #[test]

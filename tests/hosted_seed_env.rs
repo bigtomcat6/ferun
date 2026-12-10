@@ -577,6 +577,10 @@ impl HostedFixture {
             .path()
             .canonicalize()
             .unwrap_or_else(|error| panic!("canonicalize {}: {error}", user_home.path().display()));
+        // Register cleanup before the deny ACL can exist. A failed chmod or
+        // ACL readback assertion must not leave a deny-delete HOME behind.
+        self.user_home = Some(user_home);
+        self.home = Some(home.clone());
         let cargo_home = home.join(".cargo");
         let bin = cargo_home.join("bin");
         fs::create_dir_all(&bin)
@@ -614,8 +618,6 @@ impl HostedFixture {
             home.display()
         );
         assert_acl_text(&home, "group:everyone deny delete");
-        self.user_home = Some(user_home);
-        self.home = Some(home);
         self.cargo_home = cargo_home;
         wrapper
     }
@@ -2093,10 +2095,19 @@ fn member_seed_accepts_direct_exec_home_wrapper_and_refuses_untrusted_variants()
         "ACL",
         "wrapper with a granting ACL",
     );
+    let status = common::command("/bin/chmod")
+        .arg("-N")
+        .arg(&wrapper)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "clear the wrapper ACL before the HOME allow case: {status:?}"
+    );
 
     // 6. The accepted HOME deny ACL stops being all-deny as soon as one allow
-    // entry is added. The refusal must still name the exact HOME path and ACL
-    // rather than passing because the positive case chose an ACL-free HOME.
+    // entry is added. The refusal must name HOME as the exact rejected
+    // component, not merely a prefix of the wrapper path.
     let status = common::command("/bin/chmod")
         .arg("+a")
         .arg("group:everyone allow read")
@@ -2104,13 +2115,21 @@ fn member_seed_accepts_direct_exec_home_wrapper_and_refuses_untrusted_variants()
         .status()
         .unwrap();
     assert!(status.success(), "install fixture ACL: {status:?}");
-    assert_seed_refused(
+    let stderr = assert_seed_refused(
         &fixture,
         &donor,
         &negative,
         &wrapper_home,
         "ACL",
         "HOME with a granting ACL",
+    );
+    let rejected_component = format!("component {} ", wrapper_home.display());
+    assert!(
+        stderr.contains(&rejected_component),
+        "HOME with a granting ACL refusal must name {} as the exact rejected \
+         component; stderr:\n{}",
+        wrapper_home.display(),
+        preview(stderr.as_bytes())
     );
     assert!(
         !negative.join("target").exists() && !negative.join("target").is_symlink(),
@@ -2165,13 +2184,13 @@ fn assert_seed_refused(
     expected_path: &Path,
     expected_reason: &str,
     what: &str,
-) {
+) -> String {
     assert!(
         !destination.join("target").exists() && !destination.join("target").is_symlink(),
         "fixture invalid: {what} destination target existed before seed"
     );
     let output = fixture.seed_output(donor, destination, &[]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
         !output.status.success(),
         "{what} unexpectedly succeeded\nstdout:\n{}\nstderr:\n{}",
@@ -2189,6 +2208,7 @@ fn assert_seed_refused(
         expected_path.display(),
         preview(&output.stderr)
     );
+    stderr
 }
 
 fn system_time_from_unix_nanos(nanos: i128) -> SystemTime {
