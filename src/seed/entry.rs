@@ -4587,6 +4587,7 @@ esac
         let linked = base.with("RUSTC", link.as_os_str());
         let (initial, _) = select_probe_tools(&cargo, &linked, None).unwrap();
         assert_eq!(initial, first);
+        std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&second, &link).unwrap();
         let (retargeted, _) = select_probe_tools(&cargo, &linked, None).unwrap();
         assert_eq!(retargeted, second);
