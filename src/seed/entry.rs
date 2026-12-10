@@ -357,9 +357,9 @@ struct TrustedUserConfig {
 
 /// Trust state for the actual user Cargo home.
 ///
-/// The effective `CARGO_HOME` identifies only the cache/config provenance
-/// Cargo will use. It is not trust: a copied, repository-selected, legacy or
-/// aliased config never becomes the user config merely because Cargo reads it.
+/// Only the conventional user config, when it is also effective globally,
+/// can select a wrapper. An alternate Cargo home alone cannot distinguish a
+/// user-selected wrapper from a copied config.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct UserConfigTrust {
     trusted: Option<TrustedUserConfig>,
@@ -375,9 +375,8 @@ struct RejectedUserConfig {
 }
 
 impl UserConfigTrust {
-    /// Discover the actual user Cargo home from `HOME`, independent of
-    /// `CARGO_HOME`.
-    fn discover(environment: &EnvironmentSnapshot) -> Self {
+    /// An ancestor-only `$HOME/.cargo` is not the effective global Cargo home.
+    fn discover(environment: &EnvironmentSnapshot, effective: Option<&EffectiveCargoHome>) -> Self {
         let Some(home) = environment.get("HOME") else {
             return Self::default();
         };
@@ -391,6 +390,9 @@ impl UserConfigTrust {
             return Self::default();
         }
         let config = home.join(".cargo").join("config.toml");
+        if !effective.is_some_and(|effective| effective.original.join("config.toml") == config) {
+            return Self::default();
+        }
         match fs::symlink_metadata(&config) {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Self::default(),
@@ -418,12 +420,11 @@ impl UserConfigTrust {
         }
     }
 
-    /// The trusted config only when `path` is the same real file and the path
-    /// Cargo reads has no alias component.
+    /// The trusted config candidate only at the exact validated path. Callers
+    /// must still check its stamp before licensing or deduplicating it.
     fn trusted_for(&self, path: &Path) -> Option<&TrustedUserConfig> {
         let trusted = self.trusted.as_ref()?;
-        (trust_match_path(path) == trusted.path && path_has_no_symlink_components(path).is_ok())
-            .then_some(trusted)
+        (path == trusted.path).then_some(trusted)
     }
 
     /// The exact discovery refusal for the same real file, including a
@@ -685,36 +686,6 @@ fn check_trusted_acl(_role: &str, _full: &Path, _component: &Path) -> Result<(),
     Ok(())
 }
 
-fn path_has_no_symlink_components(path: &Path) -> Result<(), String> {
-    if !path.is_absolute() || has_relative_components(path) {
-        return Err(format!(
-            "{} must be an absolute normalized path",
-            path.display()
-        ));
-    }
-    let mut current = PathBuf::from("/");
-    for component in path.components() {
-        match component {
-            Component::RootDir => {}
-            Component::Normal(name) => {
-                current.push(name);
-                let metadata = fs::symlink_metadata(&current)
-                    .map_err(|error| format!("cannot inspect {}: {error}", current.display()))?;
-                if metadata.file_type().is_symlink() {
-                    return Err(format!("{} is a symlink", current.display()));
-                }
-            }
-            _ => {
-                return Err(format!(
-                    "{} must be an absolute normalized path",
-                    path.display()
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 fn validate_trusted_user_config(path: &Path) -> Result<TrustedUserConfig, String> {
     validate_trusted_components("user Cargo-home config", path, TrustedLeaf::File)?;
     let before = FileStamp::of_file(path).map_err(|error| {
@@ -805,23 +776,28 @@ fn validate_trusted_wrapper(raw: &str) -> Result<TrustedWrapper, String> {
     })
 }
 
-fn revalidate_user_config_trust(trust: &UserConfigTrust) -> Result<(), String> {
-    let Some(trusted) = &trust.trusted else {
-        return Ok(());
-    };
-    validate_trusted_components("user Cargo-home config", &trusted.path, TrustedLeaf::File)?;
-    let stamp = FileStamp::of_file(&trusted.path).map_err(|error| {
+fn revalidate_trusted_config_path(path: &Path, trusted: &TrustedUserConfig) -> Result<(), String> {
+    validate_trusted_components("user Cargo-home config", path, TrustedLeaf::File)?;
+    let stamp = FileStamp::of_file(path).map_err(|error| {
         format!(
             "user Cargo-home config {} cannot be restamped: {error}",
-            trusted.path.display()
+            path.display()
         )
     })?;
     if stamp != trusted.stamp {
         return Err(format!(
             "user Cargo-home config {} changed after validation",
-            trusted.path.display()
+            path.display()
         ));
     }
+    Ok(())
+}
+
+fn revalidate_user_config_trust(trust: &UserConfigTrust) -> Result<(), String> {
+    let Some(trusted) = &trust.trusted else {
+        return Ok(());
+    };
+    revalidate_trusted_config_path(&trusted.path, trusted)?;
     if let Some(wrapper) = &trusted.wrapper {
         let current = validate_trusted_wrapper(wrapper.path.to_str().ok_or_else(|| {
             format!(
@@ -854,7 +830,8 @@ fn validate_probe_inputs(
     let rustc = select_rustc(invocation.program(), environment)?;
     let rustdoc = select_rustdoc(invocation.program(), environment)?;
 
-    let mut user_config = UserConfigTrust::discover(environment);
+    let cargo_home = cargo_home_path(environment)?;
+    let mut user_config = UserConfigTrust::discover(environment, cargo_home.as_ref());
     user_config.reject_repository_selected(&[
         ("the donor worktree", donor),
         ("the destination worktree", destination),
@@ -862,11 +839,7 @@ fn validate_probe_inputs(
         ("the destination target", destination_target),
     ]);
 
-    let cargo_home = cargo_home_path(environment)?;
     if let Some(cargo_home) = &cargo_home {
-        if user_config.wrapper().is_some() {
-            validate_effective_cargo_home(cargo_home)?;
-        }
         for (role, path) in [
             ("donor worktree", donor),
             ("destination worktree", destination),
@@ -877,12 +850,9 @@ fn validate_probe_inputs(
         }
     }
 
+    let cargo_home_inputs = capture_cargo_home_probe_inputs(cargo_home.as_ref(), &user_config)?;
     let donor = capture_worktree_probe_inputs("donor", donor, &user_config)?;
     let destination = capture_worktree_probe_inputs("destination", destination, &user_config)?;
-    let cargo_home_inputs = match &cargo_home {
-        Some(path) => capture_cargo_home_probe_inputs(&path.original, &user_config)?,
-        None => BTreeMap::new(),
-    };
 
     let rustc_stamp = FileStamp::of_file(&rustc).map_err(|error| {
         TrialError::Refused(format!(
@@ -1068,8 +1038,7 @@ fn cargo_home_path(
             )));
         }
         let original = home.join(".cargo");
-        let home = canonical_optional_directory("HOME", home)?;
-        let canonical = canonical_optional_directory("CARGO_HOME", &home.join(".cargo"))?;
+        let canonical = canonical_optional_directory("CARGO_HOME", &original)?;
         return Ok(Some(EffectiveCargoHome {
             original,
             canonical,
@@ -1080,71 +1049,14 @@ fn cargo_home_path(
 
 /// Validate the exact effective `CARGO_HOME` spelling Cargo will read.
 ///
-/// This runs before the first Cargo execution only when the trusted user
-/// wrapper is active. A symlinked or otherwise aliased spelling is not accepted
-/// as the trusted user Cargo home: canonical comparison below may identify the
-/// same real file, but the alias itself must not become user config. A missing
-/// directory is allowed because it cannot contain a config file yet.
+/// Licensing a wrapper requires an existing, strictly trusted Cargo home.
 fn validate_effective_cargo_home(home: &EffectiveCargoHome) -> Result<(), TrialError> {
-    match fs::symlink_metadata(&home.original) {
-        Ok(_) => {
-            validate_trusted_components(
-                "effective CARGO_HOME",
-                &home.original,
-                TrustedLeaf::Directory,
-            )
-            .map_err(|reason| {
-                TrialError::Refused(format!(
-                    "effective CARGO_HOME {} is not trusted: {reason}",
-                    home.original.display()
-                ))
-            })?;
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // No config file can be read from an absent directory, but its
-            // existing parent chain must still be trusted so Cargo cannot
-            // create/cache through an alias. Cargo may then create the
-            // directory itself during the probes.
-            let parent = home.original.parent().ok_or_else(|| {
-                TrialError::Refused(format!(
-                    "effective CARGO_HOME {} has no parent",
-                    home.original.display()
-                ))
-            })?;
-            let name = home.original.file_name().ok_or_else(|| {
-                TrialError::Refused(format!(
-                    "effective CARGO_HOME {} has no file name",
-                    home.original.display()
-                ))
-            })?;
-            validate_trusted_components("effective CARGO_HOME", parent, TrustedLeaf::Directory)
-                .map_err(|reason| {
-                    TrialError::Refused(format!(
-                        "effective CARGO_HOME {} is not trusted: {reason}",
-                        home.original.display()
-                    ))
-                })?;
-            let canonical_parent = fs::canonicalize(parent).map_err(|error| {
-                TrialError::Refused(format!(
-                    "cannot resolve effective CARGO_HOME parent {}: {error}",
-                    parent.display()
-                ))
-            })?;
-            if canonical_parent.join(name) != home.canonical {
-                return Err(TrialError::Refused(format!(
-                    "effective CARGO_HOME {} parent changed while it was validated",
-                    home.original.display()
-                )));
-            }
-            return Ok(());
-        }
-        Err(error) => {
-            return Err(TrialError::Refused(format!(
-                "cannot inspect effective CARGO_HOME {}: {error}",
-                home.original.display()
-            )));
-        }
-    }
+    validate_trusted_components(
+        "effective CARGO_HOME",
+        &home.original,
+        TrustedLeaf::Directory,
+    )
+    .map_err(TrialError::Refused)?;
     let canonical = fs::canonicalize(&home.original).map_err(|error| {
         TrialError::Refused(format!(
             "cannot resolve effective CARGO_HOME {}: {error}",
@@ -1184,13 +1096,34 @@ fn canonical_optional_directory(role: &str, path: &Path) -> Result<PathBuf, Tria
             let name = path.file_name().ok_or_else(|| {
                 TrialError::Refused(format!("{role} {} has no file name", path.display()))
             })?;
-            let parent = fs::canonicalize(parent).map_err(|error| {
+            // Absence is safe only once every component of the original
+            // parent spelling is trusted, even when no wrapper was discovered.
+            // Conservatively require the immediate parent to exist.
+            validate_trusted_components(role, parent, TrustedLeaf::Directory)
+                .map_err(TrialError::Refused)?;
+            // A trailing slash would make lstat follow a dangling leaf link.
+            match fs::symlink_metadata(parent.join(name)) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return Err(TrialError::Refused(format!(
+                        "{role} {} is not absent (possibly a dangling symlink)",
+                        path.display()
+                    )));
+                }
+                Err(error) => {
+                    return Err(TrialError::Refused(format!(
+                        "cannot inspect {role} {}: {error}",
+                        path.display()
+                    )));
+                }
+            }
+            let canonical_parent = fs::canonicalize(parent).map_err(|error| {
                 TrialError::Refused(format!(
                     "cannot resolve {role} parent {}: {error}",
                     parent.display()
                 ))
             })?;
-            Ok(parent.join(name))
+            Ok(canonical_parent.join(name))
         }
         Err(error) => Err(TrialError::Refused(format!(
             "cannot resolve {role} {}: {error}",
@@ -1255,16 +1188,40 @@ fn capture_worktree_probe_inputs(
 }
 
 fn capture_cargo_home_probe_inputs(
-    cargo_home: &Path,
+    home: Option<&EffectiveCargoHome>,
     user_config: &UserConfigTrust,
 ) -> Result<BTreeMap<String, Vec<u8>>, TrialError> {
     let mut signature = BTreeMap::new();
-    for name in ["config.toml", "config"] {
-        let path = cargo_home.join(name);
-        if let Some(bytes) = read_probe_input(&path, "CARGO_HOME")? {
-            validate_probe_config(&path, &bytes, user_config)?;
-            signature.insert(format!("cargo_home/{name}"), bytes);
+    if let Some(home) = home {
+        if user_config.wrapper().is_some() {
+            validate_effective_cargo_home(home)?;
         }
+        for name in ["config.toml", "config"] {
+            let path = home.original.join(name);
+            if let Some(bytes) = read_probe_input(&path, "CARGO_HOME")? {
+                validate_probe_config(&path, &bytes, user_config)?;
+                signature.insert(format!("cargo_home/{name}"), bytes);
+            }
+        }
+    }
+    if let Some(trusted) = user_config.trusted_config() {
+        // Cargo prefers the legacy name. In its presence the TOML file
+        // cannot license a wrapper or be deduplicated as a global input.
+        if signature.contains_key("cargo_home/config") {
+            return Err(TrialError::Refused(format!(
+                "trusted user Cargo-home config {} is shadowed by legacy config",
+                trusted.path.display()
+            )));
+        }
+        if !signature.contains_key("cargo_home/config.toml")
+            || !home.is_some_and(|home| home.original.join("config.toml") == trusted.path)
+        {
+            return Err(TrialError::Refused(format!(
+                "trusted user Cargo-home config {} is not an effective global Cargo config",
+                trusted.path.display()
+            )));
+        }
+        revalidate_trusted_config_path(&trusted.path, trusted).map_err(TrialError::Refused)?;
     }
     Ok(signature)
 }
@@ -1420,26 +1377,12 @@ fn validate_rustc_wrapper_config(
 
     // Re-walk the exact config path rather than adopting a later lookup, and
     // require the FileStamp identity captured when trust was established.
-    validate_trusted_components("user Cargo-home config", path, TrustedLeaf::File).map_err(
-        |reason| {
-            TrialError::Refused(format!(
-                "Cargo config {} became untrusted before seed validation: {reason}",
-                path.display()
-            ))
-        },
-    )?;
-    let stamp = FileStamp::of_file(path).map_err(|error| {
+    revalidate_trusted_config_path(path, trusted).map_err(|reason| {
         TrialError::Refused(format!(
-            "cannot restamp user Cargo-home config {}: {error}",
+            "Cargo config {} became untrusted before seed validation: {reason}",
             path.display()
         ))
     })?;
-    if stamp != trusted.stamp {
-        return Err(TrialError::Refused(format!(
-            "user Cargo-home config {} changed after it was validated",
-            path.display()
-        )));
-    }
 
     let wrapper = validate_trusted_wrapper(raw).map_err(|reason| {
         TrialError::Refused(format!(
@@ -1475,22 +1418,15 @@ fn revalidate_probe_inputs(context: &SeedFinalContext<'_>) -> Result<(), String>
     }
     let user_config = &context.probe_inputs.user_config;
     revalidate_user_config_trust(user_config)?;
+    let effective_cargo_home = cargo_home_path(environment).map_err(|error| error.to_string())?;
+    let current_cargo_home =
+        capture_cargo_home_probe_inputs(effective_cargo_home.as_ref(), user_config)
+            .map_err(|error| error.to_string())?;
     let current_donor = capture_worktree_probe_inputs("donor", context.donor, user_config)
         .map_err(|error| error.to_string())?;
     let current_destination =
         capture_worktree_probe_inputs("destination", context.destination, user_config)
             .map_err(|error| error.to_string())?;
-    let effective_cargo_home = cargo_home_path(environment).map_err(|error| error.to_string())?;
-    if user_config.wrapper().is_some()
-        && let Some(home) = &effective_cargo_home
-    {
-        validate_effective_cargo_home(home).map_err(|error| error.to_string())?;
-    }
-    let current_cargo_home = match &effective_cargo_home {
-        Some(home) => capture_cargo_home_probe_inputs(&home.original, user_config)
-            .map_err(|error| error.to_string())?,
-        None => BTreeMap::new(),
-    };
     if current_donor != context.probe_inputs.donor
         || current_destination != context.probe_inputs.destination
         || current_cargo_home != context.probe_inputs.cargo_home
@@ -2731,6 +2667,7 @@ fn build_input_signature(
 ) -> Result<BTreeMap<String, Vec<u8>>, TrialError> {
     const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
     let mut signature = BTreeMap::new();
+    let mut saw_trusted_global = false;
     for (depth, ancestor) in worktree.ancestors().enumerate() {
         let prefix = if depth == 0 {
             "worktree".to_owned()
@@ -2758,13 +2695,20 @@ fn build_input_signature(
                             path.display()
                         )));
                     }
-                    // The trusted effective user config is a global input. It may be
-                    // rediscovered only beneath one of the two worktrees; its
-                    // ancestor lookup position must not become a difference.
-                    // Skip that occurrence and bind the exact effective path
-                    // and file identity once below.
-                    if name == ".cargo/config.toml" && user_config.trusted_for(&path).is_some() {
+                    // The effective global file is bound once, separately from
+                    // the worktrees. Only skip its exact path and identity.
+                    if name == ".cargo/config.toml"
+                        && let Some(trusted) = user_config.trusted_for(&path)
+                    {
+                        revalidate_trusted_config_path(&path, trusted)
+                            .map_err(TrialError::Refused)?;
+                        saw_trusted_global = true;
                         continue;
+                    }
+                    // Cargo keeps an ancestor occurrence at that position,
+                    // rather than loading it last. Keep any precedence edge.
+                    if saw_trusted_global && name.starts_with(".cargo/") {
+                        signature.insert(format!("trusted-global-before/{prefix}/{name}"), vec![]);
                     }
                     let bytes = fs::read(&path).map_err(|error| {
                         TrialError::Refused(format!(
@@ -2783,33 +2727,6 @@ fn build_input_signature(
                 }
             }
         }
-    }
-    if let Some(trusted) = user_config.trusted_config() {
-        // Bind the exact effective config file Cargo reads (not a rediscovered
-        // ancestor occurrence) with its identity so both sides must agree on
-        // the same real file before the trusted wrapper is licensed.
-        let bytes = fs::read(&trusted.path).map_err(|error| {
-            TrialError::Refused(format!(
-                "cannot read trusted user Cargo-home config {}: {error}",
-                trusted.path.display()
-            ))
-        })?;
-        let stamp = FileStamp::of_file(&trusted.path).map_err(|error| {
-            TrialError::Refused(format!(
-                "cannot stamp trusted user Cargo-home config {}: {error}",
-                trusted.path.display()
-            ))
-        })?;
-        if stamp != trusted.stamp {
-            return Err(TrialError::Refused(format!(
-                "trusted user Cargo-home config {} changed before compatibility comparison",
-                trusted.path.display()
-            )));
-        }
-        signature.insert(
-            format!("trusted-user-cargo-home/{}", trusted.path.display()),
-            bytes,
-        );
     }
     Ok(signature)
 }
@@ -3743,8 +3660,13 @@ esac
         }
 
         fn trust(&self) -> UserConfigTrust {
-            UserConfigTrust::discover(&self.environment())
+            discover_user_config(&self.environment())
         }
+    }
+
+    fn discover_user_config(environment: &EnvironmentSnapshot) -> UserConfigTrust {
+        let effective = cargo_home_path(environment).unwrap();
+        UserConfigTrust::discover(environment, effective.as_ref())
     }
 
     #[test]
@@ -3758,8 +3680,9 @@ esac
         );
         let bytes = fs::read(&fixture.config).unwrap();
         validate_probe_config(&fixture.config, &bytes, &trust).unwrap();
+        let effective = cargo_home_path(&fixture.environment()).unwrap();
         assert_eq!(
-            capture_cargo_home_probe_inputs(&fixture.cargo_home, &trust)
+            capture_cargo_home_probe_inputs(effective.as_ref(), &trust)
                 .unwrap()
                 .get("cargo_home/config.toml"),
             Some(&bytes)
@@ -3771,19 +3694,10 @@ esac
         fs::create_dir_all(&worktree).unwrap();
         fs::write(worktree.join("Cargo.toml"), "[workspace]\n").unwrap();
         let probe = capture_worktree_probe_inputs("donor", &worktree, &trust).unwrap();
-        let trusted_key = format!("trusted-user-cargo-home/{}", fixture.config.display());
-        assert_eq!(
-            probe.get(&trusted_key),
-            Some(&bytes),
-            "rediscovered user config is absent from {probe:?}"
+        assert!(
+            !probe.contains_key("ancestor/2/.cargo/config.toml"),
+            "rediscovered global config should not be duplicated in {probe:?}"
         );
-        // An unchanged repository worktree must compare equal even though the
-        // two worktrees rediscover the file at different ancestor depths.
-        let sibling = fixture.home.join("project/recipient");
-        fs::create_dir_all(&sibling).unwrap();
-        fs::write(sibling.join("Cargo.toml"), "[workspace]\n").unwrap();
-        let sibling_probe = capture_worktree_probe_inputs("recipient", &sibling, &trust).unwrap();
-        assert_eq!(probe[&trusted_key], sibling_probe[&trusted_key]);
 
         // A repository config, even with identical bytes, is not the user config.
         let repository = fixture.home.join("project/donor/.cargo");
@@ -3833,13 +3747,13 @@ esac
             ("PATH", "/nonexistent"),
         ])
         .unwrap();
-        let trust = UserConfigTrust::discover(&environment);
+        let effective = cargo_home_path(&environment).unwrap();
+        let trust = UserConfigTrust::discover(&environment, effective.as_ref());
         assert!(
-            trust.trusted.is_some(),
-            "the actual user config is still independently discoverable: {trust:?}"
+            trust.trusted.is_none(),
+            "neither a copied global config nor an ancestor-only config gains trust: {trust:?}"
         );
-        let error =
-            validate_probe_config(&copied, &fs::read(&copied).unwrap(), &trust).unwrap_err();
+        let error = capture_cargo_home_probe_inputs(effective.as_ref(), &trust).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -3979,12 +3893,111 @@ esac
             ("CARGO_HOME", missing.to_str().unwrap()),
         ])
         .unwrap();
-        let home = cargo_home_path(&environment).unwrap().unwrap();
-        validate_effective_cargo_home(&home).unwrap();
+        assert_eq!(
+            cargo_home_path(&environment).unwrap().unwrap().original,
+            missing
+        );
         assert!(
             !missing.exists(),
             "provenance validation must not create the directory"
         );
+    }
+
+    #[test]
+    fn missing_cargo_home_checks_its_original_parent_without_a_wrapper() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let real = root.join("real");
+        fs::create_dir(&real).unwrap();
+        let alias = root.join("alias");
+        symlink(&real, &alias).unwrap();
+        let resolve = |key: &str, path: &Path| {
+            let environment =
+                EnvironmentSnapshot::from_pairs([(key, path.to_str().unwrap())]).unwrap();
+            cargo_home_path(&environment)
+        };
+        assert_eq!(
+            resolve("CARGO_HOME", &real.join("missing"))
+                .unwrap()
+                .unwrap()
+                .original,
+            real.join("missing")
+        );
+
+        for (key, path) in [("CARGO_HOME", alias.join("missing")), ("HOME", alias)] {
+            let error = resolve(key, &path).unwrap_err().to_string();
+            assert!(error.contains("symlink component"), "{error}");
+        }
+        let dangling = root.join("dangling");
+        symlink(real.join("missing"), &dangling).unwrap();
+        let error = resolve("CARGO_HOME", &dangling.join(""))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("dangling symlink"), "{error}");
+
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o775)).unwrap();
+        let error = resolve("CARGO_HOME", &real.join("missing"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("writable by group or others"), "{error}");
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let status = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone deny delete"])
+            .arg(&real)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "install deny-only fixture ACL: {status:?}"
+        );
+        let error = resolve("CARGO_HOME", &real.join("missing"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("extended ACL"), "{error}");
+        assert!(!real.join("missing").exists());
+    }
+
+    #[test]
+    fn alternate_cargo_home_does_not_promote_a_home_ancestor_config() {
+        let fixture = UserConfigFixture::new();
+        let inside = fixture.home.join("inside");
+        let root = fixture.home.parent().unwrap();
+        let outside = root.join("outside");
+        let alternate = root.join("alternate");
+        for path in [&inside, &outside, &alternate] {
+            fs::create_dir(path).unwrap();
+            fs::write(path.join("Cargo.toml"), "[workspace]\n").unwrap();
+        }
+        let environment = EnvironmentSnapshot::from_pairs([
+            ("HOME", fixture.home.to_str().unwrap()),
+            ("CARGO_HOME", alternate.to_str().unwrap()),
+        ])
+        .unwrap();
+        let trust = discover_user_config(&environment);
+        capture_worktree_probe_inputs("outside", &outside, &trust).unwrap();
+        let error = capture_worktree_probe_inputs("inside", &inside, &trust)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("build.rustc-wrapper"), "{error}");
+        assert!(error.contains(fixture.config.to_str().unwrap()), "{error}");
+
+        // Without a wrapper the HOME file is still a build input, but only
+        // for the worktree beneath HOME, in either donor/recipient order.
+        fs::write(
+            &fixture.config,
+            "[build]\nrustflags = [\"-Copt-level=0\"]\n",
+        )
+        .unwrap();
+        let trust = discover_user_config(&environment);
+        for (donor, recipient) in [(&inside, &outside), (&outside, &inside)] {
+            let error = verify_compatible_build_inputs(donor, recipient, &trust)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("ancestor/1/.cargo/config.toml"), "{error}");
+        }
     }
 
     #[test]
@@ -4002,6 +4015,8 @@ esac
         fs::create_dir_all(&outside).unwrap();
         fs::write(outside.join("Cargo.toml"), "[workspace]\n").unwrap();
         let trust = fixture.trust();
+        let effective = cargo_home_path(&fixture.environment()).unwrap();
+        capture_cargo_home_probe_inputs(effective.as_ref(), &trust).unwrap();
         // The ancestor lookup sees `$HOME/.cargo/config.toml` only for the
         // inside worktree. The effective trusted config is one global input
         // and must not make the positions look different.
@@ -4019,6 +4034,31 @@ esac
             error.to_string().contains("configuration inputs differ"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn deduplication_requires_the_bound_global_config_identity() {
+        let fixture = UserConfigFixture::new();
+        let effective = cargo_home_path(&fixture.environment()).unwrap();
+        let trust = fixture.trust();
+        capture_cargo_home_probe_inputs(effective.as_ref(), &trust).unwrap();
+
+        let legacy = fixture.cargo_home.join("config");
+        fs::write(&legacy, "[build]\nrustflags = []\n").unwrap();
+        let error = capture_cargo_home_probe_inputs(effective.as_ref(), &trust)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("shadowed by legacy config"), "{error}");
+        fs::remove_file(legacy).unwrap();
+
+        let replacement = fixture.cargo_home.join("replacement");
+        fs::copy(&fixture.config, &replacement).unwrap();
+        fs::rename(replacement, &fixture.config).unwrap();
+        let worktree = fixture.home.join("checkout");
+        let error = build_input_signature(&worktree, &trust)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("changed after validation"), "{error}");
     }
 
     #[test]
