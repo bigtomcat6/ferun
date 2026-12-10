@@ -147,7 +147,7 @@ pub(crate) fn resolve_selection(
             path: rustup.target,
             stamp: rustup.stamp,
         },
-        cargo: cargo.0,
+        cargo,
         rustc,
         rustdoc,
     }))
