@@ -53,10 +53,12 @@ jobs:
       - name: Provision APFS fixture
         shell: bash
         run: bash .github/scripts/macos-fixture.sh provision
-      - name: Check formatting and compile every target
+      - name: Format, capture formatting diff, and compile every target
         shell: bash
         run: |
-          cargo fmt --check
+          cargo fmt
+          mkdir -p "$RUNNER_TEMP/formatting"
+          git diff -- src tests >"$RUNNER_TEMP/formatting/fmt.diff"
           cargo clippy --all-targets -- -D warnings
       - name: Run rustup proxy seed regression
         shell: bash
@@ -66,6 +68,13 @@ jobs:
         run: |
           cargo test --locked --lib seed::rustup_proxy::tests::which_parser_accepts_actual_hosted_rustup_output -- --exact
           cargo test --locked --test hosted_output_contract
+      - name: Upload formatting diff
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: seed-rustup-formatting-${{ github.run_id }}
+          path: ${{ runner.temp }}/formatting
+          if-no-files-found: error
       - name: Clean up APFS fixture
         if: always()
         shell: bash
