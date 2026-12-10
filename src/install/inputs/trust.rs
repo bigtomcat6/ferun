@@ -269,7 +269,7 @@ fn check_leaf(path: &Path, meta: &fs::Metadata) -> Result<(), InputsError> {
 }
 
 #[cfg(target_os = "macos")]
-fn check_acl(path: &Path) -> Result<(), InputsError> {
+pub(crate) fn check_acl(path: &Path) -> Result<(), InputsError> {
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::os::unix::ffi::OsStrExt as _;
     unsafe extern "C" {
@@ -315,7 +315,7 @@ fn check_acl(path: &Path) -> Result<(), InputsError> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn check_acl(_path: &Path) -> Result<(), InputsError> {
+pub(crate) fn check_acl(_path: &Path) -> Result<(), InputsError> {
     // Linux POSIX ACL write grants are included in the mode's group mask.
     Ok(())
 }

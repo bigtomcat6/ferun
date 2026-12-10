@@ -304,6 +304,8 @@ fn path_io(path: &Path, source: io::Error) -> InputsError {
 
 #[cfg(unix)]
 mod trust;
+#[cfg(target_os = "macos")]
+pub(crate) use trust::check_acl;
 #[cfg(unix)]
 pub(super) use trust::{
     read_owned_file, trusted_directory, trusted_directory_allow_missing, trusted_path,

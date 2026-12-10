@@ -21,6 +21,10 @@ mod scheduler;
 mod sha256;
 
 pub use cargo_profile::{MANAGED_BLOCK, MANAGED_BLOCK_SHA256};
+/// The maintenance/install ACL trust walk, shared with the macOS seed wrapper
+/// check so both accept exactly the same all-deny ACL shape.
+#[cfg(target_os = "macos")]
+pub(crate) use inputs::check_acl;
 pub use inputs::{InputsError, MaintenanceInputs, MaintenanceTarget};
 pub use maintenance::{
     MaintenanceError, MaintenanceReport, MaintenanceTargetReport, run as run_maintenance,
