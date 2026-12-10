@@ -228,8 +228,9 @@ fn rustup_proxy(proxy: &Path) -> Result<Option<PathBuf>, String> {
     // A proxy linked directly at a rustup-named file in another directory has
     // no sibling. Any other resolved name (notably `rustup-init`) is rejected
     // because it would not dispatch the rustup CLI.
-    let resolved = fs::canonicalize(proxy)
-        .map_err(|error| format!("cannot resolve rustup proxy {}: {error}", proxy.display()))?;
+    let Ok(resolved) = fs::canonicalize(proxy) else {
+        return Ok(None);
+    };
     if resolved.file_name() == Some(OsStr::new("rustup")) && resolved.is_file() {
         validate_rustup_spelling(proxy, &resolved)?;
         return Ok(Some(resolved));

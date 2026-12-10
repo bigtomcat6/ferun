@@ -760,14 +760,7 @@ impl Fixture<'_> {
             &isolated,
             proxy_dir,
             &hooked,
-            &[
-                "build",
-                "-p",
-                "proxy-app",
-                "--locked",
-                "--offline",
-                "--verbose",
-            ],
+            &["build", "-p", "proxy-app", "--locked", "--offline", "-v"],
         );
         assert_recipient_fresh(&recipient);
     }
