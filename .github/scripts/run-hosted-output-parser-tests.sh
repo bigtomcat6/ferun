@@ -33,6 +33,7 @@ run_test --lib install::scheduler::systemd_user::tests::show_parser_accepts_actu
 run_test --lib install::scheduler::systemd_user::tests::show_parser_accepts_actual_hosted_ubuntu_basic_target_output
 run_test --lib install::scheduler::systemd_user::tests::unit_path_parser_accepts_actual_hosted_ubuntu_output
 run_test --lib seed::entry::tests::metadata_document_parser_accepts_actual_hosted_metadata
+run_test --lib seed::rustup_proxy::tests::which_parser_accepts_actual_hosted_rustup_output
 run_test --lib seed::member_trial::tests::cargo_metadata_parser_accepts_actual_hosted_metadata
 run_test --lib seed::member_trial::tests::pinned_cargo_validator_accepts_actual_hosted_cargo_version
 run_test --lib seed::member_trial::tests::package_list_parser_accepts_actual_cargo_output

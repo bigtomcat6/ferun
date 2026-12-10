@@ -165,6 +165,24 @@
       "blake3": "8840740ecd40a9ebe1c8410ffcdf6b55595458daa5f4f322ab298892f9ea9453",
       "branch": "feat/v0.1-compression-parity",
       "source_commit": "84cbff6865499aa0157c4394a1c2c4919a84f663"
+    },
+    {
+      "id": "macos-rustup-which-cargo",
+      "path": "macos-26.6.1/rustup-which-cargo.txt",
+      "platform": "macOS",
+      "runner": "macos-26-intel",
+      "runner_image": "macos26 / macOS 26, x86_64 (ImageVersion 20261208.0923.1, kernel 25.6.0)",
+      "run_id": 48564334213,
+      "job": "capture-rustup-which",
+      "artifact": "seed-rustup-capture-48564334213-1",
+      "artifact_path": "rustup-which-cargo.stdout",
+      "command": "rustup which cargo (cwd contains rust-toolchain.toml channel = \"1.100.1\")",
+      "capture": "github-actions-artifact",
+      "exact": true,
+      "notes": "The artifact stdout is copied byte-for-byte. The capture recorded status 0 with empty stderr for one path line ending in LF.",
+      "blake3": "72686258089bb58c872b9174855bfb71b95a52e02b5d854b967594c2fd7f736c",
+      "branch": "fix/seed-rustup-proxy",
+      "source_commit": "50a6ef42e7a075f982a702aead7834a19c925532"
     }
   ]
 }

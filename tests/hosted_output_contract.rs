@@ -217,6 +217,10 @@ fn hosted_output_samples_are_unedited_genuine_captures_and_are_referenced() {
         ("src/cargo_scope.rs", "macos-26.6.1/cargo-version.txt"),
         ("src/cargo_scope.rs", "macos-26.6.1/rustc-vV.txt"),
         (
+            "src/seed/rustup_proxy.rs",
+            "macos-26.6.1/rustup-which-cargo.txt",
+        ),
+        (
             "src/seed/member_trial.rs",
             "macos-26.6.1/cargo-metadata.json",
         ),

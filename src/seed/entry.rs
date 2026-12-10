@@ -50,7 +50,13 @@
 //! real sibling of the Cargo toolchain), and rejects nonempty process rustc
 //! wrappers, relative `RUSTC`/`RUSTDOC` overrides, path config includes, and
 //! config `build.rustc`/wrapper selections that could execute a different
-//! program. The sole exception is one `build.rustc-wrapper` selected by the
+//! program. When `--cargo` names a rustup proxy (a symlink or hardlink to
+//! `rustup`), the proxy is resolved once with `rustup which` in the donor
+//! worktree, so a `rust-toolchain`/`rust-toolchain.toml` override selects the
+//! exact concrete Cargo and its sibling rustc/rustdoc for both worktrees
+//! instead of the ambient default. The child `rustup` run has
+//! `RUSTUP_AUTO_INSTALL=0`; `RUSTUP_TOOLCHAIN` and `RUSTUP_HOME` remain
+//! refused. The sole exception is one `build.rustc-wrapper` selected by the
 //! actual user Cargo-home `config.toml` (`$HOME/.cargo/config.toml`): that path
 //! must be the same real file with the same FileStamp identity when a worktree
 //! ancestor rediscovers it, every path component must be real and
@@ -81,6 +87,7 @@
 
 use super::member_trial::{self, MemberReport};
 use super::native_unix::{CheckedParent, NativeUnixBackend};
+use super::rustup_proxy;
 use super::staging::{DirIdentity, PublicationCheck, Published, RefuseFutureMtimes, StageError};
 use super::whole_target::{self, PreservedTag, WholeTargetMode, WholeTargetPlanOut};
 use crate::cargo_scope::{
@@ -288,6 +295,10 @@ struct ProbeInputs {
     metadata_platforms: Vec<String>,
     rustdoc: Option<PathBuf>,
     rustdoc_stamp: Option<FileStamp>,
+    /// Exact `--cargo` spelling used to resolve a rustup proxy, if any.
+    cargo_argument: PathBuf,
+    /// Concrete rustup selection, when `--cargo` was a rustup proxy.
+    selection: Option<rustup_proxy::Selection>,
 }
 
 /// The original recipient state and pre-probe inputs used by the final check.
@@ -300,6 +311,7 @@ struct SeedFinalContext<'a> {
     probe_inputs: &'a ProbeInputs,
     proof: &'a ScopeProof,
     scratch: &'a PackageInventoryScratch,
+    rustup_scratch: &'a RustupResolutionScratch,
     metadata: &'a member_trial::CargoMetadata,
 }
 
@@ -792,20 +804,89 @@ fn revalidate_user_config_trust(trust: &UserConfigTrust) -> Result<(), String> {
 
 /// Observe the producer invocation without executing Cargo, then bind every
 /// executable and config input that could run before the first probe.
+#[allow(clippy::too_many_arguments)]
 fn validate_probe_inputs(
     invocation: &CargoInvocation,
+    selection: Option<&rustup_proxy::Selection>,
+    cargo_argument: &Path,
+    donor: &Path,
+    destination: &Path,
+    donor_target: &Path,
+    destination_target: &Path,
+) -> Result<ProbeInputs, TrialError> {
+    let (rustc, rustdoc) =
+        select_probe_tools(invocation.program(), invocation.environment(), selection)?;
+    finish_probe_inputs(
+        invocation,
+        (rustc, rustdoc),
+        selection.cloned(),
+        cargo_argument.to_path_buf(),
+        donor,
+        destination,
+        donor_target,
+        destination_target,
+    )
+}
+
+/// Select RUSTC and RUSTDOC independently. An explicit override is always
+/// re-resolved from the original environment spelling, so a retargeted symlink
+/// cannot be hidden behind a previously canonicalized probe value.
+fn select_probe_tools(
+    cargo: &Path,
+    environment: &EnvironmentSnapshot,
+    selection: Option<&rustup_proxy::Selection>,
+) -> Result<(PathBuf, Option<PathBuf>), TrialError> {
+    let rustc = match environment.get("RUSTC") {
+        Some(value) => {
+            if value.is_empty() {
+                return Err(TrialError::Refused("RUSTC is set but empty".to_owned()));
+            }
+            canonical_probe_executable("RUSTC", Path::new(value))?
+        }
+        None => match selection {
+            Some(selection) => selection
+                .rustc
+                .as_ref()
+                .ok_or_else(|| TrialError::Refused("no implicit rustup rustc selected".to_owned()))?
+                .path
+                .clone(),
+            None => select_rustc_sibling(cargo)?,
+        },
+    };
+    let rustdoc = match environment.get("RUSTDOC") {
+        Some(value) => {
+            if value.is_empty() {
+                return Err(TrialError::Refused("RUSTDOC is set but empty".to_owned()));
+            }
+            Some(canonical_probe_executable("RUSTDOC", Path::new(value))?)
+        }
+        None => match selection {
+            Some(selection) => selection.rustdoc.as_ref().map(|tool| tool.path.clone()),
+            None => select_rustdoc_sibling(cargo)?,
+        },
+    };
+    Ok((rustc, rustdoc))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_probe_inputs(
+    invocation: &CargoInvocation,
+    (rustc, rustdoc): (PathBuf, Option<PathBuf>),
+    selection: Option<rustup_proxy::Selection>,
+    cargo_argument: PathBuf,
     donor: &Path,
     destination: &Path,
     donor_target: &Path,
     destination_target: &Path,
 ) -> Result<ProbeInputs, TrialError> {
     let environment = invocation.environment();
-    validate_executable_environment(environment)?;
-
-    let rustc = select_rustc(invocation.program(), environment)?;
-    let rustdoc = select_rustdoc(invocation.program(), environment)?;
-
-    let cargo_home = cargo_home_path(environment)?;
+    let cargo_home = preflight_probe_environment(
+        environment,
+        donor,
+        destination,
+        donor_target,
+        destination_target,
+    )?;
     let mut user_config = UserConfigTrust::discover(environment, cargo_home.as_ref());
     user_config.reject_repository_selected(&[
         ("the donor worktree", donor),
@@ -814,21 +895,13 @@ fn validate_probe_inputs(
         ("the destination target", destination_target),
     ]);
 
-    if let Some(cargo_home) = &cargo_home {
-        for (role, path) in [
-            ("donor worktree", donor),
-            ("destination worktree", destination),
-            ("donor target", donor_target),
-            ("destination target", destination_target),
-        ] {
-            reject_cargo_home_overlap(role, path, &cargo_home.canonical)?;
-        }
-    }
-
     let cargo_home_inputs = capture_cargo_home_probe_inputs(cargo_home.as_ref(), &user_config)?;
     let donor = capture_worktree_probe_inputs("donor", donor, &user_config)?;
     let destination = capture_worktree_probe_inputs("destination", destination, &user_config)?;
 
+    if let Some(selection) = &selection {
+        selection.revalidate_tools().map_err(TrialError::Refused)?;
+    }
     let rustc_stamp = FileStamp::of_file(&rustc).map_err(|error| {
         TrialError::Refused(format!(
             "cannot stamp verified rustc {}: {error}",
@@ -863,6 +936,9 @@ fn validate_probe_inputs(
     // probes above. Re-walk them once more so the first Cargo execution in
     // `prove_scope` sees exactly the identity this function validated.
     revalidate_user_config_trust(&user_config).map_err(TrialError::Refused)?;
+    if let Some(selection) = &selection {
+        selection.revalidate_tools().map_err(TrialError::Refused)?;
+    }
 
     Ok(ProbeInputs {
         donor,
@@ -874,7 +950,34 @@ fn validate_probe_inputs(
         metadata_platforms,
         rustdoc,
         rustdoc_stamp,
+        cargo_argument,
+        selection,
     })
+}
+
+/// Validate every process input that could execute a program and reject an
+/// observed CARGO_HOME that overlaps the worktrees or targets. This runs before
+/// any rustup resolver child, so a rejected environment cannot reach rustup.
+fn preflight_probe_environment(
+    environment: &EnvironmentSnapshot,
+    donor: &Path,
+    destination: &Path,
+    donor_target: &Path,
+    destination_target: &Path,
+) -> Result<Option<EffectiveCargoHome>, TrialError> {
+    validate_executable_environment(environment)?;
+    let cargo_home = cargo_home_path(environment)?;
+    if let Some(cargo_home) = &cargo_home {
+        for (role, path) in [
+            ("donor worktree", donor),
+            ("destination worktree", destination),
+            ("donor target", donor_target),
+            ("destination target", destination_target),
+        ] {
+            reject_cargo_home_overlap(role, path, &cargo_home.canonical)?;
+        }
+    }
+    Ok(cargo_home)
 }
 
 fn validate_executable_environment(environment: &EnvironmentSnapshot) -> Result<(), TrialError> {
@@ -889,13 +992,7 @@ fn validate_executable_environment(environment: &EnvironmentSnapshot) -> Result<
     Ok(())
 }
 
-fn select_rustc(cargo: &Path, environment: &EnvironmentSnapshot) -> Result<PathBuf, TrialError> {
-    if let Some(value) = environment.get("RUSTC") {
-        if value.is_empty() {
-            return Err(TrialError::Refused("RUSTC is set but empty".to_owned()));
-        }
-        return canonical_probe_executable("RUSTC", Path::new(value));
-    }
+fn select_rustc_sibling(cargo: &Path) -> Result<PathBuf, TrialError> {
     let sibling = cargo
         .parent()
         .ok_or_else(|| {
@@ -908,16 +1005,7 @@ fn select_rustc(cargo: &Path, environment: &EnvironmentSnapshot) -> Result<PathB
     canonical_probe_executable("toolchain sibling rustc", &sibling)
 }
 
-fn select_rustdoc(
-    cargo: &Path,
-    environment: &EnvironmentSnapshot,
-) -> Result<Option<PathBuf>, TrialError> {
-    if let Some(value) = environment.get("RUSTDOC") {
-        if value.is_empty() {
-            return Err(TrialError::Refused("RUSTDOC is set but empty".to_owned()));
-        }
-        return canonical_probe_executable("RUSTDOC", Path::new(value)).map(Some);
-    }
+fn select_rustdoc_sibling(cargo: &Path) -> Result<Option<PathBuf>, TrialError> {
     let sibling = cargo
         .parent()
         .ok_or_else(|| {
@@ -1384,11 +1472,36 @@ fn revalidate_probe_inputs(context: &SeedFinalContext<'_>) -> Result<(), String>
         .map_err(|error| format!("original Cargo scope binding changed: {error}"))?;
     let invocation = context.proof.invocation();
     let environment = invocation.environment();
-    if select_rustc(invocation.program(), environment).map_err(|error| error.to_string())?
-        != context.probe_inputs.rustc
-        || select_rustdoc(invocation.program(), environment).map_err(|error| error.to_string())?
-            != context.probe_inputs.rustdoc
+    // Re-resolve from each worktree's actual cwd and the original environment.
+    // Directory overrides and pinned rustup executable stamps must not change
+    // between validation and publication, and explicit RUSTC/RUSTDOC paths are
+    // canonicalized again from their original spellings so a retargeted symlink
+    // cannot bypass the check.
+    let donor_selection = rustup_proxy::resolve_selection(
+        &context.probe_inputs.cargo_argument,
+        context.donor,
+        environment,
+        &context.rustup_scratch.cargo_home,
+    )
+    .map_err(|error| format!("donor rustup selection changed: {error}"))?;
+    let destination_selection = rustup_proxy::resolve_selection(
+        &context.probe_inputs.cargo_argument,
+        context.destination,
+        environment,
+        &context.rustup_scratch.cargo_home,
+    )
+    .map_err(|error| format!("recipient rustup selection changed: {error}"))?;
+    if donor_selection != destination_selection || donor_selection != context.probe_inputs.selection
     {
+        return Err(format!(
+            "rustup toolchain selection changed before publication: donor {:?}, recipient {:?},              expected {:?}",
+            donor_selection, destination_selection, context.probe_inputs.selection
+        ));
+    }
+    let (rustc, rustdoc) =
+        select_probe_tools(invocation.program(), environment, donor_selection.as_ref())
+            .map_err(|error| error.to_string())?;
+    if rustc != context.probe_inputs.rustc || rustdoc != context.probe_inputs.rustdoc {
         return Err("observed compiler selection changed before publication".to_owned());
     }
     let user_config = &context.probe_inputs.user_config;
@@ -1573,7 +1686,6 @@ fn run_seed_engine(request: SeedRunRequest<'_>) -> Result<SeedTrialReport, Trial
         )));
     }
 
-    let cargo = canonical_cargo(request.cargo)?;
     let donor_target = canonical_existing_dir("donor target", &donor.join("target"))?;
     let destination_target = destination.join("target");
     require_absent_target(&destination_target)?;
@@ -1603,9 +1715,53 @@ fn run_seed_engine(request: SeedRunRequest<'_>) -> Result<SeedTrialReport, Trial
     })?;
     let scratch_parent = canonical_existing_dir("destination worktree parent", parent)?;
 
-    let invocation = observe_invocation(&cargo, &donor)?;
+    let cargo_argument = require_absolute_cargo(request.cargo)?;
+    let bootstrap = observe_invocation(&cargo_argument, &donor)?;
+    // Reject an invalid or overlapping environment before any resolver child
+    // can run. rustup 1.29 startup cleanup mutates `$CARGO_HOME/bin`, so this
+    // ordering is part of the no-user-side-effects contract.
+    preflight_probe_environment(
+        bootstrap.environment(),
+        &donor,
+        &destination,
+        &donor_target,
+        &destination_target,
+    )?;
+    let rustup_scratch = RustupResolutionScratch::create(&scratch_parent)?;
+    let donor_selection = rustup_proxy::resolve_selection(
+        &cargo_argument,
+        &donor,
+        bootstrap.environment(),
+        &rustup_scratch.cargo_home,
+    )
+    .map_err(TrialError::Refused)?;
+    let destination_selection = rustup_proxy::resolve_selection(
+        &cargo_argument,
+        &destination,
+        bootstrap.environment(),
+        &rustup_scratch.cargo_home,
+    )
+    .map_err(TrialError::Refused)?;
+    if donor_selection != destination_selection {
+        return Err(TrialError::Refused(format!(
+            "donor and recipient rustup toolchain selections differ: donor {:?}, recipient {:?};              a directory override may not redirect only one side of a seed",
+            donor_selection, destination_selection
+        )));
+    }
+    let selection = donor_selection;
+    let cargo = match &selection {
+        Some(selection) => selection.cargo.path.clone(),
+        None => canonical_cargo(&cargo_argument)?,
+    };
+    let invocation = if cargo_argument == cargo {
+        bootstrap
+    } else {
+        observe_invocation(&cargo, &donor)?
+    };
     let probe_inputs = validate_probe_inputs(
         &invocation,
+        selection.as_ref(),
+        &cargo_argument,
         &donor,
         &destination,
         &donor_target,
@@ -1614,6 +1770,21 @@ fn run_seed_engine(request: SeedRunRequest<'_>) -> Result<SeedTrialReport, Trial
     let invocation = invocation
         .with_seed_probe_tools(&probe_inputs.rustc, probe_inputs.rustdoc.as_deref())
         .with_metadata_filter_platforms(probe_inputs.metadata_platforms.iter().cloned());
+    // Gate the modern whole-unit layout before metadata probes can mask an old
+    // Cargo with a different (also unsupported) metadata shape. The exact
+    // version diagnostic is the stable refusal users and regressions rely on.
+    let probe_environment: Vec<_> = invocation
+        .probe_environment()
+        .iter()
+        .map(|(key, value)| (key.to_os_string(), value.to_os_string()))
+        .collect();
+    member_trial::require_pinned_cargo(
+        invocation.program(),
+        &donor,
+        &probe_environment,
+        &rustup_scratch.cargo_home,
+    )
+    .map_err(TrialError::Plan)?;
     let proof = prove_scope(&invocation, &donor_target)?;
     ensure_workspace_is(&proof, &donor)?;
     if !proof.invocation().args().is_empty() {
@@ -1659,6 +1830,7 @@ fn run_seed_engine(request: SeedRunRequest<'_>) -> Result<SeedTrialReport, Trial
         probe_inputs: &probe_inputs,
         proof: &proof,
         scratch: &scratch,
+        rustup_scratch: &rustup_scratch,
         metadata: &metadata,
     };
 
@@ -1797,6 +1969,66 @@ fn basic_seed_refusal(outcome: &WholeTargetPlanOut, schema: &'static str) -> See
         whole_target_clone: false,
         preserved_cachedir_tag: None,
         member: None,
+    }
+}
+
+/// A private `CARGO_HOME` for rustup resolver children only.
+///
+/// rustup 1.29 startup cleanup can remove `$CARGO_HOME/bin/rustup-init`. The
+/// resolver must never receive the observed user Cargo home, so every `which`
+/// child gets this empty directory under the destination parent. It is removed
+/// on drop and never stores registry, credentials, or toolchain state.
+struct RustupResolutionScratch {
+    root: PathBuf,
+    cargo_home: PathBuf,
+}
+
+impl RustupResolutionScratch {
+    fn create(parent: &Path) -> Result<Self, TrialError> {
+        let parent_metadata = fs::symlink_metadata(parent).map_err(|error| {
+            TrialError::Refused(format!(
+                "cannot inspect rustup resolution scratch boundary {}: {error}",
+                parent.display()
+            ))
+        })?;
+        if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
+            return Err(TrialError::Refused(format!(
+                "rustup resolution scratch boundary {} is not a real directory",
+                parent.display()
+            )));
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = parent.join(format!(
+            "ferun-rustup-resolution-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .map_err(|error| {
+                TrialError::Refused(format!(
+                    "cannot create rustup resolution scratch root {}: {error}",
+                    root.display()
+                ))
+            })?;
+        let cargo_home = root.join("cargo-home");
+        if let Err(error) = fs::DirBuilder::new().mode(0o700).create(&cargo_home) {
+            let _ = fs::remove_dir_all(&root);
+            return Err(TrialError::Refused(format!(
+                "cannot create rustup resolution CARGO_HOME {}: {error}",
+                cargo_home.display()
+            )));
+        }
+        Ok(Self { root, cargo_home })
+    }
+}
+
+impl Drop for RustupResolutionScratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -2831,6 +3063,19 @@ fn ensure_workspace_is(proof: &ScopeProof, worktree: &Path) -> Result<(), TrialE
     Ok(())
 }
 
+/// Require only the lexical `--cargo` shape before any probe. A rustup proxy
+/// (a symlink or hard link to `rustup`) is resolved later; every other spelling
+/// must still be an absolute real Cargo that `canonical_cargo` accepts.
+fn require_absolute_cargo(path: &Path) -> Result<PathBuf, TrialError> {
+    if !path.is_absolute() || has_relative_components(path) {
+        return Err(TrialError::Usage(format!(
+            "--cargo must be an absolute normalized path, got {}",
+            path.display()
+        )));
+    }
+    Ok(path.to_path_buf())
+}
+
 fn canonical_cargo(path: &Path) -> Result<PathBuf, TrialError> {
     if !path.is_absolute() || has_relative_components(path) {
         return Err(TrialError::Usage(format!(
@@ -3212,6 +3457,8 @@ esac
                 .unwrap();
         let inputs = validate_probe_inputs(
             &invocation,
+            None,
+            invocation.program(),
             &donor,
             &recipient,
             &target,
@@ -4122,6 +4369,8 @@ esac
             CargoInvocation::from_exact(root.join("cargo"), &donor, vec![], observed).unwrap();
         let error = validate_probe_inputs(
             &invocation,
+            None,
+            invocation.program(),
             &donor,
             &recipient,
             &target,
@@ -4272,5 +4521,91 @@ esac
                 ]
             }
         })
+    }
+
+    fn probe_tool(path: &Path) -> rustup_proxy::ResolvedTool {
+        rustup_proxy::ResolvedTool {
+            path: path.to_path_buf(),
+            stamp: FileStamp::of_file(path).unwrap(),
+        }
+    }
+
+    #[test]
+    fn explicit_rustc_and_rustdoc_are_independent_and_retargeted_symlinks_are_reobserved() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cargo = root.join("concrete/bin/cargo");
+        let sibling_rustc = root.join("concrete/bin/rustc");
+        let sibling_rustdoc = root.join("concrete/bin/rustdoc");
+        let selection_rustc = root.join("selected/bin/rustc");
+        let selection_rustdoc = root.join("selected/bin/rustdoc");
+        for path in [
+            &cargo,
+            &sibling_rustc,
+            &sibling_rustdoc,
+            &selection_rustc,
+            &selection_rustdoc,
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // The selection's rustup stamp is part of Selection equality but this
+        // test does not execute it.
+        let selected_rustup = root.join("selected/bin/rustup");
+        fs::write(&selected_rustup, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&selected_rustup, fs::Permissions::from_mode(0o755)).unwrap();
+        let selection = rustup_proxy::Selection {
+            rustup: probe_tool(&selected_rustup),
+            settings_stamp: FileStamp::of_file(&selected_rustup).unwrap(),
+            cargo: probe_tool(&cargo),
+            rustc: Some(probe_tool(&selection_rustc)),
+            rustdoc: Some(probe_tool(&selection_rustdoc)),
+        };
+        let base =
+            EnvironmentSnapshot::from_pairs([("PATH".to_owned(), "/nonexistent".to_owned())])
+                .unwrap();
+
+        let rustc_only = base.clone().with("RUSTC", selection_rustc.as_os_str());
+        let (rustc, rustdoc) = select_probe_tools(&cargo, &rustc_only, Some(&selection)).unwrap();
+        assert_eq!(rustc, selection_rustc);
+        assert_eq!(rustdoc, Some(selection_rustdoc.clone()));
+
+        let rustdoc_only = base.clone().with("RUSTDOC", selection_rustdoc.as_os_str());
+        let (rustc, rustdoc) = select_probe_tools(&cargo, &rustdoc_only, Some(&selection)).unwrap();
+        assert_eq!(rustc, selection_rustc);
+        assert_eq!(rustdoc, Some(selection_rustdoc.clone()));
+
+        let explicit = base
+            .clone()
+            .with("RUSTC", selection_rustc.as_os_str())
+            .with("RUSTDOC", selection_rustdoc.as_os_str());
+        let (rustc, rustdoc) = select_probe_tools(&cargo, &explicit, Some(&selection)).unwrap();
+        assert_eq!(rustc, selection_rustc);
+        assert_eq!(rustdoc, Some(selection_rustdoc));
+
+        // A symlink spelling that is retargeted between validation and
+        // revalidation must be observed again from the original environment.
+        let first = root.join("first-rustc");
+        let second = root.join("second-rustc");
+        for path in [&first, &second] {
+            fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let link = root.join("linked-rustc");
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        let linked = base.with("RUSTC", link.as_os_str());
+        let (initial, _) = select_probe_tools(&cargo, &linked, None).unwrap();
+        assert_eq!(initial, first);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+        let (retargeted, _) = select_probe_tools(&cargo, &linked, None).unwrap();
+        assert_eq!(retargeted, second);
+        assert_ne!(
+            initial, retargeted,
+            "retargeted symlink must produce a new canonical compiler"
+        );
     }
 }
