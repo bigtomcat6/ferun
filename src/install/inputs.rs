@@ -161,6 +161,13 @@ impl MaintenanceInputs {
                     ),
                 });
             }
+            // The inputs file is owner-controlled, so every repository path it
+            // names must also resolve through ancestors this user (or root)
+            // controls without a group/other write bit. This is the same trust
+            // walk used for the inputs file and audit destination and runs
+            // before any install mutation or maintenance/seed effect.
+            trusted_directory(&target.worktree)?;
+            trusted_directory(&target.target)?;
             worktrees.push(&target.worktree);
         }
         worktrees.sort();
@@ -346,7 +353,7 @@ mod tests {
     fn loads_exact_contract_and_refuses_relative_or_inside_repo() {
         let (dir, path) = fixture("");
         let root = dir.path().join("repo");
-        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(root.join("target")).unwrap();
         fs::write(&path, document(&root)).unwrap();
         let inputs = MaintenanceInputs::load(&path).unwrap();
         assert_eq!(inputs.schema, SCHEMA);
@@ -395,13 +402,44 @@ mod tests {
         ));
     }
     #[cfg(unix)]
-    fn contract(worktree: &Path, audit: &Path) -> String {
+    fn contract_paths(worktree: &Path, target: &Path, audit: &Path) -> String {
         format!(
             r#"{{"schema":"{SCHEMA}","targets":[{{"worktree":"{}","target":"{}","cargo":"/abs/cargo","audit":"{}"}}]}}"#,
             worktree.display(),
-            worktree.join("target").display(),
+            target.display(),
             audit.display()
         )
+    }
+
+    #[cfg(unix)]
+    fn contract(worktree: &Path, audit: &Path) -> String {
+        contract_paths(worktree, &worktree.join("target"), audit)
+    }
+
+    #[cfg(unix)]
+    fn assert_untrusted(error: InputsError, offending: &Path) {
+        match error {
+            InputsError::Invalid { path, message } => {
+                assert_eq!(path, offending, "{message}");
+                assert_eq!(message, "ancestor is not a trusted directory");
+            }
+            other => panic!(
+                "expected Invalid for {}, got {other:?}",
+                offending.display()
+            ),
+        }
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            mode,
+            "fixture {} did not keep mode {mode:o}",
+            path.display()
+        );
     }
 
     #[cfg(unix)]
@@ -410,7 +448,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         let repo = root.join("repo");
-        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(repo.join("target")).unwrap();
         std::os::unix::fs::symlink(&repo, root.join("link")).unwrap();
         let path = root.join("link").join("inputs.json");
         fs::write(&path, contract(&repo, &root.join("audit.jsonl"))).unwrap();
@@ -426,7 +464,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         let repo = root.join("repo");
-        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(repo.join("target")).unwrap();
         std::os::unix::fs::symlink(&repo, root.join("link")).unwrap();
         let path = root.join("inputs.json");
 
@@ -456,7 +494,7 @@ mod tests {
         let root = fs::canonicalize(dir.path()).unwrap();
         let repo = root.join("repo");
         let outside = root.join("outside");
-        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(repo.join("target")).unwrap();
         fs::create_dir_all(&outside).unwrap();
         // /tmp on macOS is itself a symlink; canonical comparison must accept
         // an alias whose real path is outside all roots.
@@ -470,19 +508,90 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn writable_ancestor_cannot_redirect_inputs_or_audit() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let shared = root.join("shared");
         fs::create_dir(&shared).unwrap();
-        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        set_mode(&shared, 0o777);
         let repo = root.join("repo");
-        fs::create_dir(&repo).unwrap();
+        fs::create_dir_all(repo.join("target")).unwrap();
         symlink(&root, shared.join("alias")).unwrap();
         let path = root.join("inputs.json");
         fs::write(&path, contract(&repo, &root.join("audit.jsonl"))).unwrap();
         assert!(MaintenanceInputs::load(&shared.join("alias/inputs.json")).is_err());
         fs::write(&path, contract(&repo, &shared.join("alias/audit.jsonl"))).unwrap();
         assert!(MaintenanceInputs::load(&path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_target_and_audit_ancestors_reject_each_writable_bit() {
+        for (label, mode) in [("group", 0o770), ("other", 0o707)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(dir.path()).unwrap();
+
+            // A writable ancestor above the worktree covers both the worktree
+            // and the target leaf below it.
+            let case = root.join(format!("{label}-worktree"));
+            fs::create_dir(&case).unwrap();
+            set_mode(&case, 0o700);
+            let writable = case.join("writable");
+            fs::create_dir(&writable).unwrap();
+            set_mode(&writable, mode);
+            let worktree = writable.join("repo");
+            let target = worktree.join("target");
+            fs::create_dir_all(&target).unwrap();
+            set_mode(&worktree, 0o700);
+            set_mode(&target, 0o700);
+            let inputs = case.join("inputs.json");
+            fs::write(
+                &inputs,
+                contract_paths(&worktree, &target, &case.join("audit.jsonl")),
+            )
+            .unwrap();
+            assert_untrusted(MaintenanceInputs::load(&inputs).unwrap_err(), &writable);
+
+            // Only the target's parent is writable; the worktree itself is
+            // trusted so this exercises the target walk independently.
+            let case = root.join(format!("{label}-target"));
+            fs::create_dir(&case).unwrap();
+            set_mode(&case, 0o700);
+            let worktree = case.join("repo");
+            let writable = worktree.join("writable");
+            let target = writable.join("target");
+            fs::create_dir_all(&target).unwrap();
+            set_mode(&worktree, 0o700);
+            set_mode(&writable, mode);
+            set_mode(&target, 0o700);
+            let inputs = case.join("inputs.json");
+            fs::write(
+                &inputs,
+                contract_paths(&worktree, &target, &case.join("audit.jsonl")),
+            )
+            .unwrap();
+            assert_untrusted(MaintenanceInputs::load(&inputs).unwrap_err(), &writable);
+
+            // Only the audit parent is writable; both repository paths are
+            // trusted.
+            let case = root.join(format!("{label}-audit"));
+            fs::create_dir(&case).unwrap();
+            set_mode(&case, 0o700);
+            let worktree = case.join("repo");
+            let target = worktree.join("target");
+            fs::create_dir_all(&target).unwrap();
+            set_mode(&worktree, 0o700);
+            set_mode(&target, 0o700);
+            let writable = case.join("writable");
+            fs::create_dir(&writable).unwrap();
+            set_mode(&writable, mode);
+            let inputs = case.join("inputs.json");
+            fs::write(
+                &inputs,
+                contract_paths(&worktree, &target, &writable.join("audit.jsonl")),
+            )
+            .unwrap();
+            assert_untrusted(MaintenanceInputs::load(&inputs).unwrap_err(), &writable);
+        }
     }
 }
