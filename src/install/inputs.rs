@@ -161,6 +161,14 @@ impl MaintenanceInputs {
                     ),
                 });
             }
+            // The inputs file is owner-controlled, so every repository path it
+            // names must also resolve through ancestors this user (or root)
+            // controls without a group/other write bit. A worktree or target
+            // that does not exist yet is still admitted through the same walk
+            // for its existing prefix, but only when the missing suffix is not
+            // directly below a root-owned sticky writable directory.
+            trusted_directory_allow_missing(&target.worktree)?;
+            trusted_directory_allow_missing(&target.target)?;
             worktrees.push(&target.worktree);
         }
         worktrees.sort();
@@ -297,7 +305,9 @@ fn path_io(path: &Path, source: io::Error) -> InputsError {
 #[cfg(unix)]
 mod trust;
 #[cfg(unix)]
-pub(super) use trust::{read_owned_file, trusted_directory, trusted_path};
+pub(super) use trust::{
+    read_owned_file, trusted_directory, trusted_directory_allow_missing, trusted_path,
+};
 
 #[cfg(not(unix))]
 pub(super) fn read_owned_file(path: &Path, _limit: u64) -> Result<(PathBuf, Vec<u8>), InputsError> {
@@ -318,6 +328,14 @@ pub(super) fn trusted_path(path: &Path, _allow_missing: bool) -> Result<PathBuf,
 #[cfg(not(unix))]
 pub(super) fn trusted_directory(path: &Path) -> Result<PathBuf, InputsError> {
     trusted_path(path, false)
+}
+
+#[cfg(not(unix))]
+pub(super) fn trusted_directory_allow_missing(path: &Path) -> Result<PathBuf, InputsError> {
+    Err(unsafe_path(
+        path,
+        "native owner and ancestor verification is unsupported on this platform",
+    ))
 }
 
 #[cfg(all(test, unix))]
@@ -346,7 +364,7 @@ mod tests {
     fn loads_exact_contract_and_refuses_relative_or_inside_repo() {
         let (dir, path) = fixture("");
         let root = dir.path().join("repo");
-        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(root.join("target")).unwrap();
         fs::write(&path, document(&root)).unwrap();
         let inputs = MaintenanceInputs::load(&path).unwrap();
         assert_eq!(inputs.schema, SCHEMA);
@@ -395,13 +413,44 @@ mod tests {
         ));
     }
     #[cfg(unix)]
-    fn contract(worktree: &Path, audit: &Path) -> String {
+    fn contract_paths(worktree: &Path, target: &Path, audit: &Path) -> String {
         format!(
             r#"{{"schema":"{SCHEMA}","targets":[{{"worktree":"{}","target":"{}","cargo":"/abs/cargo","audit":"{}"}}]}}"#,
             worktree.display(),
-            worktree.join("target").display(),
+            target.display(),
             audit.display()
         )
+    }
+
+    #[cfg(unix)]
+    fn contract(worktree: &Path, audit: &Path) -> String {
+        contract_paths(worktree, &worktree.join("target"), audit)
+    }
+
+    #[cfg(unix)]
+    fn assert_untrusted(error: InputsError, offending: &Path) {
+        match error {
+            InputsError::Invalid { path, message } => {
+                assert_eq!(path, offending, "{message}");
+                assert_eq!(message, "ancestor is not a trusted directory");
+            }
+            other => panic!(
+                "expected Invalid for {}, got {other:?}",
+                offending.display()
+            ),
+        }
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            mode,
+            "fixture {} did not keep mode {mode:o}",
+            path.display()
+        );
     }
 
     #[cfg(unix)]
@@ -410,7 +459,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         let repo = root.join("repo");
-        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(repo.join("target")).unwrap();
         std::os::unix::fs::symlink(&repo, root.join("link")).unwrap();
         let path = root.join("link").join("inputs.json");
         fs::write(&path, contract(&repo, &root.join("audit.jsonl"))).unwrap();
@@ -426,7 +475,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         let repo = root.join("repo");
-        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(repo.join("target")).unwrap();
         std::os::unix::fs::symlink(&repo, root.join("link")).unwrap();
         let path = root.join("inputs.json");
 
@@ -456,7 +505,7 @@ mod tests {
         let root = fs::canonicalize(dir.path()).unwrap();
         let repo = root.join("repo");
         let outside = root.join("outside");
-        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(repo.join("target")).unwrap();
         fs::create_dir_all(&outside).unwrap();
         // /tmp on macOS is itself a symlink; canonical comparison must accept
         // an alias whose real path is outside all roots.
@@ -470,19 +519,202 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn writable_ancestor_cannot_redirect_inputs_or_audit() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let shared = root.join("shared");
         fs::create_dir(&shared).unwrap();
-        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        set_mode(&shared, 0o777);
         let repo = root.join("repo");
-        fs::create_dir(&repo).unwrap();
+        fs::create_dir_all(repo.join("target")).unwrap();
         symlink(&root, shared.join("alias")).unwrap();
         let path = root.join("inputs.json");
         fs::write(&path, contract(&repo, &root.join("audit.jsonl"))).unwrap();
         assert!(MaintenanceInputs::load(&shared.join("alias/inputs.json")).is_err());
         fs::write(&path, contract(&repo, &shared.join("alias/audit.jsonl"))).unwrap();
         assert!(MaintenanceInputs::load(&path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_target_and_audit_ancestors_reject_each_writable_bit() {
+        for (label, mode) in [("group", 0o770), ("other", 0o707)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(dir.path()).unwrap();
+
+            // A writable ancestor above the worktree covers both the worktree
+            // and the target leaf below it.
+            let case = root.join(format!("{label}-worktree"));
+            fs::create_dir(&case).unwrap();
+            set_mode(&case, 0o700);
+            let writable = case.join("writable");
+            fs::create_dir(&writable).unwrap();
+            set_mode(&writable, mode);
+            let worktree = writable.join("repo");
+            let target = worktree.join("target");
+            fs::create_dir_all(&target).unwrap();
+            set_mode(&worktree, 0o700);
+            set_mode(&target, 0o700);
+            let inputs = case.join("inputs.json");
+            fs::write(
+                &inputs,
+                contract_paths(&worktree, &target, &case.join("audit.jsonl")),
+            )
+            .unwrap();
+            assert_untrusted(MaintenanceInputs::load(&inputs).unwrap_err(), &writable);
+
+            // Only the target's parent is writable; the worktree itself is
+            // trusted so this exercises the target walk independently.
+            let case = root.join(format!("{label}-target"));
+            fs::create_dir(&case).unwrap();
+            set_mode(&case, 0o700);
+            let worktree = case.join("repo");
+            let writable = worktree.join("writable");
+            let target = writable.join("target");
+            fs::create_dir_all(&target).unwrap();
+            set_mode(&worktree, 0o700);
+            set_mode(&writable, mode);
+            set_mode(&target, 0o700);
+            let inputs = case.join("inputs.json");
+            fs::write(
+                &inputs,
+                contract_paths(&worktree, &target, &case.join("audit.jsonl")),
+            )
+            .unwrap();
+            assert_untrusted(MaintenanceInputs::load(&inputs).unwrap_err(), &writable);
+
+            // Only the audit parent is writable; both repository paths are
+            // trusted.
+            let case = root.join(format!("{label}-audit"));
+            fs::create_dir(&case).unwrap();
+            set_mode(&case, 0o700);
+            let worktree = case.join("repo");
+            let target = worktree.join("target");
+            fs::create_dir_all(&target).unwrap();
+            set_mode(&worktree, 0o700);
+            set_mode(&target, 0o700);
+            let writable = case.join("writable");
+            fs::create_dir(&writable).unwrap();
+            set_mode(&writable, mode);
+            let inputs = case.join("inputs.json");
+            fs::write(
+                &inputs,
+                contract_paths(&worktree, &target, &writable.join("audit.jsonl")),
+            )
+            .unwrap();
+            assert_untrusted(MaintenanceInputs::load(&inputs).unwrap_err(), &writable);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trusted_absent_worktree_and_target_are_admitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let inputs = root.join("inputs.json");
+
+        // Neither the worktree nor its target exists yet.
+        let repo = root.join("repo");
+        fs::write(&inputs, contract(&repo, &root.join("audit.jsonl"))).unwrap();
+        let loaded = MaintenanceInputs::load(&inputs).unwrap();
+        assert_eq!(loaded.targets[0].worktree, repo);
+        assert_eq!(loaded.targets[0].target, repo.join("target"));
+
+        // The worktree exists but its target does not.
+        let repo = root.join("existing-repo");
+        fs::create_dir(&repo).unwrap();
+        set_mode(&repo, 0o700);
+        fs::write(&inputs, contract(&repo, &root.join("audit-2.jsonl"))).unwrap();
+        let loaded = MaintenanceInputs::load(&inputs).unwrap();
+        assert_eq!(loaded.targets[0].worktree, repo);
+        assert_eq!(loaded.targets[0].target, repo.join("target"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_worktree_or_target_rejects_an_untrusted_existing_prefix() {
+        for (label, mode) in [("group", 0o770), ("other", 0o707)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(dir.path()).unwrap();
+            let inputs = root.join("inputs.json");
+
+            // The worktree root itself is missing below a writable directory.
+            let shared = root.join("shared");
+            fs::create_dir(&shared).unwrap();
+            set_mode(&shared, mode);
+            let repo = shared.join("repo");
+            fs::write(
+                &inputs,
+                contract(&repo, &root.join(format!("audit-{label}.jsonl"))),
+            )
+            .unwrap();
+            assert_untrusted(MaintenanceInputs::load(&inputs).unwrap_err(), &shared);
+
+            // The worktree is trusted, but a missing target is below a writable
+            // directory inside it.
+            let worktree = root.join("repo");
+            fs::create_dir(&worktree).unwrap();
+            set_mode(&worktree, 0o700);
+            let writable = worktree.join("writable");
+            fs::create_dir(&writable).unwrap();
+            set_mode(&writable, mode);
+            let target = writable.join("target");
+            fs::write(
+                &inputs,
+                contract_paths(
+                    &worktree,
+                    &target,
+                    &root.join(format!("audit-target-{label}.jsonl")),
+                ),
+            )
+            .unwrap();
+            assert_untrusted(MaintenanceInputs::load(&inputs).unwrap_err(), &writable);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_alias_in_existing_prefix_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(root.join("missing"), &link).unwrap();
+        let worktree = link.join("repo");
+        let inputs = root.join("inputs.json");
+        fs::write(&inputs, contract(&worktree, &root.join("audit.jsonl"))).unwrap();
+        match MaintenanceInputs::load(&inputs).unwrap_err() {
+            InputsError::Invalid { path, message } => {
+                assert_eq!(path, root.join("missing"), "{message}");
+                assert!(message.contains("missing leaf"), "{message}");
+            }
+            other => panic!("expected Invalid dangling alias, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_root_rejects_a_root_owned_sticky_writable_directory() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = Path::new("/tmp");
+        let Ok(metadata) = fs::metadata(tmp) else {
+            return;
+        };
+        if metadata.uid() != 0 || metadata.mode() & 0o1000 == 0 || metadata.mode() & 0o022 == 0 {
+            return;
+        }
+        match trusted_directory_allow_missing(tmp).unwrap_err() {
+            InputsError::Invalid { message, .. } => {
+                assert!(message.contains("sticky"), "{message}")
+            }
+            other => panic!("expected Invalid sticky root, got {other:?}"),
+        }
+        let child = tmp.join(format!("ferun-missing-{}-{}", std::process::id(), line!()));
+        assert!(!child.exists(), "{} unexpectedly exists", child.display());
+        match trusted_directory_allow_missing(&child).unwrap_err() {
+            InputsError::Invalid { message, .. } => {
+                assert!(message.contains("sticky"), "{message}")
+            }
+            other => panic!("expected Invalid sticky missing suffix, got {other:?}"),
+        }
     }
 }

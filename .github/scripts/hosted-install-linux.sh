@@ -380,6 +380,36 @@ snapshot_tree() {
     done
 }
 
+# Write one exact maintenance-inputs document without shell quoting hazards.
+write_maintenance_inputs() {
+  local path="$1"
+  local worktree="$2"
+  local target="$3"
+  local cargo="$4"
+  local audit="$5"
+  python3 - "$path" "$worktree" "$target" "$cargo" "$audit" <<'PY'
+import json
+import sys
+
+path, worktree, target, cargo, audit = sys.argv[1:]
+document = {
+    "schema": "ferun.maintenance.inputs/v1",
+    "targets": [
+        {
+            "worktree": worktree,
+            "target": target,
+            "cargo": cargo,
+            "audit": audit,
+        }
+    ],
+}
+with open(path, "w", encoding="utf-8", newline="\n") as handle:
+    json.dump(document, handle, separators=(",", ":"))
+    handle.write("\n")
+PY
+  chmod 600 "$path"
+}
+
 write_fixture() {
   local root="$1"
   local cargo_bin="$2"
@@ -415,27 +445,7 @@ write_fixture() {
   old_epoch=$(( $(date +%s) - 8 * 24 * 60 * 60 ))
   find "$candidate" -exec touch -h -d "@$old_epoch" {} +
 
-  python3 - "$inputs" "$worktree" "$target" "$cargo_bin" "$audit" <<'PY'
-import json
-import sys
-
-path, worktree, target, cargo, audit = sys.argv[1:]
-document = {
-    "schema": "ferun.maintenance.inputs/v1",
-    "targets": [
-        {
-            "worktree": worktree,
-            "target": target,
-            "cargo": cargo,
-            "audit": audit,
-        }
-    ],
-}
-with open(path, "w", encoding="utf-8", newline="\n") as handle:
-    json.dump(document, handle, separators=(",", ":"))
-    handle.write("\n")
-PY
-  chmod 600 "$inputs"
+  write_maintenance_inputs "$inputs" "$worktree" "$target" "$cargo_bin" "$audit"
 }
 
 # Capture the complete identity chain at creation, then anchor each cleanup
@@ -968,6 +978,133 @@ installation_touched_artifacts() {
   [[ "$scaffold_ok" != true ]] || ! state_matches_pre
 }
 
+# A real install must refuse every inputs path whose worktree, target, or audit
+# leaf resolves through an ancestor with either write bit set for group or
+# others. Refusal must name the exact offending path and reason, and must happen
+# before any owned artifact changes, including the default Cargo profile edit.
+expect_install_refused_before_writes() {
+  local label="$1"
+  local inputs="$2"
+  local offending="$3"
+  local audit="$4"
+  local before after before_audit after_audit exit_code stderr
+  offending="$(realpath "$offending")"
+  before="$(manifest_now)"
+  before_audit="$(
+    if [[ -f "$audit" ]]; then hash_file "$audit"; elif [[ -e "$audit" || -L "$audit" ]]; then printf present; else printf absent; fi
+  )"
+  set +e
+  HOME="$ACCOUNT_HOME" "$FERUN_HOSTED_BIN" install \
+    --inputs "$inputs" \
+    --hook-root "$HOOK_ROOT" \
+    --cargo "$LEGACY_CARGO" \
+    --json >"$ARTIFACT_DIR/preflight-$label.stdout" 2>"$ARTIFACT_DIR/preflight-$label.stderr"
+  exit_code=$?
+  set -e
+  if [[ "$exit_code" -eq 0 ]]; then
+    # Remove only the receipt-owned result of the unexpected install before
+    # reporting the failed refusal contract.
+    run_uninstall
+    fail "install accepted the $label path; a group/other-writable ancestor must be refused before any write"
+  fi
+  stderr="$(tr '\n' ' ' <"$ARTIFACT_DIR/preflight-$label.stderr" | sed 's/[[:space:]]\+/ /g; s/ $//')"
+  [[ "$stderr" == *"$offending"* ]] ||
+    fail "install refusal for $label did not name the offending path $offending; stderr: $stderr"
+  [[ "$stderr" == *"ancestor is not a trusted directory"* ]] ||
+    fail "install refusal for $label did not state the ancestor trust reason; stderr: $stderr"
+  after="$(manifest_now)"
+  after_audit="$(
+    if [[ -f "$audit" ]]; then hash_file "$audit"; elif [[ -e "$audit" || -L "$audit" ]]; then printf present; else printf absent; fi
+  )"
+  [[ "$after" == "$before" ]] ||
+    fail "install refusal for $label changed the pre-install state despite refusing; see preflight-$label.*"
+  [[ "$after_audit" == "$before_audit" ]] ||
+    fail "install refusal for $label changed the audit fixture $audit despite refusing"
+  log "preflight: refused $label ancestor $offending with no writes"
+}
+
+# Exercise group- and other-writable ancestors for each path the shared
+# MaintenanceInputs contract must trust: the worktree, the target below it, and
+# the audit destination. The exact 0770/0707 fixture modes are asserted after
+# chmod so the regression cannot pass because of the process umask.
+run_install_preflight_regressions() {
+  local base="$ROOT/preflight"
+  local mode label anchor inputs audit
+  mkdir -p "$base"
+  chmod 700 "$base"
+  for mode in 770 707; do
+    if [[ "$mode" == 770 ]]; then
+      label='group-writable'
+    else
+      label='other-writable'
+    fi
+
+    # Worktree ancestor: both worktree and target resolve through it.
+    anchor="$base/$label-worktree"
+    mkdir -p "$anchor/writable/repo/target"
+    chmod 700 "$anchor" "$anchor/writable/repo" "$anchor/writable/repo/target"
+    chmod "$mode" "$anchor/writable"
+    [[ "$(stat -c '%a' "$anchor/writable")" == "$mode" ]] ||
+      fail "preflight fixture $anchor/writable did not keep mode $mode"
+    audit="$anchor/audit.jsonl"
+    printf '{"sentinel":"preflight"}\n' >"$audit"
+    chmod 600 "$audit"
+    inputs="$anchor/inputs.json"
+    write_maintenance_inputs "$inputs" "$anchor/writable/repo" \
+      "$anchor/writable/repo/target" "$LEGACY_CARGO" "$audit"
+    expect_install_refused_before_writes "$label-worktree" "$inputs" "$anchor/writable" "$audit"
+
+    # Target ancestor: the worktree itself is trusted; only the target parent
+    # carries the writable bit.
+    anchor="$base/$label-target"
+    mkdir -p "$anchor/repo/writable/target"
+    chmod 700 "$anchor" "$anchor/repo" "$anchor/repo/writable/target"
+    chmod "$mode" "$anchor/repo/writable"
+    [[ "$(stat -c '%a' "$anchor/repo/writable")" == "$mode" ]] ||
+      fail "preflight fixture $anchor/repo/writable did not keep mode $mode"
+    audit="$anchor/audit.jsonl"
+    printf '{"sentinel":"preflight"}\n' >"$audit"
+    chmod 600 "$audit"
+    inputs="$anchor/inputs.json"
+    write_maintenance_inputs "$inputs" "$anchor/repo" \
+      "$anchor/repo/writable/target" "$LEGACY_CARGO" "$audit"
+    expect_install_refused_before_writes "$label-target" "$inputs" "$anchor/repo/writable" "$audit"
+
+    # Audit ancestor: both repository paths are trusted; only the audit parent
+    # carries the writable bit.
+    anchor="$base/$label-audit"
+    mkdir -p "$anchor/repo/target" "$anchor/writable"
+    chmod 700 "$anchor" "$anchor/repo" "$anchor/repo/target"
+    chmod "$mode" "$anchor/writable"
+    [[ "$(stat -c '%a' "$anchor/writable")" == "$mode" ]] ||
+      fail "preflight fixture $anchor/writable did not keep mode $mode"
+    audit="$anchor/writable/audit.jsonl"
+    printf '{"sentinel":"preflight"}\n' >"$audit"
+    chmod 600 "$audit"
+    inputs="$anchor/inputs.json"
+    write_maintenance_inputs "$inputs" "$anchor/repo" \
+      "$anchor/repo/target" "$LEGACY_CARGO" "$audit"
+    expect_install_refused_before_writes "$label-audit" "$inputs" "$anchor/writable" "$audit"
+
+    # A missing worktree and target below an unsafe existing prefix must be
+    # rejected by the same trust walk, not admitted just because the suffix is
+    # absent.
+    anchor="$base/$label-missing-root"
+    mkdir -p "$anchor/writable"
+    chmod 700 "$anchor"
+    chmod "$mode" "$anchor/writable"
+    [[ "$(stat -c '%a' "$anchor/writable")" == "$mode" ]] ||
+      fail "preflight fixture $anchor/writable did not keep mode $mode"
+    audit="$anchor/audit.jsonl"
+    printf '{"sentinel":"preflight"}\n' >"$audit"
+    chmod 600 "$audit"
+    inputs="$anchor/inputs.json"
+    write_maintenance_inputs "$inputs" "$anchor/writable/missing-repo" \
+      "$anchor/writable/missing-repo/target" "$LEGACY_CARGO" "$audit"
+    expect_install_refused_before_writes "$label-missing-root" "$inputs" "$anchor/writable" "$audit"
+  done
+}
+
 init_artifacts
 rm -f "$RESULT_FILE"
 require_real_run_environment
@@ -1054,6 +1191,12 @@ PRE_GITCONFIG_HASH="$(hash_file "$GITCONFIG")"
 PRE_HOOKS_PATH="$(git config --global --get core.hooksPath 2>/dev/null || true)"
 manifest_now >"$ARTIFACT_DIR/pre-install.manifest"
 cp "$ARTIFACT_DIR/pre-install.manifest" "$ARTIFACT_DIR/pre-install.baseline"
+
+# Refuse group/other-writable ancestors before creating harness scaffolding or
+# taking the install-cleanup arm for the real lifecycle.
+PHASE='preflight'
+CLEANUP_ARMED='true'
+run_install_preflight_regressions
 
 # Create only previously absent empty scaffolding after the baseline is
 # recorded. Cleanup removes those exact empty directories again (never
