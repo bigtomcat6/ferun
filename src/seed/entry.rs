@@ -54,8 +54,10 @@
 //! actual user Cargo-home `config.toml` (`$HOME/.cargo/config.toml`): that path
 //! must be the same real file with the same FileStamp identity when a worktree
 //! ancestor rediscovers it, every path component must be real and
-//! owner-controlled without group/other write or any extended ACL, and the
-//! wrapper must be an absolute single-link executable. The effective
+//! owner-controlled without group/other write, its extended ACL may contain
+//! only deny entries (the default `group:everyone deny delete` HOME ACL is
+//! accepted), and the wrapper must be an absolute single-link executable. The
+//! effective
 //! `CARGO_HOME` only identifies Cargo's provenance/caches; it never grants this
 //! trust, and repository, copied, legacy and aliased configs are still refused.
 //!
@@ -635,49 +637,22 @@ fn untrusted_component(role: &str, full: &Path, component: &Path, reason: &str) 
     }
 }
 
-/// Refuse **any** extended ACL on a wrapper path component, including a
-/// deny-only ACL. `acl_get_link_np` returns null with `ENOENT` when no ACL
-/// exists; null with any other error is uninspectable and refused. There is no
-/// host/platform exemption: a path whose components carry ACLs is never used.
+/// Require every extended ACL entry on a wrapper path component to be a deny
+/// entry by calling the exact maintenance/install trust walk
+/// (`install::check_acl`). macOS sets `group:everyone deny delete` on ordinary
+/// home directories, so an all-deny ACL must not reject a real user Cargo
+/// home. Any allow entry is refused, and an ACL that cannot be inspected is
+/// refused rather than treated as absent.
 #[cfg(target_os = "macos")]
 fn check_trusted_acl(role: &str, full: &Path, component: &Path) -> Result<(), String> {
-    use std::ffi::{CString, c_char, c_int, c_void};
-    use std::os::unix::ffi::OsStrExt as _;
-
-    unsafe extern "C" {
-        fn acl_get_link_np(path: *const c_char, kind: c_int) -> *mut c_void;
-        fn acl_free(object: *mut c_void) -> c_int;
-    }
-    const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
-
-    let name = CString::new(component.as_os_str().as_bytes())
-        .map_err(|_| untrusted_component(role, full, component, "has an invalid ACL path"))?;
-    // SAFETY: `name` is a valid NUL-terminated path and the returned ACL is
-    // owned by this function.
-    let acl = unsafe { acl_get_link_np(name.as_ptr(), ACL_TYPE_EXTENDED) };
-    if acl.is_null() {
-        let error = io::Error::last_os_error();
-        return if error.raw_os_error() == Some(libc::ENOENT) {
-            Ok(())
-        } else {
-            Err(untrusted_component(
-                role,
-                full,
-                component,
-                &format!("ACL state cannot be inspected: {error}"),
-            ))
-        };
-    }
-    // SAFETY: `acl` came from `acl_get_link_np` and is not used afterwards.
-    unsafe {
-        acl_free(acl);
-    }
-    Err(untrusted_component(
-        role,
-        full,
-        component,
-        "has an extended ACL",
-    ))
+    crate::install::check_acl(component).map_err(|error| {
+        untrusted_component(
+            role,
+            full,
+            component,
+            &format!("extended ACL is not entirely deny-only: {error}"),
+        )
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -3664,6 +3639,58 @@ esac
         }
     }
 
+    /// Removes an all-deny fixture ACL on drop when a test assertion panics
+    /// before the explicit cleanup. The guard exists before `chmod +a` runs.
+    struct DenyAclFixture {
+        path: PathBuf,
+        armed: bool,
+    }
+
+    impl DenyAclFixture {
+        fn install(path: &Path) -> Self {
+            let guard = Self {
+                path: path.to_path_buf(),
+                armed: true,
+            };
+            let status = std::process::Command::new("/bin/chmod")
+                .args(["+a", "group:everyone deny delete"])
+                .arg(path)
+                .status()
+                .expect("run chmod +a for the deny-only fixture ACL");
+            assert!(
+                status.success(),
+                "install deny-only fixture ACL on {}: {status:?}",
+                path.display()
+            );
+            guard
+        }
+
+        fn clear(&mut self) {
+            let status = std::process::Command::new("/bin/chmod")
+                .arg("-N")
+                .arg(&self.path)
+                .status()
+                .expect("run chmod -N for the deny-only fixture ACL");
+            assert!(
+                status.success(),
+                "remove deny-only fixture ACL from {}: {status:?}",
+                self.path.display()
+            );
+            self.armed = false;
+        }
+    }
+
+    impl Drop for DenyAclFixture {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::process::Command::new("/bin/chmod")
+                    .arg("-N")
+                    .arg(&self.path)
+                    .status();
+            }
+        }
+    }
+
     fn discover_user_config(environment: &EnvironmentSnapshot) -> UserConfigTrust {
         let effective = cargo_home_path(environment).unwrap();
         UserConfigTrust::discover(environment, effective.as_ref())
@@ -3840,27 +3867,19 @@ esac
     }
 
     #[test]
-    fn user_cargo_home_config_rejects_a_deny_only_acl() {
+    fn user_cargo_home_config_accepts_a_deny_only_acl() {
         let fixture = UserConfigFixture::new();
-        let status = std::process::Command::new("/bin/chmod")
-            .arg("+a")
-            .arg("everyone deny delete")
-            .arg(&fixture.wrapper)
-            .status()
-            .unwrap();
-        assert!(
-            status.success(),
-            "install deny-only fixture ACL: {status:?}"
-        );
+        // The default macOS HOME shape: an all-deny ACL on the directory
+        // itself, not merely on the wrapper leaf.
+        let mut acl = DenyAclFixture::install(&fixture.home);
         let trust = fixture.trust();
-        assert!(trust.trusted.is_none(), "{trust:?}");
-        assert!(
-            trust
-                .rejected
-                .as_ref()
-                .is_some_and(|rejected| rejected.reason.contains("extended ACL")),
-            "a deny-only ACL must still be refused: {trust:?}"
+        assert_eq!(
+            trust.wrapper().map(|wrapper| wrapper.path.clone()),
+            Some(fixture.wrapper.clone()),
+            "the default deny-only HOME ACL must not reject a trusted wrapper: {trust:?}"
         );
+        assert!(trust.rejected.is_none(), "{trust:?}");
+        acl.clear();
     }
 
     #[test]
@@ -3944,20 +3963,17 @@ esac
         assert!(error.contains("writable by group or others"), "{error}");
         fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let status = std::process::Command::new("/bin/chmod")
-            .args(["+a", "everyone deny delete"])
-            .arg(&real)
-            .status()
+        let mut acl = DenyAclFixture::install(&real);
+        let resolved = resolve("CARGO_HOME", &real.join("missing"))
+            .unwrap()
             .unwrap();
-        assert!(
-            status.success(),
-            "install deny-only fixture ACL: {status:?}"
+        assert_eq!(
+            resolved.original,
+            real.join("missing"),
+            "the denied parent must remain trusted"
         );
-        let error = resolve("CARGO_HOME", &real.join("missing"))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("extended ACL"), "{error}");
         assert!(!real.join("missing").exists());
+        acl.clear();
     }
 
     #[test]

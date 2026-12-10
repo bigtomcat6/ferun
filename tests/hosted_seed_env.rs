@@ -560,37 +560,27 @@ impl HostedFixture {
     /// Install a dedicated HOME whose actual Cargo home selects one direct-exec
     /// rustc wrapper. This mirrors a real user config at
     /// `$HOME/.cargo/config.toml`; no discovery path is guessed.
+    ///
+    /// The dedicated HOME explicitly carries the platform default
+    /// `group:everyone deny delete` extended ACL. The trust walk must accept an
+    /// all-deny ACL (the real default hosted HOME shape) while still rejecting
+    /// any allow entry; the positive case must not be hidden behind an
+    /// ACL-free alternate path.
     fn enable_user_wrapper(&mut self) -> PathBuf {
-        // The user wrapper path must be strictly owner-controlled from `/`
-        // down with **no** extended ACL on any component, including the
-        // platform deny ACL the default hosted account HOME may carry. Choose
-        // an existing hosted path whose actual ancestors are ACL-free; never
-        // relax the product check or touch the account HOME.
-        let mut candidates = vec![self.root().to_path_buf(), std::env::temp_dir()];
-        if let Some(runner_temp) = std::env::var_os("RUNNER_TEMP")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-        {
-            candidates.push(runner_temp);
-        }
-        let parent = candidates
-            .into_iter()
-            .filter_map(|path| fs::canonicalize(&path).ok())
-            .find(|path| strict_ancestor_chain(path))
-            .unwrap_or_else(|| {
-                panic!(
-                    "no eligible hosted path with ACL-free ancestors for the strict user wrapper HOME; \
-                     checked the fixture root, TMPDIR and RUNNER_TEMP"
-                )
-            });
         let user_home = tempfile::Builder::new()
             .prefix("ferun-hosted-user-home-")
-            .tempdir_in(&parent)
-            .unwrap_or_else(|error| panic!("create user HOME in {}: {error}", parent.display()));
+            .tempdir_in(self.root())
+            .unwrap_or_else(|error| {
+                panic!("create user HOME in {}: {error}", self.root().display())
+            });
         let home = user_home
             .path()
             .canonicalize()
             .unwrap_or_else(|error| panic!("canonicalize {}: {error}", user_home.path().display()));
+        // Register cleanup before the deny ACL can exist. A failed chmod or
+        // ACL readback assertion must not leave a deny-delete HOME behind.
+        self.user_home = Some(user_home);
+        self.home = Some(home.clone());
         let cargo_home = home.join(".cargo");
         let bin = cargo_home.join("bin");
         fs::create_dir_all(&bin)
@@ -616,8 +606,18 @@ impl HostedFixture {
             ),
         )
         .unwrap_or_else(|error| panic!("write {}: {error}", config.display()));
-        self.user_home = Some(user_home);
-        self.home = Some(home);
+        let status = common::command("/bin/chmod")
+            .arg("+a")
+            .arg("group:everyone deny delete")
+            .arg(&home)
+            .status()
+            .unwrap_or_else(|error| panic!("chmod +a {}: {error}", home.display()));
+        assert!(
+            status.success(),
+            "install default HOME deny ACL on {}: {status:?}",
+            home.display()
+        );
+        assert_acl_text(&home, "group:everyone deny delete");
         self.cargo_home = cargo_home;
         wrapper
     }
@@ -1091,6 +1091,17 @@ impl HostedFixture {
         command
             .output()
             .unwrap_or_else(|error| panic!("run recipient cargo build: {error}"))
+    }
+}
+
+impl Drop for HostedFixture {
+    fn drop(&mut self) {
+        // The dedicated HOME intentionally carries a deny-delete ACL for the
+        // seed. Remove it before any TempDir drops so fixture cleanup still
+        // succeeds after an assertion panic.
+        if let Some(home) = &self.home {
+            let _ = common::command("/bin/chmod").arg("-N").arg(home).status();
+        }
     }
 }
 
@@ -1842,16 +1853,20 @@ fn member_seed_common_timestamp_reuses_worktree_added_recipient_and_rebuilds_new
 }
 
 /// A strict user Cargo-home `config.toml` selects one absolute, direct-exec
-/// rustc wrapper. Seeding must accept that actual user config, preserve the
-/// wrapper selection Cargo reads, and leave the recipient genuinely fresh.
-/// Toggling the wrapper off and on again with `CARGO_BUILD_RUSTC_WRAPPER=""`
-/// must also leave Cargo's own fingerprint fresh in both directions; Ferun
-/// neither strips nor invents the wrapper input.
+/// rustc wrapper. The dedicated HOME explicitly carries the default
+/// `group:everyone deny delete` extended ACL, which the seed must accept for
+/// the real hosted account shape rather than hiding behind an ACL-free path.
+/// Seeding must accept that actual user config, preserve the wrapper selection
+/// Cargo reads, and leave the recipient genuinely fresh. Toggling the wrapper
+/// off and on again with `CARGO_BUILD_RUSTC_WRAPPER=""` must also leave Cargo's
+/// own fingerprint fresh in both directions; Ferun neither strips nor invents
+/// the wrapper input.
 ///
 /// The same fixture then proves the refusal boundary: a repository
 /// `.cargo/config.toml`, a group-writable or symlinked wrapper, a
 /// repository-directory alias to the user config, and a granting extended ACL
-/// all fail with the exact path and reason before any recipient target exists.
+/// (on the wrapper or added to the accepted deny-only HOME) all fail with the
+/// exact path and reason before any recipient target exists.
 #[test]
 fn member_seed_accepts_direct_exec_home_wrapper_and_refuses_untrusted_variants() {
     // The existing macOS verify lane exports the APFS fixture root and the
@@ -2080,6 +2095,42 @@ fn member_seed_accepts_direct_exec_home_wrapper_and_refuses_untrusted_variants()
         "ACL",
         "wrapper with a granting ACL",
     );
+    let status = common::command("/bin/chmod")
+        .arg("-N")
+        .arg(&wrapper)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "clear the wrapper ACL before the HOME allow case: {status:?}"
+    );
+
+    // 6. The accepted HOME deny ACL stops being all-deny as soon as one allow
+    // entry is added. The refusal must name HOME as the exact rejected
+    // component, not merely a prefix of the wrapper path.
+    let status = common::command("/bin/chmod")
+        .arg("+a")
+        .arg("group:everyone allow read")
+        .arg(&wrapper_home)
+        .status()
+        .unwrap();
+    assert!(status.success(), "install fixture ACL: {status:?}");
+    let stderr = assert_seed_refused(
+        &fixture,
+        &donor,
+        &negative,
+        &wrapper_home,
+        "ACL",
+        "HOME with a granting ACL",
+    );
+    let rejected_component = format!("component {} ", wrapper_home.display());
+    assert!(
+        stderr.contains(&rejected_component),
+        "HOME with a granting ACL refusal must name {} as the exact rejected \
+         component; stderr:\n{}",
+        wrapper_home.display(),
+        preview(stderr.as_bytes())
+    );
     assert!(
         !negative.join("target").exists() && !negative.join("target").is_symlink(),
         "a refused seed must not create the destination target"
@@ -2090,47 +2141,21 @@ fn user_config_text(path: &Path) -> String {
     fs::read_to_string(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
 
-/// Whether `path` currently carries any extended ACL. A missing ACL is the
-/// only accepted state; any lookup error is treated as uninspectable.
-fn has_acl(path: &Path) -> bool {
-    use std::ffi::{CString, c_char, c_int, c_void};
-    use std::os::unix::ffi::OsStrExt as _;
-
-    unsafe extern "C" {
-        fn acl_get_link_np(path: *const c_char, kind: c_int) -> *mut c_void;
-        fn acl_free(object: *mut c_void) -> c_int;
-    }
-    const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
-    let name = match CString::new(path.as_os_str().as_bytes()) {
-        Ok(name) => name,
-        Err(_) => return true,
-    };
-    // SAFETY: `name` is a valid NUL-terminated path and any returned ACL is
-    // owned by this call.
-    let acl = unsafe { acl_get_link_np(name.as_ptr(), ACL_TYPE_EXTENDED) };
-    if acl.is_null() {
-        return io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT);
-    }
-    // SAFETY: `acl` came from `acl_get_link_np` and is not used afterwards.
-    unsafe {
-        acl_free(acl);
-    }
-    true
-}
-
-/// Every ancestor of `path` must satisfy the same strict owner/mode/no-symlink
-/// and no-ACL conditions the product applies to a user wrapper path.
-fn strict_ancestor_chain(path: &Path) -> bool {
-    path.ancestors().all(|ancestor| {
-        let Ok(metadata) = fs::symlink_metadata(ancestor) else {
-            return false;
-        };
-        metadata.is_dir()
-            && !metadata.file_type().is_symlink()
-            && (metadata.uid() == unsafe { libc::geteuid() } || metadata.uid() == 0)
-            && metadata.mode() & 0o022 == 0
-            && !has_acl(ancestor)
-    })
+/// Assert the exact ACL text `ls -lde` reports; the seed positive case must
+/// prove the real deny-only HOME ACL is installed before it runs.
+fn assert_acl_text(path: &Path, expected: &str) {
+    let output = common::command("/bin/ls")
+        .arg("-lde")
+        .arg(path)
+        .output()
+        .unwrap_or_else(|error| panic!("run /bin/ls -lde {}: {error}", path.display()));
+    assert_success(&output, "ls -lde ACL inspection");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains(expected),
+        "expected ACL text {expected:?} on {}; got:\n{text}",
+        path.display()
+    );
 }
 
 fn wrapper_uses(path: &Path) -> u64 {
@@ -2159,13 +2184,13 @@ fn assert_seed_refused(
     expected_path: &Path,
     expected_reason: &str,
     what: &str,
-) {
+) -> String {
     assert!(
         !destination.join("target").exists() && !destination.join("target").is_symlink(),
         "fixture invalid: {what} destination target existed before seed"
     );
     let output = fixture.seed_output(donor, destination, &[]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
         !output.status.success(),
         "{what} unexpectedly succeeded\nstdout:\n{}\nstderr:\n{}",
@@ -2183,6 +2208,7 @@ fn assert_seed_refused(
         expected_path.display(),
         preview(&output.stderr)
     );
+    stderr
 }
 
 fn system_time_from_unix_nanos(nanos: i128) -> SystemTime {
