@@ -50,7 +50,13 @@
 //! real sibling of the Cargo toolchain), and rejects nonempty process rustc
 //! wrappers, relative `RUSTC`/`RUSTDOC` overrides, path config includes, and
 //! config `build.rustc`/wrapper selections that could execute a different
-//! program. The sole exception is one `build.rustc-wrapper` selected by the
+//! program. When `--cargo` names a rustup proxy (a symlink or hardlink to
+//! `rustup`), the proxy is resolved once with `rustup which` in the donor
+//! worktree, so a `rust-toolchain`/`rust-toolchain.toml` override selects the
+//! exact concrete Cargo and its sibling rustc/rustdoc for both worktrees
+//! instead of the ambient default. The child `rustup` run has
+//! `RUSTUP_AUTO_INSTALL=0`; `RUSTUP_TOOLCHAIN` and `RUSTUP_HOME` remain
+//! refused. The sole exception is one `build.rustc-wrapper` selected by the
 //! actual user Cargo-home `config.toml` (`$HOME/.cargo/config.toml`): that path
 //! must be the same real file with the same FileStamp identity when a worktree
 //! ancestor rediscovers it, every path component must be real and
@@ -81,6 +87,7 @@
 
 use super::member_trial::{self, MemberReport};
 use super::native_unix::{CheckedParent, NativeUnixBackend};
+use super::rustup_proxy;
 use super::staging::{DirIdentity, PublicationCheck, Published, RefuseFutureMtimes, StageError};
 use super::whole_target::{self, PreservedTag, WholeTargetMode, WholeTargetPlanOut};
 use crate::cargo_scope::{
@@ -799,11 +806,73 @@ fn validate_probe_inputs(
     donor_target: &Path,
     destination_target: &Path,
 ) -> Result<ProbeInputs, TrialError> {
-    let environment = invocation.environment();
-    validate_executable_environment(environment)?;
+    let (rustc, rustdoc) = select_tools(invocation.program(), invocation.environment())?;
+    finish_probe_inputs(
+        invocation,
+        (rustc, rustdoc),
+        donor,
+        destination,
+        donor_target,
+        destination_target,
+    )
+}
 
-    let rustc = select_rustc(invocation.program(), environment)?;
-    let rustdoc = select_rustdoc(invocation.program(), environment)?;
+/// Bind probe inputs when rustup already selected the concrete toolchain through
+/// the real `--cargo` proxy, so the selected rustc/rustdoc are re-checked instead
+/// of re-derived from the resolved Cargo's sibling directory.
+fn validate_probe_inputs_with_selection(
+    invocation: &CargoInvocation,
+    selection: &rustup_proxy::Selection,
+    donor: &Path,
+    destination: &Path,
+    donor_target: &Path,
+    destination_target: &Path,
+) -> Result<ProbeInputs, TrialError> {
+    let (rustc, rustdoc) = select_tools(invocation.program(), invocation.probe_environment())?;
+    if rustc != selection.rustc.path
+        || rustdoc != selection.rustdoc.as_ref().map(|t| t.path.clone())
+    {
+        return Err(TrialError::Refused(format!(
+            "rustup selected rustc {} and rustdoc {:?}, but the probe environment selects {} and \
+             {:?}; the toolchain proxy and the observed environment disagree",
+            selection.rustc.path.display(),
+            selection.rustdoc.as_ref().map(|t| t.path.clone()),
+            rustc.display(),
+            rustdoc
+        )));
+    }
+    finish_probe_inputs(
+        invocation,
+        (rustc, rustdoc),
+        donor,
+        destination,
+        donor_target,
+        destination_target,
+    )
+}
+
+/// Select the exact compiler pair the probe environment binds before any Cargo
+/// run: a nonempty `RUSTC`/`RUSTDOC` override, else the rustup or toolchain
+/// sibling of the given Cargo executable.
+fn select_tools(
+    cargo: &Path,
+    environment: &EnvironmentSnapshot,
+) -> Result<(PathBuf, Option<PathBuf>), TrialError> {
+    let rustc = select_rustc(cargo, environment)?;
+    let rustdoc = select_rustdoc(cargo, environment)?;
+    Ok((rustc, rustdoc))
+}
+
+fn finish_probe_inputs(
+    invocation: &CargoInvocation,
+    (rustc, rustdoc): (PathBuf, Option<PathBuf>),
+    donor: &Path,
+    destination: &Path,
+    donor_target: &Path,
+    destination_target: &Path,
+) -> Result<ProbeInputs, TrialError> {
+    validate_executable_environment(invocation.environment())?;
+    let environment = invocation.environment();
 
     let cargo_home = cargo_home_path(environment)?;
     let mut user_config = UserConfigTrust::discover(environment, cargo_home.as_ref());
@@ -1384,11 +1453,12 @@ fn revalidate_probe_inputs(context: &SeedFinalContext<'_>) -> Result<(), String>
         .map_err(|error| format!("original Cargo scope binding changed: {error}"))?;
     let invocation = context.proof.invocation();
     let environment = invocation.environment();
-    if select_rustc(invocation.program(), environment).map_err(|error| error.to_string())?
-        != context.probe_inputs.rustc
-        || select_rustdoc(invocation.program(), environment).map_err(|error| error.to_string())?
-            != context.probe_inputs.rustdoc
-    {
+    // The probe environment is the exact one every child Cargo/rustc saw; a
+    // rustup-selected pair is pinned there, so re-derive from that environment
+    // rather than from the now-concrete Cargo's sibling directory.
+    let (rustc, rustdoc) = select_tools(invocation.program(), invocation.probe_environment())
+        .map_err(|error| error.to_string())?;
+    if rustc != context.probe_inputs.rustc || rustdoc != context.probe_inputs.rustdoc {
         return Err("observed compiler selection changed before publication".to_owned());
     }
     let user_config = &context.probe_inputs.user_config;
@@ -1573,7 +1643,6 @@ fn run_seed_engine(request: SeedRunRequest<'_>) -> Result<SeedTrialReport, Trial
         )));
     }
 
-    let cargo = canonical_cargo(request.cargo)?;
     let donor_target = canonical_existing_dir("donor target", &donor.join("target"))?;
     let destination_target = destination.join("target");
     require_absent_target(&destination_target)?;
@@ -1603,14 +1672,49 @@ fn run_seed_engine(request: SeedRunRequest<'_>) -> Result<SeedTrialReport, Trial
     })?;
     let scratch_parent = canonical_existing_dir("destination worktree parent", parent)?;
 
-    let invocation = observe_invocation(&cargo, &donor)?;
-    let probe_inputs = validate_probe_inputs(
-        &invocation,
-        &donor,
-        &destination,
-        &donor_target,
-        &destination_target,
-    )?;
+    let cargo_argument = require_absolute_cargo(request.cargo)?;
+    let bootstrap = observe_invocation(&cargo_argument, &donor)?;
+    let selection =
+        rustup_proxy::resolve_selection(&cargo_argument, &donor, bootstrap.environment())
+            .map_err(TrialError::Refused)?;
+    let cargo = match &selection {
+        Some(selection) => selection.cargo.path.clone(),
+        None => canonical_cargo(&cargo_argument)?,
+    };
+    let invocation = if cargo_argument == cargo {
+        bootstrap
+    } else {
+        observe_invocation(&cargo, &donor)?
+    };
+    let probe_inputs = match &selection {
+        Some(selection)
+            if invocation.environment().get("RUSTC").is_none()
+                && invocation.environment().get("RUSTDOC").is_none() =>
+        {
+            // Pin the rustup-selected tools before the generic selector runs so
+            // the probe environment, not the concrete Cargo's sibling lookup,
+            // decides which compiler pair every child process observes.
+            let invocation = invocation.with_seed_probe_tools(
+                &selection.rustc.path,
+                selection.rustdoc.as_ref().map(|tool| tool.path.as_path()),
+            );
+            validate_probe_inputs_with_selection(
+                &invocation,
+                selection,
+                &donor,
+                &destination,
+                &donor_target,
+                &destination_target,
+            )?
+        }
+        _ => validate_probe_inputs(
+            &invocation,
+            &donor,
+            &destination,
+            &donor_target,
+            &destination_target,
+        )?,
+    };
     let invocation = invocation
         .with_seed_probe_tools(&probe_inputs.rustc, probe_inputs.rustdoc.as_deref())
         .with_metadata_filter_platforms(probe_inputs.metadata_platforms.iter().cloned());
@@ -2829,6 +2933,19 @@ fn ensure_workspace_is(proof: &ScopeProof, worktree: &Path) -> Result<(), TrialE
         )));
     }
     Ok(())
+}
+
+/// Require only the lexical `--cargo` shape before any probe. A rustup proxy
+/// (a symlink or hard link to `rustup`) is resolved later; every other spelling
+/// must still be an absolute real Cargo that `canonical_cargo` accepts.
+fn require_absolute_cargo(path: &Path) -> Result<PathBuf, TrialError> {
+    if !path.is_absolute() || has_relative_components(path) {
+        return Err(TrialError::Usage(format!(
+            "--cargo must be an absolute normalized path, got {}",
+            path.display()
+        )));
+    }
+    Ok(path.to_path_buf())
 }
 
 fn canonical_cargo(path: &Path) -> Result<PathBuf, TrialError> {
