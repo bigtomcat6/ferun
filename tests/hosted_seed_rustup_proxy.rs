@@ -51,7 +51,6 @@ use std::io;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Output;
 
@@ -677,39 +676,46 @@ impl Fixture<'_> {
         (repo, isolated, donor, destination)
     }
 
-    fn cargo(&self, isolated: &Isolated, proxy_dir: &Path, cwd: &Path, args: &[&str]) -> Output {
-        let cargo = proxy_dir.join("cargo");
+    /// Run one concrete Cargo selected by the same rustup resolution the seed
+    /// uses. Builds never depend on hand-created proxies dispatching `cargo`.
+    fn cargo(&self, cargo: &Path, isolated: &Isolated, cwd: &Path, args: &[&str]) -> Output {
+        let tool_bin = cargo
+            .parent()
+            .unwrap_or_else(|| panic!("cargo {} has no parent", cargo.display()));
         let output = self
-            .command(&cargo, isolated, proxy_dir, None)
+            .command(cargo, isolated, tool_bin, None)
             .current_dir(cwd)
-            // A user running `cargo` from PATH hands the proxy an argv[0] of
-            // `cargo`; keep that spelling even when the test uses an absolute
-            // fixture path because rustup dispatches on argv[0].
-            .arg0("cargo")
             .args(args)
             .output()
-            .unwrap_or_else(|error| panic!("run proxy cargo {}: {error}", args.join(" ")));
-        assert_success(&output, &format!("proxy cargo {}", args.join(" ")));
+            .unwrap_or_else(|error| panic!("run cargo {}: {error}", args.join(" ")));
+        assert_success(&output, &format!("cargo {}", args.join(" ")));
         output
     }
 
-    fn assert_cargo_selects(
-        &self,
-        isolated: &Isolated,
-        proxy_dir: &Path,
-        cwd: &Path,
-        expected: Toolchain,
-    ) {
-        let output = self.cargo(isolated, proxy_dir, cwd, &["--version"]);
+    /// Ask the real rustup binary which concrete Cargo the worktree pin selects.
+    /// This is the same documented machine result the seed consumes.
+    fn rustup_which_cargo(&self, isolated: &Isolated, cwd: &Path) -> PathBuf {
+        let tool_bin = self
+            .installed
+            .cargo
+            .parent()
+            .expect("installed proxy cargo has a parent");
+        let output = self
+            .command(&self.installed.rustup, isolated, tool_bin, None)
+            .current_dir(cwd)
+            .args(["which", "cargo"])
+            .output()
+            .unwrap_or_else(|error| panic!("run rustup which cargo: {error}"));
+        assert_success(&output, "rustup which cargo");
         let text = String::from_utf8_lossy(&output.stdout);
-        assert_eq!(
-            text.split_whitespace().nth(1),
-            Some(expected.version()),
-            "the proxy must select Cargo {} in {}; observed {:?}",
-            expected.version(),
-            cwd.display(),
-            text.trim()
+        let path = PathBuf::from(text.trim());
+        assert!(
+            path.is_absolute() && path.is_file(),
+            "rustup which cargo printed an unusable path {:?} in {}",
+            text,
+            cwd.display()
         );
+        path
     }
 
     /// Prove the proxy resolves the project pin before any seed probe, then seed
@@ -729,11 +735,13 @@ impl Fixture<'_> {
         let ambient_dir = isolated.case.join("ambient");
         fs::create_dir_all(&ambient_dir)
             .unwrap_or_else(|error| panic!("create ambient dir: {error}"));
-        self.assert_cargo_selects(&isolated, proxy_dir, &ambient_dir, ambient);
-        self.assert_cargo_selects(&isolated, proxy_dir, &donor, Toolchain::Modern);
+        let ambient_cargo = self.rustup_which_cargo(&isolated, &ambient_dir);
+        assert_pinned_cargo(&ambient_cargo, ambient.version());
+        let donor_cargo = self.rustup_which_cargo(&isolated, &donor);
+        assert_pinned_cargo(&donor_cargo, Toolchain::Modern.version());
         let build = self.cargo(
+            &donor_cargo,
             &isolated,
-            proxy_dir,
             &donor,
             &["build", "-p", "proxy-app", "--locked", "--offline"],
         );
@@ -841,10 +849,11 @@ impl Fixture<'_> {
 
         // The recipient keeps the same project pin, so the proxy still selects
         // 1.100.1 and Cargo reports a Fresh build again.
-        self.assert_cargo_selects(&isolated, proxy_dir, &hooked, Toolchain::Modern);
+        let recipient_cargo = self.rustup_which_cargo(&isolated, &hooked);
+        assert_pinned_cargo(&recipient_cargo, Toolchain::Modern.version());
         let recipient = self.cargo(
+            &recipient_cargo,
             &isolated,
-            proxy_dir,
             &hooked,
             &["build", "-p", "proxy-app", "--locked", "--offline", "-v"],
         );
@@ -877,10 +886,11 @@ impl Fixture<'_> {
                 "HEAD",
             ],
         );
-        self.assert_cargo_selects(&isolated, proxy_dir, &donor, Toolchain::Old);
+        let old_cargo = self.rustup_which_cargo(&isolated, &donor);
+        assert_pinned_cargo(&old_cargo, Toolchain::Old.version());
         let build = self.cargo(
+            &old_cargo,
             &isolated,
-            proxy_dir,
             &donor,
             &["build", "-p", "proxy-app", "--locked", "--offline"],
         );
@@ -976,9 +986,11 @@ impl Fixture<'_> {
                 "HEAD",
             ],
         );
+        let modern_cargo = self.rustup_which_cargo(&isolated, &donor);
+        assert_pinned_cargo(&modern_cargo, Toolchain::Modern.version());
         let build = self.cargo(
+            &modern_cargo,
             &isolated,
-            proxy_dir,
             &donor,
             &["build", "-p", "proxy-app", "--locked", "--offline"],
         );
