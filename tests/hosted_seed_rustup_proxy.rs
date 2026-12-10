@@ -229,15 +229,14 @@ fn installed_rustup_proxy_selects_the_worktree_pin_and_refuses_the_old_pin() {
         );
     }
     let root = fs::canonicalize(root_dir.path()).expect("canonicalize fixture root");
-    let fixture = Fixture::new(&root, &ferun, &modern, &old);
-    eprintln!("hosted_seed_rustup: disposable fixture {}", root.display());
-
-    let installed = fixture.discover_installed_rustup();
+    let installed = InstalledRustup::discover(&root);
     let shape = installed.prove_proxy_shape();
     eprintln!(
         "hosted_seed_rustup: real installed proxy {} is a {shape}",
         installed.cargo.display()
     );
+    let fixture = Fixture::new(&root, &ferun, &modern, &old, installed);
+    eprintln!("hosted_seed_rustup: disposable fixture {}", root.display());
 
     // The real receipt path: install with the actual installed proxy and let a
     // real `git worktree add` post-commit seed the recipient.
@@ -245,20 +244,20 @@ fn installed_rustup_proxy_selects_the_worktree_pin_and_refuses_the_old_pin() {
         "installed-modern",
         Toolchain::Modern,
         Toolchain::Old,
-        &installed.cargo,
+        &fixture.installed.cargo,
     );
     fixture.run_refusal(
         "installed-old",
         Toolchain::Old,
         Toolchain::Modern,
-        &installed.cargo,
+        &fixture.installed.cargo,
     );
-    fixture.refuse_rustup_env(&installed.cargo);
+    fixture.refuse_rustup_env(&fixture.installed.cargo);
 
     // Both proxy shapes from the same real rustup binary. The hard link copy is
     // made inside the fixture volume because the real Cargo home is on another
     // filesystem and hard links cannot cross devices.
-    let symlink = fixture.symlink_proxy(&installed.rustup);
+    let symlink = fixture.symlink_proxy(&fixture.installed.rustup);
     fixture.run_seeded(
         "symlink-modern",
         Toolchain::Modern,
@@ -267,7 +266,7 @@ fn installed_rustup_proxy_selects_the_worktree_pin_and_refuses_the_old_pin() {
     );
     fixture.run_refusal("symlink-old", Toolchain::Old, Toolchain::Modern, &symlink);
 
-    let hardlink = fixture.hardlink_proxy(&installed.rustup);
+    let hardlink = fixture.hardlink_proxy(&fixture.installed.rustup);
     fixture.run_seeded(
         "hardlink-modern",
         Toolchain::Modern,
@@ -306,33 +305,8 @@ impl InstalledRustup {
             "hardlink"
         }
     }
-}
 
-struct Fixture<'a> {
-    root: PathBuf,
-    ferun: &'a Path,
-    modern_cargo: PathBuf,
-    old_cargo: PathBuf,
-    original_path: OsString,
-}
-
-impl<'a> Fixture<'a> {
-    fn new(root: &Path, ferun: &'a Path, modern: &Path, old: &Path) -> Self {
-        assert_eq!(
-            real_rustup_home(modern).as_deref(),
-            real_rustup_home(old).as_deref(),
-            "{MODERN_CARGO_ENV} and {OLD_CARGO_ENV} must come from one rustup home"
-        );
-        Self {
-            root: root.to_path_buf(),
-            ferun,
-            modern_cargo: modern.to_path_buf(),
-            old_cargo: old.to_path_buf(),
-            original_path: std::env::var_os("PATH").unwrap_or_default(),
-        }
-    }
-
-    fn discover_installed_rustup(&self) -> InstalledRustup {
+    fn discover(root: &Path) -> Self {
         let rustup = locate_rustup();
         if let Some(cargo) = real_cargo_proxy(&rustup) {
             eprintln!(
@@ -342,9 +316,10 @@ impl<'a> Fixture<'a> {
             return InstalledRustup { rustup, cargo };
         }
         // Some hosted images provide only the rustup binary and do not populate
-        // `$CARGO_HOME/bin` proxies. Create the same symlink shape from the real
-        // rustup binary so the receipt still pins an exact `bin/cargo` spelling.
-        let dir = self.root.join("proxies/installed");
+        // `$CARGO_HOME/bin` proxies. Create the hard-link proxy shape from the
+        // real rustup binary so the receipt still pins an exact `bin/cargo`
+        // spelling and production has the installed sibling to resolve.
+        let dir = root.join("proxies/installed");
         fs::create_dir_all(&dir).unwrap_or_else(|error| panic!("create installed proxy: {error}"));
         let rustup_link = dir.join("rustup");
         if !rustup_link.exists() {
@@ -362,13 +337,47 @@ impl<'a> Fixture<'a> {
             }
         }
         eprintln!(
-            "hosted_seed_rustup: the runner exposed no installed proxy; created the hard-link              fixture proxy {} from {}",
+            "hosted_seed_rustup: the runner exposed no installed proxy; created the hard-link \
+             fixture proxy {} from {}",
             dir.join("cargo").display(),
             rustup.display()
         );
         InstalledRustup {
             rustup: rustup_link,
             cargo: dir.join("cargo"),
+        }
+    }
+}
+
+struct Fixture<'a> {
+    root: PathBuf,
+    ferun: &'a Path,
+    modern_cargo: PathBuf,
+    old_cargo: PathBuf,
+    installed: InstalledRustup,
+    original_path: OsString,
+}
+
+impl<'a> Fixture<'a> {
+    fn new(
+        root: &Path,
+        ferun: &'a Path,
+        modern: &Path,
+        old: &Path,
+        installed: InstalledRustup,
+    ) -> Self {
+        assert_eq!(
+            real_rustup_home(modern).as_deref(),
+            real_rustup_home(old).as_deref(),
+            "{MODERN_CARGO_ENV} and {OLD_CARGO_ENV} must come from one rustup home"
+        );
+        Self {
+            root: root.to_path_buf(),
+            ferun,
+            modern_cargo: modern.to_path_buf(),
+            old_cargo: old.to_path_buf(),
+            installed,
+            original_path: std::env::var_os("PATH").unwrap_or_default(),
         }
     }
 
