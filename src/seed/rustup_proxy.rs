@@ -822,14 +822,22 @@ mod tests {
         assert!(anchor_tool(&cargo, "cargo", &home).is_ok());
         for path in [&root, &bin, &cargo] {
             fs::set_permissions(path, fs::Permissions::from_mode(0o775)).unwrap();
-            assert!(anchor_tool(&cargo, "cargo", &home).is_err(), "{}", path.display());
+            assert!(
+                anchor_tool(&cargo, "cargo", &home).is_err(),
+                "{}",
+                path.display()
+            );
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
         for path in [&cargo, &bin, &root] {
             let moved = temp.path().join("moved");
             fs::rename(path, &moved).unwrap();
             std::os::unix::fs::symlink(&moved, path).unwrap();
-            assert!(anchor_tool(&cargo, "cargo", &home).is_err(), "{}", path.display());
+            assert!(
+                anchor_tool(&cargo, "cargo", &home).is_err(),
+                "{}",
+                path.display()
+            );
             fs::remove_file(path).unwrap();
             fs::rename(&moved, path).unwrap();
         }
@@ -846,7 +854,11 @@ mod tests {
             .arg(&cargo)
             .output()
             .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let error = anchor_tool(&cargo, "cargo", &home).unwrap_err();
         assert!(error.contains("untrusted extended ACL"), "{error}");
     }
@@ -858,8 +870,11 @@ mod tests {
         check: impl FnOnce(&Path, &Path, &Path, &EnvironmentSnapshot),
     ) {
         let variable = format!("FERUN_FIXTURE_RUSTUP_{version}");
-        let Some(source) = std::env::var_os(variable) else {
-            assert!(std::env::var_os("FERUN_REQUIRE_ARCHIVED_RUSTUP").is_none(), "missing {variable}");
+        let Some(source) = std::env::var_os(&variable) else {
+            assert!(
+                std::env::var_os("FERUN_REQUIRE_ARCHIVED_RUSTUP").is_none(),
+                "missing {variable}"
+            );
             return;
         };
         let temp = tempfile::TempDir::new().unwrap();
@@ -872,7 +887,11 @@ mod tests {
         let scratch = root.join("scratch-cargo-home");
         fs::create_dir(&scratch).unwrap();
         let settings = home.join(".rustup/settings.toml");
-        fs::write(&settings, "version = \"12\"\ndefault_toolchain = \"fake-tc\"\n").unwrap();
+        fs::write(
+            &settings,
+            "version = \"12\"\ndefault_toolchain = \"fake-tc\"\n",
+        )
+        .unwrap();
         let environment = environment(&home, &scratch);
         check(&proxy, &cargo, &settings, &environment);
     }
@@ -884,14 +903,19 @@ mod tests {
             let scratch = root.join("scratch-cargo-home");
             let before = fs::read(settings).unwrap();
             let stamp = FileStamp::of_file(settings).unwrap();
-            let selected = resolve_selection(proxy, root, environment, &scratch).unwrap().unwrap();
+            let selected = resolve_selection(proxy, root, environment, &scratch)
+                .unwrap()
+                .unwrap();
             assert_eq!(selected.cargo.path, cargo);
             assert_eq!(fs::read(settings).unwrap(), before);
             assert_eq!(FileStamp::of_file(settings).unwrap(), stamp);
 
             fs::remove_file(settings).unwrap();
             let result = resolve_selection(proxy, root, environment, &scratch);
-            assert!(!settings.exists(), "missing settings must not be initialized: {result:?}");
+            assert!(
+                !settings.exists(),
+                "missing settings must not be initialized: {result:?}"
+            );
             assert!(result.unwrap_err().contains("settings.toml"));
 
             fs::write(settings, &before).unwrap();
@@ -921,7 +945,9 @@ mod tests {
             assert!(error.contains(&format!("which {tool}")), "{error}");
 
             let environment = environment.clone().with(key, OsStr::new("/usr/bin/true"));
-            let selected = resolve_selection(proxy, root, &environment, &scratch).unwrap().unwrap();
+            let selected = resolve_selection(proxy, root, &environment, &scratch)
+                .unwrap()
+                .unwrap();
             assert_eq!(selected.cargo.path, cargo);
         });
     }
