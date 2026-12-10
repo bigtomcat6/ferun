@@ -568,6 +568,7 @@ mod tests {
         for path in [&cargo, &rustc, &rustdoc] {
             executable(path, "#!/bin/sh\nexit 0\n");
         }
+        fs::write(home.join(".rustup/settings.toml"), "version = \"12\"\n").unwrap();
         let rustup = root.join("tools/rustup");
         executable(
             &rustup,
@@ -794,7 +795,7 @@ mod tests {
         let (home, _rustup, _cargo, _rustc) = fake_layout(&root);
         let writable = root.join("writable");
         fs::create_dir(&writable).unwrap();
-        fs::set_permissions(&writable, fs::Permissions::from_mode(0o777)).unwrap();
+        fs::set_permissions(&writable, fs::Permissions::from_mode(0o775)).unwrap();
         let rustup = writable.join("rustup");
         executable(&rustup, "#!/bin/sh\nexit 0\n");
         let bin = root.join("symlink-bin");
@@ -805,8 +806,123 @@ mod tests {
         let error = resolve_selection(&bin.join("cargo"), &donor, &environment, &scratch)
             .expect_err("a group-writable rustup target must be refused");
         assert!(
-            error.contains("writable by others") || error.contains("not a trusted directory"),
+            error.contains("writable by group or others"),
             "expected a trust refusal, got: {error}"
         );
+    }
+
+    #[test]
+    fn selected_tool_paths_require_real_directories_and_trusted_modes() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let home = temp.path().canonicalize().unwrap().join(".rustup");
+        let root = home.join("toolchains/fixture");
+        let bin = root.join("bin");
+        let cargo = bin.join("cargo");
+        executable(&cargo, "#!/bin/sh\nexit 0\n");
+        assert!(anchor_tool(&cargo, "cargo", &home).is_ok());
+        for path in [&root, &bin, &cargo] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o775)).unwrap();
+            assert!(anchor_tool(&cargo, "cargo", &home).is_err(), "{}", path.display());
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for path in [&cargo, &bin, &root] {
+            let moved = temp.path().join("moved");
+            fs::rename(path, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, path).unwrap();
+            assert!(anchor_tool(&cargo, "cargo", &home).is_err(), "{}", path.display());
+            fs::remove_file(path).unwrap();
+            fs::rename(&moved, path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_selected_executable_with_an_allow_acl_is_refused() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let home = temp.path().canonicalize().unwrap().join(".rustup");
+        let cargo = home.join("toolchains/fixture/bin/cargo");
+        executable(&cargo, "#!/bin/sh\nexit 0\n");
+        let output = Command::new("/bin/chmod")
+            .args(["+a", "everyone allow write"])
+            .arg(&cargo)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let error = anchor_tool(&cargo, "cargo", &home).unwrap_err();
+        assert!(error.contains("untrusted extended ACL"), "{error}");
+    }
+
+    // Real archived rustup binaries are copied as rustup, never run as installers.
+    // This only resolves paths; the inert tool fixtures are not executed.
+    fn with_hosted_resolver(
+        version: &str,
+        check: impl FnOnce(&Path, &Path, &Path, &EnvironmentSnapshot),
+    ) {
+        let variable = format!("FERUN_FIXTURE_RUSTUP_{version}");
+        let Some(source) = std::env::var_os(variable) else {
+            assert!(std::env::var_os("FERUN_REQUIRE_ARCHIVED_RUSTUP").is_none(), "missing {variable}");
+            return;
+        };
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (home, rustup, cargo, _) = fake_layout(&root);
+        fs::copy(source, &rustup).unwrap();
+        fs::set_permissions(&rustup, fs::Permissions::from_mode(0o755)).unwrap();
+        let proxy = rustup.with_file_name("cargo");
+        fs::hard_link(&rustup, &proxy).unwrap();
+        let scratch = root.join("scratch-cargo-home");
+        fs::create_dir(&scratch).unwrap();
+        let settings = home.join(".rustup/settings.toml");
+        fs::write(&settings, "version = \"12\"\ndefault_toolchain = \"fake-tc\"\n").unwrap();
+        let environment = environment(&home, &scratch);
+        check(&proxy, &cargo, &settings, &environment);
+    }
+
+    #[test]
+    fn hosted_rustup_129_preserves_disposable_settings() {
+        with_hosted_resolver("129", |proxy, cargo, settings, environment| {
+            let root = proxy.parent().unwrap().parent().unwrap();
+            let scratch = root.join("scratch-cargo-home");
+            let before = fs::read(settings).unwrap();
+            let stamp = FileStamp::of_file(settings).unwrap();
+            let selected = resolve_selection(proxy, root, environment, &scratch).unwrap().unwrap();
+            assert_eq!(selected.cargo.path, cargo);
+            assert_eq!(fs::read(settings).unwrap(), before);
+            assert_eq!(FileStamp::of_file(settings).unwrap(), stamp);
+
+            fs::remove_file(settings).unwrap();
+            let result = resolve_selection(proxy, root, environment, &scratch);
+            assert!(!settings.exists(), "missing settings must not be initialized: {result:?}");
+            assert!(result.unwrap_err().contains("settings.toml"));
+
+            fs::write(settings, &before).unwrap();
+            fs::set_permissions(settings, fs::Permissions::from_mode(0o664)).unwrap();
+            let result = resolve_selection(proxy, root, environment, &scratch);
+            assert!(result.unwrap_err().contains("writable by group or others"));
+            assert_eq!(fs::read(settings).unwrap(), before);
+        });
+    }
+
+    #[test]
+    fn hosted_rustup_128_allows_an_explicit_rustc_without_implicit_rustc() {
+        check_hosted_override("rustc", "RUSTC");
+    }
+
+    #[test]
+    fn hosted_rustup_128_allows_an_explicit_rustdoc_without_implicit_rustdoc() {
+        check_hosted_override("rustdoc", "RUSTDOC");
+    }
+
+    fn check_hosted_override(tool: &str, key: &str) {
+        with_hosted_resolver("128", |proxy, cargo, _, environment| {
+            let root = proxy.parent().unwrap().parent().unwrap();
+            let scratch = root.join("scratch-cargo-home");
+            fs::remove_file(cargo.with_file_name(tool)).unwrap();
+            let error = resolve_selection(proxy, root, environment, &scratch).unwrap_err();
+            assert!(error.contains(&format!("which {tool}")), "{error}");
+
+            let environment = environment.clone().with(key, OsStr::new("/usr/bin/true"));
+            let selected = resolve_selection(proxy, root, &environment, &scratch).unwrap().unwrap();
+            assert_eq!(selected.cargo.path, cargo);
+        });
     }
 }

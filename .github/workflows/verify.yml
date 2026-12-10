@@ -376,6 +376,26 @@ jobs:
       - name: Provision APFS fixture
         shell: bash
         run: bash .github/scripts/macos-fixture.sh provision
+      - name: Test rustup proxy trust and selection with archived rustup binaries
+        shell: bash
+        run: |
+          fixture="$(mktemp -d "$RUNNER_TEMP/ferun-rustup.XXXXXXXX")"
+          trap 'rm -rf "$fixture"' EXIT
+          for binding in \
+            '1.28.2:9c331076f62b4d0edeae63d9d1c9442d5fe39b37b05025ec8d41c5ed35486496' \
+            '1.29.0:33cf85df9142bc6d29cbc62fa5ca1d4c29622cddb55213a4c1a43c457fb9b2d7'
+          do
+            version="${binding%%:*}"
+            file="$fixture/rustup-$version"
+            curl --fail --silent --show-error --location --retry 3 \
+              "https://static.rust-lang.org/rustup/archive/$version/x86_64-apple-darwin/rustup-init" \
+              --output "$file"
+            printf '%s  %s\n' "${binding#*:}" "$file" | shasum -a 256 -c -
+          done
+          FERUN_FIXTURE_RUSTUP_128="$fixture/rustup-1.28.2" \
+          FERUN_FIXTURE_RUSTUP_129="$fixture/rustup-1.29.0" \
+          FERUN_REQUIRE_ARCHIVED_RUSTUP=1 \
+            cargo test --locked --lib seed::rustup_proxy -- --nocapture
       - name: Lint with clippy
         shell: bash
         run: cargo clippy --all-targets -- -D warnings
