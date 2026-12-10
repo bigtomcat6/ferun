@@ -21,6 +21,8 @@
 //! * resolver children receive a private, empty `CARGO_HOME`, because rustup
 //!   1.29 startup cleanup can remove `$CARGO_HOME/bin/rustup-init`. The
 //!   observed `CARGO_HOME` is only read, never passed to rustup;
+//! * the effective rustup home must already have trusted `settings.toml` so
+//!   rustup does not initialize it during resolution;
 //! * `RUSTUP_AUTO_INSTALL=0` prevents network installation.
 //!
 //! `RUSTUP_TOOLCHAIN` and `RUSTUP_HOME` remain refused by the caller's
@@ -30,6 +32,7 @@ use crate::cargo_scope::{EnvironmentSnapshot, FileStamp};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -49,9 +52,27 @@ pub(crate) struct ResolvedTool {
 pub(crate) struct Selection {
     /// Canonical rustup executable used for resolution.
     pub rustup: ResolvedTool,
+    /// Existing settings used for the selection in both worktrees.
+    pub settings_stamp: FileStamp,
     pub cargo: ResolvedTool,
-    pub rustc: ResolvedTool,
+    pub rustc: Option<ResolvedTool>,
     pub rustdoc: Option<ResolvedTool>,
+}
+
+impl Selection {
+    /// Keep the original tool bindings through the first probes, not just at
+    /// publication where both worktree selections are compared again.
+    pub(super) fn revalidate_tools(&self) -> Result<(), String> {
+        for tool in std::iter::once(&self.cargo)
+            .chain(&self.rustc)
+            .chain(&self.rustdoc)
+        {
+            check_trusted_dir_chain("rustup-selected tool ancestor", tool.path.parent().unwrap())?;
+            check_trusted_file("rustup-selected tool", &tool.path, true)?;
+            require_stamp("rustup-selected tool", &tool.path, tool.stamp)?;
+        }
+        Ok(())
+    }
 }
 
 /// The installed `rustup` spelling and its verified canonical target.
@@ -85,6 +106,7 @@ pub(crate) fn resolve_selection(
         ));
     }
     let rustup_home = effective_rustup_home(environment)?;
+    let settings_stamp = trusted_settings_stamp(&rustup_home)?;
     let (cargo, cargo_root) = resolve_tool(
         &rustup,
         "cargo",
@@ -92,61 +114,45 @@ pub(crate) fn resolve_selection(
         environment,
         resolution_cargo_home,
         &rustup_home,
+        settings_stamp,
     )?;
-    let (rustc, rustc_root) = resolve_tool(
-        &rustup,
-        "rustc",
-        cwd,
-        environment,
-        resolution_cargo_home,
-        &rustup_home,
-    )?;
-    if cargo_root != rustc_root {
-        return Err(format!(
-            "rustup selected Cargo from {} and rustc from {}; one installed toolchain is required",
-            cargo_root.display(),
-            rustc_root.display()
-        ));
-    }
-    let rustdoc = match resolve_tool(
-        &rustup,
-        "rustdoc",
-        cwd,
-        environment,
-        resolution_cargo_home,
-        &rustup_home,
-    ) {
-        Ok((tool, root)) if root == cargo_root => Some(tool),
-        // A toolchain without the rustc component has no rustdoc. Keep the
-        // existing optional-rustdoc behavior; every other rustup failure is
-        // fatal.
-        Err(error) if error.contains("is not installed for the toolchain") => None,
-        Ok((_tool, root)) => {
-            return Err(format!(
-                "rustup selected rustdoc from {}, not the Cargo/rustc toolchain {}",
+    let implicit = |key, name| {
+        if environment.get(key).is_some() {
+            return Ok(None);
+        }
+        match resolve_tool(
+            &rustup,
+            name,
+            cwd,
+            environment,
+            resolution_cargo_home,
+            &rustup_home,
+            settings_stamp,
+        ) {
+            Ok((tool, root)) if root == cargo_root => Ok(Some(tool)),
+            Ok((_, root)) => Err(format!(
+                "rustup selected {name} from {}, not the Cargo toolchain {}",
                 root.display(),
                 cargo_root.display()
-            ));
+            )),
+            // Preserve the existing optional-rustdoc behavior.
+            Err(error)
+                if name == "rustdoc" && error.contains("is not installed for the toolchain") =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
         }
-        Err(error) => return Err(error),
     };
-    let rustup_stamp = FileStamp::of_file(&rustup.target).map_err(|error| {
-        format!(
-            "cannot restamp rustup {} after resolution: {error}",
-            rustup.target.display()
-        )
-    })?;
-    if rustup_stamp != rustup.stamp {
-        return Err(format!(
-            "rustup executable {} changed while it resolved the toolchain",
-            rustup.target.display()
-        ));
-    }
+    let rustc = implicit("RUSTC", "rustc")?;
+    let rustdoc = implicit("RUSTDOC", "rustdoc")?;
+    require_stamp("rustup executable", &rustup.target, rustup.stamp)?;
     Ok(Some(Selection {
         rustup: ResolvedTool {
             path: rustup.target,
             stamp: rustup.stamp,
         },
+        settings_stamp,
         cargo,
         rustc,
         rustdoc,
@@ -160,6 +166,7 @@ fn resolve_tool(
     environment: &EnvironmentSnapshot,
     resolution_cargo_home: &Path,
     rustup_home: &Path,
+    settings_stamp: FileStamp,
 ) -> Result<(ResolvedTool, PathBuf), String> {
     // Recheck the exact `rustup` spelling and target immediately before each
     // invocation. This catches a retargeted proxy spelling or replaced target.
@@ -177,20 +184,13 @@ fn resolve_tool(
             canonical.display()
         ));
     }
-    let current_stamp = FileStamp::of_file(&canonical).map_err(|error| {
-        format!(
-            "cannot stamp pinned rustup {}: {error}",
-            canonical.display()
-        )
-    })?;
-    if current_stamp != rustup.stamp {
-        return Err(format!(
-            "pinned rustup executable {} changed before invocation",
-            canonical.display()
-        ));
-    }
-    let mut command = Command::new(&rustup.spelling);
+    check_trusted_dir_chain("rustup target ancestor", canonical.parent().unwrap())?;
+    check_trusted_file("rustup target", &canonical, true)?;
+    require_stamp("pinned rustup executable", &canonical, rustup.stamp)?;
+    require_settings_stamp(rustup_home, settings_stamp)?;
+    let mut command = Command::new(&rustup.target);
     command
+        .arg0(&rustup.spelling)
         .current_dir(cwd)
         // Quiet mode suppresses the release-hint state write after `which`.
         .arg("--quiet")
@@ -207,6 +207,7 @@ fn resolve_tool(
     // point it at the observed Cargo home. The private scratch also absorbs
     // any other resolver bookkeeping.
     command.env("CARGO_HOME", resolution_cargo_home);
+    command.env("RUSTUP_HOME", rustup_home);
     command.env("CARGO_NET_OFFLINE", "true");
     command.env("RUSTUP_AUTO_INSTALL", "0");
     let output = command.output().map_err(|error| {
@@ -215,6 +216,7 @@ fn resolve_tool(
             rustup.spelling.display()
         )
     })?;
+    require_settings_stamp(rustup_home, settings_stamp)?;
     if !output.status.success() {
         return Err(format!(
             "rustup which {tool} in {} failed ({}) using {}; observable stdout: {:?}; observable \
@@ -306,49 +308,22 @@ fn anchor_tool(
             path.display()
         ));
     }
-    let entry = toolchains.join(name);
-    let root = fs::canonicalize(&entry).map_err(|error| {
-        format!(
-            "cannot resolve selected rustup toolchain {}: {error}",
-            entry.display()
-        )
-    })?;
-    let root_metadata = fs::metadata(&root).map_err(|error| {
-        format!(
-            "cannot inspect selected rustup toolchain {}: {error}",
-            root.display()
-        )
-    })?;
-    if !root_metadata.is_dir() {
-        return Err(format!(
-            "selected rustup toolchain {} is not a directory",
-            root.display()
-        ));
-    }
+    let root = toolchains.join(name);
+    let bin = root.join("bin");
+    check_trusted_dir_chain("rustup-selected toolchain bin ancestor", &bin)?;
+    let expected = bin.join(tool);
+    check_trusted_file("rustup-selected tool", &expected, true)?;
     let canonical = fs::canonicalize(path).map_err(|error| {
         format!(
             "cannot resolve rustup-selected {tool} {}: {error}",
             path.display()
         )
     })?;
-    let expected = root.join("bin").join(tool);
     if canonical != expected {
         return Err(format!(
             "rustup-selected {tool} {} does not resolve to {}",
             path.display(),
             expected.display()
-        ));
-    }
-    let metadata = fs::symlink_metadata(&canonical).map_err(|error| {
-        format!(
-            "cannot inspect rustup-selected {tool} {}: {error}",
-            canonical.display()
-        )
-    })?;
-    if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
-        return Err(format!(
-            "rustup-selected {tool} {} is not an executable regular file",
-            canonical.display()
         ));
     }
     let stamp = FileStamp::of_file(&canonical).map_err(|error| {
@@ -382,14 +357,41 @@ fn effective_rustup_home(environment: &EnvironmentSnapshot) -> Result<PathBuf, S
         ));
     }
     let rustup_home = home.join(".rustup");
-    check_trusted_dir_chain("effective rustup home", &rustup_home)?;
     let toolchains = rustup_home.join("toolchains");
     check_trusted_dir_chain("effective rustup toolchains", &toolchains)?;
     Ok(rustup_home)
 }
 
+fn trusted_settings_stamp(rustup_home: &Path) -> Result<FileStamp, String> {
+    check_trusted_dir_chain("effective rustup home", rustup_home)?;
+    let settings = rustup_home.join("settings.toml");
+    check_trusted_file("rustup settings", &settings, false)?;
+    FileStamp::of_file(&settings)
+        .map_err(|error| format!("cannot stamp rustup settings {}: {error}", settings.display()))
+}
+
+fn require_settings_stamp(rustup_home: &Path, expected: FileStamp) -> Result<(), String> {
+    if trusted_settings_stamp(rustup_home)? != expected {
+        return Err(format!(
+            "rustup settings {} changed during resolution",
+            rustup_home.join("settings.toml").display()
+        ));
+    }
+    Ok(())
+}
+
+fn require_stamp(role: &str, path: &Path, expected: FileStamp) -> Result<(), String> {
+    let current = FileStamp::of_file(path)
+        .map_err(|error| format!("cannot stamp {role} {}: {error}", path.display()))?;
+    if current != expected {
+        return Err(format!("{role} {} changed after validation", path.display()));
+    }
+    Ok(())
+}
+
 fn check_trusted_dir_chain(role: &str, path: &Path) -> Result<(), String> {
-    for ancestor in path.ancestors() {
+    let ancestors: Vec<_> = path.ancestors().collect();
+    for ancestor in ancestors.into_iter().rev() {
         check_trusted_directory(role, ancestor)?;
     }
     Ok(())
@@ -407,35 +409,13 @@ fn check_trusted_directory(role: &str, path: &Path) -> Result<(), String> {
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(format!("{role} {} is not a real directory", path.display()));
     }
-    if metadata.uid() != unsafe { libc::geteuid() } && metadata.uid() != 0 {
-        return Err(format!(
-            "{role} {} is not owned by the effective user or root",
-            path.display()
-        ));
-    }
-    // Package-manager prefixes such as Homebrew's `/usr/local/Cellar` are
-    // group-writable to the host admin group. A rustup executable is still
-    // trusted when no unprivileged "other" can replace it and every component
-    // is owned by the effective user or root. User/wrapper trust keeps its
-    // stricter group-write refusal.
-    if metadata.mode() & 0o002 != 0 {
-        return Err(format!("{role} {} is writable by others", path.display()));
-    }
-    crate::install::check_acl(path).map_err(|error| {
-        format!(
-            "{role} {} has an untrusted extended ACL: {error}",
-            path.display()
-        )
-    })?;
-    Ok(())
+    check_trusted_owner_mode_and_acl(role, path, &metadata)
 }
 
 /// Resolve `proxy` to its installed `rustup` spelling and verify the target.
 ///
-/// The path is deliberately not canonicalized for execution: Homebrew exposes
-/// the real executable as `rustup-init` and rustup selects CLI versus installer
-/// behavior from argv[0]. The spelling is validated against its canonical
-/// target, which is trust-checked and stamped.
+/// Use the trusted canonical path for execution but keep `rustup` in argv[0]
+/// for installations where the canonical binary is named `rustup-init`.
 fn rustup_proxy(proxy: &Path) -> Result<Option<BoundRustup>, String> {
     let Some(parent) = proxy.parent() else {
         return Ok(None);
@@ -461,18 +441,10 @@ fn rustup_proxy(proxy: &Path) -> Result<Option<BoundRustup>, String> {
     check_trusted_spelling_parents(proxy, &spelling)?;
     let target = fs::canonicalize(&spelling)
         .map_err(|error| format!("cannot resolve rustup {}: {error}", spelling.display()))?;
-    let target_metadata = fs::symlink_metadata(&target)
-        .map_err(|error| format!("cannot inspect rustup target {}: {error}", target.display()))?;
-    if target_metadata.file_type().is_symlink() || !target_metadata.is_file() {
-        return Err(format!(
-            "rustup target {} is not a regular resolved file",
-            target.display()
-        ));
-    }
     if let Some(parent) = target.parent() {
         check_trusted_dir_chain("rustup target ancestor", parent)?;
     }
-    check_trusted_executable("rustup target", &target)?;
+    check_trusted_file("rustup target", &target, true)?;
     let stamp = FileStamp::of_file(&target)
         .map_err(|error| format!("cannot stamp rustup target {}: {error}", target.display()))?;
     Ok(Some(BoundRustup {
@@ -492,28 +464,43 @@ fn check_trusted_spelling_parents(proxy: &Path, spelling: &Path) -> Result<(), S
     check_trusted_dir_chain("rustup proxy spelling ancestor", parent)
 }
 
-fn check_trusted_executable(role: &str, path: &Path) -> Result<(), String> {
+fn check_trusted_file(role: &str, path: &Path, executable: bool) -> Result<(), String> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| format!("cannot inspect {role} {}: {error}", path.display()))?;
-    if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
+    if !metadata.is_file() || (executable && metadata.mode() & 0o111 == 0) {
+        let expected = if executable {
+            "an executable regular file"
+        } else {
+            "a regular file"
+        };
+        return Err(format!("{role} {} is not {expected}", path.display()));
+    }
+    if !executable && metadata.nlink() != 1 {
         return Err(format!(
-            "{role} {} is not an executable regular file",
+            "{role} {} is hard-linked to another path",
             path.display()
         ));
     }
+    check_trusted_owner_mode_and_acl(role, path, &metadata)
+}
+
+fn check_trusted_owner_mode_and_acl(
+    role: &str,
+    path: &Path,
+    metadata: &fs::Metadata,
+) -> Result<(), String> {
     if metadata.uid() != unsafe { libc::geteuid() } && metadata.uid() != 0 {
         return Err(format!(
             "{role} {} is not owned by the effective user or root",
             path.display()
         ));
     }
-    // Package-manager prefixes such as Homebrew's `/usr/local/Cellar` are
-    // group-writable to the host admin group. A rustup executable is still
-    // trusted when no unprivileged "other" can replace it and every component
-    // is owned by the effective user or root. User/wrapper trust keeps its
-    // stricter group-write refusal.
-    if metadata.mode() & 0o002 != 0 {
-        return Err(format!("{role} {} is writable by others", path.display()));
+    // Ownership does not establish who else can write through the group.
+    if metadata.mode() & 0o022 != 0 {
+        return Err(format!(
+            "{role} {} is writable by group or others",
+            path.display()
+        ));
     }
     crate::install::check_acl(path).map_err(|error| {
         format!(
@@ -681,7 +668,7 @@ mod tests {
                 .expect("symlink proxy resolution")
                 .expect("a symlink proxy is selected");
         assert_eq!(selection.cargo.path, cargo);
-        assert_eq!(selection.rustc.path, rustc);
+        assert_eq!(selection.rustc.unwrap().path, rustc);
         assert_eq!(
             selection.rustdoc.as_ref().map(|tool| tool.path.clone()),
             Some(root.join("home/.rustup/toolchains/fake-tc/bin/rustdoc"))
@@ -696,7 +683,7 @@ mod tests {
                 .expect("hardlink proxy resolution")
                 .expect("a hardlink proxy is selected");
         assert_eq!(selection.cargo.path, cargo);
-        assert_eq!(selection.rustc.path, rustc);
+        assert_eq!(selection.rustc.unwrap().path, rustc);
 
         assert!(
             resolve_selection(&cargo, &donor, &environment, &scratch)
@@ -949,6 +936,8 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(selected.cargo.path, cargo);
+            assert_eq!(selected.rustc.is_none(), tool == "rustc");
+            assert_eq!(selected.rustdoc.is_none(), tool == "rustdoc");
         });
     }
 }

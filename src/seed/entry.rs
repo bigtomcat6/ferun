@@ -844,7 +844,12 @@ fn select_probe_tools(
             canonical_probe_executable("RUSTC", Path::new(value))?
         }
         None => match selection {
-            Some(selection) => selection.rustc.path.clone(),
+            Some(selection) => selection
+                .rustc
+                .as_ref()
+                .ok_or_else(|| TrialError::Refused("no implicit rustup rustc selected".to_owned()))?
+                .path
+                .clone(),
             None => select_rustc_sibling(cargo)?,
         },
     };
@@ -894,6 +899,9 @@ fn finish_probe_inputs(
     let donor = capture_worktree_probe_inputs("donor", donor, &user_config)?;
     let destination = capture_worktree_probe_inputs("destination", destination, &user_config)?;
 
+    if let Some(selection) = &selection {
+        selection.revalidate_tools().map_err(TrialError::Refused)?;
+    }
     let rustc_stamp = FileStamp::of_file(&rustc).map_err(|error| {
         TrialError::Refused(format!(
             "cannot stamp verified rustc {}: {error}",
@@ -928,6 +936,9 @@ fn finish_probe_inputs(
     // probes above. Re-walk them once more so the first Cargo execution in
     // `prove_scope` sees exactly the identity this function validated.
     revalidate_user_config_trust(&user_config).map_err(TrialError::Refused)?;
+    if let Some(selection) = &selection {
+        selection.revalidate_tools().map_err(TrialError::Refused)?;
+    }
 
     Ok(ProbeInputs {
         donor,
@@ -4548,8 +4559,9 @@ esac
         fs::set_permissions(&selected_rustup, fs::Permissions::from_mode(0o755)).unwrap();
         let selection = rustup_proxy::Selection {
             rustup: probe_tool(&selected_rustup),
+            settings_stamp: FileStamp::of_file(&selected_rustup).unwrap(),
             cargo: probe_tool(&cargo),
-            rustc: probe_tool(&selection_rustc),
+            rustc: Some(probe_tool(&selection_rustc)),
             rustdoc: Some(probe_tool(&selection_rustdoc)),
         };
         let base =

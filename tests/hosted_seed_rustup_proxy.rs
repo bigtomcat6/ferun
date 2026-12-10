@@ -25,16 +25,15 @@
 //! skip.
 //!
 //! Every phase builds its own disposable HOME whose private rustup home defaults
-//! to the *ambient* toolchain and symlinks the real installed toolchains. A
+//! to the *ambient* toolchain and contains copies of the real installed toolchains. A
 //! project `rust-toolchain.toml` pin then differs from the default on purpose:
 //! a 1.100.1 project must succeed through the proxy, and a 1.91.1 project must
 //! select 1.91.1 and then be refused by the seed's modern Cargo version gate
 //! before any target is created.
 //!
-//! The installed proxy shape is read from the runner's real rustup installation;
-//! both a symlink proxy directory and a hard link proxy directory are also
-//! created over the same real rustup binary and exercised. `RUSTUP_TOOLCHAIN`
-//! and `RUSTUP_HOME` must still be refused.
+//! Both proxy shapes are tested using copies of the real rustup binary under
+//! trusted fixture directories, independent of the runner's package-manager
+//! directory permissions. `RUSTUP_TOOLCHAIN` and `RUSTUP_HOME` must still be refused.
 
 #![cfg(target_os = "macos")]
 
@@ -238,29 +237,8 @@ fn installed_rustup_proxy_selects_the_worktree_pin_and_refuses_the_old_pin() {
     let fixture = Fixture::new(&root, &ferun, &modern, &old, installed);
     eprintln!("hosted_seed_rustup: disposable fixture {}", root.display());
 
-    // The real receipt path: install with the actual installed proxy and let a
-    // real `git worktree add` post-commit seed the recipient.
-    fixture.run_seeded(
-        "installed-modern",
-        Toolchain::Modern,
-        Toolchain::Old,
-        &fixture.installed.cargo,
-    );
-    fixture.run_refusal(
-        "installed-old",
-        Toolchain::Old,
-        Toolchain::Modern,
-        &fixture.installed.cargo,
-    );
-    fixture.refuse_rustup_env(&fixture.installed.cargo);
-    fixture.run_path_pin_refusal(&fixture.installed.cargo);
-    fixture.run_differing_selection_refusal(&fixture.installed.cargo);
-    fixture.run_overlap_before_resolve(&fixture.installed.cargo);
-    fixture.run_startup_side_effect_check(&fixture.installed.cargo);
-
-    // Both proxy shapes from the same real rustup binary. The hard link copy is
-    // made inside the fixture volume because the real Cargo home is on another
-    // filesystem and hard links cannot cross devices.
+    // Exercise the actual install/receipt/hook path with real rustup binaries
+    // staged in scratch, not with the runner's group-writable Homebrew prefix.
     let symlink = fixture.symlink_proxy(&fixture.installed.rustup);
     fixture.run_seeded(
         "symlink-modern",
@@ -269,6 +247,11 @@ fn installed_rustup_proxy_selects_the_worktree_pin_and_refuses_the_old_pin() {
         &symlink,
     );
     fixture.run_refusal("symlink-old", Toolchain::Old, Toolchain::Modern, &symlink);
+    fixture.refuse_rustup_env(&symlink);
+    fixture.run_path_pin_refusal(&symlink);
+    fixture.run_differing_selection_refusal(&symlink);
+    fixture.run_overlap_before_resolve(&symlink);
+    fixture.run_startup_side_effect_check(&symlink);
 
     let hardlink = fixture.hardlink_proxy(&fixture.installed.rustup);
     fixture.run_seeded(
@@ -347,6 +330,12 @@ impl<'a> Fixture<'a> {
             real_rustup_home(old).as_deref(),
             "{MODERN_CARGO_ENV} and {OLD_CARGO_ENV} must come from one rustup home"
         );
+        let toolchains = root.join("toolchain-templates");
+        fs::create_dir(&toolchains).expect("create toolchain templates directory");
+        for cargo in [modern, old] {
+            let source = cargo.parent().and_then(Path::parent).unwrap();
+            copy_toolchain(source, &toolchains.join(source.file_name().unwrap()));
+        }
         Self {
             root: root.to_path_buf(),
             ferun,
@@ -366,21 +355,13 @@ impl<'a> Fixture<'a> {
             .unwrap_or_else(|error| panic!("create {}: {error}", rustup_home.display()));
         fs::create_dir_all(&cargo_home)
             .unwrap_or_else(|error| panic!("create {}: {error}", cargo_home.display()));
-        let source_rustup_home = real_rustup_home(&self.modern_cargo)
-            .expect("registered modern toolchain under a rustup home");
         let modern_name = self.toolchain_name(Toolchain::Modern);
         let old_name = self.toolchain_name(Toolchain::Old);
         for name in [&modern_name, &old_name] {
-            let real = source_rustup_home.join("toolchains").join(name);
-            assert!(
-                real.is_dir(),
-                "the hosted fixture must install the real toolchain {}",
-                real.display()
+            copy_toolchain(
+                &self.root.join("toolchain-templates").join(name),
+                &rustup_home.join("toolchains").join(name),
             );
-            let link = rustup_home.join("toolchains").join(name);
-            std::os::unix::fs::symlink(&real, &link).unwrap_or_else(|error| {
-                panic!("link {} -> {}: {error}", link.display(), real.display())
-            });
         }
         let default = match ambient {
             Toolchain::Modern => &modern_name,
@@ -529,6 +510,17 @@ impl<'a> Fixture<'a> {
         }
         cargo
     }
+}
+
+fn copy_toolchain(source: &Path, destination: &Path) {
+    // Clone files on APFS when available; copy once from the runner volume.
+    let output = common::command(Path::new("/bin/cp"))
+        .arg("-cR")
+        .arg(source)
+        .arg(destination)
+        .output()
+        .expect("copy toolchain");
+    assert_success(&output, &format!("copy toolchain {}", source.display()));
 }
 
 struct Isolated {
@@ -1208,56 +1200,23 @@ impl Fixture<'_> {
         );
     }
 
-    /// Resolve through the actual installed proxy while HOME is the real runner
-    /// home: actual Rustup settings and the real updater path must stay
-    /// untouched, and the observed CARGO_HOME sentinel must survive.
+    /// Real rustup must leave the observed (disposable) settings and updater
+    /// alone, even after the checks for both worktrees before publication.
     fn run_startup_side_effect_check(&self, proxy: &Path) {
-        let actual_home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .expect("hosted runner HOME");
-        let settings = actual_home.join(".rustup/settings.toml");
+        let (repo, isolated, donor, destination) =
+            self.prepare("startup-side-effects", Toolchain::Modern, Toolchain::Old);
+        let settings = isolated.rustup_home.join("settings.toml");
         let settings_before = optional_file_snapshot(&settings);
-        let updater = actual_home.join(".cargo/bin/rustup-init");
-        let updater_before = optional_file_snapshot(&updater);
-
-        let case = self.root.join("startup-side-effects");
-        let observed = case.join("observed-cargo-home");
-        let sentinel = observed.join("bin/rustup-init");
+        let sentinel = isolated.cargo_home.join("bin/rustup-init");
         fs::create_dir_all(sentinel.parent().expect("sentinel parent"))
             .unwrap_or_else(|error| panic!("create observed CARGO_HOME: {error}"));
         fs::write(&sentinel, b"observed sentinel").expect("write observed sentinel");
-        let isolated = Isolated {
-            case: case.clone(),
-            home: actual_home.clone(),
-            cargo_home: observed.clone(),
-            rustup_home: actual_home.join(".rustup"),
-        };
         let proxy_dir = proxy.parent().expect("proxy has a parent");
-        let gitconfig = case.join("gitconfig");
-        fs::write(&gitconfig, "").expect("write gitconfig");
-        let repo = case.join("repo");
-        self.write_project(&repo, Toolchain::Modern);
-        self.git(
-            &isolated,
-            proxy_dir,
-            &gitconfig,
-            &repo,
-            &["init", "-q", "-b", "main"],
-        );
-        self.git(&isolated, proxy_dir, &gitconfig, &repo, &["add", "-A"]);
-        self.git(
-            &isolated,
-            proxy_dir,
-            &gitconfig,
-            &repo,
-            &["commit", "-q", "-m", "test(fixture): startup side effects"],
-        );
-        let donor = case.join("donor");
-        let destination = case.join("dst");
-        self.add_worktree(&isolated, proxy_dir, &gitconfig, &repo, "donor", &donor);
+        let gitconfig = isolated.case.join("gitconfig");
         self.add_worktree(&isolated, proxy_dir, &gitconfig, &repo, "dst", &destination);
+        let cargo = self.rustup_which_cargo(&isolated, &donor);
         let build = self.cargo(
-            &self.modern_cargo,
+            &cargo,
             &isolated,
             &donor,
             &["build", "-p", "proxy-app", "--locked", "--offline"],
@@ -1270,23 +1229,18 @@ impl Fixture<'_> {
         let seed = self.seed(&isolated, proxy_dir, proxy, &donor, &destination);
         assert!(
             seed.status.success(),
-            "actual-home proxy seed failed; stdout:\n{}\nstderr:\n{}",
+            "scratch-home proxy seed failed; stdout:\n{}\nstderr:\n{}",
             preview(&seed.stdout),
             preview(&seed.stderr)
         );
         assert!(
             destination.join("target").is_dir(),
-            "actual-home proxy seed did not publish a target"
+            "scratch-home proxy seed did not publish a target"
         );
         assert_eq!(
             optional_file_snapshot(&settings),
             settings_before,
             "resolver children must not write actual Rustup settings"
-        );
-        assert_eq!(
-            optional_file_snapshot(&updater),
-            updater_before,
-            "resolver children must not remove or modify the real CARGO_HOME/bin/rustup-init"
         );
         assert_eq!(
             fs::read(&sentinel).expect("observed sentinel survives"),
