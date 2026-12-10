@@ -4552,18 +4552,17 @@ esac
             rustc: probe_tool(&selection_rustc),
             rustdoc: Some(probe_tool(&selection_rustdoc)),
         };
-        let base = EnvironmentSnapshot::from_pairs([("PATH".to_owned(), "/nonexistent".to_owned())])
-            .unwrap();
+        let base =
+            EnvironmentSnapshot::from_pairs([("PATH".to_owned(), "/nonexistent".to_owned())])
+                .unwrap();
 
         let rustc_only = base.clone().with("RUSTC", selection_rustc.as_os_str());
-        let (rustc, rustdoc) =
-            select_probe_tools(&cargo, &rustc_only, Some(&selection)).unwrap();
+        let (rustc, rustdoc) = select_probe_tools(&cargo, &rustc_only, Some(&selection)).unwrap();
         assert_eq!(rustc, selection_rustc);
         assert_eq!(rustdoc, Some(selection_rustdoc.clone()));
 
         let rustdoc_only = base.clone().with("RUSTDOC", selection_rustdoc.as_os_str());
-        let (rustc, rustdoc) =
-            select_probe_tools(&cargo, &rustdoc_only, Some(&selection)).unwrap();
+        let (rustc, rustdoc) = select_probe_tools(&cargo, &rustdoc_only, Some(&selection)).unwrap();
         assert_eq!(rustc, selection_rustc);
         assert_eq!(rustdoc, Some(selection_rustdoc.clone()));
 
