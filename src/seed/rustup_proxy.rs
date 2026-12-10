@@ -252,12 +252,9 @@ fn parse_which_path(
     };
     let path = PathBuf::from(line);
     let rejected = !path.is_absolute()
-        || path.components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::CurDir
-            )
-        })
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
         || path.file_name() != Some(OsStr::new(tool))
         || path.parent() == Some(cwd);
     if rejected || lines.next().is_some() {
@@ -289,8 +286,11 @@ fn anchor_tool(
         )
     })?;
     let components: Vec<_> = relative.components().collect();
-    let [Component::Normal(name), Component::Normal(bin), Component::Normal(leaf)] =
-        components.as_slice()
+    let [
+        Component::Normal(name),
+        Component::Normal(bin),
+        Component::Normal(leaf),
+    ] = components.as_slice()
     else {
         return Err(format!(
             "rustup selected {tool} {} is not one toolchain entry under {}",
@@ -355,7 +355,13 @@ fn anchor_tool(
             canonical.display()
         )
     })?;
-    Ok((ResolvedTool { path: canonical, stamp }, root))
+    Ok((
+        ResolvedTool {
+            path: canonical,
+            stamp,
+        },
+        root,
+    ))
 }
 
 /// Derive the effective default rustup home without `RUSTUP_HOME` (which the
@@ -394,9 +400,8 @@ fn check_trusted_directory(role: &str, path: &Path) -> Result<(), String> {
             path.display()
         ));
     }
-    let metadata = fs::symlink_metadata(path).map_err(|error| {
-        format!("cannot inspect {role} {}: {error}", path.display())
-    })?;
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| format!("cannot inspect {role} {}: {error}", path.display()))?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(format!("{role} {} is not a real directory", path.display()));
     }
@@ -406,14 +411,19 @@ fn check_trusted_directory(role: &str, path: &Path) -> Result<(), String> {
             path.display()
         ));
     }
-    if metadata.mode() & 0o022 != 0 {
-        return Err(format!(
-            "{role} {} is writable by group or others",
-            path.display()
-        ));
+    // Package-manager prefixes such as Homebrew's `/usr/local/Cellar` are
+    // group-writable to the host admin group. A rustup executable is still
+    // trusted when no unprivileged "other" can replace it and every component
+    // is owned by the effective user or root. User/wrapper trust keeps its
+    // stricter group-write refusal.
+    if metadata.mode() & 0o002 != 0 {
+        return Err(format!("{role} {} is writable by others", path.display()));
     }
     crate::install::check_acl(path).map_err(|error| {
-        format!("{role} {} has an untrusted extended ACL: {error}", path.display())
+        format!(
+            "{role} {} has an untrusted extended ACL: {error}",
+            path.display()
+        )
     })?;
     Ok(())
 }
@@ -447,12 +457,10 @@ fn rustup_proxy(proxy: &Path) -> Result<Option<BoundRustup>, String> {
         ));
     }
     check_trusted_spelling_parents(proxy, &spelling)?;
-    let target = fs::canonicalize(&spelling).map_err(|error| {
-        format!("cannot resolve rustup {}: {error}", spelling.display())
-    })?;
-    let target_metadata = fs::symlink_metadata(&target).map_err(|error| {
-        format!("cannot inspect rustup target {}: {error}", target.display())
-    })?;
+    let target = fs::canonicalize(&spelling)
+        .map_err(|error| format!("cannot resolve rustup {}: {error}", spelling.display()))?;
+    let target_metadata = fs::symlink_metadata(&target)
+        .map_err(|error| format!("cannot inspect rustup target {}: {error}", target.display()))?;
     if target_metadata.file_type().is_symlink() || !target_metadata.is_file() {
         return Err(format!(
             "rustup target {} is not a regular resolved file",
@@ -463,9 +471,8 @@ fn rustup_proxy(proxy: &Path) -> Result<Option<BoundRustup>, String> {
         check_trusted_dir_chain("rustup target ancestor", parent)?;
     }
     check_trusted_executable("rustup target", &target)?;
-    let stamp = FileStamp::of_file(&target).map_err(|error| {
-        format!("cannot stamp rustup target {}: {error}", target.display())
-    })?;
+    let stamp = FileStamp::of_file(&target)
+        .map_err(|error| format!("cannot stamp rustup target {}: {error}", target.display()))?;
     Ok(Some(BoundRustup {
         spelling,
         target,
@@ -484,11 +491,13 @@ fn check_trusted_spelling_parents(proxy: &Path, spelling: &Path) -> Result<(), S
 }
 
 fn check_trusted_executable(role: &str, path: &Path) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(path).map_err(|error| {
-        format!("cannot inspect {role} {}: {error}", path.display())
-    })?;
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| format!("cannot inspect {role} {}: {error}", path.display()))?;
     if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
-        return Err(format!("{role} {} is not an executable regular file", path.display()));
+        return Err(format!(
+            "{role} {} is not an executable regular file",
+            path.display()
+        ));
     }
     if metadata.uid() != unsafe { libc::geteuid() } && metadata.uid() != 0 {
         return Err(format!(
@@ -496,25 +505,28 @@ fn check_trusted_executable(role: &str, path: &Path) -> Result<(), String> {
             path.display()
         ));
     }
-    if metadata.mode() & 0o022 != 0 {
-        return Err(format!(
-            "{role} {} is writable by group or others",
-            path.display()
-        ));
+    // Package-manager prefixes such as Homebrew's `/usr/local/Cellar` are
+    // group-writable to the host admin group. A rustup executable is still
+    // trusted when no unprivileged "other" can replace it and every component
+    // is owned by the effective user or root. User/wrapper trust keeps its
+    // stricter group-write refusal.
+    if metadata.mode() & 0o002 != 0 {
+        return Err(format!("{role} {} is writable by others", path.display()));
     }
     crate::install::check_acl(path).map_err(|error| {
-        format!("{role} {} has an untrusted extended ACL: {error}", path.display())
+        format!(
+            "{role} {} has an untrusted extended ACL: {error}",
+            path.display()
+        )
     })?;
     Ok(())
 }
 
 fn same_file(left: &Path, right: &Path) -> Result<bool, String> {
-    let left_meta = fs::metadata(left).map_err(|error| {
-        format!("cannot inspect {}: {error}", left.display())
-    })?;
-    let right_meta = fs::metadata(right).map_err(|error| {
-        format!("cannot inspect {}: {error}", right.display())
-    })?;
+    let left_meta = fs::metadata(left)
+        .map_err(|error| format!("cannot inspect {}: {error}", left.display()))?;
+    let right_meta = fs::metadata(right)
+        .map_err(|error| format!("cannot inspect {}: {error}", right.display()))?;
     Ok(left_meta.dev() == right_meta.dev() && left_meta.ino() == right_meta.ino())
 }
 
@@ -577,7 +589,10 @@ mod tests {
         EnvironmentSnapshot::from_pairs([
             ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
             ("HOME".to_owned(), home.to_string_lossy().into_owned()),
-            ("CARGO_HOME".to_owned(), cargo_home.to_string_lossy().into_owned()),
+            (
+                "CARGO_HOME".to_owned(),
+                cargo_home.to_string_lossy().into_owned(),
+            ),
         ])
         .unwrap()
     }
@@ -657,9 +672,10 @@ mod tests {
         fs::create_dir(&symlink_bin).unwrap();
         std::os::unix::fs::symlink(&rustup, symlink_bin.join("rustup")).unwrap();
         std::os::unix::fs::symlink(&rustup, symlink_bin.join("cargo")).unwrap();
-        let selection = resolve_selection(&symlink_bin.join("cargo"), &donor, &environment, &scratch)
-            .expect("symlink proxy resolution")
-            .expect("a symlink proxy is selected");
+        let selection =
+            resolve_selection(&symlink_bin.join("cargo"), &donor, &environment, &scratch)
+                .expect("symlink proxy resolution")
+                .expect("a symlink proxy is selected");
         assert_eq!(selection.cargo.path, cargo);
         assert_eq!(selection.rustc.path, rustc);
         assert_eq!(
@@ -671,9 +687,10 @@ mod tests {
         fs::create_dir(&hardlink_bin).unwrap();
         fs::hard_link(&rustup, hardlink_bin.join("rustup")).unwrap();
         fs::hard_link(&rustup, hardlink_bin.join("cargo")).unwrap();
-        let selection = resolve_selection(&hardlink_bin.join("cargo"), &donor, &environment, &scratch)
-            .expect("hardlink proxy resolution")
-            .expect("a hardlink proxy is selected");
+        let selection =
+            resolve_selection(&hardlink_bin.join("cargo"), &donor, &environment, &scratch)
+                .expect("hardlink proxy resolution")
+                .expect("a hardlink proxy is selected");
         assert_eq!(selection.cargo.path, cargo);
         assert_eq!(selection.rustc.path, rustc);
 
@@ -723,7 +740,10 @@ mod tests {
             error.contains("outside the effective rustup home toolchains directory"),
             "expected a path-toolchain refusal, got: {error}"
         );
-        assert!(!marker.exists(), "resolver must not execute a path toolchain");
+        assert!(
+            !marker.exists(),
+            "resolver must not execute a path toolchain"
+        );
     }
 
     #[test]
@@ -748,8 +768,7 @@ mod tests {
         let error = resolve_selection(&bin.join("cargo"), &donor, &environment, &scratch)
             .expect_err("a group-writable rustup target must be refused");
         assert!(
-            error.contains("writable by group or others")
-                || error.contains("not a trusted directory"),
+            error.contains("writable by others") || error.contains("not a trusted directory"),
             "expected a trust refusal, got: {error}"
         );
     }

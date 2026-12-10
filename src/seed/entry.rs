@@ -1480,8 +1480,7 @@ fn revalidate_probe_inputs(context: &SeedFinalContext<'_>) -> Result<(), String>
         &context.rustup_scratch.cargo_home,
     )
     .map_err(|error| format!("recipient rustup selection changed: {error}"))?;
-    if donor_selection != destination_selection
-        || donor_selection != context.probe_inputs.selection
+    if donor_selection != destination_selection || donor_selection != context.probe_inputs.selection
     {
         return Err(format!(
             "rustup toolchain selection changed before publication: donor {:?}, recipient {:?},              expected {:?}",
