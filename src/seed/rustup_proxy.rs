@@ -573,7 +573,7 @@ mod tests {
             &rustup,
             &format!(
                 "#!/bin/sh\n\
-                 if [ \"${1-}\" = \"--quiet\" ]; then shift; fi\n\
+                 if [ \"${{1-}}\" = \"--quiet\" ]; then shift; fi\n\
                  case \"$1:$2\" in\n\
                  which:cargo) printf '%s\\n' '{}';;\n\
                  which:rustc) printf '%s\\n' '{}';;\n\
@@ -758,7 +758,7 @@ mod tests {
             &rustup,
             &format!(
                 "#!/bin/sh\n\
-                 if [ \"${1-}\" = \"--quiet\" ]; then shift; fi\n\
+                 if [ \"${{1-}}\" = \"--quiet\" ]; then shift; fi\n\
                  case \"$1:$2\" in\n\
                  which:cargo) printf '%s\\n' '{}';;\n\
                  *) exit 9;;\n\
