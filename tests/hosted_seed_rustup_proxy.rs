@@ -363,7 +363,7 @@ impl<'a> Fixture<'a> {
             rustup.display()
         );
         InstalledRustup {
-            rustup,
+            rustup: rustup_link,
             cargo: dir.join("cargo"),
         }
     }
