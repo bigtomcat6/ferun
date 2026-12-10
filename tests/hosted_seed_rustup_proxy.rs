@@ -229,7 +229,7 @@ fn installed_rustup_proxy_selects_the_worktree_pin_and_refuses_the_old_pin() {
         );
     }
     let root = fs::canonicalize(root_dir.path()).expect("canonicalize fixture root");
-    let installed = InstalledRustup::discover(&root);
+    let installed = InstalledRustup::discover();
     let shape = installed.prove_proxy_shape();
     eprintln!(
         "hosted_seed_rustup: real installed proxy {} is a {shape}",
@@ -253,6 +253,10 @@ fn installed_rustup_proxy_selects_the_worktree_pin_and_refuses_the_old_pin() {
         &fixture.installed.cargo,
     );
     fixture.refuse_rustup_env(&fixture.installed.cargo);
+    fixture.run_path_pin_refusal(&fixture.installed.cargo);
+    fixture.run_differing_selection_refusal(&fixture.installed.cargo);
+    fixture.run_overlap_before_resolve(&fixture.installed.cargo);
+    fixture.run_startup_side_effect_check(&fixture.installed.cargo);
 
     // Both proxy shapes from the same real rustup binary. The hard link copy is
     // made inside the fixture volume because the real Cargo home is on another
@@ -306,46 +310,18 @@ impl InstalledRustup {
         }
     }
 
-    fn discover(root: &Path) -> Self {
+    fn discover() -> Self {
         let rustup = locate_rustup();
-        if let Some(cargo) = real_cargo_proxy(&rustup) {
-            eprintln!(
-                "hosted_seed_rustup: using the runner's installed proxy {}",
-                cargo.display()
-            );
-            return InstalledRustup { rustup, cargo };
-        }
-        // Some hosted images provide only the rustup binary and do not populate
-        // `$CARGO_HOME/bin` proxies. Create the hard-link proxy shape from the
-        // real rustup binary so the receipt still pins an exact `bin/cargo`
-        // spelling and production has the installed sibling to resolve.
-        let dir = root.join("proxies/installed");
-        fs::create_dir_all(&dir).unwrap_or_else(|error| panic!("create installed proxy: {error}"));
-        let rustup_link = dir.join("rustup");
-        if !rustup_link.exists() {
-            fs::copy(&rustup, &rustup_link)
-                .unwrap_or_else(|error| panic!("copy rustup into the fixture: {error}"));
-            fs::set_permissions(&rustup_link, fs::Permissions::from_mode(0o755))
-                .unwrap_or_else(|error| panic!("chmod fixture rustup: {error}"));
-        }
-        for tool in PROXY_TOOLS {
-            let link = dir.join(tool);
-            if !link.exists() {
-                fs::hard_link(&rustup_link, &link).unwrap_or_else(|error| {
-                    panic!("hard link installed {}: {error}", link.display())
-                });
-            }
-        }
+        let cargo = real_cargo_proxy(&rustup).unwrap_or_else(|| {
+            panic!(
+                "the hosted runner must expose the actual installed $CARGO_HOME/bin/cargo                  rustup proxy for the end-to-end install case"
+            )
+        });
         eprintln!(
-            "hosted_seed_rustup: the runner exposed no installed proxy; created the hard-link \
-             fixture proxy {} from {}",
-            dir.join("cargo").display(),
-            rustup.display()
+            "hosted_seed_rustup: using the runner's installed proxy {}",
+            cargo.display()
         );
-        InstalledRustup {
-            rustup: rustup_link,
-            cargo: dir.join("cargo"),
-        }
+        InstalledRustup { rustup, cargo }
     }
 }
 
@@ -490,7 +466,24 @@ impl<'a> Fixture<'a> {
                 });
             }
         }
-        dir.join("cargo")
+        let cargo = dir.join("cargo");
+        for tool in ["cargo", "rustc", "rustdoc"] {
+            let link = dir.join(tool);
+            let metadata = fs::symlink_metadata(&link)
+                .unwrap_or_else(|error| panic!("stat symlink proxy {}: {error}", link.display()));
+            assert!(
+                metadata.file_type().is_symlink(),
+                "symlink proxy {} must be a symlink",
+                link.display()
+            );
+            assert_eq!(
+                fs::canonicalize(&link).expect("resolve symlink proxy"),
+                fs::canonicalize(&rustup_link).expect("resolve rustup copy"),
+                "symlink proxy {} must resolve to the copied rustup",
+                link.display()
+            );
+        }
+        cargo
     }
 
     fn hardlink_proxy(&self, rustup: &Path) -> PathBuf {
@@ -515,7 +508,26 @@ impl<'a> Fixture<'a> {
                 });
             }
         }
-        dir.join("cargo")
+        let cargo = dir.join("cargo");
+        let copied_metadata =
+            fs::metadata(&copied).unwrap_or_else(|error| panic!("stat rustup copy: {error}"));
+        for tool in ["cargo", "rustc", "rustdoc"] {
+            let link = dir.join(tool);
+            let metadata = fs::symlink_metadata(&link)
+                .unwrap_or_else(|error| panic!("stat hardlink proxy {}: {error}", link.display()));
+            assert!(
+                metadata.is_file() && !metadata.file_type().is_symlink(),
+                "hardlink proxy {} must be a regular file",
+                link.display()
+            );
+            assert_eq!(
+                (metadata.dev(), metadata.ino()),
+                (copied_metadata.dev(), copied_metadata.ino()),
+                "hardlink proxy {} must share the copied rustup inode",
+                link.display()
+            );
+        }
+        cargo
     }
 }
 
@@ -711,9 +723,13 @@ impl Fixture<'_> {
             .cargo
             .parent()
             .expect("installed proxy cargo has a parent");
+        let resolution_home = isolated.case.join("rustup-resolve-cargo-home");
+        fs::create_dir_all(&resolution_home)
+            .unwrap_or_else(|error| panic!("create resolver CARGO_HOME: {error}"));
         let output = self
             .command(&self.installed.rustup, isolated, tool_bin, None)
             .current_dir(cwd)
+            .env("CARGO_HOME", &resolution_home)
             .args(["which", "cargo"])
             .output()
             .unwrap_or_else(|error| panic!("run rustup which cargo: {error}"));
@@ -924,6 +940,17 @@ impl Fixture<'_> {
             "an old-toolchain pin must be refused; stdout:\n{}",
             preview(&seed.stdout)
         );
+        let stderr = String::from_utf8_lossy(&seed.stderr);
+        assert!(
+            stderr.contains("package inventory requires cargo 1.100.1"),
+            "the old-pin refusal must name the modern Cargo gate; observed stderr:\n{}",
+            preview(&seed.stderr)
+        );
+        assert!(
+            stderr.contains("cargo 1.91.1"),
+            "the old-pin refusal must carry the selected 1.91.1 version; observed stderr:\n{}",
+            preview(&seed.stderr)
+        );
         assert!(
             !destination.join("target").exists() && !destination.join("target").is_symlink(),
             "a refused old-pin seed must not create a target"
@@ -953,6 +980,309 @@ impl Fixture<'_> {
         assert!(
             !destination.join("target").exists() && !destination.join("target").is_symlink(),
             "a refused layout seed must not create a target"
+        );
+    }
+
+    fn add_worktree(
+        &self,
+        isolated: &Isolated,
+        proxy_dir: &Path,
+        gitconfig: &Path,
+        repo: &Path,
+        branch: &str,
+        path: &Path,
+    ) {
+        self.git(
+            isolated,
+            proxy_dir,
+            gitconfig,
+            repo,
+            &["worktree", "add", "-q", "-b", branch, path_str(path), "HEAD"],
+        );
+    }
+
+    /// A repo-local `rust-toolchain` `path` toolchain must be refused before
+    /// any selected binary can run.
+    fn run_path_pin_refusal(&self, proxy: &Path) {
+        let isolated = self.isolate("path-pin", Toolchain::Old);
+        let proxy_dir = proxy.parent().expect("proxy has a parent");
+        let gitconfig = isolated.case.join("gitconfig");
+        fs::write(&gitconfig, "").unwrap_or_else(|error| panic!("write gitconfig: {error}"));
+        let repo = isolated.case.join("repo");
+        self.write_project(&repo, Toolchain::Modern);
+        let local = repo.join("local-toolchain");
+        let marker = isolated.case.join("path-pin-ran");
+        for tool in ["cargo", "rustc", "rustdoc"] {
+            let path = local.join("bin").join(tool);
+            fs::create_dir_all(path.parent().expect("tool parent"))
+                .unwrap_or_else(|error| panic!("create local toolchain: {error}"));
+            fs::write(
+                &path,
+                format!("#!/bin/sh\ntouch {}\nexit 0\n", marker.display()),
+            )
+            .unwrap_or_else(|error| panic!("write local toolchain script: {error}"));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                .unwrap_or_else(|error| panic!("chmod local toolchain script: {error}"));
+        }
+        fs::write(
+            repo.join("rust-toolchain.toml"),
+            format!("[toolchain]\npath = \"{}\"\n", local.display()),
+        )
+        .unwrap_or_else(|error| panic!("write path toolchain pin: {error}"));
+        self.git(&isolated, proxy_dir, &gitconfig, &repo, &["init", "-q", "-b", "main"]);
+        self.git(&isolated, proxy_dir, &gitconfig, &repo, &["add", "-A"]);
+        self.git(
+            &isolated,
+            proxy_dir,
+            &gitconfig,
+            &repo,
+            &["commit", "-q", "-m", "test(fixture): path toolchain pin"],
+        );
+        let donor = isolated.case.join("donor");
+        let destination = isolated.case.join("dst");
+        self.add_worktree(&isolated, proxy_dir, &gitconfig, &repo, "donor", &donor);
+        self.add_worktree(&isolated, proxy_dir, &gitconfig, &repo, "dst", &destination);
+        let build = self.cargo(
+            &self.modern_cargo,
+            &isolated,
+            &donor,
+            &["build", "-p", "proxy-app", "--locked", "--offline"],
+        );
+        assert!(
+            build.status.success(),
+            "path-pin donor build failed; stderr:\n{}",
+            preview(&build.stderr)
+        );
+        let seed = self.seed(&isolated, proxy_dir, proxy, &donor, &destination);
+        assert!(
+            !seed.status.success(),
+            "a repo-local rust-toolchain path must be refused; stdout:\n{}",
+            preview(&seed.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&seed.stderr);
+        assert!(
+            stderr.contains("outside the effective rustup home toolchains directory")
+                && stderr.contains("path toolchains are not trusted"),
+            "expected the path-toolchain refusal; observed stderr:\n{}",
+            preview(&seed.stderr)
+        );
+        assert!(
+            !marker.exists(),
+            "a refused path toolchain must never have executed its binaries"
+        );
+        assert!(
+            !destination.join("target").exists() && !destination.join("target").is_symlink(),
+            "a refused path-pin seed must not create a target"
+        );
+    }
+
+    fn write_settings_with_overrides(
+        &self,
+        isolated: &Isolated,
+        default: Toolchain,
+        overrides: &[(&Path, Toolchain)],
+    ) {
+        let default_name = self.toolchain_name(default);
+        let mut text =
+            format!("version = \"12\"\ndefault_toolchain = \"{default_name}\"\n\n[overrides]\n");
+        for (path, toolchain) in overrides {
+            let name = self.toolchain_name(*toolchain);
+            text.push_str(&format!("\"{}\" = \"{name}\"\n", path.display()));
+        }
+        fs::write(isolated.rustup_home.join("settings.toml"), text)
+            .unwrap_or_else(|error| panic!("write rustup override settings: {error}"));
+    }
+
+    /// A directory override that selects different toolchains for donor and
+    /// recipient must be refused even though their pin files match.
+    fn run_differing_selection_refusal(&self, proxy: &Path) {
+        let (repo, isolated, donor, destination) =
+            self.prepare("differing", Toolchain::Modern, Toolchain::Old);
+        let proxy_dir = proxy.parent().expect("proxy has a parent");
+        let gitconfig = isolated.case.join("gitconfig");
+        self.add_worktree(
+            &isolated,
+            proxy_dir,
+            &gitconfig,
+            &repo,
+            "dst",
+            &destination,
+        );
+        self.write_settings_with_overrides(
+            &isolated,
+            Toolchain::Old,
+            &[(&donor, Toolchain::Modern), (&destination, Toolchain::Old)],
+        );
+        let build = self.cargo(
+            &self.modern_cargo,
+            &isolated,
+            &donor,
+            &["build", "-p", "proxy-app", "--locked", "--offline"],
+        );
+        assert!(
+            build.status.success(),
+            "differing-selection donor build failed; stderr:\n{}",
+            preview(&build.stderr)
+        );
+        let seed = self.seed(&isolated, proxy_dir, proxy, &donor, &destination);
+        assert!(
+            !seed.status.success(),
+            "differing donor/recipient selections must be refused; stdout:\n{}",
+            preview(&seed.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&seed.stderr);
+        assert!(
+            stderr.contains("donor and recipient rustup toolchain selections differ"),
+            "expected the differing-selection refusal; observed stderr:\n{}",
+            preview(&seed.stderr)
+        );
+        assert!(
+            !destination.join("target").exists() && !destination.join("target").is_symlink(),
+            "a refused differing-selection seed must not create a target"
+        );
+    }
+
+    /// The CARGO_HOME overlap check must run before any rustup resolver child:
+    /// a sentinel that rustup startup cleanup would remove must survive.
+    fn run_overlap_before_resolve(&self, proxy: &Path) {
+        let (repo, isolated, donor, destination) =
+            self.prepare("overlap", Toolchain::Modern, Toolchain::Old);
+        let proxy_dir = proxy.parent().expect("proxy has a parent");
+        let gitconfig = isolated.case.join("gitconfig");
+        self.add_worktree(
+            &isolated,
+            proxy_dir,
+            &gitconfig,
+            &repo,
+            "dst",
+            &destination,
+        );
+        let build = self.cargo(
+            &self.modern_cargo,
+            &isolated,
+            &donor,
+            &["build", "-p", "proxy-app", "--locked", "--offline"],
+        );
+        assert!(
+            build.status.success(),
+            "overlap-case donor build failed; stderr:\n{}",
+            preview(&build.stderr)
+        );
+        let observed = donor.join("cargo-home");
+        let updater = observed.join("bin/rustup-init");
+        fs::create_dir_all(updater.parent().expect("updater parent"))
+            .unwrap_or_else(|error| panic!("create overlap CARGO_HOME: {error}"));
+        fs::write(&updater, b"review-pass sentinel")
+            .unwrap_or_else(|error| panic!("write overlap sentinel: {error}"));
+        let seed = self
+            .command(self.ferun, &isolated, proxy_dir, None)
+            .current_dir(&isolated.case)
+            .arg("seed")
+            .arg(&destination)
+            .arg("--donor")
+            .arg(&donor)
+            .arg("--cargo")
+            .arg(proxy)
+            .arg("--reuse-members")
+            .env("CARGO_HOME", &observed)
+            .output()
+            .unwrap_or_else(|error| panic!("run overlap seed: {error}"));
+        assert!(!seed.status.success(), "an overlapping CARGO_HOME must be refused");
+        let stderr = String::from_utf8_lossy(&seed.stderr);
+        assert!(
+            stderr.contains("CARGO_HOME") && stderr.contains("overlaps"),
+            "expected the overlap refusal; observed stderr:\n{}",
+            preview(&seed.stderr)
+        );
+        assert_eq!(
+            fs::read(&updater).expect("overlap sentinel survives"),
+            b"review-pass sentinel",
+            "the resolver must not run before the overlap check"
+        );
+        assert!(
+            !destination.join("target").exists() && !destination.join("target").is_symlink(),
+            "an overlap refusal must not create a target"
+        );
+    }
+
+    /// Resolve through the actual installed proxy while HOME is the real runner
+    /// home: actual Rustup settings and the real updater path must stay
+    /// untouched, and the observed CARGO_HOME sentinel must survive.
+    fn run_startup_side_effect_check(&self, proxy: &Path) {
+        let actual_home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .expect("hosted runner HOME");
+        let settings = actual_home.join(".rustup/settings.toml");
+        let settings_before = optional_file_snapshot(&settings);
+        let updater = actual_home.join(".cargo/bin/rustup-init");
+        let updater_before = optional_file_snapshot(&updater);
+
+        let case = self.root.join("startup-side-effects");
+        let observed = case.join("observed-cargo-home");
+        let sentinel = observed.join("bin/rustup-init");
+        fs::create_dir_all(sentinel.parent().expect("sentinel parent"))
+            .unwrap_or_else(|error| panic!("create observed CARGO_HOME: {error}"));
+        fs::write(&sentinel, b"observed sentinel").expect("write observed sentinel");
+        let isolated = Isolated {
+            case: case.clone(),
+            home: actual_home.clone(),
+            cargo_home: observed.clone(),
+            rustup_home: actual_home.join(".rustup"),
+        };
+        let proxy_dir = proxy.parent().expect("proxy has a parent");
+        let gitconfig = case.join("gitconfig");
+        fs::write(&gitconfig, "").expect("write gitconfig");
+        let repo = case.join("repo");
+        self.write_project(&repo, Toolchain::Modern);
+        self.git(&isolated, proxy_dir, &gitconfig, &repo, &["init", "-q", "-b", "main"]);
+        self.git(&isolated, proxy_dir, &gitconfig, &repo, &["add", "-A"]);
+        self.git(
+            &isolated,
+            proxy_dir,
+            &gitconfig,
+            &repo,
+            &["commit", "-q", "-m", "test(fixture): startup side effects"],
+        );
+        let donor = case.join("donor");
+        let destination = case.join("dst");
+        self.add_worktree(&isolated, proxy_dir, &gitconfig, &repo, "donor", &donor);
+        self.add_worktree(&isolated, proxy_dir, &gitconfig, &repo, "dst", &destination);
+        let build = self.cargo(
+            &self.modern_cargo,
+            &isolated,
+            &donor,
+            &["build", "-p", "proxy-app", "--locked", "--offline"],
+        );
+        assert!(
+            build.status.success(),
+            "side-effect donor build failed; stderr:\n{}",
+            preview(&build.stderr)
+        );
+        let seed = self.seed(&isolated, proxy_dir, proxy, &donor, &destination);
+        assert!(
+            seed.status.success(),
+            "actual-home proxy seed failed; stdout:\n{}\nstderr:\n{}",
+            preview(&seed.stdout),
+            preview(&seed.stderr)
+        );
+        assert!(
+            destination.join("target").is_dir(),
+            "actual-home proxy seed did not publish a target"
+        );
+        assert_eq!(
+            optional_file_snapshot(&settings),
+            settings_before,
+            "resolver children must not write actual Rustup settings"
+        );
+        assert_eq!(
+            optional_file_snapshot(&updater),
+            updater_before,
+            "resolver children must not remove or modify the real CARGO_HOME/bin/rustup-init"
+        );
+        assert_eq!(
+            fs::read(&sentinel).expect("observed sentinel survives"),
+            b"observed sentinel",
+            "resolver children must not touch the observed CARGO_HOME"
         );
     }
 
@@ -1044,6 +1374,20 @@ impl Fixture<'_> {
                 "a refused {key} seed must not create a target"
             );
         }
+    }
+}
+
+fn optional_file_snapshot(path: &Path) -> Option<(Vec<u8>, std::time::SystemTime)> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let modified = fs::metadata(path)
+                .unwrap_or_else(|error| panic!("stat {}: {error}", path.display()))
+                .modified()
+                .unwrap_or_else(|error| panic!("mtime {}: {error}", path.display()));
+            Some((bytes, modified))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("read {}: {error}", path.display()),
     }
 }
 

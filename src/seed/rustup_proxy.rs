@@ -192,6 +192,8 @@ fn resolve_tool(
     let mut command = Command::new(&rustup.spelling);
     command
         .current_dir(cwd)
+        // Quiet mode suppresses the release-hint state write after `which`.
+        .arg("--quiet")
         .arg("which")
         .arg(tool)
         .stdin(Stdio::null())
