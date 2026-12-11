@@ -304,15 +304,19 @@ fn retain(
 ) -> Result<(), MaintenanceError> {
     entries.sort_by(|left, right| left.name.cmp(&right.name));
     entries.dedup_by(|left, right| left.name == right.name);
-    let live = entries
-        .iter()
-        .filter(|entry| entry.name != published)
-        .filter(|entry| {
-            fstatat_leaf(store.dir.as_raw_fd(), &entry.name)
-                .map(|stat| identity_from_stat(&stat) == entry.identity)
-                .unwrap_or(false)
-        })
-        .count();
+    let mut live = 0_usize;
+    for entry in entries.iter().filter(|entry| entry.name != published) {
+        match fstatat_leaf(store.dir.as_raw_fd(), &entry.name) {
+            Ok(stat) if identity_from_stat(&stat) == entry.identity => live += 1,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(failure(format!(
+                    "cannot inspect a registered maintenance publication: {error}"
+                )));
+            }
+        }
+    }
     let excess = (live + 1).saturating_sub(keep);
     let mut kept = Vec::new();
     let mut removed = 0_usize;
