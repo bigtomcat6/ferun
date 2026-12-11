@@ -91,9 +91,22 @@ fn hosted_output_samples_are_unedited_genuine_captures_and_are_referenced() {
         let relative = sample["path"]
             .as_str()
             .unwrap_or_else(|| panic!("sample has no path: {sample:#}"));
+        // A legacy sample names its host in the path. A named capture directory
+        // (for example a G4 evidence slice) instead carries an explicit
+        // macOS/Linux platform and runner below.
         assert!(
-            relative.starts_with("macos-") || relative.starts_with("ubuntu-"),
-            "sample path must name its captured host: {relative}"
+            relative.starts_with("macos-")
+                || relative.starts_with("ubuntu-")
+                || sample["platform"]
+                    .as_str()
+                    .is_some_and(|platform| platform == "macOS" || platform == "Linux"),
+            "sample path must name its captured host or carry an explicit platform: {relative}"
+        );
+        assert!(
+            sample["platform"]
+                .as_str()
+                .is_some_and(|platform| platform == "macOS" || platform == "Linux"),
+            "sample must name its captured platform: {sample:#}"
         );
         assert!(
             !relative.contains("..") && !relative.starts_with('/'),
@@ -237,6 +250,14 @@ fn hosted_output_samples_are_unedited_genuine_captures_and_are_referenced() {
         (
             "tests/hosted_gc_loose.rs",
             "macos-26.6.1/fixture-gc-loose.stderr.log",
+        ),
+        (
+            "src/compiler.rs",
+            "g4-rustc-groups-48562648260/rustc-vV-1.100.0.txt",
+        ),
+        (
+            "src/compiler.rs",
+            "g4-rustc-groups-48562648260/rustc-vV-1.100.1.txt",
         ),
     ] {
         let text = read(source);

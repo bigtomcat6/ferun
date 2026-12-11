@@ -39,13 +39,21 @@ ferun dedupe TARGET ... --apply [--audit FILE] [--json] [--config FILE]
   hash for the same crate/class exists or because no fingerprint edge points at
   it. An explicit `gc TARGET --worktree WORKSPACE --cargo CARGO --apply` instead
   binds one already-tagged modern target to the named default Cargo producer.
-  Ferun acquires that profile's exact complete three-lock set, observes the
-  explicit Cargo binary's metadata under those held locks, and evicts only
-  complete aged incremental directories. It does not auto-discover Cargo from
-  `PATH`, does not run Cargo from a scanned path, and does not widen modern
-  whole-unit, whole-target, or quarantine cleanup. Without the
-  two binding flags, ordinary GC keeps its legacy mutation protocol and never
-  runs Cargo.
+  Ferun acquires every complete top-level profile's exact three-lock set in
+  deterministic profile path order, observes the explicit Cargo binary's
+  metadata under those held locks, and resolves that Cargo's exact actual rustc.
+  A debug+release binding retains the historic incremental/loose/quarantine/
+  legacy eligibility exactly as it was; the newly admitted profiles do not
+  gain those deletion rules. The one added eligibility is a whole rustc group:
+  complete modern whole units whose fingerprint `rustc` token differs from the
+  trusted actual compiler are removed only when every target-wide member,
+  debug and release included, is complete and its newest write is strictly
+  older than `stale_days`, and only when each member profile has its own positive
+  current-compiler whole-unit witness. Uncertainty preserves the whole group.
+  It does not auto-discover Cargo from `PATH`, does not run Cargo from a
+  scanned path, and does not widen whole-target or quarantine cleanup. Without
+  the two binding flags, ordinary GC keeps its legacy mutation protocol and
+  never runs Cargo.
   Legacy scattered artifacts, including a zero-length `lib-<crate>` marker, are
   report-only too. Candidates may still be listed with the uncertainty that
   makes them ineligible. A target whose newest build evidence is older than
@@ -190,11 +198,15 @@ ordinary mutation protocol is a legacy `deps`/`.fingerprint` tree with
 legacy-only `.cargo-lock` (plus `.cargo-artifact-lock` when Cargo left one).
 Modern artifact trees and any complete three-lock set are report-only unless
 the caller supplies the explicit `gc --worktree WORKSPACE --cargo CARGO
---apply` producer binding. That binding admits only one modern debug profile
-with the complete three-lock set and only the existing incremental-directory
-eviction. Network, unknown, split, mixed, unreadable, symlinked, or report-only
-roots are left untouched. Excludes are honored. Symlinks are never followed by
-the scanner or the platform backends.
+--apply` producer binding. That binding requires the complete three-lock set
+for every top-level profile that carries one (for example debug and release),
+holds each exact set through one observed producer proof and every recheck, and
+adds only the obsolete-rustc whole-group rule below. It never broadens the
+existing incremental-directory, modern-loose, quarantine, or legacy eligibility
+into the newly admitted profiles. Mixed legacy/modern scope vetoes the new
+group rule only; unknown, split, unreadable, symlinked, or report-only roots
+are left untouched. Excludes are honored. Symlinks are never followed by the
+scanner or the platform backends.
 
 Apply is additionally scoped before any planning or write. Every mutation root
 must be a direct, already-tagged Cargo target directory; project roots, profile
@@ -256,9 +268,11 @@ is the complete three-lock protocol is report-only under ordinary GC even when
 its artifact tree is legacy or modern, because Cargo 1.99 can retain all three
 locks after reusing a colocated directory as a split build directory; the
 refusal reason is `Cargo build/target co-location unproven`. The explicit
-`gc --worktree`/`--cargo` path acquires that exact complete set first and then
-binds the observed producer, but still admits only the incremental-directory
-eviction. Every acquired lock is checked against the exact inspection evidence
+`gc --worktree`/`--cargo` path acquires every exact complete set first in
+deterministic profile path order and then binds the observed producer. Existing
+deletion eligibility stays unchanged in the widened debug+release scope; the
+separate obsolete-rustc whole-unit rule is the only addition. Every acquired
+lock is checked against the exact inspection evidence
 carried from planning (and, on Unix, against the path itself), and the whole
 held set is re-observed immediately after acquisition and immediately before
 every write, so a lock that appears, disappears, is replaced, or changes
@@ -273,10 +287,22 @@ the same crate and class, or the absence of a fingerprint edge, is not proof
 that an older unit is dead: alternate features, flags, targets, or profiles can
 still reuse a healthy cached unit. Missing, unreadable, or incomplete
 fingerprint evidence likewise retains it. The explicit trusted producer binding
-admits the same modern profile only for complete aged incremental-directory
-eviction; whole units remain report-only. The report lists aged candidates with
-the uncertainty and zero claimed reclaim. Cargo writes fingerprint unit hashes
-as little-endian `u64` hex; Ferun parses that form for diagnostics, but an
+keeps the historic incremental-directory rule (including its unchanged
+single-profile loose-object limit) and adds one narrower whole-unit rule:
+complete modern units are grouped across the entire target by Cargo's integer
+fingerprint `rustc` token. A group whose token is not the trusted Cargo actual
+compiler's exact token is removed only when every member is complete, every
+member profile has its own complete current-compiler whole-unit witness, no
+member belongs to an unbound or mixed profile, and the newest write across every
+member in debug and release is strictly older than `stale_days`. The token is
+recomputed from raw `rustc -vV` with Cargo's exact `rustc-stable-hash 0.1.2`
+algorithm. A missing/unreadable/multiple token, a young sibling, an unproven
+profile, or any group-member mismatch preserves the whole group with zero
+claimed reclaim. Audit rows are independently counted per completed member;
+unattempted members after a first error are recorded as skipped, and no group
+rollback is attempted. The report lists other aged candidates with the
+uncertainty and zero claimed reclaim. Cargo writes fingerprint unit hashes as
+little-endian `u64` hex; Ferun parses that form for diagnostics, but an
 incomplete graph is never used as deletion authority.
 
 Legacy scattered artifacts, including a zero-length `lib-<crate>` fingerprint

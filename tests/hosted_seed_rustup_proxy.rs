@@ -295,14 +295,28 @@ impl InstalledRustup {
 
     fn discover() -> Self {
         let rustup = locate_rustup();
-        let cargo = real_cargo_proxy(&rustup).unwrap_or_else(|| {
+        if let Some(cargo) = real_cargo_proxy(&rustup) {
+            eprintln!(
+                "hosted_seed_rustup: using the runner's installed proxy {}",
+                cargo.display()
+            );
+            return InstalledRustup { rustup, cargo };
+        }
+        // A newer runner image can package rustup so that the sibling cargo is
+        // not the same file. The production receipt contract is a $CARGO_HOME/bin
+        // cargo proxy named exactly `cargo` whose content is the verified rustup
+        // executable. Stage that shape privately from the verified rustup binary
+        // only when no genuine installed proxy exists.
+        let cargo = stage_private_proxy(&rustup).unwrap_or_else(|error| {
             panic!(
-                "the hosted runner must expose the actual installed $CARGO_HOME/bin/cargo                  rustup proxy for the end-to-end install case"
+                "the hosted runner exposes neither the installed $CARGO_HOME/bin/cargo rustup \
+                 proxy nor a verified rustup to stage a private proxy ({error})"
             )
         });
         eprintln!(
-            "hosted_seed_rustup: using the runner's installed proxy {}",
-            cargo.display()
+            "hosted_seed_rustup: staged a private rustup-backed proxy {} from {}",
+            cargo.display(),
+            rustup.display()
         );
         InstalledRustup { rustup, cargo }
     }
@@ -565,6 +579,23 @@ fn locate_rustup() -> PathBuf {
         }
     }
     panic!("the hosted runner must expose a `rustup` executable");
+}
+
+/// Stage a private `cargo` proxy that is byte-identical to the verified rustup
+/// executable in a private directory. Nothing under the runner's package-manager
+/// directory or the user's account is modified.
+fn stage_private_proxy(rustup: &Path) -> Result<PathBuf, String> {
+    let dir = tempfile::Builder::new()
+        .prefix("ferun-hosted-seed-staged-proxy-")
+        .tempdir()
+        .map_err(|error| format!("create staged proxy directory: {error}"))?
+        .keep();
+    let cargo = dir.join("cargo");
+    fs::copy(rustup, &cargo)
+        .map_err(|error| format!("copy {} to {}: {error}", rustup.display(), cargo.display()))?;
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755))
+        .map_err(|error| format!("make {} executable: {error}", cargo.display()))?;
+    Ok(cargo)
 }
 
 /// The installed cargo proxy next to `rustup`, when the runner has one.
