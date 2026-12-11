@@ -515,11 +515,22 @@ fn maintenance_g4(ferun: &Path, cargo: &Path, inputs: &Path, cargo_home: &Path) 
     let report = parse_report(&output);
     assert_eq!(report["schema"], "ferun.maintenance/v1", "{report:#?}");
     let row = &report["targets"][0];
-    assert_eq!(row["gc"]["status"], "applied", "{report:#?}");
+    // Ordinary scoped GC is now the pre-G4 single-top-level-profile path:
+    // a debug+release target is a normal multi-profile refusal, not a G4
+    // failure. G4 still runs independently before it and must be read from
+    // its own outcome.
+    assert_eq!(
+        row["gc"]["status"], "refused",
+        "ordinary scoped GC must not silently become a multi-profile apply: {report:#?}"
+    );
     assert_eq!(row["gc"]["totals"]["evicted"]["items"], 0, "{report:#?}");
     assert!(
         row["gc"].get("g4").is_none(),
         "ordinary child must not repeat G4"
+    );
+    assert_eq!(
+        row["outcomes"][0]["outcome"], "refused",
+        "the normal multi-profile refusal is the ordinary child's real outcome: {report:#?}"
     );
     assert_eq!(
         row["outcomes"][1]["outcome"], "refused-no-change",

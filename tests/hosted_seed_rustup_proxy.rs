@@ -6,34 +6,19 @@
 //! Cargo probe, instead of selecting the proxy's sibling `rustc` and silently
 //! using the ambient default toolchain.
 //!
-//! It is inert when none of its fixture variables are present, so an ordinary
-//! desktop test run skips it. The hosted macOS verify lane exports
-//! `FERUN_FIXTURE_ROOT`, `FERUN_FIXTURE_MODERN_CARGO` (1.100.1), and
-//! `FERUN_FIXTURE_LEGACY_CARGO` (1.91.1), so the ordinary `cargo test` there
-//! runs the regression. Explicit invocation is also supported:
+//! The hosted macOS verify job explicitly runs this ignored test after
+//! provisioning APFS, pinned toolchains, and the real rustup installation.
+//! Ordinary test runs never provision rustup or run this regression.
 //!
-//! ```sh
-//! FERUN_HOSTED_SEED_RUSTUP=1 GITHUB_ACTIONS=true \
-//! FERUN_HOSTED_TEST_VOLUME="$FERUN_FIXTURE_ROOT" \
-//! FERUN_HOSTED_SEED_PROXY_CARGO="$HOME/.rustup/toolchains/1.100.1-aarch64-apple-darwin/bin/cargo" \
-//! FERUN_HOSTED_SEED_PROXY_OLD_CARGO="$HOME/.rustup/toolchains/1.91.1-aarch64-apple-darwin/bin/cargo" \
-//! FERUN_HOSTED_SOURCE_ROOT="$PWD" FERUN_HOSTED_BINARY="$PWD/target/debug/ferun" \
-//! cargo test --test hosted_seed_rustup_proxy -- --nocapture
-//! ```
-//!
-//! An explicit request must also set `GITHUB_ACTIONS=true`; it cannot silently
-//! skip.
-//!
-//! Every phase builds its own disposable HOME whose private rustup home defaults
-//! to the *ambient* toolchain and contains copies of the real installed toolchains. A
-//! project `rust-toolchain.toml` pin then differs from the default on purpose:
+//! Each phase uses a disposable HOME with copies of the real installed toolchains.
+//! The project `rust-toolchain.toml` pin differs from the default on purpose:
 //! a 1.100.1 project must succeed through the proxy, and a 1.91.1 project must
 //! select 1.91.1 and then be refused by the seed's modern Cargo version gate
 //! before any target is created.
 //!
-//! Both proxy shapes are tested using copies of the real rustup binary under
-//! trusted fixture directories, independent of the runner's package-manager
-//! directory permissions. `RUSTUP_TOOLCHAIN` and `RUSTUP_HOME` must still be refused.
+//! The real installed proxy is the primary case; a fixture-created proxy of the
+//! other link shape is a separate supplement. `RUSTUP_TOOLCHAIN` and
+//! `RUSTUP_HOME` must still be refused.
 
 #![cfg(target_os = "macos")]
 
@@ -53,13 +38,10 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Output;
 
-const VOLUME_ENV: &str = "FERUN_HOSTED_TEST_VOLUME";
-const MODERN_CARGO_ENV: &str = "FERUN_HOSTED_SEED_PROXY_CARGO";
-const OLD_CARGO_ENV: &str = "FERUN_HOSTED_SEED_PROXY_OLD_CARGO";
-const BINARY_ENV: &str = "FERUN_HOSTED_BINARY";
-const SOURCE_ROOT_ENV: &str = "FERUN_HOSTED_SOURCE_ROOT";
-const HOSTED_REQUEST_ENV: &str = "FERUN_HOSTED_SEED_RUSTUP";
-const KEEP_ENV: &str = "FERUN_HOSTED_TEST_KEEP";
+const VOLUME_ENV: &str = "FERUN_FIXTURE_ROOT";
+const MODERN_CARGO_ENV: &str = "FERUN_FIXTURE_MODERN_CARGO";
+const OLD_CARGO_ENV: &str = "FERUN_FIXTURE_LEGACY_CARGO";
+const PROXY_HOME_ENV: &str = "FERUN_FIXTURE_RUSTUP_CARGO_HOME";
 
 const MODERN_VERSION: &str = "1.100.1";
 const OLD_VERSION: &str = "1.91.1";
@@ -186,32 +168,38 @@ impl Toolchain {
 }
 
 #[test]
+#[ignore = "requires the macOS verify job's isolated official rustup installation and APFS fixture"]
 fn installed_rustup_proxy_selects_the_worktree_pin_and_refuses_the_old_pin() {
-    let Some(names) = hosted_seed_vars() else {
-        eprintln!(
-            "skipping: set {HOSTED_REQUEST_ENV}=1 with {VOLUME_ENV}/{MODERN_CARGO_ENV}/\
-             {OLD_CARGO_ENV}, or run on a hosted macOS fixture job that exports \
-             FERUN_FIXTURE_ROOT/FERUN_FIXTURE_MODERN_CARGO/FERUN_FIXTURE_LEGACY_CARGO"
-        );
-        return;
-    };
-    if std::env::var_os(HOSTED_REQUEST_ENV).is_some() {
-        assert_eq!(
-            std::env::var("GITHUB_ACTIONS").as_deref(),
-            Ok("true"),
-            "{HOSTED_REQUEST_ENV}=1 requires GITHUB_ACTIONS=true; a requested hosted run cannot \
-             silently skip"
-        );
-    }
-    let volume = required_canonical_dir(names.volume);
+    assert_eq!(
+        std::env::var("GITHUB_ACTIONS").as_deref(),
+        Ok("true"),
+        "this regression requires the hosted macOS verify job"
+    );
+    let volume = required_canonical_dir(VOLUME_ENV);
     require_dedicated_apfs_mount(&volume);
-    let modern = required_canonical_executable(names.modern);
-    let old = required_canonical_executable(names.old);
+    let cargo_home = required_canonical_dir(PROXY_HOME_ENV);
+    assert!(
+        cargo_home != volume && cargo_home.starts_with(&volume),
+        "{PROXY_HOME_ENV} must be inside the disposable APFS fixture"
+    );
+    let installed = InstalledRustup {
+        cargo: cargo_home.join("bin/cargo"),
+        rustup: cargo_home.join("bin/rustup"),
+        cargo_home,
+    };
+    let is_symlink = installed.proxy_is_symlink();
+    eprintln!(
+        "hosted_seed_rustup: real installed proxy {} is a {}",
+        installed.cargo.display(),
+        if is_symlink { "symlink" } else { "hardlink" }
+    );
+
+    let modern = required_canonical_executable(MODERN_CARGO_ENV);
+    let old = required_canonical_executable(OLD_CARGO_ENV);
     assert_pinned_cargo(&modern, MODERN_VERSION);
     assert_pinned_cargo(&old, OLD_VERSION);
-    let ferun = hosted_binary();
-
-    let mut root_dir = tempfile::Builder::new()
+    let ferun = Path::new(env!("CARGO_BIN_EXE_ferun"));
+    let root_dir = tempfile::Builder::new()
         .prefix("ferun-hosted-seed-rustup-")
         .tempdir_in(&volume)
         .unwrap_or_else(|error| {
@@ -220,60 +208,63 @@ fn installed_rustup_proxy_selects_the_worktree_pin_and_refuses_the_old_pin() {
                 volume.display()
             )
         });
-    if std::env::var_os(KEEP_ENV).as_deref() == Some(OsStr::new("1")) {
-        root_dir.disable_cleanup(true);
-        eprintln!(
-            "hosted_seed_rustup: keeping fixture {} ({KEEP_ENV}=1)",
-            root_dir.path().display()
-        );
-    }
     let root = fs::canonicalize(root_dir.path()).expect("canonicalize fixture root");
-    let installed = InstalledRustup::discover();
-    let shape = installed.prove_proxy_shape();
-    eprintln!(
-        "hosted_seed_rustup: real installed proxy {} is a {shape}",
-        installed.cargo.display()
-    );
-    let fixture = Fixture::new(&root, &ferun, &modern, &old, installed);
+    let fixture = Fixture::new(&root, ferun, &modern, &old, installed);
     eprintln!("hosted_seed_rustup: disposable fixture {}", root.display());
 
-    // Exercise the actual install/receipt/hook path with real rustup binaries
-    // staged in scratch, not with the runner's group-writable Homebrew prefix.
-    let symlink = fixture.symlink_proxy(&fixture.installed.rustup);
+    let installed = &fixture.installed.cargo;
     fixture.run_seeded(
-        "symlink-modern",
+        "installed-modern",
         Toolchain::Modern,
         Toolchain::Old,
-        &symlink,
+        installed,
     );
-    fixture.run_refusal("symlink-old", Toolchain::Old, Toolchain::Modern, &symlink);
-    fixture.refuse_rustup_env(&symlink);
-    fixture.run_path_pin_refusal(&symlink);
-    fixture.run_differing_selection_refusal(&symlink);
-    fixture.run_overlap_before_resolve(&symlink);
-    fixture.run_startup_side_effect_check(&symlink);
+    fixture.run_refusal(
+        "installed-old",
+        Toolchain::Old,
+        Toolchain::Modern,
+        installed,
+    );
+    fixture.refuse_rustup_env(installed);
+    fixture.run_path_pin_refusal(installed);
+    fixture.run_differing_selection_refusal(installed);
+    fixture.run_overlap_before_resolve(installed);
+    fixture.run_startup_side_effect_check(installed);
 
-    let hardlink = fixture.hardlink_proxy(&fixture.installed.rustup);
-    fixture.run_seeded(
-        "hardlink-modern",
-        Toolchain::Modern,
-        Toolchain::Old,
-        &hardlink,
-    );
+    let (label, alternate) = if is_symlink {
+        (
+            "fixture-hardlink",
+            fixture.hardlink_proxy(&fixture.installed.rustup),
+        )
+    } else {
+        (
+            "fixture-symlink",
+            fixture.symlink_proxy(&fixture.installed.rustup),
+        )
+    };
+    fixture.run_seeded(label, Toolchain::Modern, Toolchain::Old, &alternate);
 }
 
-/// The runner's real rustup installation and its installed `cargo` proxy.
+/// The official rustup installation provisioned by the hosted workflow.
 struct InstalledRustup {
+    cargo_home: PathBuf,
     rustup: PathBuf,
     cargo: PathBuf,
 }
 
 impl InstalledRustup {
-    fn prove_proxy_shape(&self) -> &'static str {
+    fn proxy_is_symlink(&self) -> bool {
+        let bin = self.cargo_home.join("bin");
+        assert!(
+            fs::symlink_metadata(&bin).is_ok_and(|metadata| metadata.is_dir()),
+            "{} must be the installed bin directory, not a symlink",
+            bin.display()
+        );
         let metadata = fs::symlink_metadata(&self.cargo)
             .unwrap_or_else(|error| panic!("stat {}: {error}", self.cargo.display()));
         let rustup_metadata = fs::metadata(&self.rustup)
             .unwrap_or_else(|error| panic!("stat {}: {error}", self.rustup.display()));
+        assert!(rustup_metadata.is_file() && rustup_metadata.mode() & 0o111 != 0);
         if metadata.file_type().is_symlink() {
             assert_eq!(
                 fs::canonicalize(&self.cargo).expect("resolve installed cargo proxy"),
@@ -281,7 +272,7 @@ impl InstalledRustup {
                 "the installed {} symlink must resolve to rustup",
                 self.cargo.display()
             );
-            "symlink"
+            true
         } else {
             assert_eq!(
                 (metadata.dev(), metadata.ino()),
@@ -289,36 +280,8 @@ impl InstalledRustup {
                 "the installed {} must be a hard link to rustup",
                 self.cargo.display()
             );
-            "hardlink"
+            false
         }
-    }
-
-    fn discover() -> Self {
-        let rustup = locate_rustup();
-        if let Some(cargo) = real_cargo_proxy(&rustup) {
-            eprintln!(
-                "hosted_seed_rustup: using the runner's installed proxy {}",
-                cargo.display()
-            );
-            return InstalledRustup { rustup, cargo };
-        }
-        // A newer runner image can package rustup so that the sibling cargo is
-        // not the same file. The production receipt contract is a $CARGO_HOME/bin
-        // cargo proxy named exactly `cargo` whose content is the verified rustup
-        // executable. Stage that shape privately from the verified rustup binary
-        // only when no genuine installed proxy exists.
-        let cargo = stage_private_proxy(&rustup).unwrap_or_else(|error| {
-            panic!(
-                "the hosted runner exposes neither the installed $CARGO_HOME/bin/cargo rustup \
-                 proxy nor a verified rustup to stage a private proxy ({error})"
-            )
-        });
-        eprintln!(
-            "hosted_seed_rustup: staged a private rustup-backed proxy {} from {}",
-            cargo.display(),
-            rustup.display()
-        );
-        InstalledRustup { rustup, cargo }
     }
 }
 
@@ -544,81 +507,6 @@ struct Isolated {
     rustup_home: PathBuf,
 }
 
-fn locate_rustup() -> PathBuf {
-    let mut candidates = Vec::new();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    if let Some(cargo_home) = std::env::var_os("CARGO_HOME").map(PathBuf::from) {
-        candidates.push(cargo_home.join("bin/rustup"));
-    }
-    if let Some(home) = &home {
-        candidates.push(home.join(".cargo/bin/rustup"));
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        for directory in std::env::split_paths(&path) {
-            candidates.push(directory.join("rustup"));
-        }
-    }
-    candidates.sort();
-    candidates.dedup();
-    // Prefer a directory that already carries the installed cargo proxy.
-    for candidate in &candidates {
-        if candidate.file_name() == Some(OsStr::new("rustup"))
-            && candidate.is_file()
-            && real_cargo_proxy(candidate).is_some()
-        {
-            return candidate.clone();
-        }
-    }
-    for candidate in candidates {
-        if candidate.file_name() == Some(OsStr::new("rustup"))
-            && candidate.is_file()
-            && fs::metadata(&candidate)
-                .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
-        {
-            return candidate;
-        }
-    }
-    panic!("the hosted runner must expose a `rustup` executable");
-}
-
-/// Stage a private `cargo` proxy with the exact installed proxy shape: a
-/// hardlink to the verified rustup executable, or a symlink when the scratch
-/// filesystem is on another device. A plain copy is never accepted by the
-/// strict installed-proxy check. Nothing under the runner's package-manager
-/// directory or the user's account is modified.
-fn stage_private_proxy(rustup: &Path) -> Result<PathBuf, String> {
-    let dir = tempfile::Builder::new()
-        .prefix("ferun-hosted-seed-staged-proxy-")
-        .tempdir()
-        .map_err(|error| format!("create staged proxy directory: {error}"))?
-        .keep();
-    let cargo = dir.join("cargo");
-    if fs::hard_link(rustup, &cargo).is_err() {
-        std::os::unix::fs::symlink(rustup, &cargo).map_err(|error| {
-            format!(
-                "link staged proxy {} to {}: {error}",
-                cargo.display(),
-                rustup.display()
-            )
-        })?;
-    }
-    Ok(cargo)
-}
-
-/// The installed cargo proxy next to `rustup`, when the runner has one.
-fn real_cargo_proxy(rustup: &Path) -> Option<PathBuf> {
-    let cargo = rustup.parent()?.join("cargo");
-    if !cargo.is_file() {
-        return None;
-    }
-    let rustup_metadata = fs::metadata(rustup).ok()?;
-    let cargo_metadata = fs::metadata(&cargo).ok()?;
-    let same_identity = rustup_metadata.dev() == cargo_metadata.dev()
-        && rustup_metadata.ino() == cargo_metadata.ino();
-    let same_target = fs::canonicalize(&cargo).ok()? == fs::canonicalize(rustup).ok()?;
-    (same_identity || same_target).then_some(cargo)
-}
-
 fn real_rustup_home(concrete_cargo: &Path) -> Option<PathBuf> {
     let toolchains = concrete_cargo.parent()?.parent()?.parent()?;
     if toolchains.file_name() != Some(OsStr::new("toolchains")) {
@@ -729,8 +617,7 @@ impl Fixture<'_> {
         (repo, isolated, donor, destination)
     }
 
-    /// Run one concrete Cargo selected by the same rustup resolution the seed
-    /// uses. Builds never depend on hand-created proxies dispatching `cargo`.
+    /// Run the installed proxy or a concrete Cargo, never a fabricated proxy.
     fn cargo(&self, cargo: &Path, isolated: &Isolated, cwd: &Path, args: &[&str]) -> Output {
         let tool_bin = cargo
             .parent()
@@ -783,7 +670,11 @@ impl Fixture<'_> {
             MODERN_VERSION,
             "run_seeded is the modern case"
         );
-        let (_repo, isolated, donor, _destination) = self.prepare(label, project, ambient);
+        let (_repo, mut isolated, donor, _destination) = self.prepare(label, project, ambient);
+        let uses_installed_proxy = proxy == self.installed.cargo;
+        if uses_installed_proxy {
+            isolated.cargo_home = self.installed.cargo_home.clone();
+        }
         let proxy_dir = proxy.parent().expect("proxy has a parent");
         let gitconfig = isolated.case.join("gitconfig");
 
@@ -797,7 +688,11 @@ impl Fixture<'_> {
         let donor_cargo = self.rustup_which_cargo(&isolated, &donor);
         assert_pinned_cargo(&donor_cargo, Toolchain::Modern.version());
         let build = self.cargo(
-            &donor_cargo,
+            if uses_installed_proxy {
+                proxy
+            } else {
+                &donor_cargo
+            },
             &isolated,
             &donor,
             &["build", "-p", "proxy-app", "--locked", "--offline"],
@@ -851,14 +746,19 @@ impl Fixture<'_> {
             &fs::read(&report.receipt).unwrap_or_else(|error| panic!("read receipt: {error}")),
         )
         .unwrap_or_else(|error| panic!("parse receipt: {error}"));
+        let receipt_cargo = Path::new(receipt["cargo"].as_str().expect("receipt Cargo path"));
         assert_eq!(
-            receipt["cargo"],
-            path_str(proxy),
-            "the receipt must pin the installed proxy Cargo"
+            receipt_cargo, proxy,
+            "the receipt must pin the exact proxy spelling"
+        );
+        eprintln!(
+            "hosted_seed_rustup: {label} receipt {} pins {}",
+            report.receipt.display(),
+            receipt_cargo.display()
         );
         assert!(
             report.hook.hook_path.is_file(),
-            "the managed post-commit hook was not written at {}",
+            "the managed post-checkout hook was not written at {}",
             report.hook.hook_path.display()
         );
 
@@ -909,12 +809,21 @@ impl Fixture<'_> {
         let recipient_cargo = self.rustup_which_cargo(&isolated, &hooked);
         assert_pinned_cargo(&recipient_cargo, Toolchain::Modern.version());
         let recipient = self.cargo(
-            &recipient_cargo,
+            if uses_installed_proxy {
+                receipt_cargo
+            } else {
+                &recipient_cargo
+            },
             &isolated,
             &hooked,
             &["build", "-p", "proxy-app", "--locked", "--offline", "-v"],
         );
         assert_recipient_fresh(&recipient);
+        eprintln!(
+            "hosted_seed_rustup: {label} hook published a seeded target; recipient build:\n{}{}",
+            preview(&recipient.stdout),
+            preview(&recipient.stderr)
+        );
     }
 
     /// A 1.91.1 project pin must select 1.91.1 through the proxy and then be
@@ -972,8 +881,8 @@ impl Fixture<'_> {
         );
         let stderr = String::from_utf8_lossy(&seed.stderr);
         assert!(
-            stderr.contains("package inventory requires cargo 1.100.1"),
-            "the old-pin refusal must name the modern Cargo gate; observed stderr:\n{}",
+            stderr.contains("package inventory requires a supported stable Cargo"),
+            "the old-pin refusal must name the supported stable Cargo gate; observed stderr:\n{}",
             preview(&seed.stderr)
         );
         assert!(
@@ -1413,42 +1322,6 @@ fn assert_recipient_fresh(output: &Output) {
     );
 }
 
-struct HostedNames {
-    volume: &'static str,
-    modern: &'static str,
-    old: &'static str,
-}
-
-fn hosted_seed_vars() -> Option<HostedNames> {
-    let explicit = [VOLUME_ENV, MODERN_CARGO_ENV, OLD_CARGO_ENV];
-    if explicit.iter().any(|name| std::env::var_os(name).is_some()) {
-        for name in explicit {
-            assert!(
-                std::env::var_os(name).is_some(),
-                "{name} is required when any explicit rustup proxy fixture variable is set"
-            );
-        }
-        return Some(HostedNames {
-            volume: VOLUME_ENV,
-            modern: MODERN_CARGO_ENV,
-            old: OLD_CARGO_ENV,
-        });
-    }
-    let fixture = [
-        "FERUN_FIXTURE_ROOT",
-        "FERUN_FIXTURE_MODERN_CARGO",
-        "FERUN_FIXTURE_LEGACY_CARGO",
-    ];
-    if fixture.iter().all(|name| std::env::var_os(name).is_some()) {
-        return Some(HostedNames {
-            volume: "FERUN_FIXTURE_ROOT",
-            modern: "FERUN_FIXTURE_MODERN_CARGO",
-            old: "FERUN_FIXTURE_LEGACY_CARGO",
-        });
-    }
-    None
-}
-
 fn required_canonical_dir(name: &str) -> PathBuf {
     let raw = std::env::var_os(name)
         .unwrap_or_else(|| panic!("{name} is required for this requested hosted regression"));
@@ -1490,21 +1363,6 @@ fn required_canonical_executable(name: &str) -> PathBuf {
         canonical.display()
     );
     canonical
-}
-
-fn hosted_binary() -> PathBuf {
-    match std::env::var_os(BINARY_ENV) {
-        Some(value) => {
-            let path = PathBuf::from(value);
-            assert!(
-                path.is_absolute() && path.is_file(),
-                "{BINARY_ENV} must name the built Ferun binary, got {}",
-                path.display()
-            );
-            path
-        }
-        None => PathBuf::from(env!("CARGO_BIN_EXE_ferun")),
-    }
 }
 
 fn has_relative_components(path: &Path) -> bool {
@@ -1552,10 +1410,8 @@ fn require_dedicated_apfs_mount(volume: &Path) {
         "{VOLUME_ENV}={} is a system/host volume, not a disposable fixture",
         mount_path.display()
     );
-    let repository = match std::env::var_os(SOURCE_ROOT_ENV) {
-        Some(value) => canonical_dir(&PathBuf::from(value), SOURCE_ROOT_ENV),
-        None => fs::canonicalize(env!("CARGO_MANIFEST_DIR")).expect("canonicalize source root"),
-    };
+    let repository =
+        fs::canonicalize(env!("CARGO_MANIFEST_DIR")).expect("canonicalize source root");
     assert!(
         !repository.starts_with(volume) && !volume.starts_with(&repository),
         "{VOLUME_ENV}={} must be disjoint from the Ferun source root {}",

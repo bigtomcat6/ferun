@@ -252,6 +252,10 @@ impl<'a> ScopeMode<'a> {
 struct HeldProfile {
     evidence: LockEvidence,
     identity: DirectoryIdentity,
+    /// Pre-existing incremental directory identity recorded before any G4
+    /// mutation. `None` when it did not exist at planning. This is the only
+    /// legacy marker a fully evacuated originally-modern profile may retain.
+    incremental_at_plan: Option<DirIdentity>,
 }
 
 /// Exact lock-first evidence carried through planning and mutation.
@@ -427,8 +431,9 @@ pub fn run_trusted(
         ),
         Err(error) => return Err(error),
     };
-    if !g4.complete || (!report.complete && g4.totals.planned.items != 0) {
-        report.refusal = None;
+    if !g4.complete
+        || (!report.complete && report.refusal.is_none() && g4.totals.planned.items != 0)
+    {
         report.status = RunStatus::Incomplete;
         report.mark_incomplete("see separate G4 and ordinary GC outcomes".to_owned());
     }
@@ -471,7 +476,7 @@ pub(crate) fn run_g4_only(
         let pre_lock = inventory::discover(&resolved.targets, &config.excludes)
             .map_err(|error| error.to_string())?;
         let checked = require_exact_target(target_root, worktree, resolved, &pre_lock)?;
-        let held = acquire_held_target(checked, &pre_lock.targets[0])?;
+        let mut held = acquire_held_target(checked, &pre_lock.targets[0])?;
         let fresh = inventory::discover(
             std::slice::from_ref(&held.target.scan_root),
             &config.excludes,
@@ -482,6 +487,16 @@ pub(crate) fn run_g4_only(
         };
         check_group_target_identity(&held, target)?;
         validate_fresh_held_inventory(target, &held.profiles)?;
+        // Record the durable anchor of every pre-existing incremental
+        // directory while no G4 write has happened. A later fully evacuated
+        // profile may only score legacy when that exact same directory is the
+        // sole remaining legacy marker; G4 never mutates it.
+        for profile in &target.profiles {
+            let Some(held_profile) = held.profiles.get_mut(&profile.path) else {
+                continue;
+            };
+            held_profile.incremental_at_plan = record_incremental_anchor(&profile.path)?;
+        }
         revalidate_held_set_before_write(&held.locks).map_err(|error| error.to_string())?;
         Ok((held, fresh))
     };
@@ -713,49 +728,144 @@ fn prepare_held_scope(
     let checked_target =
         require_exact_target(&input.target_root, &input.worktree, resolved, inventory)?;
     verify_invocation_association(input, invocation)?;
-    let filesystem = acquire_held_target(checked_target, &inventory.targets[0])?;
-    let proof = crate::cargo_scope::prove(&filesystem.target.scope_request(invocation)).map_err(
-        |error| {
-            format!(
-                "Cargo metadata scope proof refused while holding {} complete profile lock \
-             set(s) ({}): {error}",
-                filesystem.profiles.len(),
-                error.reason_code()
-            )
-        },
-    )?;
-    verify_proof_binding(&proof, &filesystem.target, &input.worktree)?;
-    for (profile, held_profile) in &filesystem.profiles {
-        if !held_profile
-            .identity
-            .still_matches(profile)
-            .map_err(|error| error.to_string())?
-        {
-            return Err(format!(
-                "profile directory identity changed while proving scope: {}",
-                profile.display()
-            )
-            .into());
-        }
-        if let Some(marker) = profile_split_marker(profile)? {
-            return Err(GcRefusal::new(
-                RefusalReason::ScopeProofUnavailable,
-                format!(
-                    "reused or split build directory marker appeared at {} while proving scope",
-                    marker.display()
-                ),
-            ));
-        }
-    }
-    revalidate_held_set_before_write(&filesystem.locks).map_err(|error| {
+    let target = inventory.targets.first().ok_or_else(|| {
         GcRefusal::new(
-            RefusalReason::LockUnavailable,
-            format!("held lock evidence changed while proving Cargo scope: {error}"),
+            RefusalReason::ScopeMismatch,
+            "no Cargo target root was discovered",
         )
     })?;
-    Ok(HeldScope { proof, filesystem })
+    // Restore the ordinary pre-G4 admission rule: exactly one top-level
+    // profile may carry the complete three-lock set. Zero is legacy fallback
+    // or refusal; more than one is an ambiguity that stays report-only. The
+    // all-profile binding belongs only to the internal G4 path.
+    let mut candidates = Vec::new();
+    for profile in &target.profiles {
+        if profile.target_triple.is_some() {
+            continue;
+        }
+        match crate::lock::inspect(&profile.path) {
+            Ok(evidence) if evidence.kind() == crate::lock::ProfileLockKind::Complete => {
+                candidates.push((profile, evidence));
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+    let (profile, evidence) = match candidates.len() {
+        0 => {
+            if positive_legacy_target(target) {
+                return Err(GcRefusal::new(
+                    RefusalReason::LegacyLayout,
+                    "explicit target is a positive legacy layout; the lock-first modern scope path                      withheld it so a target-only ordinary run may proceed",
+                ));
+            }
+            return Err(GcRefusal::new(
+                RefusalReason::LockUnavailable,
+                "no profile in the explicit target carries the complete three-lock protocol",
+            ));
+        }
+        1 => candidates.pop().expect("one candidate"),
+        _ => {
+            return Err(GcRefusal::new(
+                RefusalReason::ScopeProofUnavailable,
+                "multiple profiles carry the complete three-lock protocol; the exact profile                  identity is ambiguous",
+            ));
+        }
+    };
+    if filesystem_safety(&profile.path) != FilesystemSafety::Local {
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            format!(
+                "profile {} is not on a recognized local filesystem",
+                profile.path.display()
+            ),
+        ));
+    }
+    if let Some(marker) = profile_split_marker(&profile.path)? {
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            format!(
+                "reused or split build directory marker at {}; a complete lock set does not prove one producer root",
+                marker.display()
+            ),
+        ));
+    }
+    let profile_before = DirectoryIdentity::of_dir(&profile.path).map_err(|error| {
+        format!(
+            "cannot establish profile directory identity for {}: {error}",
+            profile.path.display()
+        )
+    })?;
+    let locks = vec![
+        crate::lock::lock_complete_profile_with_evidence(&profile.path, &evidence).map_err(
+            |error| {
+                format!(
+                    "cannot acquire the complete three-lock set for {}: {error}",
+                    profile.path.display()
+                )
+            },
+        )?,
+    ];
+    if DirectoryIdentity::of_dir(&profile.path).map_err(|error| {
+        format!(
+            "cannot re-establish profile directory identity for {}: {error}",
+            profile.path.display()
+        )
+    })? != profile_before
+    {
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            "profile directory identity changed while acquiring the locks",
+        ));
+    }
+    let proof =
+        crate::cargo_scope::prove(&checked_target.scope_request(invocation)).map_err(|error| {
+            format!(
+                "Cargo metadata scope proof refused ({}): {error}",
+                error.reason_code()
+            )
+        })?;
+    verify_proof_binding(&proof, &checked_target, &input.worktree)?;
+    if DirectoryIdentity::of_dir(&profile.path).map_err(|error| {
+        format!(
+            "cannot re-establish profile directory identity for {}: {error}",
+            profile.path.display()
+        )
+    })? != profile_before
+    {
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            "profile directory identity changed while proving scope",
+        ));
+    }
+    let held_target = HeldTarget {
+        target: checked_target,
+        locks,
+        profiles: BTreeMap::from([(
+            profile.path.clone(),
+            HeldProfile {
+                evidence,
+                identity: profile_before,
+                incremental_at_plan: None,
+            },
+        )]),
+        group_unit_dirs: BTreeMap::new(),
+    };
+    crate::lock::revalidate_held_set_before_write(&held_target.locks).map_err(|error| {
+        GcRefusal::new(
+            RefusalReason::LockUnavailable,
+            format!("held lock identities changed while proving Cargo scope: {error}"),
+        )
+    })?;
+    Ok(HeldScope {
+        proof,
+        filesystem: held_target,
+    })
 }
 
+/// Acquire every complete top-level profile for the internal G4 path only.
+///
+/// This all-profile binding is not the ordinary scoped admission rule: the
+/// ordinary `--worktree`/`--cargo` path admits exactly one complete profile.
 fn acquire_held_target(
     checked_target: CheckedTarget,
     target: &Target,
@@ -904,7 +1014,16 @@ fn acquire_held_target(
 
     let profiles = candidates
         .into_iter()
-        .map(|(profile, (evidence, identity))| (profile, HeldProfile { evidence, identity }))
+        .map(|(profile, (evidence, identity))| {
+            (
+                profile,
+                HeldProfile {
+                    evidence,
+                    identity,
+                    incremental_at_plan: None,
+                },
+            )
+        })
         .collect();
     Ok(HeldTarget {
         target: checked_target,
@@ -1077,7 +1196,7 @@ fn reassert_held_inventory(
         ));
     }
     held.target.check_worktree_target(worktree)?;
-    validate_fresh_held_inventory(target, &held.profiles)?;
+    validate_fresh_single_held_profile(target, &held.profiles)?;
 
     let target_identity = DirectoryIdentity::of_dir(&target.root).map_err(|error| {
         GcRefusal::new(
@@ -1119,6 +1238,113 @@ fn reassert_held_inventory(
     Ok(())
 }
 
+/// Validate the one ordinary scoped profile against a fresh inventory.
+///
+/// This is the pre-G4 single-top-level-profile admission: the fresh target must
+/// still be modern, the bound profile must still be named exactly once and
+/// unchanged, and every other profile stays report-only rather than turning
+/// the run into a widened binding.
+fn validate_fresh_single_held_profile(
+    target: &Target,
+    expected: &BTreeMap<PathBuf, HeldProfile>,
+) -> Result<(), GcRefusal> {
+    if !target.known_layout {
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            format!(
+                "fresh target {} is not a positive Cargo target layout",
+                target.root.display()
+            ),
+        ));
+    }
+    if !target.cache_tag.is_cargo() {
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            format!(
+                "fresh target {} no longer carries Cargo's CACHEDIR.TAG signature",
+                target.root.display()
+            ),
+        ));
+    }
+    if target.layout != LayoutKind::Modern {
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            format!(
+                "fresh target {} layout {} is not modern; mixed, unknown, or legacy layouts are refused before planning",
+                target.root.display(),
+                layout_name(target.layout)
+            ),
+        ));
+    }
+    if expected.len() != 1 {
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeMismatch,
+            "exactly one ordinary held top-level profile is required",
+        ));
+    }
+    let (profile_path, held) = expected.iter().next().expect("one held profile");
+    let mut profiles = target
+        .profiles
+        .iter()
+        .filter(|profile| &profile.path == profile_path);
+    let Some(profile) = profiles.next() else {
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeMismatch,
+            format!(
+                "fresh inventory no longer names the held profile {}",
+                profile_path.display()
+            ),
+        ));
+    };
+    if profiles.next().is_some() {
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeMismatch,
+            format!(
+                "fresh inventory names the held profile {} more than once",
+                profile_path.display()
+            ),
+        ));
+    }
+    if profile.target_triple.is_some() {
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeMismatch,
+            format!(
+                "held profile {} is now a probable target-triple container",
+                profile_path.display()
+            ),
+        ));
+    }
+    if profile.layout != LayoutKind::Modern {
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            format!(
+                "held profile {} fresh layout {} is not modern",
+                profile_path.display(),
+                layout_name(profile.layout)
+            ),
+        ));
+    }
+    let identity = DirectoryIdentity::of_dir(&profile.path).map_err(|error| {
+        GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            format!(
+                "cannot re-establish held profile identity for {}: {error}",
+                profile.path.display()
+            ),
+        )
+    })?;
+    if identity != held.identity {
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeMismatch,
+            format!(
+                "held profile {} directory identity changed before planning",
+                profile_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Validate every held profile against one fresh inventory.
 ///
 /// The fresh inventory is gathered only while the exact complete lock set for
@@ -1157,8 +1383,13 @@ fn validate_fresh_held_inventory_after_removals(
             ),
         ));
     }
-    if target.layout != LayoutKind::Modern {
-        // A held modern scope cannot be downgraded to the legacy protocol.
+    // A held modern scope cannot be downgraded to an unexplained legacy or
+    // mixed protocol. The only admitted downgrade is a fully evacuated
+    // originally-modern profile whose sole remaining legacy marker is its
+    // pre-existing incremental directory; that check is per-profile below.
+    if target.layout == LayoutKind::Unknown
+        || (target.layout != LayoutKind::Modern && evacuated_profiles.is_empty())
+    {
         return Err(GcRefusal::new(
             RefusalReason::ScopeProofUnavailable,
             format!(
@@ -1209,9 +1440,19 @@ fn validate_fresh_held_inventory_after_removals(
     }
     for (profile_path, held) in expected {
         let profile = fresh[profile_path.as_path()];
-        if profile.layout != LayoutKind::Modern
-            && !(profile.layout == LayoutKind::Empty && evacuated_profiles.contains(profile_path))
-        {
+        let evacuated = evacuated_profiles.contains(profile_path);
+        let admitted = match profile.layout {
+            LayoutKind::Modern => true,
+            // A fully removed original modern profile may become empty.
+            LayoutKind::Empty => evacuated,
+            // It may also score legacy only when its sole marker is the
+            // pre-existing incremental cache recorded before any G4 write.
+            LayoutKind::Legacy => {
+                evacuated && evacuated_profile_transition_is_attributable(profile, held).is_ok()
+            }
+            _ => false,
+        };
+        if !admitted {
             return Err(GcRefusal::new(
                 RefusalReason::ScopeProofUnavailable,
                 format!(
@@ -1242,6 +1483,46 @@ fn validate_fresh_held_inventory_after_removals(
     }
     Ok(())
 }
+/// Prove that an evacuated profile's post-removal legacy score is explained
+/// solely by the pre-existing incremental cache it already had before G4
+/// touched it. Any fingerprint/deps/legacy-script/modern-unit marker, or
+/// a replaced incremental directory, refuses the transition.
+fn evacuated_profile_transition_is_attributable(
+    profile: &Profile,
+    held: &HeldProfile,
+) -> Result<(), String> {
+    let markers = crate::inventory::layout_markers(&profile.path)?;
+    if markers.fingerprint || markers.deps || markers.legacy_scripts || markers.modern_units {
+        return Err(
+            "evacuated profile carries a legacy or modern marker that was not in the original              modern profile"
+                .to_owned(),
+        );
+    }
+    if !markers.incremental {
+        return Err("evacuated profile has no pre-existing incremental cache".to_owned());
+    }
+    let incremental = profile.path.join("incremental");
+    let meta = fs::symlink_metadata(&incremental).map_err(|error| {
+        format!(
+            "cannot inspect incremental cache {}: {error}",
+            incremental.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || is_reparse(&meta) || !meta.is_dir() {
+        return Err(format!(
+            "incremental cache {} is not a real directory",
+            incremental.display()
+        ));
+    }
+    let identity = dir_identity_from_meta(&incremental, &meta)
+        .map_err(|error| format!("cannot establish incremental cache identity: {error}"))?;
+    match held.incremental_at_plan {
+        Some(expected) if expected == identity => Ok(()),
+        Some(_) => Err("pre-existing incremental cache was replaced".to_owned()),
+        None => Err("incremental cache was not present at planning".to_owned()),
+    }
+}
+
 fn canonical_existing(role: &str, path: &Path) -> Result<PathBuf, String> {
     fs::canonicalize(path)
         .map_err(|error| format!("cannot canonicalize {role} {}: {error}", path.display()))
@@ -3085,11 +3366,10 @@ fn compare_unfiltered_group_target(
     let full = inventory::inspect_unfiltered_target(&target.root);
     validate_fresh_held_inventory_after_removals(&full, bound, evacuated_profiles)
         .map_err(|refusal| refusal.detail)?;
-    if let Some(evidence) = full.evidence.iter().find(|evidence| {
-        !matches!(
-            evidence,
-            inventory::Evidence::CargoCacheTag | inventory::Evidence::ModernProfile(_)
-        )
+    if let Some(evidence) = full.evidence.iter().find(|evidence| match evidence {
+        inventory::Evidence::CargoCacheTag | inventory::Evidence::ModernProfile(_) => false,
+        inventory::Evidence::LegacyProfile(path) if evacuated_profiles.contains(path) => false,
+        _ => true,
     }) {
         return Err(format!(
             "unfiltered target census is incomplete: {evidence:?}"
@@ -4974,6 +5254,37 @@ fn is_reparse(metadata: &fs::Metadata) -> bool {
     false
 }
 
+/// Record the identity of a profile's pre-existing incremental directory
+/// before any G4 mutation. Only a real directory can later make an evacuated
+/// modern profile score legacy; other shapes are treated as no anchor and can
+/// only leave the profile empty.
+fn record_incremental_anchor(profile: &Path) -> Result<Option<DirIdentity>, GcRefusal> {
+    let path = profile.join("incremental");
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            format!(
+                "cannot inspect pre-existing incremental cache {}: {error}",
+                path.display()
+            ),
+        )),
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() && !is_reparse(&meta) => {
+            let identity = dir_identity_from_meta(&path, &meta).map_err(|error| {
+                GcRefusal::new(
+                    RefusalReason::ScopeProofUnavailable,
+                    format!(
+                        "cannot establish pre-existing incremental cache identity for {}: {error}",
+                        path.display()
+                    ),
+                )
+            })?;
+            Ok(Some(identity))
+        }
+        Ok(_) => Ok(None),
+    }
+}
+
 fn dir_identity_from_meta(path: &Path, metadata: &fs::Metadata) -> Result<DirIdentity, String> {
     if !metadata.is_dir() || metadata.file_type().is_symlink() || is_reparse(metadata) {
         return Err("path is not a real directory".to_owned());
@@ -5785,48 +6096,68 @@ fn apply_plan(
         return Ok(report.clone());
     }
 
-    // Apply-time preflight of every planned rustc group, still under the exact
-    // held locks: every member must revalidate its complete tree and quarantine
-    // destination before any member of any group is touched. One failed member
-    // blocks its whole group; the per-item loop still records the observed
-    // refusal for the attempted members only.
-    for (&group, remaining) in &group_members {
-        if blocked_groups.contains(&group) {
-            continue;
+    // The G4 surface is target-wide: one aged candidate whose exact tree,
+    // scope, or quarantine destination no longer matches invalidates the
+    // target's planned evidence. Preflight every planned member before the
+    // first mutation; any failure blocks every group so a valid-looking group
+    // can never be deleted after another group's evidence failed.
+    let g4_target_wide = plan.iter().any(|item| item.rustc_group.is_some());
+    let mut target_wide_preflight_veto: Option<String> = None;
+    let mut stop_all_writes: Option<String> = None;
+    if g4_target_wide {
+        if let Some(group) = blocked_groups.iter().next().copied() {
+            target_wide_preflight_veto = Some(format!(
+                "planned rustc group {group:016x} has no exact carried member proof"
+            ));
         }
-        let result = scope
-            .held_target()
-            .ok_or_else(|| "no held G4 scope".to_owned())
-            .and_then(|held| {
-                revalidate_group_scope(held, config, group, remaining, &removed_group_members)
-            });
-        if let Err(reason) = result {
+        if target_wide_preflight_veto.is_none() {
+            'preflight: for (&group, remaining) in &group_members {
+                let result = scope
+                    .held_target()
+                    .ok_or_else(|| "no held G4 scope".to_owned())
+                    .and_then(|held| {
+                        revalidate_group_scope(
+                            held,
+                            config,
+                            group,
+                            remaining,
+                            &removed_group_members,
+                        )
+                    });
+                if let Err(reason) = result {
+                    target_wide_preflight_veto = Some(reason);
+                    break 'preflight;
+                }
+                for member in plan.iter().filter(|candidate| {
+                    candidate.report.status == "planned" && candidate.rustc_group == Some(group)
+                }) {
+                    let checked = revalidate_item(member, config).and_then(|()| {
+                        if let Some((proof, destination)) = &member.snapshot {
+                            destination
+                                .revalidate(
+                                    &member.profile,
+                                    &member.report.path,
+                                    &proof.tree,
+                                    &config.excludes,
+                                    &BTreeMap::new(),
+                                )
+                                .map_err(|error| {
+                                    format!("quarantine destination blocked: {error}")
+                                })?;
+                        }
+                        Ok(())
+                    });
+                    if let Err(reason) = checked {
+                        target_wide_preflight_veto = Some(reason);
+                        break 'preflight;
+                    }
+                }
+            }
+        }
+        if let Some(reason) = &target_wide_preflight_veto {
             blocked_groups.extend(group_members.keys().copied());
             if let Some(held) = scope.held_target() {
-                report_rustc_group_veto(report, held, &reason);
-            }
-            continue;
-        }
-        for member in plan.iter().filter(|candidate| {
-            candidate.report.status == "planned" && candidate.rustc_group == Some(group)
-        }) {
-            let checked = revalidate_item(member, config).and_then(|()| {
-                if let Some((proof, destination)) = &member.snapshot {
-                    destination
-                        .revalidate(
-                            &member.profile,
-                            &member.report.path,
-                            &proof.tree,
-                            &config.excludes,
-                            &BTreeMap::new(),
-                        )
-                        .map_err(|error| format!("quarantine destination blocked: {error}"))?;
-                }
-                Ok(())
-            });
-            if checked.is_err() {
-                blocked_groups.insert(group);
-                break;
+                report_rustc_group_veto(report, held, reason);
             }
         }
     }
@@ -5907,16 +6238,36 @@ fn apply_plan(
         if item.report.status != "planned" {
             continue;
         }
+        if g4_target_wide && let Some(reason) = stop_all_writes.clone() {
+            item.report.status = "skipped".to_owned();
+            item.report.reason = Some(format!(
+                "target-wide G4 writes stopped after an earlier mismatch; this member was not \
+                 attempted: {reason}"
+            ));
+            report.totals.skipped.add(item.report.bytes);
+            skipped = true;
+            if item.rustc_group.is_some() {
+                audit_unattempted_group_member(&mut audit, report, item);
+            }
+            continue;
+        }
         if let Some(group) = item.rustc_group
             && blocked_groups.contains(&group)
         {
             // Stop this group at its first earlier error or mismatch. No later
             // member is attempted and no rollback is invented; the audit below
             // records exactly the attempted members.
-            let reason = format!(
-                "rustc group {group:016x} stopped after an earlier member error or mismatch; this member \
-                 was not attempted",
-            );
+            let reason = if let Some(veto) = &target_wide_preflight_veto {
+                format!(
+                    "target-wide G4 preflight failed before any mutation; this member was not \
+                     attempted: {veto}"
+                )
+            } else {
+                format!(
+                    "rustc group {group:016x} stopped after an earlier member error or mismatch; \
+                     this member was not attempted"
+                )
+            };
             item.report.status = "skipped".to_owned();
             item.report.reason = Some(reason);
             report.totals.skipped.add(item.report.bytes);
@@ -5951,7 +6302,15 @@ fn apply_plan(
             Ok(())
         });
         if let Err(reason) = revalidation {
-            if let Some(group) = item.rustc_group {
+            if g4_target_wide {
+                blocked_groups.extend(group_members.keys().copied());
+                if stop_all_writes.is_none() {
+                    stop_all_writes = Some(reason.clone());
+                    if let Some(held) = scope.held_target() {
+                        report_rustc_group_veto(report, held, &reason);
+                    }
+                }
+            } else if let Some(group) = item.rustc_group {
                 blocked_groups.insert(group);
             }
             item.report.status = "skipped".to_owned();
@@ -5971,7 +6330,16 @@ fn apply_plan(
             // and a later restored pathname cannot revive it. The item keeps
             // its original refusal reason.
             held_loadables.invalidate();
-            if let Some(group) = item.rustc_group {
+            if g4_target_wide {
+                let detail = format!("scope evidence changed before mutation: {reason}");
+                blocked_groups.extend(group_members.keys().copied());
+                if stop_all_writes.is_none() {
+                    stop_all_writes = Some(detail.clone());
+                    if let Some(held) = scope.held_target() {
+                        report_rustc_group_veto(report, held, &detail);
+                    }
+                }
+            } else if let Some(group) = item.rustc_group {
                 blocked_groups.insert(group);
             }
             item.report.status = "skipped".to_owned();
@@ -5991,7 +6359,16 @@ fn apply_plan(
             // and a later restored pathname cannot revive it. The item keeps
             // its original refusal reason.
             held_loadables.invalidate();
-            if let Some(group) = item.rustc_group {
+            if g4_target_wide {
+                let detail = format!("lock evidence changed before mutation: {error}");
+                blocked_groups.extend(group_members.keys().copied());
+                if stop_all_writes.is_none() {
+                    stop_all_writes = Some(detail.clone());
+                    if let Some(held) = scope.held_target() {
+                        report_rustc_group_veto(report, held, &detail);
+                    }
+                }
+            } else if let Some(group) = item.rustc_group {
                 blocked_groups.insert(group);
             }
             item.report.status = "skipped".to_owned();
@@ -6137,7 +6514,16 @@ fn apply_plan(
                 item.report.error = Some(error.to_string());
                 report.totals.failed.add(item.report.bytes);
                 failed = true;
-                if let Some(group) = item.rustc_group {
+                if g4_target_wide {
+                    let detail = error.to_string();
+                    blocked_groups.extend(group_members.keys().copied());
+                    if stop_all_writes.is_none() {
+                        stop_all_writes = Some(detail.clone());
+                        if let Some(held) = scope.held_target() {
+                            report_rustc_group_veto(report, held, &detail);
+                        }
+                    }
+                } else if let Some(group) = item.rustc_group {
                     blocked_groups.insert(group);
                 }
                 let record = audit_record(item, AuditStatus::Failed, Some(error.to_string()));
@@ -9035,6 +9421,7 @@ mod tests {
                 HeldProfile {
                     evidence: crate::lock::inspect(&profile).unwrap(),
                     identity,
+                    incremental_at_plan: None,
                 },
             )]),
         )
@@ -9776,6 +10163,7 @@ mod tests {
                     HeldProfile {
                         evidence: evidence.clone(),
                         identity: profile_identity,
+                        incremental_at_plan: None,
                     },
                 )]),
             },
@@ -12214,6 +12602,7 @@ mod tests {
             HeldProfile {
                 evidence: crate::lock::inspect(&profile).unwrap(),
                 identity,
+                incremental_at_plan: None,
             },
         )]);
         validate_fresh_held_inventory(found, &expected).unwrap();
@@ -12237,6 +12626,7 @@ mod tests {
             HeldProfile {
                 evidence: crate::lock::inspect(&profile).unwrap(),
                 identity,
+                incremental_at_plan: None,
             },
         )]);
         let error = validate_fresh_held_inventory(found, &other_expected).unwrap_err();
@@ -12255,6 +12645,7 @@ mod tests {
             HeldProfile {
                 evidence: crate::lock::inspect(&profile).unwrap(),
                 identity: other_identity,
+                incremental_at_plan: None,
             },
         )]);
         let error = validate_fresh_held_inventory(found, &wrong_identity).unwrap_err();
@@ -12271,7 +12662,7 @@ mod tests {
     /// planning and holds every lock handle through both incremental mutations.
     #[cfg(unix)]
     #[test]
-    fn trusted_scope_binds_debug_and_release_and_holds_all_locks_through_apply() {
+    fn ordinary_scoped_gc_refuses_multiple_complete_profiles_and_g4_binds_them_internally() {
         let Some(fixture) = multi_profile_real_fixture().unwrap_or_else(|error| panic!("{error}"))
         else {
             eprintln!("skipping: no Cargo 1.100.x producer available for the multi-profile test");
@@ -12285,24 +12676,21 @@ mod tests {
         let debug_candidate = complete_incremental_dir(&debug);
         let release_candidate = complete_incremental_dir(&release);
 
+        // The internal G4 path still binds every complete top-level profile.
         let pre_lock = inventory::discover(&resolved.targets, &config.excludes).unwrap();
-        let invocation = trusted_fixture_invocation(&fixture);
-        let input = TrustedGcScope {
-            cargo: cargo_with_modern_complete_locks().expect("fixture Cargo"),
-            worktree: fixture.workspace.clone(),
-            target_root: target.clone(),
-        };
-        let held = prepare_held_scope(&input, &resolved, &pre_lock, &invocation).unwrap();
+        let checked =
+            require_exact_target(&target, &fixture.workspace, &resolved, &pre_lock).unwrap();
+        let held = acquire_held_target(checked, &pre_lock.targets[0]).unwrap();
         assert_eq!(
             held.profiles.keys().cloned().collect::<Vec<PathBuf>>(),
             vec![debug.clone(), release.clone()],
-            "profile binding must use deterministic path order: {:#?}",
+            "G4 profile binding must use deterministic path order: {:#?}",
             held.profiles
         );
         assert_eq!(
             held.locks.len(),
             2,
-            "one complete profile lock set must be held per bound profile: {:#?}",
+            "G4 must hold one complete profile lock set per bound profile: {:#?}",
             held.locks
         );
         let lock_order: Vec<PathBuf> = held
@@ -12313,7 +12701,7 @@ mod tests {
         assert_eq!(
             lock_order,
             vec![debug.clone(), release.clone()],
-            "profile path order must remain deterministic"
+            "G4 profile path order must remain deterministic"
         );
         for profile in [&debug, &release] {
             let names: Vec<&OsStr> = held
@@ -12341,6 +12729,12 @@ mod tests {
             })
             .collect();
         let audit = fixture._dir.path().join("multi-profile-audit.jsonl");
+        let invocation = trusted_fixture_invocation(&fixture);
+        let input = TrustedGcScope {
+            cargo: cargo_with_modern_complete_locks().expect("fixture Cargo"),
+            worktree: fixture.workspace.clone(),
+            target_root: target.clone(),
+        };
         let report = run_trusted_with_invocation(
             &resolved,
             &config,
@@ -12352,54 +12746,40 @@ mod tests {
             &invocation,
         )
         .unwrap();
-        // G4 adds no deletion eligibility to the newly admitted debug+release
-        // scope: the existing incremental-directory eviction, modern-loose
-        // cleanup, and quarantine reclamation stay out of it. The widened
-        // binding is plumbing for the separate obsolete-rustc-unit rule.
-        assert_eq!(report.totals.evicted.items, 0, "{report:#?}");
+        // Ordinary scoped GC is the pre-G4 single-profile rule. A
+        // debug+release target is a normal multi-profile refusal before any
+        // lock or metadata access; it is not a G4 failure and it must not
+        // become a widened ordinary apply.
+        assert_eq!(report.status, RunStatus::Refused, "{report:#?}");
+        assert!(!report.complete);
+        let refusal = report.refusal.as_ref().expect("typed refusal");
+        assert_eq!(refusal.reason, RefusalReason::ScopeProofUnavailable);
+        assert!(
+            refusal
+                .detail
+                .contains("multiple profiles carry the complete three-lock protocol"),
+            "{refusal:#?}"
+        );
         assert!(debug_candidate.is_dir(), "{report:#?}");
         assert!(release_candidate.is_dir(), "{report:#?}");
         assert!(
-            report.items.iter().all(|item| item.status != "evicted"),
-            "no item may be evicted in multi-profile scope: {report:#?}"
-        );
-        // No new deletion eligibility means no mutation, so an idle multi-profile
-        // apply is either an accepted report-only no-op or a truthful refusal;
-        // either way the target is untouched.
-        assert!(
-            matches!(
-                report.status,
-                RunStatus::Applied | RunStatus::Ok | RunStatus::Incomplete | RunStatus::Refused
-            ),
-            "{report:#?}"
+            !audit.exists(),
+            "a pre-metadata refusal must not write an audit"
         );
         for (path, expected) in &lock_ids {
             assert_eq!(
                 lock_identity(path),
                 *expected,
-                "Ferun must not remove or recreate Cargo lock {}",
+                "the ordinary refusal must not remove or recreate Cargo lock {}",
                 path.display()
             );
         }
-        let records: Vec<serde_json::Value> = fs::read_to_string(&audit)
-            .map(|text| {
-                text.lines()
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .collect()
-            })
-            .unwrap_or_default();
-        assert!(
-            records
-                .iter()
-                .all(|record| record["action"] != "evict-incremental"),
-            "no incremental eviction may be attempted in multi-profile scope: {records:#?}"
-        );
     }
 
     /// A busy sibling profile lock refuses the whole target before mutation.
     #[cfg(unix)]
     #[test]
-    fn trusted_scope_fails_closed_on_a_busy_sibling_profile_lock() {
+    fn ordinary_scoped_gc_refuses_multiple_complete_profiles_without_acquiring_them() {
         use std::os::fd::AsRawFd;
 
         let Some(fixture) = multi_profile_real_fixture().unwrap_or_else(|error| panic!("{error}"))
@@ -12410,8 +12790,10 @@ mod tests {
         let config = scoped_config(&fixture);
         let resolved = scoped_resolved(&fixture);
         let target = fixture.target.clone();
-        let debug_candidate = complete_incremental_dir(&target.join("debug"));
-        let release_candidate = complete_incremental_dir(&target.join("release"));
+        let debug = target.join("debug");
+        let release = target.join("release");
+        let debug_candidate = complete_incremental_dir(&debug);
+        let release_candidate = complete_incremental_dir(&release);
         let lock_path = target.join("release/.cargo-lock");
         let before = lock_identity(&lock_path);
         let held_file = fs::OpenOptions::new().read(true).open(&lock_path).unwrap();
@@ -12445,33 +12827,36 @@ mod tests {
         );
         drop(held_file);
 
+        // The refusal happens before any lock acquisition, so the busy sibling
+        // lock is not the deciding factor; the ordinary multi-profile refusal is.
         assert_eq!(report.status, RunStatus::Refused, "{report:#?}");
         assert!(!report.complete);
         assert!(
             debug_candidate.is_dir(),
-            "a busy sibling lock must retain the debug cache"
+            "an ordinary refusal must retain the debug cache"
         );
         assert!(
             release_candidate.is_dir(),
-            "a busy sibling lock must retain the release cache"
+            "an ordinary refusal must retain the release cache"
         );
-        assert!(!audit.exists(), "a busy lock must not write an audit");
+        assert!(!audit.exists(), "a refused target must not write an audit");
         assert_eq!(lock_identity(&lock_path), before);
+        let refusal = report.refusal.as_ref().expect("typed refusal");
+        assert_eq!(refusal.reason, RefusalReason::ScopeProofUnavailable);
         assert!(
-            report
-                .errors
-                .iter()
-                .any(|error| { error.contains("Cargo lock is busy") && error.contains("release") }),
-            "the refusal must name the busy sibling lock: {:?}",
-            report.errors
+            refusal
+                .detail
+                .contains("multiple profiles carry the complete three-lock protocol"),
+            "{refusal:#?}"
         );
     }
 
-    /// An incomplete sibling lock set refuses the whole target before any
-    /// lock is opened or any candidate is mutated.
+    /// An incomplete sibling lock set is not a G4 failure and does not veto
+    /// the pre-existing single-profile ordinary admission: exactly one
+    /// complete profile is still bound, and the other profile stays report-only.
     #[cfg(unix)]
     #[test]
-    fn trusted_scope_fails_closed_on_an_incomplete_sibling_lock_set() {
+    fn ordinary_scoped_gc_binds_the_single_complete_profile_and_withholds_the_rest() {
         let Some(fixture) = multi_profile_real_fixture().unwrap_or_else(|error| panic!("{error}"))
         else {
             eprintln!("skipping: no Cargo 1.100.x producer available for the multi-profile test");
@@ -12488,6 +12873,14 @@ mod tests {
             .iter()
             .map(|name| {
                 let path = debug.join(name);
+                (path.clone(), lock_identity(&path))
+            })
+            .collect();
+        let release_lock_ids: Vec<(PathBuf, (u64, u64))> = crate::lock::LOCK_NAMES
+            .iter()
+            .filter(|name| **name != ".cargo-artifact-lock")
+            .map(|name| {
+                let path = release.join(name);
                 (path.clone(), lock_identity(&path))
             })
             .collect();
@@ -12511,32 +12904,48 @@ mod tests {
             &invocation,
         )
         .unwrap();
-        assert_eq!(report.status, RunStatus::Refused, "{report:#?}");
+        assert_eq!(report.status, RunStatus::Incomplete, "{report:#?}");
         assert!(!report.complete);
         assert!(
-            debug_candidate.is_dir(),
-            "an incomplete sibling lock set must retain the debug cache"
+            !debug_candidate.exists(),
+            "the single complete profile keeps the historic incremental eviction: {report:#?}"
         );
         assert!(
             release_candidate.is_dir(),
-            "an incomplete sibling lock set must retain the release cache"
+            "the profile with an incomplete lock set stays report-only: {report:#?}"
         );
-        assert!(!audit.exists(), "a refused target must not write an audit");
+        assert!(
+            audit.is_file(),
+            "the bound profile's eviction must be audited"
+        );
+        let audit_text = fs::read_to_string(&audit).unwrap();
+        assert!(audit_text.contains("evict-incremental"), "{audit_text}");
+        assert!(
+            !audit_text.contains(&release_candidate.to_string_lossy().to_string()),
+            "the incomplete sibling profile must never be mutated: {audit_text}"
+        );
         for (path, expected) in &debug_lock_ids {
             assert_eq!(
                 lock_identity(path),
                 *expected,
-                "the whole-target refusal must not touch {}",
+                "the single-profile apply must not touch {}",
+                path.display()
+            );
+        }
+        for (path, expected) in &release_lock_ids {
+            assert_eq!(
+                lock_identity(path),
+                *expected,
+                "the withheld profile lock must not change {}",
                 path.display()
             );
         }
         assert!(
             report.errors.iter().any(|error| {
-                error.contains("whole target is refused")
-                    && error.contains("release")
-                    && error.contains(".cargo-artifact-lock")
+                error.contains("profiles withheld by scoped gc")
+                    && error.contains(&release.display().to_string())
             }),
-            "the refusal must name the incomplete release profile: {:?}",
+            "the report must explain the withheld profile: {:?}",
             report.errors
         );
     }
@@ -12605,17 +13014,19 @@ mod tests {
             &invocation,
         )
         .unwrap();
-        // G4 adds no deletion eligibility to the newly admitted scope, so the
-        // historic incremental eviction and modern loose cleanup stay out of
-        // debug+release exactly as they did before this change.
+        // Ordinary scoped GC refuses two complete top-level profiles before
+        // metadata or mutation. G4's separate all-profile rule never widens
+        // the historic incremental eviction or modern loose cleanup.
+        assert_eq!(report.status, RunStatus::Refused, "{report:#?}");
+        assert!(!report.complete);
         assert_eq!(report.totals.evicted.items, 0, "{report:#?}");
         assert!(
             debug_candidate.is_dir(),
-            "multi-profile scope must not gain incremental eviction"
+            "multi-profile refusal must not gain incremental eviction"
         );
         assert!(
             release_candidate.is_dir(),
-            "multi-profile scope must not gain incremental eviction"
+            "multi-profile refusal must not gain incremental eviction"
         );
         for object in &objects {
             assert!(
@@ -12726,6 +13137,7 @@ mod tests {
                 HeldProfile {
                     evidence: crate::lock::inspect(profile).unwrap(),
                     identity: DirectoryIdentity::of_dir(profile).unwrap(),
+                    incremental_at_plan: None,
                 },
             );
         }
@@ -12735,6 +13147,62 @@ mod tests {
     #[cfg(unix)]
     fn grouped_inventory(fixture: &RustcGroupTarget) -> inventory::Inventory {
         inventory::discover(std::slice::from_ref(&fixture.target), &[]).unwrap()
+    }
+
+    /// Build the exact held G4 plan/apply inputs for the synthetic group
+    /// fixture, exactly as `run_g4_only` does before its first write.
+    #[cfg(unix)]
+    fn plan_held_g4(
+        fixture: &RustcGroupTarget,
+    ) -> (HeldTarget, Vec<PlanItem>, BTreeMap<PathBuf, PlannedProfile>) {
+        let resolved =
+            crate::roots::resolve_for_apply(std::slice::from_ref(&fixture.target)).unwrap();
+        let pre_lock = inventory::discover(std::slice::from_ref(&fixture.target), &[]).unwrap();
+        let checked = require_exact_target(
+            &fixture.target,
+            fixture.target.parent().unwrap(),
+            &resolved,
+            &pre_lock,
+        )
+        .unwrap();
+        let mut held = acquire_held_target(checked, &pre_lock.targets[0]).unwrap();
+        let fresh = inventory::discover(std::slice::from_ref(&fixture.target), &[]).unwrap();
+        let target = &fresh.targets[0];
+        validate_fresh_held_inventory(target, &held.profiles).unwrap();
+        for profile in &target.profiles {
+            let anchor = record_incremental_anchor(&profile.path).unwrap();
+            held.profiles
+                .get_mut(&profile.path)
+                .unwrap()
+                .incremental_at_plan = anchor;
+        }
+        let mut plan = Vec::new();
+        let groups = analyze_rustc_groups(target, &held.profiles, &fixture.config, fixture.now);
+        apply_rustc_groups(&mut plan, groups, target);
+        for profile in &target.profiles {
+            let build = profile.path.join("build");
+            let dirs = profile
+                .entries
+                .iter()
+                .filter_map(|entry| modern_unit_of(&profile.path, entry))
+                .map(|(package, hash)| build.join(package).join(hash))
+                .collect();
+            held.group_unit_dirs.insert(profile.path.clone(), dirs);
+        }
+        let planned: BTreeMap<PathBuf, PlannedProfile> = held
+            .profiles
+            .iter()
+            .map(|(path, profile)| {
+                (
+                    path.clone(),
+                    PlannedProfile {
+                        locks: profile.evidence.clone(),
+                        scope: None,
+                    },
+                )
+            })
+            .collect();
+        (held, plan, planned)
     }
 
     #[cfg(unix)]
@@ -13376,6 +13844,346 @@ mod tests {
         );
     }
 
+    /// One aged candidate whose exact tree evidence changed after planning
+    /// must veto the whole target before any write, even when another group's
+    /// candidates are still exact.
+    #[cfg(unix)]
+    #[test]
+    fn g4_target_wide_preflight_failure_blocks_every_group_before_mutation() {
+        let fixture = rustc_group_target();
+        let old = fixture.now - std::time::Duration::from_secs(40 * 86400);
+        let current = fixture.now - std::time::Duration::from_secs(24 * 86400);
+        let mut units = Vec::new();
+        for (profile, hash, token, time) in [
+            (&fixture.debug, "aaaaaaaaaaaaaaaa", 1001_u64, old),
+            (&fixture.release, "bbbbbbbbbbbbbbbb", 1001, old),
+            (&fixture.debug, "cccccccccccccccc", 3003, old),
+            (&fixture.release, "dddddddddddddddd", 3003, old),
+            (&fixture.debug, "eeeeeeeeeeeeeeee", 2002, current),
+            (&fixture.release, "ffffffffffffffff", 2002, current),
+        ] {
+            units.push(add_modern_rustc_unit(profile, "probe", hash, token, time));
+        }
+        let (held, plan, planned) = plan_held_g4(&fixture);
+        assert_eq!(
+            plan.iter()
+                .filter(|item| item.report.status == "planned")
+                .count(),
+            4,
+            "both aged groups across both profiles must be planned: {:?}",
+            plan.iter()
+                .map(|item| (&item.report.path, &item.report.status))
+                .collect::<Vec<_>>()
+        );
+        // Interpose an exact-tree mtime mismatch after planning but before
+        // apply. The group scope/age proof still passes; only the member's
+        // carried tree proof fails.
+        set_mtime(&units[0], old - std::time::Duration::from_secs(86400));
+        let mutation = std::cell::RefCell::new(G4Mutation::default());
+        let audit = fixture._dir.path().join("preflight-audit.jsonl");
+        let mut report = synthetic_report(&fixture.target, &fixture.config);
+        let report = apply_plan(
+            &mut report,
+            plan,
+            &GcOptions {
+                apply: true,
+                audit: Some(audit.clone()),
+            },
+            &fixture.config,
+            &planned,
+            ScopeMode::Groups(&held, &mutation),
+        )
+        .unwrap();
+        assert_eq!(report.status, RunStatus::Incomplete, "{report:#?}");
+        assert!(!report.complete);
+        assert_eq!(report.totals.evicted.items, 0, "{report:#?}");
+        assert!(
+            mutation.borrow().removed.is_empty(),
+            "no group may be mutated after a target-wide preflight failure: {:#?}",
+            mutation.borrow().removed
+        );
+        assert!(
+            units.iter().all(|unit| unit.is_dir()),
+            "every candidate must survive the preflight veto"
+        );
+        assert!(
+            report
+                .items
+                .iter()
+                .filter(|item| item.action == "evict-modern-unit")
+                .all(|item| item.status == "skipped"
+                    && item
+                        .reason
+                        .as_deref()
+                        .is_some_and(|reason| reason.contains("target-wide G4 preflight failed"))),
+            "every member must report the actual target-wide preflight outcome: {report:#?}"
+        );
+        assert!(
+            report.unresolved.iter().any(|note| note
+                .reason
+                .contains("obsolete-rustc-unit deletion is withheld for the whole target")),
+            "the veto must name the whole target: {report:#?}"
+        );
+    }
+
+    /// A mismatch that appears only after the first completed group write
+    /// must stop every remaining target write; the already-completed removal
+    /// is the actual partial outcome and is reported, not rolled back.
+    #[cfg(unix)]
+    #[test]
+    fn g4_later_member_mismatch_stops_all_remaining_target_writes() {
+        let fixture = rustc_group_target();
+        let old = fixture.now - std::time::Duration::from_secs(40 * 86400);
+        let current = fixture.now - std::time::Duration::from_secs(24 * 86400);
+        let a = add_modern_rustc_unit(&fixture.debug, "probe", "aaaaaaaaaaaaaaaa", 1001, old);
+        let b = add_modern_rustc_unit(&fixture.release, "probe", "bbbbbbbbbbbbbbbb", 3003, old);
+        let c = add_modern_rustc_unit(&fixture.release, "probe", "cccccccccccccccc", 4004, old);
+        for (profile, hash, token) in [
+            (&fixture.debug, "eeeeeeeeeeeeeeee", 2002_u64),
+            (&fixture.release, "ffffffffffffffff", 2002),
+        ] {
+            add_modern_rustc_unit(profile, "probe", hash, token, current);
+        }
+        // A hard link makes B's exact rlib nlink=2 at planning. Deleting A's
+        // only link during the first completed write changes B's observed
+        // link count, so B can only be detected at its own mutation boundary.
+        let a_rlib = a.join("out/libprobe.rlib");
+        let b_rlib = b.join("out/libprobe.rlib");
+        fs::remove_file(&b_rlib).unwrap();
+        fs::hard_link(&a_rlib, &b_rlib).unwrap();
+        set_mtime(&b, old);
+        let (held, plan, planned) = plan_held_g4(&fixture);
+        assert_eq!(
+            plan.iter()
+                .filter(|item| item.report.status == "planned")
+                .count(),
+            3,
+            "groups A, B, and C must be planned in this order: {:?}",
+            plan.iter()
+                .map(|item| (&item.report.path, &item.report.status))
+                .collect::<Vec<_>>()
+        );
+        let mutation = std::cell::RefCell::new(G4Mutation::default());
+        let audit = fixture._dir.path().join("stop-all-audit.jsonl");
+        let mut report = synthetic_report(&fixture.target, &fixture.config);
+        let report = apply_plan(
+            &mut report,
+            plan,
+            &GcOptions {
+                apply: true,
+                audit: Some(audit.clone()),
+            },
+            &fixture.config,
+            &planned,
+            ScopeMode::Groups(&held, &mutation),
+        )
+        .unwrap();
+        assert_eq!(report.status, RunStatus::Incomplete, "{report:#?}");
+        assert!(!report.complete);
+        assert_eq!(report.totals.evicted.items, 1, "{report:#?}");
+        assert_eq!(
+            mutation.borrow().removed,
+            BTreeSet::from([a.clone()]),
+            "only the completed first write may be recorded as a partial outcome"
+        );
+        assert!(
+            !a.exists(),
+            "the completed write must stay complete: {report:#?}"
+        );
+        assert!(
+            b.is_dir() && c.is_dir(),
+            "later candidates must not be mutated: {report:#?}"
+        );
+        let a_item = report
+            .items
+            .iter()
+            .find(|item| item.path == a)
+            .expect("A report item");
+        assert_eq!(a_item.status, "evicted", "{report:#?}");
+        let b_item = report
+            .items
+            .iter()
+            .find(|item| item.path == b)
+            .expect("B report item");
+        assert_eq!(b_item.status, "skipped", "{report:#?}");
+        assert!(
+            b_item
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("changed before mutation")),
+            "the first post-write mismatch must name its actual cause: {report:#?}"
+        );
+        let c_item = report
+            .items
+            .iter()
+            .find(|item| item.path == c)
+            .expect("C report item");
+        assert_eq!(c_item.status, "skipped", "{report:#?}");
+        assert!(
+            c_item
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("target-wide G4 writes stopped")),
+            "the remaining target writes must report the target-wide stop: {report:#?}"
+        );
+        let rows: Vec<serde_json::Value> = fs::read_to_string(&audit)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            rows.iter().filter(|row| row["status"] == "ok").count(),
+            1,
+            "only the completed write gets an ok audit row: {rows:#?}"
+        );
+        assert_eq!(
+            rows.iter().filter(|row| row["status"] == "skipped").count(),
+            2,
+            "both unattempted members must be audited as skipped: {rows:#?}"
+        );
+    }
+
+    /// A profile whose final modern unit is removed may retain a pre-existing
+    /// incremental/ directory. That profile then scores legacy in a fresh
+    /// inventory; the exactly anchored transition must be admitted so sibling
+    /// units in the other profile are still evicted, and incremental/ must
+    /// never be removed or modified.
+    #[cfg(unix)]
+    #[test]
+    fn g4_evacuates_a_profile_with_preexisting_incremental_without_stopping_siblings() {
+        let fixture = rustc_group_target();
+        let old = SystemTime::now() - std::time::Duration::from_secs(40 * 24 * 60 * 60);
+        let current = SystemTime::now() - std::time::Duration::from_secs(24 * 60 * 60);
+        for profile in [&fixture.debug, &fixture.release] {
+            fs::create_dir_all(profile.join("incremental/session-1")).unwrap();
+            fs::write(
+                profile.join("incremental/session-1/dep-graph.bin"),
+                b"graph",
+            )
+            .unwrap();
+        }
+        // Debug intentionally has no current-token unit: deleting its only
+        // modern unit leaves the pre-existing incremental directory behind.
+        let debug_old =
+            add_modern_rustc_unit(&fixture.debug, "probe", "aaaaaaaaaaaaaaaa", 1001, old);
+        let release_old =
+            add_modern_rustc_unit(&fixture.release, "probe", "bbbbbbbbbbbbbbbb", 1001, old);
+        let release_new =
+            add_modern_rustc_unit(&fixture.release, "probe", "cccccccccccccccc", 2002, current);
+        let debug_incremental = dir_identity_at(&fixture.debug.join("incremental")).unwrap();
+        let release_incremental = dir_identity_at(&fixture.release.join("incremental")).unwrap();
+        let resolved =
+            crate::roots::resolve_for_apply(std::slice::from_ref(&fixture.target)).unwrap();
+        let audit = fixture._dir.path().join("evacuation-audit.jsonl");
+        let (report, effects) = run_g4_only(
+            &resolved,
+            &fixture.config,
+            &GcOptions {
+                apply: true,
+                audit: Some(audit.clone()),
+            },
+            &fixture.target,
+            fixture.target.parent().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report.status, RunStatus::Applied, "{report:#?}");
+        assert!(report.complete);
+        assert_eq!(
+            report.totals.evicted.items, 2,
+            "both old-group members must complete; an evacuated profile may not stop its sibling:              {report:#?}"
+        );
+        assert!(!debug_old.exists() && !release_old.exists());
+        assert!(
+            release_new.is_dir(),
+            "the newest observed group stays retained"
+        );
+        assert_eq!(
+            effects.removed,
+            BTreeSet::from([debug_old.clone(), release_old.clone()])
+        );
+        assert!(
+            fixture
+                .debug
+                .join("incremental/session-1/dep-graph.bin")
+                .is_file(),
+            "G4 must never remove a pre-existing incremental cache"
+        );
+        assert!(
+            fixture
+                .release
+                .join("incremental/session-1/dep-graph.bin")
+                .is_file(),
+            "G4 must never remove a pre-existing incremental cache"
+        );
+        assert_eq!(
+            dir_identity_at(&fixture.debug.join("incremental")).unwrap(),
+            debug_incremental,
+            "G4 must not replace or chmod the pre-existing incremental directory"
+        );
+        assert_eq!(
+            dir_identity_at(&fixture.release.join("incremental")).unwrap(),
+            release_incremental
+        );
+    }
+
+    /// The anchored legacy allowance must stay exact: a no-anchor profile, a
+    /// replaced incremental directory, or a coexisting legacy marker is never
+    /// an admissible evacuation.
+    #[cfg(unix)]
+    #[test]
+    fn evacuated_legacy_transition_requires_the_exact_preexisting_incremental_anchor() {
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path().join("debug");
+        fs::create_dir_all(profile.join("build/pkg")).unwrap();
+        fs::create_dir_all(profile.join("incremental/session")).unwrap();
+        for name in crate::lock::LOCK_NAMES {
+            fs::write(profile.join(name), b"").unwrap();
+        }
+        let profile_record = crate::inventory::Profile {
+            name: "debug".to_owned(),
+            target_triple: None,
+            path: profile.clone(),
+            layout: LayoutKind::Legacy,
+            entries: Vec::new(),
+            last_build: None,
+        };
+        let evidence = crate::lock::inspect(&profile).unwrap();
+        let identity = DirectoryIdentity::of_dir(&profile).unwrap();
+        let incremental_identity = dir_identity_at(&profile.join("incremental")).unwrap();
+        let held = |anchor| HeldProfile {
+            evidence: evidence.clone(),
+            identity,
+            incremental_at_plan: anchor,
+        };
+        assert!(
+            evacuated_profile_transition_is_attributable(&profile_record, &held(Some(incremental_identity)))
+                .is_ok(),
+            "the original anchored pre-existing incremental cache is the exact permitted transition"
+        );
+        assert!(
+            evacuated_profile_transition_is_attributable(&profile_record, &held(None)).is_err(),
+            "an incremental cache that arrived after planning is not attributable"
+        );
+        let replacement = profile.join("incremental-next");
+        fs::create_dir_all(replacement.join("session")).unwrap();
+        let replacement_identity = dir_identity_at(&replacement).unwrap();
+        assert_ne!(replacement_identity, incremental_identity);
+        assert!(
+            evacuated_profile_transition_is_attributable(
+                &profile_record,
+                &held(Some(replacement_identity)),
+            )
+            .is_err(),
+            "a different incremental directory was not anchored at planning"
+        );
+        fs::create_dir_all(profile.join(".fingerprint")).unwrap();
+        assert!(
+            evacuated_profile_transition_is_attributable(&profile_record, &held(Some(incremental_identity)))
+                .is_err(),
+            "a coexisting legacy marker means the profile was not an anchored modern profile"
+        );
+    }
+
     #[test]
     #[cfg(unix)]
     fn mixed_legacy_modern_target_vetoes_only_the_new_rustc_group_rule() {
@@ -13499,7 +14307,16 @@ mod tests {
 
         let expected: BTreeMap<PathBuf, HeldProfile> = candidates
             .into_iter()
-            .map(|(profile, (evidence, identity))| (profile, HeldProfile { evidence, identity }))
+            .map(|(profile, (evidence, identity))| {
+                (
+                    profile,
+                    HeldProfile {
+                        evidence,
+                        identity,
+                        incremental_at_plan: None,
+                    },
+                )
+            })
             .collect();
         validate_fresh_held_inventory(target, &expected).unwrap();
 
