@@ -19,6 +19,7 @@
 //! not proof that nothing changed. Known Cargo lock files are counted so the
 //! proof explicitly covers the root and lock surface.
 
+use crate::gc::G4Mutation;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
@@ -86,6 +87,93 @@ impl Snapshot {
     /// Capture the given existing root without following links.
     pub fn capture(roots: &[PathBuf]) -> Result<Self, String> {
         capture_impl(roots)
+    }
+
+    /// Compare against a projection of the original tree, not against the
+    /// planner's intended deletions or a blanket quarantine/path exemption.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn verify_g4(&self, after: &Self, effects: &G4Mutation) -> Result<(), String> {
+        let same_scope = self.roots == after.roots;
+        let [root] = self.roots.as_slice() else {
+            return Err("G4 proof needs one exact target".into());
+        };
+        if !same_scope {
+            return Err("G4 proof target changed".into());
+        }
+        let full = |entry: &Entry| root.join(&entry.relative);
+        let mut expected = self.entries.clone();
+        for path in effects.removed.iter().chain(&effects.created_bases) {
+            let parent = path.parent().ok_or("G4 effect has no parent")?;
+            let entry = expected
+                .iter_mut()
+                .find(|entry| full(entry) == parent)
+                .ok_or_else(|| format!("G4 parent missing: {}", parent.display()))?;
+            let name = path_bytes(Path::new(
+                path.file_name().ok_or("G4 effect has no basename")?,
+            ))
+            .to_vec();
+            if effects.removed.contains(path) {
+                let index = entry.dir_entries.binary_search(&name).map_err(|_| {
+                    format!("removed G4 unit was not in baseline: {}", path.display())
+                })?;
+                entry.dir_entries.remove(index);
+            } else {
+                let Err(index) = entry.dir_entries.binary_search(&name) else {
+                    return Err(format!(
+                        "new G4 base was already present: {}",
+                        path.display()
+                    ));
+                };
+                entry.dir_entries.insert(index, name);
+            }
+        }
+        expected.retain(|entry| {
+            !effects
+                .removed
+                .iter()
+                .any(|path| full(entry).starts_with(path))
+        });
+        for (path, metadata) in &effects.directories {
+            let version = Identity::from_meta(metadata);
+            if version.kind != Kind::Directory {
+                return Err(format!("G4 changed a non-directory: {}", path.display()));
+            }
+            if effects.created_bases.contains(path) {
+                expected.push(Entry {
+                    relative: path
+                        .strip_prefix(root)
+                        .map_err(|_| "G4 base outside proof target")?
+                        .to_owned(),
+                    version,
+                    content: Content::None,
+                    dir_entries: Vec::new(),
+                });
+            } else {
+                let entry = expected
+                    .iter_mut()
+                    .find(|entry| full(entry) == *path)
+                    .ok_or_else(|| format!("recorded G4 directory missing: {}", path.display()))?;
+                if (entry.version.kind, entry.version.dev, entry.version.ino)
+                    != (version.kind, version.dev, version.ino)
+                {
+                    return Err(format!(
+                        "G4 replaced a surviving directory: {}",
+                        path.display()
+                    ));
+                }
+                entry.version = version;
+            }
+        }
+        expected.sort_by(|a, b| a.relative.cmp(&b.relative));
+        if expected != after.entries {
+            return Err("protected tree differs from the exact recorded G4 changes".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn verify_g4(&self, _after: &Self, _effects: &G4Mutation) -> Result<(), String> {
+        Err("G4 proof is unavailable on this platform".into())
     }
 
     /// Build a proof only when both snapshots cover the same roots and are

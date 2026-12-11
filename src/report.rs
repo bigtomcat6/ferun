@@ -335,6 +335,9 @@ pub struct CommandReport {
     /// mutation. Additive to the v1 schema; existing consumers ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<RefusalReport>,
+    /// Separate filesystem-only GC phase of an explicit scoped apply.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub g4: Option<Box<CommandReport>>,
 }
 
 impl CommandReport {
@@ -372,6 +375,7 @@ impl CommandReport {
             errors: Vec::new(),
             audit_path: None,
             refusal: None,
+            g4: None,
         }
     }
 
@@ -439,6 +443,11 @@ pub fn render_human(report: &CommandReport) -> String {
         Mode::Apply => "apply",
     };
     out.push_str(&format!("ferun {command} ({mode})\n"));
+    if let Some(g4) = &report.g4 {
+        out.push_str("G4 (filesystem-only):\n");
+        out.push_str(&render_human(g4));
+        out.push_str("Ordinary GC:\n");
+    }
     out.push_str(&format!(
         "status: {:?}; complete: {}\n",
         report.status, report.complete

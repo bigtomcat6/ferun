@@ -1326,45 +1326,6 @@ impl ScopeProof {
         }
         Ok(())
     }
-
-    /// Exact environment replayed for this proof.
-    #[must_use]
-    pub(crate) fn environment(&self) -> &EnvironmentSnapshot {
-        self.invocation.environment()
-    }
-
-    /// Every bound Cargo/workspace configuration input and its exact bytes.
-    ///
-    /// Only a pre-existing regular file that is still byte-identical to its
-    /// bound stamp can appear here; an absent input is skipped. A changed input
-    /// fails before this is called.
-    pub(crate) fn config_bytes(&self) -> io::Result<Vec<(&Path, Vec<u8>)>> {
-        let mut bytes = Vec::new();
-        for input in &self.config_inputs {
-            let Some(stamp) = input.stamp else {
-                continue;
-            };
-            let data = fs::read(&input.path)?;
-            if FileStamp::of_file(&input.path)? != stamp {
-                return Err(io::Error::other(format!(
-                    "bound input {} changed",
-                    input.path.display()
-                )));
-            }
-            bytes.push((input.path.as_path(), data));
-        }
-        Ok(bytes)
-    }
-
-    /// Prove the live binding is exactly the metadata proof.
-    ///
-    /// Cargo itself would overwrite a changed `build.build-dir` from live
-    /// configuration and a changed `[env]` value unless `force = false`; the
-    /// proof never bound either, so a changed digest after metadata is refused
-    /// here instead of being used as compiler evidence.
-    pub(crate) fn ahead_of(&self) -> Result<(), ScopeError> {
-        self.revalidate_static_binding()
-    }
 }
 
 /// Immutable binding inputs exposed for future core/lock integration.

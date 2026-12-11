@@ -12,7 +12,6 @@ pub mod cargo_scope;
 pub mod cargo_version;
 pub mod cli;
 pub mod clone_backend;
-mod compiler;
 pub mod config;
 pub mod dedupe;
 pub mod du;

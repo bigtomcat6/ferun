@@ -17,8 +17,8 @@
 //! deletion, then invokes the real CLI to remove the entire old group. It
 //! checks the exact audit/count/reclaim report, lock identities, unknown
 //! evidence retention, that the new compiler rebuilds all Fresh, and that the
-//! old compiler can rebuild and run after the deletion. No test path installs
-//! Ferun or runs `install`, `seed`, `maintain`, or a scheduler.
+//! old compiler can rebuild and run after the deletion. It uses the exact
+//! scheduled `maintain --inputs FILE` argv without registering a scheduler.
 
 #![cfg(target_os = "macos")]
 
@@ -93,21 +93,20 @@ fn hosted_g4_rustc_group_vetoes_young_sibling_then_evicts_the_old_group() {
             root.path().display()
         );
     }
-    let workspace = root.path().join("workspace");
+    let scratch = root.path().canonicalize().unwrap();
+    let workspace = scratch.join("workspace");
     fs::create_dir_all(workspace.join("src")).unwrap();
     fs::write(workspace.join("Cargo.toml"), PROJECT_TOML).unwrap();
     fs::write(workspace.join("src/lib.rs"), PROJECT_LIB).unwrap();
     fs::write(workspace.join("src/main.rs"), PROJECT_BIN).unwrap();
     let target = workspace.join("target");
-    let cargo_home = root.path().join("cargo-home");
+    let cargo_home = scratch.join("cargo-home");
     fs::create_dir(&cargo_home).unwrap();
-
-    let old_rustc = sibling_tool(&old_cargo, "rustc");
-    let new_rustc = sibling_tool(&new_cargo, "rustc");
+    fs::create_dir(scratch.join("home")).unwrap();
 
     // Build the old compiler generation debug then release into one target.
     for release in [false, true] {
-        let output = run_cargo(&old_cargo, &old_rustc, &workspace, &cargo_home, release);
+        let output = run_cargo(&old_cargo, &workspace, &cargo_home, release);
         assert_success(&output, "old Cargo 1.100.0 fixture build");
     }
     let old_tokens = target_tokens(&target);
@@ -120,7 +119,7 @@ fn hosted_g4_rustc_group_vetoes_young_sibling_then_evicts_the_old_group() {
 
     // Build the new generation over it. The old units remain on disk.
     for release in [false, true] {
-        let output = run_cargo(&new_cargo, &new_rustc, &workspace, &cargo_home, release);
+        let output = run_cargo(&new_cargo, &workspace, &cargo_home, release);
         assert_success(&output, "new Cargo 1.100.1 fixture build");
     }
     let all_tokens = target_tokens(&target);
@@ -147,7 +146,11 @@ fn hosted_g4_rustc_group_vetoes_young_sibling_then_evicts_the_old_group() {
     );
     assert!(
         new_units.debug.len() >= 2 && new_units.release.len() >= 2,
-        "the new compiler must produce positive debug and release witnesses: {new_units:#?}"
+        "the new build must leave complete debug and release whole units: {new_units:#?}"
+    );
+    assert!(
+        target.join(".rustc_info.json").is_file(),
+        "probe cache stays enabled"
     );
 
     // Retain one genuine unknown-evidence unit. It must never join a group or
@@ -166,25 +169,22 @@ fn hosted_g4_rustc_group_vetoes_young_sibling_then_evicts_the_old_group() {
     let old = SystemTime::now() - Duration::from_secs(40 * 24 * 60 * 60);
     let young = SystemTime::now() - Duration::from_secs(24 * 60 * 60);
 
-    let config = root.path().join("ferun.toml");
-    fs::write(&config, "idle_days = 7\nstale_days = 7\n").unwrap();
-    let audit = root.path().join("g4-audit.jsonl");
+    let audit = scratch.join("g4-audit.jsonl");
+    let inputs = scratch.join("inputs.json");
+    fs::write(&inputs, serde_json::to_vec(&serde_json::json!({
+        "schema": "ferun.maintenance.inputs/v1",
+        "targets": [{"target": target, "worktree": workspace, "cargo": new_cargo, "audit": audit}],
+    })).unwrap()).unwrap();
+    let run = || maintenance_g4(&ferun, &new_cargo, &inputs, &cargo_home);
     let locks = lock_identities(&target);
 
     // The unknown-evidence unit alone must veto the entire target-wide rule
     // while leaving every old group member untouched.
+    for path in old_units.paths() {
+        set_mtime(&path, old);
+    }
     set_mtime(&unknown, old);
-    let unknown_run = run_ferun(
-        &ferun,
-        &target,
-        &workspace,
-        &new_cargo,
-        &config,
-        &audit,
-        &cargo_home,
-    );
-    assert_success(&unknown_run, "unknown-evidence GC");
-    let unknown_report = parse_report(&unknown_run);
+    let unknown_report = run();
     assert_eq!(
         unknown_report["totals"]["evicted"]["items"], 0,
         "unknown evidence must veto the entire old group: {unknown_report:#?}"
@@ -195,46 +195,32 @@ fn hosted_g4_rustc_group_vetoes_young_sibling_then_evicts_the_old_group() {
     );
     fs::remove_dir_all(&unknown).unwrap();
 
-    // With no unknown evidence, a currently recent old group is still young
-    // relative to stale_days and must be retained.
-    let recent = run_ferun(
-        &ferun,
-        &target,
-        &workspace,
-        &new_cargo,
-        &config,
-        &audit,
-        &cargo_home,
-    );
-    assert_success(&recent, "recent-sibling GC");
-    let recent_report = parse_report(&recent);
-    assert_eq!(
-        recent_report["totals"]["evicted"]["items"], 0,
-        "a recent old group must be retained: {recent_report:#?}"
-    );
-    assert!(
-        old_units.paths().all(|path| path.exists()),
-        "no old-group member may be removed while the group is recent"
-    );
-
-    for path in old_units.paths() {
+    // Aged groups tied for the exact maximum are both protected.
+    let mut saved_writes = Vec::new();
+    for path in new_units.paths() {
+        save_mtimes(&path, &mut saved_writes);
         set_mtime(&path, old);
     }
+    let ties = run();
+    assert_eq!(
+        ties["totals"]["evicted"]["items"], 0,
+        "aged maximum ties must be retained: {ties:#?}"
+    );
+    assert!(
+        old_units
+            .paths()
+            .chain(new_units.paths())
+            .all(|path| path.exists())
+    );
+    for (path, time) in saved_writes {
+        set_one_mtime(&path, time);
+    }
+    eprintln!("aged maximum tie protected both groups");
 
     // A young sibling in the same old-token group vetoes the whole group.
     let young_sibling = old_units.release[0].clone();
     set_mtime(&young_sibling, young);
-    let first = run_ferun(
-        &ferun,
-        &target,
-        &workspace,
-        &new_cargo,
-        &config,
-        &audit,
-        &cargo_home,
-    );
-    assert_success(&first, "young-sibling GC");
-    let first_report = parse_report(&first);
+    let first_report = run();
     assert_eq!(
         first_report["totals"]["evicted"]["items"], 0,
         "a young sibling must retain the whole old group: {first_report:#?}"
@@ -247,24 +233,14 @@ fn hosted_g4_rustc_group_vetoes_young_sibling_then_evicts_the_old_group() {
 
     // Restore the sibling's age. The entire old group is now aged and proven.
     set_mtime(&young_sibling, old);
-    let second = run_ferun(
-        &ferun,
-        &target,
-        &workspace,
-        &new_cargo,
-        &config,
-        &audit,
-        &cargo_home,
-    );
-    assert_success(&second, "obsolete rustc-group GC");
-    let report = parse_report(&second);
+    let report = run();
     assert_eq!(report["status"], "applied", "{report:#?}");
     assert!(report["complete"].as_bool() == Some(true), "{report:#?}");
     let expected_units = old_units.paths().count() as u64;
     assert_eq!(
         report["totals"]["evicted"]["items"].as_u64(),
         Some(expected_units),
-        "explicit scoped GC must independently count every whole-group deletion: {report:#?}"
+        "maintenance G4 must independently count every whole-group deletion: {report:#?}"
     );
     assert!(
         report["totals"]["reclaimed"]["items"].as_u64() == Some(expected_units),
@@ -282,7 +258,7 @@ fn hosted_g4_rustc_group_vetoes_young_sibling_then_evicts_the_old_group() {
     );
     assert!(
         new_units.paths().all(|path| path.exists()),
-        "the proven current generation must be retained"
+        "the group with the latest observed write must be retained"
     );
 
     assert_eq!(
@@ -291,9 +267,11 @@ fn hosted_g4_rustc_group_vetoes_young_sibling_then_evicts_the_old_group() {
         "all six held lock identities survive"
     );
     eprintln!(
-        "aged group: {} debug and {} release units evicted, six lock identities unchanged",
+        "aged group: {} debug and {} release units evicted, six lock identities unchanged; estimated reclaimed {} bytes, audit {}",
         old_units.debug.len(),
-        old_units.release.len()
+        old_units.release.len(),
+        report["totals"]["reclaimed"]["bytes"],
+        report["audit_path"],
     );
 
     let audit_rows: Vec<Value> = fs::read_to_string(&audit)
@@ -322,7 +300,7 @@ fn hosted_g4_rustc_group_vetoes_young_sibling_then_evicts_the_old_group() {
     // New compiler over the resulting target must be all Fresh: no recompiles,
     // no old-generation dependency edges resurrected.
     for release in [false, true] {
-        let output = run_cargo(&new_cargo, &new_rustc, &workspace, &cargo_home, release);
+        let output = run_cargo(&new_cargo, &workspace, &cargo_home, release);
         assert_success(&output, "new Cargo fresh recheck");
         let combined = format!("{}{}", output.stdout_lossy(), output.stderr_lossy());
         assert!(
@@ -334,7 +312,7 @@ fn hosted_g4_rustc_group_vetoes_young_sibling_then_evicts_the_old_group() {
 
     // The old compiler must be able to rebuild its deleted generation.
     for release in [false, true] {
-        let output = run_cargo(&old_cargo, &old_rustc, &workspace, &cargo_home, release);
+        let output = run_cargo(&old_cargo, &workspace, &cargo_home, release);
         assert_success(&output, "old Cargo rebuild after group removal");
         let combined = format!("{}{}", output.stdout_lossy(), output.stderr_lossy());
         assert!(
@@ -473,15 +451,6 @@ fn hosted_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ferun"))
 }
 
-fn sibling_tool(cargo: &Path, name: &str) -> PathBuf {
-    let path = cargo
-        .parent()
-        .expect("Cargo executable has a parent")
-        .join(name);
-    assert!(path.is_file(), "{} must be a file", path.display());
-    path
-}
-
 fn assert_cargo_version(cargo: &Path, expected: &str) {
     let output = common::command(cargo)
         .arg("--version")
@@ -495,23 +464,13 @@ fn assert_cargo_version(cargo: &Path, expected: &str) {
     );
 }
 
-fn run_cargo(
-    cargo: &Path,
-    rustc: &Path,
-    workspace: &Path,
-    cargo_home: &Path,
-    release: bool,
-) -> Output {
-    let mut command = common::command(cargo);
+fn run_cargo(cargo: &Path, workspace: &Path, cargo_home: &Path, release: bool) -> Output {
+    let mut command = probe_command(cargo, cargo, cargo_home);
     command
         .current_dir(workspace)
-        .env_remove("DYLD_FALLBACK_LIBRARY_PATH")
-        .env("CARGO_HOME", cargo_home)
         .env("CARGO_INCREMENTAL", "0")
         .env("CARGO_NET_OFFLINE", "true")
         .env("CARGO_TERM_COLOR", "never")
-        .env("RUSTC", rustc)
-        .env("CARGO_CACHE_RUSTC_INFO", "0")
         .arg("build")
         .arg("--verbose")
         .arg("--offline");
@@ -523,35 +482,55 @@ fn run_cargo(
         .unwrap_or_else(|error| panic!("run {} build: {error}", cargo.display()))
 }
 
-fn run_ferun(
-    ferun: &Path,
-    target: &Path,
-    workspace: &Path,
-    cargo: &Path,
-    config: &Path,
-    audit: &Path,
-    cargo_home: &Path,
-) -> Output {
-    // Carry the same explicit compiler and no-cache selection as the producer.
-    common::command(ferun)
-        .env_remove("DYLD_FALLBACK_LIBRARY_PATH")
-        .env("CARGO_HOME", cargo_home)
-        .env("RUSTC", sibling_tool(cargo, "rustc"))
-        .env("CARGO_CACHE_RUSTC_INFO", "0")
-        .arg("gc")
-        .arg(target)
-        .arg("--worktree")
-        .arg(workspace)
-        .arg("--cargo")
-        .arg(cargo)
-        .arg("--config")
-        .arg(config)
-        .arg("--audit")
-        .arg(audit)
-        .arg("--apply")
-        .arg("--json")
+fn probe_command(binary: &Path, cargo: &Path, cargo_home: &Path) -> std::process::Command {
+    let mut command = common::command(binary);
+    command
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::join_paths([
+                cargo.parent().unwrap(),
+                Path::new("/usr/bin"),
+                Path::new("/bin"),
+            ])
+            .unwrap(),
+        )
+        .env("HOME", cargo_home.with_file_name("home"))
+        .env("CARGO_HOME", cargo_home);
+    command
+}
+
+fn maintenance_g4(ferun: &Path, cargo: &Path, inputs: &Path, cargo_home: &Path) -> Value {
+    eprintln!(
+        "argv: {} maintain --inputs {}",
+        ferun.display(),
+        inputs.display()
+    );
+    let output = probe_command(ferun, cargo, cargo_home)
+        .arg("maintain")
+        .arg("--inputs")
+        .arg(inputs)
         .output()
-        .unwrap_or_else(|error| panic!("run {} gc: {error}", ferun.display()))
+        .unwrap_or_else(|error| panic!("run {} maintain: {error}", ferun.display()));
+    let report = parse_report(&output);
+    assert_eq!(report["schema"], "ferun.maintenance/v1", "{report:#?}");
+    let row = &report["targets"][0];
+    assert_eq!(row["gc"]["status"], "applied", "{report:#?}");
+    assert_eq!(row["gc"]["totals"]["evicted"]["items"], 0, "{report:#?}");
+    assert!(
+        row["gc"].get("g4").is_none(),
+        "ordinary child must not repeat G4"
+    );
+    assert_eq!(
+        row["outcomes"][1]["outcome"], "refused-no-change",
+        "{report:#?}"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "ordinary refusal must stay nonzero"
+    );
+    row["g4"].clone()
 }
 
 fn parse_report(output: &Output) -> Value {
@@ -595,6 +574,20 @@ fn set_mtime(path: &Path, time: SystemTime) {
             set_mtime(&entry.unwrap().path(), time);
         }
     }
+    set_one_mtime(path, time);
+}
+
+fn save_mtimes(path: &Path, writes: &mut Vec<(PathBuf, SystemTime)>) {
+    let meta = fs::symlink_metadata(path).unwrap();
+    writes.push((path.into(), meta.modified().unwrap()));
+    if meta.is_dir() {
+        for entry in fs::read_dir(path).unwrap() {
+            save_mtimes(&entry.unwrap().path(), writes);
+        }
+    }
+}
+
+fn set_one_mtime(path: &Path, time: SystemTime) {
     let file = fs::OpenOptions::new().read(true).open(path).unwrap();
     file.set_times(fs::FileTimes::new().set_modified(time))
         .unwrap();
