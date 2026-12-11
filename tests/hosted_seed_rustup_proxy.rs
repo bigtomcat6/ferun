@@ -337,6 +337,11 @@ fn provision_official_rustup(volume: &Path) -> PathBuf {
         rustup.display()
     );
     assert!(
+        cargo.is_file(),
+        "official installer did not create {}",
+        cargo.display()
+    );
+    assert!(
         real_cargo_proxy(&rustup).is_some(),
         "official installer created no cargo proxy next to {}",
         rustup.display()
