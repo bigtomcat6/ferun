@@ -791,7 +791,9 @@ fn private_fixture_home(root: &Path) -> PathBuf {
     }
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
     fs::create_dir_all(home.join("Library/Application Support")).unwrap();
-    home
+    // The macOS user temp spelling (/var/...) canonicalizes to /private/var/...
+    // and the product publishes below the canonical state path.
+    fs::canonicalize(&home).unwrap()
 }
 
 /// Run the exact default `maintain` argv. With `home`, the process HOME points

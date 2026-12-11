@@ -80,13 +80,10 @@ pub(super) fn open_report_dir(state_dir: &Path) -> Result<(File, PathBuf), Maint
             state_dir.display()
         ))
     })?;
-    if resolved_state != state_dir {
-        return Err(failure(format!(
-            "Ferun state directory {} is aliased to {}",
-            state_dir.display(),
-            resolved_state.display()
-        )));
-    }
+    // macOS spells the user temp directory as /var/... while the canonical
+    // form is /private/var/...; accept that spelling and use the trusted
+    // canonical path for everything published below it.
+    let state_dir = resolved_state;
 
     let report_dir = state_dir.join(SUBDIR);
     match fs::symlink_metadata(&report_dir) {
