@@ -14,14 +14,28 @@ handles stay held through the metadata proof, the fresh inventory, every
 planning check, and every mutation boundary. A profile set that is incomplete,
 changed, split, non-local, or busy refuses the whole target before any write.
 
-Only after that binding does Ferun resolve Cargo's actual compiler (an
-absolute `RUSTC` override, the trusted rustup selection for a proxy Cargo, or
-the concrete Cargo sibling), run raw `rustc -vV`, and compute Cargo's exact
-`rustc-stable-hash 0.1.2` token. The host capture in
+Only after that binding, and only after the already-proven metadata binding
+revalidates byte-for-byte, does Ferun inspect Cargo configuration, resolve
+Cargo's actual compiler (an absolute `RUSTC` override, the trusted rustup
+selection for a proxy Cargo, or the concrete Cargo sibling), run raw
+`rustc -vV`, and compute Cargo's exact `rustc-stable-hash 0.1.2` token.
+
+The rule refuses before any compiler process when a relevant producer redirect
+cannot be bound exactly: `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`,
+`CARGO_BUILD_RUSTC*`, `CARGO_CACHE_RUSTC_INFO`, a Cargo `[build]`
+`rustc`/`rustc-wrapper`/`rustc-workspace-wrapper` key, or an `[env]` compiler
+override. It also requires the live `Cargo build` probe cache
+(`.rustc_info.json`) to fingerprint the exact compiler string; a different key
+means Cargo would probe and rewrite the cache before planning units. Any such
+failure disables only this new rule.
+
+The host capture in
 `tests/fixtures/hosted-output/g4-rustc-groups-48562648260/` records both real
-1.100.0 and 1.100.1 raw transcripts, their captured fingerprint JSON, and the
-decimal tokens `18096061278120783953` and
-`15092784795260396038`.
+modern 1.100.0 and 1.100.1 raw transcripts, their captured fingerprint JSON,
+and the decimal tokens `14543348551017422080` and
+`15092784795260396038`. It separately records the genuine **legacy-era**
+1.99.0 transcript/JSON token `fb221fdafc173051`; that sample proves token
+computation and is explicitly not a modern group sample.
 
 ## Eligibility
 
@@ -32,8 +46,11 @@ A whole modern unit is deleted only when all of the following hold:
 2. The unit is not part of the trusted actual compiler's current token group.
 3. Its token group is complete across the entire target, including debug and
    release profiles, and every member profile is one of the bound modern
-   profiles. A member in an unbound, legacy, or mixed profile preserves the
-   whole group.
+   profiles. Every modern profile and every filesystem unit directory under
+   the entire target must be represented by the fresh exclude-aware inventory,
+   with every file accounted for. A member in an unbound, legacy, or mixed
+   profile, a missing/excluded/pruned unit, or any unreadable unit preserves
+   the whole group.
 4. Every member profile has a same-profile positive current producer witness:
    at least one complete whole unit whose fingerprint token equals the trusted
    actual compiler's token.
@@ -61,8 +78,11 @@ group decisions; pure legacy behavior is untouched.
 
 Each completed group member is its own `evict-modern-unit` item and its own
 `evict-unit` audit row with its own logical bytes and estimated reclaim. The
-whole group is preflighted under the held locks. Apply stops the group at the
-first revalidation error or mismatch: completed members keep `ok` rows, a failed
+whole group is preflighted under the held locks. Each member removal first
+rechecks the exact complete fresh profile inventory, every bound profile's
+split marker and native identity, the entire held lock set, and the carried
+compiler/cache evidence. Apply stops the group at the first revalidation error
+or mismatch: completed members keep `ok` rows, a failed
 mutation keeps a `failed` row, and later members are marked skipped and audited
 as unattempted. There is no group rollback mechanism and no attempted rollback.
 The audit schema remains `ferun.audit/v1`.

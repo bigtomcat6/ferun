@@ -41,7 +41,10 @@ ferun dedupe TARGET ... --apply [--audit FILE] [--json] [--config FILE]
   binds one already-tagged modern target to the named default Cargo producer.
   Ferun acquires every complete top-level profile's exact three-lock set in
   deterministic profile path order, observes the explicit Cargo binary's
-  metadata under those held locks, and resolves that Cargo's exact actual rustc.
+  metadata under those held locks, and resolves that Cargo's exact actual rustc
+  only after the live binding is a byte-exact extension of that proof and no
+  unbound wrapper, `[build] rustc`, `[env]` compiler override, or stale
+  `.rustc_info` cache can change the producer.
   A debug+release binding retains the historic incremental/loose/quarantine/
   legacy eligibility exactly as it was; the newly admitted profiles do not
   gain those deletion rules. The one added eligibility is a whole rustc group:
@@ -49,11 +52,13 @@ ferun dedupe TARGET ... --apply [--audit FILE] [--json] [--config FILE]
   trusted actual compiler are removed only when every target-wide member,
   debug and release included, is complete and its newest write is strictly
   older than `stale_days`, and only when each member profile has its own positive
-  current-compiler whole-unit witness. Uncertainty preserves the whole group.
-  It does not auto-discover Cargo from `PATH`, does not run Cargo from a
-  scanned path, and does not widen whole-target or quarantine cleanup. Without
-  the two binding flags, ordinary GC keeps its legacy mutation protocol and
-  never runs Cargo.
+  current-compiler whole-unit witness. Every modern profile and filesystem unit
+  in the entire target must be accounted for by the fresh exclude-aware
+  inventory; any unknown, excluded, pruned, mixed, or incomplete evidence
+  preserves the whole group. It does not auto-discover Cargo from `PATH`, does
+  not run Cargo from a scanned path, and does not widen whole-target or
+  quarantine cleanup. Without the two binding flags, ordinary GC keeps its
+  legacy mutation protocol and never runs Cargo.
   Legacy scattered artifacts, including a zero-length `lib-<crate>` marker, are
   report-only too. Candidates may still be listed with the uncertainty that
   makes them ineligible. A target whose newest build evidence is older than

@@ -164,14 +164,60 @@ fn hosted_g4_rustc_group_vetoes_young_sibling_then_evicts_the_old_group() {
 
     let old = SystemTime::now() - Duration::from_secs(40 * 24 * 60 * 60);
     let young = SystemTime::now() - Duration::from_secs(24 * 60 * 60);
-    for path in old_units.paths() {
-        set_mtime(&path, old);
-    }
-    set_mtime(&unknown, old);
 
     let config = root.path().join("ferun.toml");
     fs::write(&config, "idle_days = 7\nstale_days = 7\n").unwrap();
     let audit = root.path().join("g4-audit.jsonl");
+
+    // The unknown-evidence unit alone must veto the entire target-wide rule
+    // while leaving every old group member untouched.
+    set_mtime(&unknown, old);
+    let unknown_run = run_ferun(
+        &ferun,
+        &target,
+        &workspace,
+        &new_cargo,
+        &config,
+        &audit,
+        &cargo_home,
+    );
+    assert_success(&unknown_run, "unknown-evidence GC");
+    let unknown_report = parse_report(&unknown_run);
+    assert_eq!(
+        unknown_report["totals"]["evicted"]["items"], 0,
+        "unknown evidence must veto the entire old group: {unknown_report:#?}"
+    );
+    assert!(
+        old_units.paths().all(|path| path.exists()),
+        "no old-group member may be removed while unknown evidence exists"
+    );
+    fs::remove_dir_all(&unknown).unwrap();
+
+    // With no unknown evidence, a currently recent old group is still young
+    // relative to stale_days and must be retained.
+    let recent = run_ferun(
+        &ferun,
+        &target,
+        &workspace,
+        &new_cargo,
+        &config,
+        &audit,
+        &cargo_home,
+    );
+    assert_success(&recent, "recent-sibling GC");
+    let recent_report = parse_report(&recent);
+    assert_eq!(
+        recent_report["totals"]["evicted"]["items"], 0,
+        "a recent old group must be retained: {recent_report:#?}"
+    );
+    assert!(
+        old_units.paths().all(|path| path.exists()),
+        "no old-group member may be removed while the group is recent"
+    );
+
+    for path in old_units.paths() {
+        set_mtime(&path, old);
+    }
 
     // A young sibling in the same old-token group vetoes the whole group.
     let young_sibling = old_units.release[0].clone();

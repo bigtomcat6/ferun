@@ -255,6 +255,42 @@
       "command": "cargo build -v --offline with Cargo 1.100.1 (rustc 1.100.1) after the 1.100.0 build in the same target",
       "notes": "The Cargo fingerprint JSON is copied byte-for-byte. It records the integer rustc token 14996640781889743110 for the captured 1.100.1 compiler.",
       "blake3": "d7d67b01e37c6f12c6a270648be450fb381da87d2d8f930a337b7aca13fcb4c9"
+    },
+    {
+      "platform": "macOS",
+      "runner": "macos-26-intel",
+      "runner_image": "macos26 / macOS 26 (ImageVersion 20260824.0517.1), x86_64",
+      "run_id": 48562648260,
+      "job": "probe",
+      "artifact": "ferun-g4-rustc-fingerprint-48562648260-1",
+      "capture": "github-actions-artifact",
+      "exact": true,
+      "branch": "ci/gc-rustc-fingerprint-capture",
+      "source_commit": "8d91e02b1386239647791da08d628f11a5902389",
+      "id": "g4-rustc-vV-1.99.0",
+      "path": "g4-rustc-groups-48562648260/rustc-vV-1.99.0.txt",
+      "artifact_path": "runs/toolchains/1.99.0/rustc-vV/stdout",
+      "command": "rustc -vV (Rust 1.99.0)",
+      "notes": "The artifact stdout is copied byte-for-byte (191 bytes, trailing LF). This is the legacy-era compiler transcript; its recomputed token is deliberately kept separate from the modern 1.100.0/1.100.1 group evidence.",
+      "blake3": "f870e452597a3dc4c9c548e652fe919026f34c8361695a91db27f4b7d0f5b803"
+    },
+    {
+      "platform": "macOS",
+      "runner": "macos-26-intel",
+      "runner_image": "macos26 / macOS 26 (ImageVersion 20260824.0517.1), x86_64",
+      "run_id": 48562648260,
+      "job": "probe",
+      "artifact": "ferun-g4-rustc-fingerprint-48562648260-1",
+      "capture": "github-actions-artifact",
+      "exact": true,
+      "branch": "ci/gc-rustc-fingerprint-capture",
+      "source_commit": "8d91e02b1386239647791da08d628f11a5902389",
+      "id": "g4-fingerprint-legacy-1.99.0-bin-probe",
+      "path": "g4-rustc-groups-48562648260/fingerprint-legacy-1.99.0-bin-probe.json",
+      "artifact_path": "snapshots/legacy/cargo-1.99.0-debug/debug/fingerprint/probe/3f559d2720d1b28c/bin-probe.json",
+      "command": "cargo build -v --offline with Cargo 1.99.0 (rustc 1.99.0) into the legacy artifact layout",
+      "notes": "The Cargo fingerprint JSON is copied byte-for-byte. It records the legacy 1.99.0 integer rustc token; it is not a modern-group sample and is tested only for token isolation.",
+      "blake3": "708197032de51e53dffb9488b23fe114db28c2a1d941719a2effaddce451ad1d"
     }
   ]
 }

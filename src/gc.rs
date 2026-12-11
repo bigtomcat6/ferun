@@ -248,11 +248,6 @@ struct HeldScope {
     locks: Vec<ProfileLock>,
     /// Exact per-profile identity and lock evidence, in deterministic path order.
     profiles: BTreeMap<PathBuf, HeldProfile>,
-    /// Trusted worktree-bound producer inputs, reused for the exact observed
-    /// compiler and its fingerprint token. The compiler evidence itself is only
-    /// an added veto for the obsolete-rustc-unit rule and never widens an
-    /// existing eligibility.
-    invocation: CargoInvocation,
     compiled_by: Option<CompilerEvidence>,
     /// Why the exact compiler could not be proven. The new rustc-group rule
     /// fails closed on this value while every existing rule keeps its prior
@@ -714,24 +709,6 @@ fn prepare_held_scope(
         }
     }
 
-    // Resolve the exact rustc Cargo would execute while every complete lock
-    // set is already held. Existing deletion eligibility does not depend on
-    // this value: a failure is carried only as a veto for the new
-    // obsolete-rustc-unit rule.
-    let (compiled_by, mut compiler_problem) = match crate::compiler::resolve_compiler(
-        invocation.program(),
-        invocation.cwd(),
-        invocation.environment(),
-    ) {
-        Ok(evidence) => (Some(evidence), None),
-        Err(reason) => (
-            None,
-            Some(format!(
-                "trusted Cargo compiler evidence is unavailable: {reason}"
-            )),
-        ),
-    };
-
     // The proof is generated here, while every exact lock set is held. It is
     // never supplied by the caller and never reacquired later. Use the checked
     // absolute target, not the raw positional spelling or a freshly resolved alias.
@@ -782,27 +759,20 @@ fn prepare_held_scope(
         )
     })?;
 
-    // The compiler token was computed before the metadata proof. Re-observe the
-    // exact selected compiler after it, so a replaced compiler or changed
-    // transcript downgrades only the new rustc-group rule to a veto instead of
-    // refusing a target whose existing rules are unaffected.
-    let compiled_by = match compiled_by {
-        Some(evidence) => match crate::compiler::revalidate_compiler(
-            &evidence,
-            invocation.program(),
-            invocation.cwd(),
-            invocation.environment(),
-        ) {
-            Ok(()) => Some(evidence),
-            Err(reason) => {
-                compiler_problem = Some(format!(
-                    "trusted Cargo compiler evidence changed while proving scope: {reason}"
-                ));
-                None
-            }
-        },
-        None => None,
-    };
+    // Compiler evidence is derived strictly after the metadata proof and the
+    // live binding rechecks. Any inability to prove it downgrades only the new
+    // obsolete-rustc-unit rule; every pre-existing rule is unaffected.
+    let checked_target_identity = checked_target.identity;
+    let (compiled_by, compiler_problem) =
+        match crate::compiler::bind_compiler(&proof, checked_target_identity) {
+            Ok(evidence) => (Some(evidence), None),
+            Err(reason) => (
+                None,
+                Some(format!(
+                    "trusted Cargo compiler evidence is unavailable: {reason}"
+                )),
+            ),
+        };
 
     let profiles = candidates
         .into_iter()
@@ -813,7 +783,6 @@ fn prepare_held_scope(
         target: checked_target,
         locks,
         profiles,
-        invocation: invocation.clone(),
         compiled_by,
         compiler_problem,
     })
@@ -1020,27 +989,17 @@ fn reassert_held_inventory(
             ),
         )
     })?;
-    if let Some(compiler) = held
-        .compiled_by
-        .as_ref()
-        .filter(|_| held.compiler_problem.is_none())
-    {
-        crate::compiler::revalidate_compiler(
-            compiler,
-            held.invocation.program(),
-            held.invocation.cwd(),
-            held.invocation.environment(),
-        )
-        .map_err(|reason| {
-            GcRefusal::new(
-                RefusalReason::ScopeProofUnavailable,
-                format!(
-                    "trusted Cargo compiler evidence changed after the fresh inventory: {reason}"
-                ),
-            )
-        })?;
-    }
+    // Compiler drift is deliberately not a whole-target refusal: the plan
+    // phase rechecks it and withholds only the new obsolete-rustc-unit rule.
     Ok(())
+}
+
+impl HeldScope {
+    /// Re-observe carried compiler evidence, returning the first failure.
+    fn compiler_drift(&self) -> Option<String> {
+        let compiler = self.compiled_by.as_ref()?;
+        crate::compiler::revalidate_compiler(compiler).err()
+    }
 }
 
 /// Validate every held profile against one fresh inventory.
@@ -1408,24 +1367,33 @@ fn run_impl_with_inventory(
     // into the proven whole-unit action; every other action keeps its planned
     // or report-only status.
     if let Some(held) = scope.held()
-        && held.compiler_problem.is_none()
         && let Some(target) = inventory.targets.first()
     {
-        let stale = target
-            .last_build
-            .map(|last| older_than_days(now, last, config.stale_days))
-            .unwrap_or(true);
-        let profile_state = items_by_profile(&plan);
-        let groups = analyze_rustc_groups(
-            target,
-            &held.profiles,
-            held.compiled_by.as_ref(),
-            config,
-            now,
-            stale,
-            &profile_state,
-        );
-        apply_rustc_groups(&mut plan, groups, target, &profile_state);
+        // Re-observe carried compiler evidence at the planning boundary. Any
+        // drift or unprovable producer downgrades only this new rule.
+        let compiler_problem = held.compiler_problem.clone().or_else(|| {
+            held.compiler_drift()
+                .map(|reason| format!("trusted Cargo compiler evidence changed: {reason}"))
+        });
+        if let Some(reason) = compiler_problem {
+            report_rustc_group_veto(&mut report, held, &reason);
+        } else {
+            let stale = target
+                .last_build
+                .map(|last| older_than_days(now, last, config.stale_days))
+                .unwrap_or(true);
+            let profile_state = items_by_profile(&plan);
+            let groups = analyze_rustc_groups(
+                target,
+                &held.profiles,
+                held.compiled_by.as_ref(),
+                config,
+                now,
+                stale,
+                &profile_state,
+            );
+            apply_rustc_groups(&mut plan, groups, target);
+        }
     }
 
     // Attach plan items in a stable order.
@@ -2122,10 +2090,6 @@ struct PlanItem {
     /// Apply treats every member as one preflighted group and stops the group
     /// at the first mismatch without inventing a rollback path.
     rustc_group: Option<u64>,
-    /// True only for the report-only placeholder emitted when the trusted
-    /// compiler is known and the target-wide rustc-group rule must decide this
-    /// unit. A plan-time binding veto is never a placeholder.
-    rustc_group_placeholder: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2301,7 +2265,6 @@ fn plan_item(
         loose,
         loose_decision: None,
         rustc_group: None,
-        rustc_group_placeholder: false,
     });
 }
 
@@ -2690,22 +2653,18 @@ fn plan_modern_units(
         });
     }
 
-    // Complete units carrying the trusted compiler's exact fingerprint token
-    // are the positive producer evidence for this profile. Such a unit is
-    // retained as the current producer regardless of age and is never a
-    // candidate. Without this evidence (no scope-held compiler or no complete
-    // token) the historic newest-partitioned candidates are kept unchanged.
-    let current_units: BTreeSet<&Path> = match held_compiler {
-        Some(compiler) => metas
-            .iter()
-            .filter(|meta| {
-                meta.opaque.is_none()
-                    && meta.rustc_tokens.len() == 1
-                    && meta.rustc_tokens.iter().next() == Some(&compiler.token)
-            })
-            .map(|meta| meta.dir.as_path())
-            .collect(),
-        None => BTreeSet::new(),
+    // Cargo's fingerprint token names the compiler generation, never "alive".
+    // Without proven current-compiler evidence from this profile the historic
+    // newest-sibling partition would have to guess which unit the group rule
+    // may still remove, so the rule is withheld for this profile entirely. The
+    // pre-existing planner still runs unchanged over the report-only partition.
+    let group_rule = match held_compiler {
+        Some(compiler) => metas.iter().any(|meta| {
+            meta.opaque.is_none()
+                && meta.rustc_tokens.len() == 1
+                && meta.rustc_tokens.iter().next() == Some(&compiler.token)
+        }),
+        None => false,
     };
 
     let mut groups: BTreeMap<(String, String), Vec<&UnitMeta<'_>>> = BTreeMap::new();
@@ -2723,10 +2682,7 @@ fn plan_modern_units(
         // A proven current producer keeps every sibling of its class: the
         // rustc token, not the newest timestamp, decides the compiler
         // generation, and the target-wide group rule owns obsolete units.
-        if group
-            .iter()
-            .any(|meta| current_units.contains(meta.dir.as_path()))
-        {
+        if group_rule {
             continue;
         }
         group.sort_by_key(|meta| meta.latest);
@@ -2737,44 +2693,7 @@ fn plan_modern_units(
             if std::ptr::eq(meta, newest) {
                 continue;
             }
-            if held_compiler.is_some() {
-                // The trusted compiler is known, so the historic
-                // newest-sibling heuristic no longer stands in for proof. The
-                // target-wide rustc-group analysis decides these units: a
-                // proven obsolete group becomes planned work, and anything
-                // uncertain is vetoed and reported with zero reclaim.
-                let class = meta.classes.iter().next().cloned().unwrap_or_default();
-                let token = meta
-                    .rustc_tokens
-                    .iter()
-                    .next()
-                    .map(|token| crate::compiler::fingerprint_hex(*token))
-                    .unwrap_or_else(|| "<missing>".to_owned());
-                let (bytes, reclaimable, basis) = logical_unit_totals(meta);
-                plan_item(
-                    plan,
-                    report,
-                    ActionKind::ModernUnit,
-                    &profile.path,
-                    meta.dir.clone(),
-                    bytes,
-                    reclaimable,
-                    basis,
-                    format!(
-                        "modern unit candidate decided only by the target-wide rustc-group \
-                         rule; carried rustc token {token}"
-                    ),
-                    Some(modern_unit_ref(meta, &class)),
-                    Some(target.root.clone()),
-                    None,
-                    None,
-                    "report-only",
-                );
-                if let Some(placeholder) = plan.last_mut() {
-                    placeholder.rustc_group_placeholder = true;
-                }
-                continue;
-            }
+
             let Some(_latest) = meta.latest else {
                 continue;
             };
@@ -2982,65 +2901,28 @@ struct RustcUnitDecision {
     unit: UnitRef,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RustcGroupVeto {
-    Incomplete,
-    UnprovenProfile,
-    NoProducerWitness,
-    NewestWriteUnknown,
-    TooYoung,
+struct RustcGroupObservation<'a> {
+    /// Every modern unit, with the profile whose build tree owns it.
+    units: Vec<(PathBuf, UnitMeta<'a>)>,
+    /// Exact file count of the whole target inventory.
+    inventory_files: usize,
+    /// Profiles whose complete modern unit set this observation walked.
+    walked_profiles: BTreeSet<PathBuf>,
+    /// The first uncertainty that makes whole-target membership unprovable.
+    problem: Option<String>,
 }
 
-impl RustcGroupVeto {
-    fn code(self) -> &'static str {
-        match self {
-            Self::Incomplete => "rustc-group-evidence-incomplete",
-            Self::UnprovenProfile => "rustc-group-spans-unproven-profile",
-            Self::NoProducerWitness => "rustc-group-profile-has-no-current-witness",
-            Self::NewestWriteUnknown => "rustc-group-newest-write-unknown",
-            Self::TooYoung => "rustc-group-newest-write-too-young",
-        }
-    }
-}
-
-/// Analyze every modern whole unit in the entire target as one rustc-token
-/// group. A candidate group is eligible only when:
-///
-/// * the exact completed-lock Cargo actual compiler token differs from the
-///   group's fingerprint `rustc` token;
-/// * every member unit has exactly one genuine fingerprint token and otherwise
-///   complete evidence;
-/// * every member profile is a bound modern profile and has at least one
-///   complete whole unit carrying the current compiler token (the same-profile
-///   producer witness);
-/// * the newest write across every member in the entire target (including
-///   debug and release) is older than `stale_days`.
-///
-/// Any uncertainty vetoes the whole group: no member is mutated. Mixed,
-/// unknown, legacy, stale-target, and no-compiler runs add no decisions, so
-/// their existing behavior is unchanged.
-fn analyze_rustc_groups(
-    target: &Target,
-    bound_profiles: &BTreeMap<PathBuf, HeldProfile>,
-    compiled_by: Option<&CompilerEvidence>,
-    config: &Config,
-    now: SystemTime,
-    stale: bool,
-    _profile_state: &BTreeMap<PathBuf, RustcUnitDecision>,
-) -> BTreeMap<PathBuf, RustcUnitDecision> {
-    let mut decisions = BTreeMap::new();
-    let Some(compiler) = compiled_by else {
-        return decisions;
-    };
-    if stale || target.layout != LayoutKind::Modern {
-        return decisions;
-    }
-
-    let mut units: Vec<(PathBuf, UnitMeta<'_>)> = Vec::new();
+/// Convert the fresh inventory into borrowed unit metadata without following
+/// any symlink and without dropping evidence.
+fn observe_rustc_groups<'a>(target: &'a Target, _config: &Config) -> RustcGroupObservation<'a> {
+    let mut units: Vec<(PathBuf, UnitMeta<'a>)> = Vec::new();
+    let mut walked_profiles = BTreeSet::new();
+    let mut problem = None;
     for profile in &target.profiles {
         if profile.layout != LayoutKind::Modern {
             continue;
         }
+        walked_profiles.insert(profile.path.clone());
         let mut grouped: BTreeMap<(String, String), Vec<&Entry>> = BTreeMap::new();
         for entry in &profile.entries {
             if let Some((package, hash)) = modern_unit_of(&profile.path, entry) {
@@ -3050,6 +2932,12 @@ fn analyze_rustc_groups(
         for ((package, hash), entries) in grouped {
             let dir = profile.path.join("build").join(&package).join(&hash);
             if !real_dir(&dir) {
+                problem.get_or_insert_with(|| {
+                    format!(
+                        "modern unit directory {} named by the inventory is not a real directory",
+                        dir.display()
+                    )
+                });
                 continue;
             }
             let latest = latest_entry(&entries);
@@ -3066,20 +2954,288 @@ fn analyze_rustc_groups(
                 opaque: None,
             };
             read_unit_fingerprints(profile, &mut meta);
-            // Only a whole-unit fingerprint class is attributable here. A unit
-            // with bin/test/proc-macro classes is outside this rule; it is not
-            // a member and never blocks another group.
-            if meta.classes.len() == 1 {
-                units.push((profile.path.clone(), meta));
+            units.push((profile.path.clone(), meta));
+        }
+    }
+    RustcGroupObservation {
+        units,
+        inventory_files: target
+            .profiles
+            .iter()
+            .flat_map(|profile| profile.entries.iter())
+            .count(),
+        walked_profiles,
+        problem,
+    }
+}
+
+/// Every modern unit in the entire target must be attributable to a bound
+/// complete-lock modern profile, and the inventory must account for every file
+/// beneath every observed unit.
+fn whole_target_membership(
+    target: &Target,
+    observation: &RustcGroupObservation<'_>,
+    bound: &BTreeMap<PathBuf, HeldProfile>,
+) -> Option<String> {
+    for profile in &target.profiles {
+        if profile.layout != LayoutKind::Modern {
+            return Some(format!(
+                "profile {} is not a positive modern layout; whole-target unit membership is \
+                 ambiguous",
+                profile.path.display()
+            ));
+        }
+        if !bound.contains_key(&profile.path) {
+            return Some(format!(
+                "modern profile {} is not bound by a complete lock set",
+                profile.path.display()
+            ));
+        }
+    }
+    for profile in &observation.walked_profiles {
+        if !bound.contains_key(profile) {
+            return Some(format!(
+                "modern profile {} is not bound by a complete lock set",
+                profile.display()
+            ));
+        }
+    }
+    if observation.inventory_files == 0 {
+        return Some("the fresh target inventory names no files".to_owned());
+    }
+
+    // Compare the complete filesystem unit-directory set with the inventory
+    // set. A directory missing from the inventory is excluded, pruned,
+    // unreadable, or newly appeared; none permits whole-target membership.
+    let mut observed: BTreeSet<PathBuf> = BTreeSet::new();
+    for (profile, meta) in &observation.units {
+        observed.insert(meta.dir.clone());
+        let _ = profile;
+    }
+    for profile in &target.profiles {
+        let walked = match walk_unit_dirs(&profile.path) {
+            Ok(walked) => walked,
+            Err(reason) => return Some(reason),
+        };
+        for dir in walked {
+            if !observed.contains(&dir) {
+                return Some(format!(
+                    "modern unit {} is not represented in the fresh inventory; an excluded, \
+                     pruned, unreadable, or new member cannot be proven absent",
+                    dir.display()
+                ));
             }
         }
     }
 
-    // A complete unit with the current compiler token is the positive
-    // same-profile producer witness. Missing or incomplete evidence never
-    // becomes a witness.
+    // Every file beneath every observed unit must be in that unit's inventory
+    // entries. A leftover is an exclude, a pruned subtree, or an unreadable
+    // member, each of which hides potential membership or write time.
+    for (_, meta) in &observation.units {
+        if let Some(extra) = unaccounted_unit_file(&meta.dir, &meta.entries) {
+            return Some(format!(
+                "modern unit {} has a member the inventory did not account for: {}",
+                meta.dir.display(),
+                extra.display()
+            ));
+        }
+    }
+    None
+}
+
+/// Enumerate the exact real unit-directory set under one profile's `build`.
+/// Files or symlinks in the package/unit positions are uncertainty.
+fn walk_unit_dirs(profile: &Path) -> Result<BTreeSet<PathBuf>, String> {
+    let build = profile.join("build");
+    let build_meta = match fs::symlink_metadata(&build) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect modern build root {}: {error}",
+                build.display()
+            ));
+        }
+    };
+    if !build_meta.is_dir() || build_meta.file_type().is_symlink() {
+        return Err(format!(
+            "modern build root {} is not a real directory",
+            build.display()
+        ));
+    }
+    let mut dirs = BTreeSet::new();
+    let packages = fs::read_dir(&build)
+        .map_err(|error| format!("cannot read modern build root {}: {error}", build.display()))?;
+    for package in packages {
+        let package = package
+            .map_err(|error| format!("cannot read a package under {}: {error}", build.display()))?;
+        let package_path = package.path();
+        let package_meta = fs::symlink_metadata(&package_path).map_err(|error| {
+            format!("cannot inspect package {}: {error}", package_path.display())
+        })?;
+        if !package_meta.is_dir() || package_meta.file_type().is_symlink() {
+            return Err(format!(
+                "modern package entry {} is not a real directory",
+                package_path.display()
+            ));
+        }
+        let units = fs::read_dir(&package_path)
+            .map_err(|error| format!("cannot read package {}: {error}", package_path.display()))?;
+        for unit in units {
+            let unit = unit.map_err(|error| {
+                format!(
+                    "cannot read a unit under {}: {error}",
+                    package_path.display()
+                )
+            })?;
+            let unit_path = unit.path();
+            let unit_meta = fs::symlink_metadata(&unit_path)
+                .map_err(|error| format!("cannot inspect unit {}: {error}", unit_path.display()))?;
+            if !unit_meta.is_dir() || unit_meta.file_type().is_symlink() {
+                return Err(format!(
+                    "modern unit entry {} is not a real directory",
+                    unit_path.display()
+                ));
+            }
+            let name = unit_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            if name.len() != 16 || !name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "modern unit entry {} does not carry a 16-hex unit hash",
+                    unit_path.display()
+                ));
+            }
+            dirs.insert(unit_path);
+        }
+    }
+    Ok(dirs)
+}
+
+fn unaccounted_unit_file(unit: &Path, entries: &[&Entry]) -> Option<PathBuf> {
+    let expected: BTreeSet<PathBuf> = entries
+        .iter()
+        .filter(|entry| !is_volatile_path(&entry.path))
+        .filter_map(|entry| entry.path.strip_prefix(unit).ok().map(Path::to_path_buf))
+        .collect();
+    let mut dirs = vec![unit.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(read) = fs::read_dir(&dir) else {
+            return Some(dir);
+        };
+        for child in read.flatten() {
+            let path = child.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                return Some(path);
+            };
+            if meta.file_type().is_symlink() {
+                return Some(path);
+            }
+            if meta.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            if is_volatile_path(&path) {
+                continue;
+            }
+            let Ok(relative) = path.strip_prefix(unit) else {
+                return Some(path);
+            };
+            if !expected.contains(relative) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// Analyze every modern whole unit in the entire target as one rustc-token
+/// group. A candidate group is eligible only when:
+///
+/// * the exact completed-lock Cargo actual compiler token differs from the
+///   group's fingerprint `rustc` token;
+/// * every member unit has exactly one genuine fingerprint token and otherwise
+///   complete evidence;
+/// * every modern profile and every modern unit in the entire target is bound
+///   to a complete-lock modern profile;
+/// * every member profile has at least one complete whole unit carrying the
+///   current compiler token (the same-profile producer witness);
+/// * the newest write across every member in the entire target (including
+///   debug and release) is strictly older than `stale_days`.
+///
+/// Any uncertainty vetoes the whole group, including units the rule itself
+/// would never remove: an unknown, excluded, mixed, legacy, or unreadable
+/// modern unit can hide another member or a newer write.
+fn analyze_rustc_groups(
+    target: &Target,
+    bound_profiles: &BTreeMap<PathBuf, HeldProfile>,
+    compiled_by: Option<&CompilerEvidence>,
+    config: &Config,
+    now: SystemTime,
+    stale: bool,
+    profile_state: &BTreeMap<PathBuf, RustcUnitDecision>,
+) -> BTreeMap<PathBuf, RustcUnitDecision> {
+    let mut decisions = BTreeMap::new();
+    let Some(compiler) = compiled_by else {
+        return decisions;
+    };
+    if stale || target.layout != LayoutKind::Modern {
+        return decisions;
+    }
+    let observation = observe_rustc_groups(target, config);
+    let units = &observation.units;
+    if units.is_empty() {
+        return decisions;
+    }
+
+    let mut group_veto = observation.problem.clone();
+    if group_veto.is_none() {
+        group_veto = whole_target_membership(target, &observation, bound_profiles);
+    }
+
+    // A single uncertain unit anywhere in the target can hide another member
+    // or a newer write, so it vetoes the whole target-wide rule before any
+    // group is considered. Units are never dropped from this check.
+    for (_, meta) in units {
+        if let Some(opaque) = &meta.opaque {
+            group_veto.get_or_insert_with(|| {
+                format!(
+                    "modern unit {} has incomplete fingerprint evidence: {opaque}",
+                    meta.dir.display()
+                )
+            });
+        }
+        if meta.rustc_tokens.len() != 1 {
+            group_veto.get_or_insert_with(|| {
+                format!(
+                    "modern unit {} has {} rustc token(s) instead of exactly one",
+                    meta.dir.display(),
+                    meta.rustc_tokens.len()
+                )
+            });
+        }
+        if meta.classes.len() != 1 {
+            group_veto.get_or_insert_with(|| {
+                format!(
+                    "modern unit {} has {} fingerprint class(es) instead of exactly one",
+                    meta.dir.display(),
+                    meta.classes.len()
+                )
+            });
+        }
+        if meta.latest.is_none() || dir_mtime(&meta.dir).is_none() {
+            group_veto.get_or_insert_with(|| {
+                format!(
+                    "modern unit {} has no complete newest-write evidence",
+                    meta.dir.display()
+                )
+            });
+        }
+    }
+
     let mut witnesses = BTreeSet::new();
-    for (profile, meta) in &units {
+    for (profile, meta) in units {
         if meta.opaque.is_none()
             && meta.rustc_tokens.len() == 1
             && meta.rustc_tokens.iter().next() == Some(&compiler.token)
@@ -3100,70 +3256,95 @@ fn analyze_rustc_groups(
     let mut sequence = 0_usize;
     for (token, members) in groups {
         if token == compiler.token {
-            // The current generation is the trusted producer itself. It is
-            // never a deletion candidate.
             continue;
         }
         let mut profiles = BTreeSet::new();
         for index in &members {
             profiles.insert(units[*index].0.clone());
         }
-        let mut first_veto = None;
+        let mut first_veto = group_veto.clone();
         for index in &members {
             let (profile, meta) = &units[*index];
             if meta.opaque.is_some() {
-                first_veto.get_or_insert(RustcGroupVeto::Incomplete);
+                first_veto.get_or_insert_with(|| {
+                    format!(
+                        "member {} has incomplete fingerprint evidence: {}",
+                        meta.dir.display(),
+                        meta.opaque.as_deref().unwrap_or("unknown")
+                    )
+                });
             }
             if !bound_profiles.contains_key(profile) {
-                first_veto.get_or_insert(RustcGroupVeto::UnprovenProfile);
+                first_veto.get_or_insert_with(|| {
+                    format!(
+                        "member {} lives in a profile that is not bound",
+                        meta.dir.display()
+                    )
+                });
+            }
+            // A planning binding veto (split marker, scope drift, unreadable
+            // graph) is never overridden by the group rule.
+            if let Some(binding) = profile_state.get(&meta.dir)
+                && !binding.planned
+            {
+                first_veto.get_or_insert_with(|| {
+                    format!(
+                        "member {} carries a planning binding veto",
+                        meta.dir.display()
+                    )
+                });
             }
         }
         for profile in &profiles {
             if !witnesses.contains(profile) {
-                first_veto.get_or_insert(RustcGroupVeto::NoProducerWitness);
+                first_veto.get_or_insert_with(|| {
+                    format!(
+                        "profile {} has no complete current-compiler whole unit",
+                        profile.display()
+                    )
+                });
             }
         }
 
-        // The age anchor must cover every member unit in the entire target,
-        // not only the units this run could mutate. A missing observation is
-        // uncertainty, never an implicit "old enough".
         let mut newest: Option<SystemTime> = None;
         for index in &members {
             let (_, meta) = &units[*index];
             let Some(latest) = meta.latest else {
-                first_veto.get_or_insert(RustcGroupVeto::NewestWriteUnknown);
+                first_veto.get_or_insert_with(|| {
+                    format!("member {} has no observed write time", meta.dir.display())
+                });
                 continue;
             };
             let Some(directory) = dir_mtime(&meta.dir) else {
-                first_veto.get_or_insert(RustcGroupVeto::NewestWriteUnknown);
+                first_veto.get_or_insert_with(|| {
+                    format!("member {} directory time is unreadable", meta.dir.display())
+                });
                 continue;
             };
             let anchor = latest.max(directory);
             newest = Some(newest.map_or(anchor, |current| current.max(anchor)));
         }
-
-        // The new rule requires the newest write to be *strictly* older than
-        // stale_days, not merely at the boundary.
         let oldest_allowed = newest.is_some_and(|newest| {
             age_secs(now, newest) > config.stale_days.saturating_mul(24 * 60 * 60)
         });
         if first_veto.is_none() && newest.is_none() {
-            first_veto = Some(RustcGroupVeto::NewestWriteUnknown);
+            first_veto = Some("no member write time could be observed".to_owned());
         }
         if first_veto.is_none() && !oldest_allowed {
-            first_veto = Some(RustcGroupVeto::TooYoung);
+            first_veto = Some(format!(
+                "the newest member write is not strictly older than {}d",
+                config.stale_days
+            ));
         }
 
         if let Some(veto) = first_veto {
             let reason = format!(
-                "obsolete rustc group {} is not deleted: {}; every target-wide member is \
+                "obsolete rustc group {} is not deleted: {veto}; every target-wide member is \
                  retained with zero claimed reclaim",
-                crate::compiler::fingerprint_hex(token),
-                group_veto_detail(veto, &units, &members, config)
+                crate::compiler::fingerprint_hex(token)
             );
             for index in &members {
                 let (_, meta) = &units[*index];
-                let bytes = unit_logical_bytes(meta);
                 decisions.insert(
                     meta.dir.clone(),
                     RustcUnitDecision {
@@ -3171,7 +3352,7 @@ fn analyze_rustc_groups(
                         group: Some(token),
                         reason: reason.clone(),
                         snapshot: None,
-                        bytes,
+                        bytes: unit_logical_bytes(meta),
                         reclaimable: 0,
                         basis: ReclaimBasis::Logical,
                         unit: rustc_unit_ref(meta, token),
@@ -3226,7 +3407,6 @@ fn analyze_rustc_groups(
             );
             for index in &members {
                 let (_, meta) = &units[*index];
-                let bytes = unit_logical_bytes(meta);
                 decisions.insert(
                     meta.dir.clone(),
                     RustcUnitDecision {
@@ -3234,7 +3414,7 @@ fn analyze_rustc_groups(
                         group: Some(token),
                         reason: reason.clone(),
                         snapshot: None,
-                        bytes,
+                        bytes: unit_logical_bytes(meta),
                         reclaimable: 0,
                         basis: ReclaimBasis::Logical,
                         unit: rustc_unit_ref(meta, token),
@@ -3278,40 +3458,19 @@ fn analyze_rustc_groups(
     decisions
 }
 
-/// Historic modern-unit identity for one unit and crate/class spelling.
-fn modern_unit_ref(meta: &UnitMeta<'_>, class: &str) -> UnitRef {
-    UnitRef {
-        stable_id: format!("modern:{}:{}", meta.package, meta.hash),
-        package: Some(meta.package.clone()),
-        crate_name: Some(class.to_owned()),
-        layout: UnitLayout::Modern,
-        layout_hash: Some(meta.hash.clone()),
-        artifact_paths: meta
-            .entries
-            .iter()
-            .map(|entry| entry.path.clone())
-            .collect(),
-    }
+/// Record an unavailable-compiler G4 veto without touching any existing action.
+fn report_rustc_group_veto(report: &mut CommandReport, held: &HeldScope, reason: &str) {
+    report.unresolved.push(UnresolvedReport {
+        path: held.target.canonical_root.join("build"),
+        reason: format!(
+            "obsolete-rustc-unit deletion is withheld for the whole target; existing rules are \
+             unchanged: {reason}"
+        ),
+        bytes: None,
+    });
 }
 
-/// Exact exclude-independent logical totals for one whole unit tree.
-///
-/// The reported bytes are the scanned non-volatile files. A whole unit is
-/// evicted by a directory rename, so the allocated estimate is the same file
-/// set's logical size until the per-file proof is available; the apply path
-/// replaces it with the snapshot totals.
-#[allow(clippy::type_complexity)]
-fn logical_unit_totals(meta: &UnitMeta<'_>) -> (u64, u64, ReclaimBasis) {
-    let bytes: u64 = meta
-        .entries
-        .iter()
-        .filter(|entry| !is_volatile_path(&entry.path))
-        .map(|entry| entry.size)
-        .sum();
-    (bytes, 0, ReclaimBasis::Logical)
-}
-
-/// Per-directory plan binding state for the rustc-group veto/promotion rule.
+/// Per-directory plan binding state for the rustc-group analysis.
 fn items_by_profile(plan: &[PlanItem]) -> BTreeMap<PathBuf, RustcUnitDecision> {
     plan.iter()
         .filter(|item| item.action == ActionKind::ModernUnit)
@@ -3319,7 +3478,7 @@ fn items_by_profile(plan: &[PlanItem]) -> BTreeMap<PathBuf, RustcUnitDecision> {
             (
                 item.report.path.clone(),
                 RustcUnitDecision {
-                    planned: item.report.status == "planned" || item.rustc_group_placeholder,
+                    planned: item.report.status == "planned",
                     group: item.rustc_group,
                     reason: String::new(),
                     snapshot: None,
@@ -3361,31 +3520,14 @@ fn rustc_unit_ref(meta: &UnitMeta<'_>, token: u64) -> UnitRef {
     }
 }
 
-/// Record an unavailable-compiler veto without touching any existing action.
-fn report_rustc_group_veto(report: &mut CommandReport, held: &HeldScope, reason: &str) {
-    report.unresolved.push(UnresolvedReport {
-        path: held.target.canonical_root.join("build"),
-        reason: format!(
-            "obsolete-rustc-unit deletion is withheld for the whole target; existing rules are \
-             unchanged: {reason}"
-        ),
-        bytes: None,
-    });
-}
-
-/// Overlay the target-wide rustc-group decisions on the existing plan.
-///
-/// A planned group replaces this profile's report-only modern-unit item for the
-/// same directory with the proven whole-unit action. A vetoed group replaces it
-/// with the veto reason and zero reclaim. Directories without any modern-unit
-/// item gain one, so a preserved group is always visible. Every non-modern-unit
-/// action is untouched.
+/// Overlay target-wide decisions on the already-built plan.
 fn apply_rustc_groups(
     plan: &mut Vec<PlanItem>,
     mut groups: BTreeMap<PathBuf, RustcUnitDecision>,
     target: &Target,
-    profile_state: &BTreeMap<PathBuf, RustcUnitDecision>,
 ) {
+    // Existing modern-unit report items are overwritten with the target-wide
+    // decision; planned decisions without a historic item are appended below.
     for item in plan.iter_mut() {
         if item.action != ActionKind::ModernUnit {
             continue;
@@ -3393,15 +3535,6 @@ fn apply_rustc_groups(
         let Some(decision) = groups.remove(&item.report.path) else {
             continue;
         };
-        // The group rule may promote only a candidate that already carries no
-        // binding veto. A plan-time veto (unreadable graph, split marker, scope
-        // drift) stays a veto even when the fingerprint evidence is complete.
-        let promotable = profile_state
-            .get(&item.report.path)
-            .is_none_or(|binding| binding.planned);
-        if decision.planned && !promotable {
-            continue;
-        }
         item.report.bytes = decision.bytes;
         item.report.reason = Some(decision.reason);
         item.report.unit = Some(unit_report(&decision.unit));
@@ -3420,10 +3553,6 @@ fn apply_rustc_groups(
         }
     }
 
-    // A planned group may be absent from the historic new-sibling report when
-    // the profile carries a current producer witness (that witness deliberately
-    // suppresses the old newest-partitioned heuristic). Add the proven
-    // whole-unit actions without changing any report-only decision left above.
     for (dir, decision) in groups {
         if !decision.planned {
             continue;
@@ -3440,28 +3569,26 @@ fn apply_rustc_groups(
         }) else {
             continue;
         };
-        let item = ItemReport {
-            path: dir.clone(),
-            source: None,
-            action: ActionKind::ModernUnit.name().to_owned(),
-            status: "planned".to_owned(),
-            bytes: decision.bytes,
-            reclaimable_bytes: decision.reclaimable,
-            reclaim_basis: decision.basis,
-            reason: Some(decision.reason),
-            error: None,
-            unit: Some(unit_report(&decision.unit)),
-            layout: Some(target.root.clone()),
-        };
         plan.push(PlanItem {
-            report: item,
+            report: ItemReport {
+                path: dir,
+                source: None,
+                action: ActionKind::ModernUnit.name().to_owned(),
+                status: "planned".to_owned(),
+                bytes: decision.bytes,
+                reclaimable_bytes: decision.reclaimable,
+                reclaim_basis: decision.basis,
+                reason: Some(decision.reason),
+                error: None,
+                unit: Some(unit_report(&decision.unit)),
+                layout: Some(target.root.clone()),
+            },
             action: ActionKind::ModernUnit,
             profile: profile.path.clone(),
             snapshot: decision.snapshot,
             loose: None,
             loose_decision: None,
             rustc_group: decision.group,
-            rustc_group_placeholder: false,
         });
     }
 }
@@ -3478,48 +3605,6 @@ fn unit_logical_bytes(meta: &UnitMeta<'_>) -> u64 {
         .filter(|entry| !is_volatile_path(&entry.path))
         .map(|entry| entry.size)
         .sum()
-}
-
-fn group_veto_detail(
-    veto: RustcGroupVeto,
-    units: &[(PathBuf, UnitMeta<'_>)],
-    members: &[usize],
-    config: &Config,
-) -> String {
-    match veto {
-        RustcGroupVeto::Incomplete => {
-            let detail = members
-                .iter()
-                .find_map(|index| units[*index].1.opaque.as_deref())
-                .unwrap_or("incomplete fingerprint evidence");
-            format!("{} ({detail})", veto.code())
-        }
-        RustcGroupVeto::UnprovenProfile => {
-            format!(
-                "{} (a member unit lives in a profile that is not bound by a complete lock set)",
-                veto.code()
-            )
-        }
-        RustcGroupVeto::NoProducerWitness => {
-            format!(
-                "{} (a member profile has no complete current-compiler unit)",
-                veto.code()
-            )
-        }
-        RustcGroupVeto::NewestWriteUnknown => {
-            format!(
-                "{} (a member unit has no complete timestamp set)",
-                veto.code()
-            )
-        }
-        RustcGroupVeto::TooYoung => {
-            format!(
-                "{} (newest member write is not older than {}d)",
-                veto.code(),
-                config.stale_days
-            )
-        }
-    }
 }
 
 /// Cargo writes fingerprint unit hashes as `u64::to_le_bytes()` encoded as hex,
@@ -5693,6 +5778,13 @@ fn apply_plan(
         if blocked_groups.contains(&group) {
             continue;
         }
+        if let Some(held) = scope.held()
+            && let Err(reason) = revalidate_group_scope(held, config)
+        {
+            blocked_groups.insert(group);
+            let _ = reason;
+            break;
+        }
         for member in plan.iter().filter(|candidate| {
             candidate.report.status == "planned" && candidate.rustc_group == Some(group)
         }) {
@@ -6206,19 +6298,6 @@ fn revalidate_held_scope_profile(
             error.reason_code()
         )
     })?;
-    if let Some(compiler) = held
-        .compiled_by
-        .as_ref()
-        .filter(|_| held.compiler_problem.is_none())
-    {
-        crate::compiler::revalidate_compiler(
-            compiler,
-            held.invocation.program(),
-            held.invocation.cwd(),
-            held.invocation.environment(),
-        )
-        .map_err(|reason| format!("trusted Cargo compiler evidence changed: {reason}"))?;
-    }
     Ok(())
 }
 
@@ -6368,6 +6447,105 @@ impl BoundaryRefusal {
     }
 }
 
+/// Exact whole-target/profiles/all-lock revalidation for one rustc-group
+/// mutation boundary.
+///
+/// This re-reads the complete exclude-aware inventory under-held, then requires
+/// the same single target, the same bound top-level profile set, every bound
+/// profile identity and split-marker state, and the same carried lock handles.
+fn revalidate_group_scope(held: &HeldScope, config: &Config) -> Result<(), String> {
+    let inventory = inventory::discover(
+        std::slice::from_ref(&held.target.scan_root),
+        &config.excludes,
+    )
+    .map_err(|error| format!("cannot refresh the held target inventory: {error}"))?;
+    let [target] = inventory.targets.as_slice() else {
+        return Err(format!(
+            "fresh inventory resolved {} target roots; exactly one is admitted",
+            inventory.targets.len()
+        ));
+    };
+    if target.root != held.target.scan_root
+        || canonical_existing("fresh target root", &target.root)? != held.target.canonical_root
+    {
+        return Err(format!(
+            "fresh target {} differs from the held explicit target {}",
+            target.root.display(),
+            held.target.canonical_root.display()
+        ));
+    }
+    if target.layout != LayoutKind::Modern || !target.known_layout || !target.cache_tag.is_cargo() {
+        return Err(format!(
+            "fresh target {} is no longer a positive modern Cargo layout",
+            target.root.display()
+        ));
+    }
+    if DirectoryIdentity::of_dir(&target.root)
+        .map_err(|error| format!("fresh target identity unavailable: {error}"))?
+        != held.target.identity
+    {
+        return Err(format!(
+            "fresh target {} directory identity changed",
+            target.root.display()
+        ));
+    }
+    let mut fresh: BTreeMap<&Path, &Profile> = BTreeMap::new();
+    for profile in &target.profiles {
+        if profile.target_triple.is_some() {
+            return Err(format!(
+                "fresh inventory gained target-triple container {}; whole-target unit                  membership is not exactly bound",
+                profile.path.display()
+            ));
+        }
+        if fresh.insert(profile.path.as_path(), profile).is_some() {
+            return Err(format!(
+                "fresh inventory names profile {} more than once",
+                profile.path.display()
+            ));
+        }
+    }
+    for (path, held_profile) in &held.profiles {
+        let profile = fresh
+            .get(path.as_path())
+            .ok_or_else(|| format!("fresh inventory no longer names profile {}", path.display()))?;
+        if profile.layout != LayoutKind::Modern {
+            return Err(format!(
+                "fresh profile {} is no longer modern",
+                path.display()
+            ));
+        }
+        let identity = DirectoryIdentity::of_dir(&profile.path)
+            .map_err(|error| format!("fresh profile identity unavailable: {error}"))?;
+        if identity != held_profile.identity {
+            return Err(format!(
+                "fresh profile {} directory identity changed",
+                path.display()
+            ));
+        }
+        if let Some(marker) = profile_split_marker(&profile.path)? {
+            return Err(format!(
+                "reused or split build directory marker appeared at {}",
+                marker.display()
+            ));
+        }
+    }
+    if fresh.len() != held.profiles.len() {
+        return Err(format!(
+            "fresh inventory names {} top-level profiles but the held lock set binds {}",
+            fresh.len(),
+            held.profiles.len()
+        ));
+    }
+    crate::lock::revalidate_held_set_before_write(&held.locks)
+        .map_err(|error| format!("held lock evidence changed before group mutation: {error}"))?;
+    if let Some(reason) = held.compiler_drift() {
+        return Err(format!(
+            "trusted Cargo compiler evidence changed before group mutation: {reason}"
+        ));
+    }
+    Ok(())
+}
+
 /// Final mutation-boundary check for the existing planner.
 ///
 /// This repeats the candidate identity, scope binding, and actual held lock-ID
@@ -6383,6 +6561,14 @@ fn revalidate_mutation_boundary(
     loose_loadables: LooseLoadables<'_>,
 ) -> Result<(), BoundaryRefusal> {
     revalidate_item_with_loadables(item, config, loose_loadables).map_err(BoundaryRefusal::item)?;
+    if item.rustc_group.is_some() {
+        let ScopeMode::Held(held) = scope else {
+            return Err(BoundaryRefusal::trust(
+                "rustc-group plan has no held complete lock scope",
+            ));
+        };
+        revalidate_group_scope(held, config).map_err(BoundaryRefusal::trust)?;
+    }
     if let Some(expected) = planned
         .get(&item.profile)
         .and_then(|planned| planned.scope.as_ref())
@@ -7949,6 +8135,13 @@ mod tests {
     ];
 
     #[cfg(unix)]
+    fn scope_invocation_environment_with_home(
+        cargo_home: &Path,
+    ) -> crate::cargo_scope::EnvironmentSnapshot {
+        scope_invocation_environment().with("CARGO_HOME", cargo_home)
+    }
+
+    #[cfg(unix)]
     fn scope_invocation_environment() -> crate::cargo_scope::EnvironmentSnapshot {
         let mut environment = crate::cargo_scope::EnvironmentSnapshot::observe();
         for key in SCOPE_BUILD_ENV
@@ -8012,6 +8205,7 @@ mod tests {
         _dir: TempDir,
         workspace: PathBuf,
         target: PathBuf,
+        cargo_home: PathBuf,
         proof: ScopeProof,
     }
 
@@ -8022,6 +8216,9 @@ mod tests {
         };
         let dir = TempDir::new().map_err(|error| format!("create temp dir: {error}"))?;
         let workspace = dir.path().join("ws");
+        let cargo_home = dir.path().join("cargo-home");
+        fs::create_dir_all(&cargo_home)
+            .map_err(|error| format!("create isolated Cargo home: {error}"))?;
         fs::create_dir_all(workspace.join("src"))
             .map_err(|error| format!("create workspace: {error}"))?;
         fs::write(
@@ -8035,6 +8232,7 @@ mod tests {
         )
         .map_err(|error| format!("write source: {error}"))?;
         let mut command = scoped_fixture_cargo_command(&cargo);
+        command.env("CARGO_HOME", &cargo_home);
         let output = command
             .current_dir(&workspace)
             .args(["build", "--offline"])
@@ -8078,7 +8276,7 @@ mod tests {
             &cargo,
             &workspace,
             Vec::new(),
-            scope_invocation_environment(),
+            scope_invocation_environment_with_home(&cargo_home),
         )
         .map_err(|error| format!("construct scope invocation: {error}"))?;
         let proof = crate::cargo_scope::prove(&crate::cargo_scope::ScopeRequest {
@@ -8090,6 +8288,7 @@ mod tests {
             _dir: dir,
             workspace,
             target,
+            cargo_home,
             proof,
         }))
     }
@@ -8175,7 +8374,7 @@ mod tests {
             &cargo,
             &workspace,
             Vec::new(),
-            scope_invocation_environment(),
+            scope_invocation_environment_with_home(&cargo_home),
         )
         .map_err(|error| format!("construct scope invocation: {error}"))?;
         let proof = crate::cargo_scope::prove(&crate::cargo_scope::ScopeRequest {
@@ -8187,6 +8386,7 @@ mod tests {
             _dir: dir,
             workspace,
             target,
+            cargo_home,
             proof,
         }))
     }
@@ -8203,7 +8403,7 @@ mod tests {
             cargo_with_modern_complete_locks().expect("fixture Cargo"),
             &fixture.workspace,
             Vec::new(),
-            scope_invocation_environment(),
+            scope_invocation_environment_with_home(&fixture.cargo_home),
         )
         .unwrap()
     }
@@ -9413,7 +9613,6 @@ mod tests {
             )]),
             // This fixture proves only loose-object behavior. It carries no
             // compiler evidence, so the rustc-group veto stays inert.
-            invocation: fixture.fixture.proof.invocation().clone(),
             compiled_by: None,
             compiler_problem: None,
         };
@@ -12375,6 +12574,7 @@ mod tests {
                     mtime_ns: 1,
                 },
                 token: GROUP_CURRENT_TOKEN,
+                bridge: None,
             },
         )
     }
@@ -12459,8 +12659,7 @@ mod tests {
                 Some(&compiler),
             );
         }
-        let profile_state = items_by_profile(&plan);
-        apply_rustc_groups(&mut plan, decisions, target, &profile_state);
+        apply_rustc_groups(&mut plan, decisions, target);
         let planned: Vec<&PlanItem> = plan
             .iter()
             .filter(|item| item.report.status == "planned")
@@ -12488,50 +12687,47 @@ mod tests {
         );
     }
 
-    /// Two aged units can share one package/class, so the historic reporter
-    /// emits a newest-sibling placeholder. The trusted compiler makes that
-    /// placeholder a deferred group decision, not a binding veto.
     #[cfg(unix)]
     #[test]
-    fn rustc_group_placeholder_from_the_historic_reporter_is_promoted_whole() {
+    fn unknown_release_sibling_protects_the_entire_old_group() {
         let fixture = rustc_group_target();
         let old = fixture.now - std::time::Duration::from_secs(40 * 24 * 60 * 60);
         let current = fixture.now - std::time::Duration::from_secs(24 * 60 * 60);
-        let first = add_modern_rustc_unit(
+        let debug_old = add_modern_rustc_unit(
             &fixture.debug,
             "probe",
             "1111111111111111",
             GROUP_OLD_TOKEN,
             old,
         );
-        let second = add_modern_rustc_unit(
-            &fixture.debug,
+        let release_old = add_modern_rustc_unit(
+            &fixture.release,
             "probe",
             "2222222222222222",
             GROUP_OLD_TOKEN,
             old,
         );
-        add_modern_rustc_unit(
-            &fixture.debug,
-            "witness",
-            "3333333333333333",
-            GROUP_CURRENT_TOKEN,
-            current,
-        );
-        add_modern_rustc_unit(
+        for profile in [&fixture.debug, &fixture.release] {
+            add_modern_rustc_unit(
+                profile,
+                "witness",
+                "3333333333333333",
+                GROUP_CURRENT_TOKEN,
+                current,
+            );
+        }
+        let unknown = add_modern_rustc_unit(
             &fixture.release,
-            "witness",
-            "4444444444444444",
-            GROUP_CURRENT_TOKEN,
-            current,
-        );
-        add_modern_rustc_unit(
-            &fixture.release,
-            "probe",
-            "5555555555555555",
+            "mystery",
+            "9999999999999999",
             GROUP_OLD_TOKEN,
             old,
         );
+        fs::write(
+            unknown.join("fingerprint/lib-mystery.json"),
+            br#"{"deps":[]}"#,
+        )
+        .unwrap();
         let inventory = grouped_inventory(&fixture);
         let target = &inventory.targets[0];
         let (bound, compiler) = bound_group_profiles(&fixture);
@@ -12544,40 +12740,70 @@ mod tests {
             false,
             &BTreeMap::new(),
         );
-        let mut report = synthetic_report(&fixture.target, &fixture.config);
-        let mut plan = Vec::new();
-        for profile in &target.profiles {
-            plan_modern_units(
-                &mut plan,
-                &mut report,
-                target,
-                profile,
-                &fixture.config,
-                fixture.now,
-                false,
-                Some(&compiler),
-            );
-        }
         assert!(
-            plan.iter()
-                .any(|item| item.rustc_group_placeholder && item.report.status == "report-only"),
-            "the historic reporter must contribute a deferred decision: {:?}",
-            plan.iter()
-                .map(|item| (&item.report.path, item.rustc_group_placeholder))
+            decisions.values().all(|decision| !decision.planned),
+            "an unknown release sibling must preserve the entire old group: {:?}",
+            decisions
+                .values()
+                .map(|decision| &decision.reason)
                 .collect::<Vec<_>>()
         );
-        let profile_state = items_by_profile(&plan);
-        apply_rustc_groups(&mut plan, decisions, target, &profile_state);
-        let planned: BTreeSet<PathBuf> = plan
-            .iter()
-            .filter(|item| item.report.status == "planned")
-            .map(|item| item.report.path.clone())
-            .collect();
-        assert!(
-            planned.contains(&first) && planned.contains(&second),
-            "the placeholder must promote both same-class old units: {:?}",
-            planned
+        assert!(debug_old.is_dir() && release_old.is_dir() && unknown.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn excluded_unit_member_vetoes_the_entire_target_wide_rule() {
+        let fixture = rustc_group_target();
+        let old = fixture.now - std::time::Duration::from_secs(40 * 24 * 60 * 60);
+        let current = fixture.now - std::time::Duration::from_secs(24 * 60 * 60);
+        let debug_old = add_modern_rustc_unit(
+            &fixture.debug,
+            "probe",
+            "1111111111111111",
+            GROUP_OLD_TOKEN,
+            old,
         );
+        add_modern_rustc_unit(
+            &fixture.release,
+            "probe",
+            "2222222222222222",
+            GROUP_OLD_TOKEN,
+            old,
+        );
+        for profile in [&fixture.debug, &fixture.release] {
+            add_modern_rustc_unit(
+                profile,
+                "witness",
+                "3333333333333333",
+                GROUP_CURRENT_TOKEN,
+                current,
+            );
+        }
+        let mut config = fixture.config.clone();
+        config.excludes.push(debug_old.join("out/libprobe.rlib"));
+        let inventory =
+            inventory::discover(std::slice::from_ref(&fixture.target), &config.excludes).unwrap();
+        let target = &inventory.targets[0];
+        let (bound, compiler) = bound_group_profiles(&fixture);
+        let decisions = analyze_rustc_groups(
+            target,
+            &bound,
+            Some(&compiler),
+            &config,
+            fixture.now,
+            false,
+            &BTreeMap::new(),
+        );
+        assert!(
+            decisions.values().all(|decision| !decision.planned),
+            "an excluded unit member must veto the entire rule: {:?}",
+            decisions
+                .values()
+                .map(|decision| &decision.reason)
+                .collect::<Vec<_>>()
+        );
+        assert!(debug_old.is_dir());
     }
 
     #[test]
@@ -12628,7 +12854,7 @@ mod tests {
         for path in [&debug_old, &release_old] {
             let decision = decisions.get(path).expect("old group member decision");
             assert!(
-                decision.reason.contains("current-compiler unit")
+                decision.reason.contains("current-compiler whole unit")
                     || decision.reason.contains("not bound"),
                 "observed veto reason: {}",
                 decision.reason
@@ -12686,7 +12912,7 @@ mod tests {
         assert!(
             decisions
                 .values()
-                .any(|decision| decision.reason.contains("not older than")),
+                .any(|decision| decision.reason.contains("not strictly older than")),
             "the veto must name the age rule: {:?}",
             decisions
                 .values()
@@ -12777,12 +13003,12 @@ mod tests {
             eprintln!("skipping: no Cargo 1.100.x producer available for the rustc-group test");
             return;
         };
-        let cargo = cargo_with_modern_complete_locks().expect("fixture Cargo");
-        let environment = scope_invocation_environment();
-        let actual_token =
-            crate::compiler::resolve_compiler(&cargo, &fixture.workspace, &environment)
-                .map(|compiler| compiler.token)
-                .unwrap_or_else(|error| panic!("resolve fixture compiler: {error}"));
+        let actual_token = crate::compiler::bind_compiler(
+            &fixture.proof,
+            DirectoryIdentity::of_dir(&fixture.target).expect("fixture target identity"),
+        )
+        .map(|compiler| compiler.token)
+        .unwrap_or_else(|error| panic!("resolve fixture compiler: {error}"));
         let obsolete_token = if actual_token == GROUP_OLD_TOKEN {
             GROUP_CURRENT_TOKEN
         } else {

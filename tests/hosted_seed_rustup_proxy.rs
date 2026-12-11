@@ -581,8 +581,10 @@ fn locate_rustup() -> PathBuf {
     panic!("the hosted runner must expose a `rustup` executable");
 }
 
-/// Stage a private `cargo` proxy that is byte-identical to the verified rustup
-/// executable in a private directory. Nothing under the runner's package-manager
+/// Stage a private `cargo` proxy with the exact installed proxy shape: a
+/// hardlink to the verified rustup executable, or a symlink when the scratch
+/// filesystem is on another device. A plain copy is never accepted by the
+/// strict installed-proxy check. Nothing under the runner's package-manager
 /// directory or the user's account is modified.
 fn stage_private_proxy(rustup: &Path) -> Result<PathBuf, String> {
     let dir = tempfile::Builder::new()
@@ -591,10 +593,15 @@ fn stage_private_proxy(rustup: &Path) -> Result<PathBuf, String> {
         .map_err(|error| format!("create staged proxy directory: {error}"))?
         .keep();
     let cargo = dir.join("cargo");
-    fs::copy(rustup, &cargo)
-        .map_err(|error| format!("copy {} to {}: {error}", rustup.display(), cargo.display()))?;
-    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755))
-        .map_err(|error| format!("make {} executable: {error}", cargo.display()))?;
+    if fs::hard_link(rustup, &cargo).is_err() {
+        std::os::unix::fs::symlink(rustup, &cargo).map_err(|error| {
+            format!(
+                "link staged proxy {} to {}: {error}",
+                cargo.display(),
+                rustup.display()
+            )
+        })?;
+    }
     Ok(cargo)
 }
 

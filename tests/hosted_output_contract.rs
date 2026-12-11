@@ -259,6 +259,10 @@ fn hosted_output_samples_are_unedited_genuine_captures_and_are_referenced() {
             "src/compiler.rs",
             "g4-rustc-groups-48562648260/rustc-vV-1.100.1.txt",
         ),
+        (
+            "src/compiler.rs",
+            "g4-rustc-groups-48562648260/rustc-vV-1.99.0.txt",
+        ),
     ] {
         let text = read(source);
         assert!(
