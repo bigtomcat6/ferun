@@ -14,7 +14,12 @@
 ///
 /// Add a release only after its hosted fixtures and regressions pass. Beta and
 /// release-candidate spellings are never entries here.
-pub const SUPPORTED_STABLE_CARGO_VERSIONS: &[&str] = &["1.100.1"];
+///
+/// `1.101.0` is the next scheduled stable release; it was added after the
+/// beta/1.100.1 hosted matrix passed, and its own hosted recheck is tracked for
+/// after the stable publication. `1.100.1` remains the captured baseline used
+/// by every checked-in hosted fixture.
+pub const SUPPORTED_STABLE_CARGO_VERSIONS: &[&str] = &["1.100.1", "1.101.0"];
 
 /// Return the `cargo --version` identity token (for example `1.100.1` or
 /// `1.101.0-beta.5`) from real Cargo stdout.

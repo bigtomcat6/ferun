@@ -216,10 +216,10 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// The modern whole-unit layout this module targets. The exact supported
-/// Cargo releases live in [`SUPPORTED_STABLE_CARGO_VERSIONS`]; this keeps the
-/// documented layout anchor for prose and defaults.
-pub const MODERN_CARGO_VERSION: &str = SUPPORTED_STABLE_CARGO_VERSIONS[0];
+/// The captured hosted baseline for the modern whole-unit layout. The exact
+/// supported stable releases live in [`SUPPORTED_STABLE_CARGO_VERSIONS`]; this
+/// keeps the documented 1.100.1 fixture anchor for prose and defaults.
+pub const MODERN_CARGO_VERSION: &str = "1.100.1";
 
 pub use crate::cargo_version::{
     SUPPORTED_STABLE_CARGO_VERSIONS, cargo_identity_version, is_supported_cargo_version,
