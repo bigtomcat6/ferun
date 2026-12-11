@@ -16,15 +16,10 @@
 //! ```
 //!
 //! A donor may additionally contain genuine legacy content left by an older
-//! Cargo in the same target. Coexistence is accepted only when at least one
-//! positively evidenced modern whole unit is present (real fingerprint JSON and
-//! output/run state, not merely a hash-shaped directory), no unrecognized build
-//! entry exists, and the only ignored leftovers are specifically recognized:
-//! the legacy root `deps`/`.fingerprint` trees, unambiguous
-//! `build/<package>-<hash>` build-script directories, and top-level outputs
-//! proven to match either a modern unit's own output or a legacy `deps`
-//! artifact. Unexplained top-level material is never guessed legacy and
-//! refuses the seed. A pure old-toolchain layout is still refused.
+//! Cargo in the same target. Coexistence requires positive modern compile-unit
+//! state and no unrecognized build directories. The mixed path selectively
+//! stages the existing admitted local artifact list; neither legacy content
+//! nor unowned top-level output is copied. Pure old-toolchain layouts are refused.
 //! Profile-level `incremental/` exists in both layouts (Cargo 1.100.1 still
 //! writes it) and therefore is never legacy evidence.
 //!
@@ -215,12 +210,12 @@
 
 use super::native_unix::{CheckedParent, NativeUnixBackend};
 use super::staging::{
-    ApprovedArtifact, DirIdentity, FileIdentity, IdentityError, SeedPlan, StageError,
-    StagedArtifact, Tick, TimestampSeam, directory_identity_of, identity_of, stage_seed,
+    ApprovedArtifact, IdentityError, SeedPlan, StageError, StagedArtifact, Tick, TimestampSeam,
+    identity_of, stage_seed,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, FileTimes, OpenOptions};
 use std::io::{self, Read};
@@ -1520,7 +1515,7 @@ pub fn plan_existing_cache(
 
     let profile_root = donor_target.join(profile);
     let profile_root = canonical_real_dir("donor profile", &profile_root)?;
-    reject_legacy_layout(&profile_root)?;
+    let layout = classify_profile_layout(&profile_root)?;
 
     let package_table = package_table(cargo_metadata)?;
     let origins = package_origins(cargo_metadata);
@@ -1748,7 +1743,9 @@ pub fn plan_existing_cache(
             continue;
         }
         let mut files = unit.files.clone();
-        files.extend(unit.uplift.iter().cloned());
+        if layout.kind == ProfileKind::Modern {
+            files.extend(unit.uplift.iter().cloned());
+        }
         let mut files = files
             .into_iter()
             .map(|path| {
@@ -2626,14 +2623,6 @@ pub(crate) enum ProfileKind {
     Mixed,
 }
 
-/// Identity attached to one recognized layout entry for clone/publication
-/// binding. Evidence is compared, never followed through a symlink.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LayoutIdentity {
-    File(FileIdentity),
-    Directory(DirIdentity),
-}
-
 /// Recognized profile layout facts used to admit genuine old/new coexistence.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ProfileLayout {
@@ -2651,9 +2640,6 @@ pub(crate) struct ProfileLayout {
     /// Unrecognized layout entries. A mixed profile refuses any of these rather
     /// than guessing whether they are old or new.
     pub(crate) unknown: Vec<PathBuf>,
-    /// Identities for every recognized entry used by the mixed-decision
-    /// snapshot. Rechecked against the live donor immediately before publish.
-    pub(crate) evidence: BTreeMap<PathBuf, LayoutIdentity>,
 }
 
 /// Inspect the profile without applying mixed-admission policy.
@@ -2669,9 +2655,6 @@ pub(crate) fn inspect_profile_layout(profile_root: &Path) -> Result<ProfileLayou
                 ));
             }
             Ok(_) => {
-                layout
-                    .evidence
-                    .insert(PathBuf::from(legacy), layout_identity(&path)?);
                 layout.legacy.push(PathBuf::from(legacy));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -2693,9 +2676,6 @@ pub(crate) fn inspect_profile_layout(profile_root: &Path) -> Result<ProfileLayou
                     format!("build path {} is not a real directory", build.display()),
                 ));
             }
-            layout
-                .evidence
-                .insert(PathBuf::from("build"), layout_identity(&build)?);
             for package in read_dir_sorted(&build)? {
                 let Some(package_file_name) = package.file_name() else {
                     continue;
@@ -2715,13 +2695,8 @@ pub(crate) fn inspect_profile_layout(profile_root: &Path) -> Result<ProfileLayou
                     layout.unknown.push(relative);
                     continue;
                 }
-                layout
-                    .evidence
-                    .insert(relative.clone(), layout_identity(&package)?);
-
                 if legacy_build_script_shape(package_name)
-                    && has_strong_legacy_build_markers(&package)?
-                    && !has_unit_hash_child(&package)?
+                    && is_legacy_build_script(&package, package_name)?
                 {
                     layout.legacy.push(relative);
                     continue;
@@ -2744,17 +2719,23 @@ pub(crate) fn inspect_profile_layout(profile_root: &Path) -> Result<ProfileLayou
                         layout.unknown.push(relative_unit);
                         continue;
                     }
-                    if is_unit_hash(unit_name) && is_positive_modern_unit(&unit)? {
+                    if is_unit_hash(unit_name) && is_positive_modern_unit(profile_root, &unit)? {
                         has_modern_unit = true;
-                        layout
-                            .evidence
-                            .insert(relative_unit.clone(), layout_identity(&unit)?);
                         layout.modern_unit_paths.push(relative_unit);
                     } else {
                         layout.unknown.push(relative_unit);
                     }
                 }
                 if !has_modern_unit {
+                    if legacy_build_script_shape(package_name) {
+                        return Err(PlanError::new(
+                            "layout",
+                            format!(
+                                "unrecognized legacy build-script shape at {}",
+                                package.display()
+                            ),
+                        ));
+                    }
                     // An empty or unusable package directory is not modern proof.
                     layout.unknown.push(relative);
                 }
@@ -2827,102 +2808,47 @@ pub(crate) fn reject_legacy_layout(profile_root: &Path) -> Result<(), PlanError>
     classify_profile_layout(profile_root).map(|_| ())
 }
 
-pub(crate) fn layout_identity(path: &Path) -> Result<LayoutIdentity, PlanError> {
-    let metadata = fs::symlink_metadata(path).map_err(|error| {
-        PlanError::new(
-            "io",
-            format!("cannot inspect layout entry {}: {error}", path.display()),
-        )
-    })?;
-    if metadata.file_type().is_symlink() {
-        return Err(PlanError::new(
-            "layout",
-            format!("layout entry {} is a symlink", path.display()),
-        ));
-    }
-    if metadata.is_dir() {
-        directory_identity_of(path)
-            .map(LayoutIdentity::Directory)
-            .map_err(|error| {
-                PlanError::new(
-                    "layout",
-                    format!(
-                        "cannot identify layout directory {}: {error}",
-                        path.display()
-                    ),
-                )
-            })
-    } else if metadata.is_file() {
-        identity_of(path)
-            .map(LayoutIdentity::File)
-            .map_err(|error| {
-                PlanError::new(
-                    "layout",
-                    format!("cannot identify layout file {}: {error}", path.display()),
-                )
-            })
-    } else {
-        Err(PlanError::new(
-            "layout",
-            format!("layout entry {} is not a file or directory", path.display()),
-        ))
-    }
-}
-
-fn has_unit_hash_child(directory: &Path) -> Result<bool, PlanError> {
-    for entry in read_dir_sorted(directory)? {
-        let metadata = fs::symlink_metadata(&entry).map_err(|error| {
-            PlanError::new("io", format!("cannot inspect {}: {error}", entry.display()))
-        })?;
-        if !metadata.file_type().is_symlink()
-            && metadata.is_dir()
-            && entry
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(is_unit_hash)
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Recognize only actual legacy build-script directory shapes.
-///
-/// A bare `out/` is not enough: modern package names are arbitrary, so that
-/// alone could misclassify a modern package directory. A compile directory must
-/// carry the direct `build-script-build` executable; a run directory must carry
-/// Cargo's `output`/`root-output` pair with an `out` directory.
-fn has_strong_legacy_build_markers(directory: &Path) -> Result<bool, PlanError> {
-    let mut compile = false;
-    let mut output = false;
-    let mut root_output = false;
-    let mut out = false;
+/// Match the complete direct-child shape of Cargo 1.91's build-script compile
+/// or run directory. Generated contents under a real run's `out` are never staged.
+fn is_legacy_build_script(directory: &Path, name: &str) -> Result<bool, PlanError> {
+    let (_, hash) = name
+        .rsplit_once('-')
+        .expect("checked legacy directory name");
+    let executable = format!("build_script_build-{hash}");
+    let dep_info = format!("{executable}.d");
+    let mut names = BTreeSet::new();
     for entry in read_dir_sorted(directory)? {
         let Some(name) = entry.file_name().and_then(|name| name.to_str()) else {
-            continue;
+            return Ok(false);
         };
         let metadata = fs::symlink_metadata(&entry).map_err(|error| {
             PlanError::new("io", format!("cannot inspect {}: {error}", entry.display()))
         })?;
-        if metadata.file_type().is_symlink() {
-            continue;
+        if !(if name == "out" {
+            metadata.is_dir()
+        } else {
+            metadata.is_file()
+        }) {
+            return Ok(false);
         }
-        match (name, metadata.is_dir(), metadata.is_file()) {
-            ("build-script-build", _, true) => compile = true,
-            ("output", _, true) => output = true,
-            ("root-output", _, true) => root_output = true,
-            ("out", true, _) => out = true,
-            _ => {}
-        }
+        names.insert(name.to_owned());
     }
-    Ok(compile || (output && root_output && out))
+    Ok(names.iter().map(String::as_str).eq([
+        "invoked.timestamp",
+        "out",
+        "output",
+        "root-output",
+        "stderr",
+    ]) || names.iter().map(String::as_str).eq([
+        "build-script-build",
+        executable.as_str(),
+        dep_info.as_str(),
+    ]))
 }
 
-/// Positive modern evidence: a real fingerprint directory with at least one
-/// parseable JSON object and a real output/run directory. A bare hash-shaped
-/// directory is never admitted as modern proof.
-fn is_positive_modern_unit(unit: &Path) -> Result<bool, PlanError> {
+/// The mixed path supports ordinary Cargo compile units with exact fingerprint
+/// and output state; a hash-shaped directory or standalone JSON is not proof.
+fn is_positive_modern_unit(profile: &Path, unit: &Path) -> Result<bool, PlanError> {
     let fingerprint = unit.join("fingerprint");
     let metadata = match fs::symlink_metadata(&fingerprint) {
         Ok(metadata) => metadata,
@@ -2937,38 +2863,100 @@ fn is_positive_modern_unit(unit: &Path) -> Result<bool, PlanError> {
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Ok(false);
     }
-    let mut has_json = false;
-    for entry in read_dir_sorted(&fingerprint)? {
-        let Some(name) = entry.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if !name.ends_with(".json") {
-            continue;
-        }
-        let metadata = fs::symlink_metadata(&entry).map_err(|error| {
-            PlanError::new("io", format!("cannot inspect {}: {error}", entry.display()))
-        })?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            continue;
-        }
-        let bytes = read_limited(&entry, MAX_FINGERPRINT_JSON_BYTES)?;
-        if let Ok(serde_json::Value::Object(_)) =
-            serde_json::from_slice::<serde_json::Value>(&bytes)
-        {
-            has_json = true;
-            break;
-        }
-    }
-    if !has_json {
+    let out = unit.join("out");
+    if !fs::symlink_metadata(&out).is_ok_and(|metadata| metadata.is_dir()) {
         return Ok(false);
     }
-    let has_output = ["out", "run"].iter().any(|name| {
-        let path = unit.join(name);
-        fs::symlink_metadata(path)
-            .map(|metadata| !metadata.file_type().is_symlink() && metadata.is_dir())
-            .unwrap_or(false)
-    });
-    Ok(has_output)
+    let documents: Vec<_> = read_dir_sorted(&fingerprint)?
+        .into_iter()
+        .filter(|path| path.extension() == Some(OsStr::new("json")))
+        .collect();
+    let [document] = documents.as_slice() else {
+        return Ok(false);
+    };
+    let Some(class) = document.file_stem().and_then(OsStr::to_str) else {
+        return Ok(false);
+    };
+    let hash = unit
+        .file_name()
+        .and_then(OsStr::to_str)
+        .expect("checked unit hash");
+    let (dep_stem, outputs) = if let Some(name) = class.strip_prefix("lib-") {
+        let stem = format!("{}-{hash}", name.replace('-', "_"));
+        let outputs = ["rlib", "rmeta", "dylib", "so", "a"]
+            .map(|ext| format!("lib{stem}.{ext}"))
+            .to_vec();
+        (stem, outputs)
+    } else if let Some(name) = class.strip_prefix("bin-") {
+        let stem = name.replace('-', "_");
+        (stem.clone(), vec![stem])
+    } else {
+        return Ok(false);
+    };
+    let regular = |path: &Path, min_len| {
+        fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() >= min_len)
+    };
+    let dep = fingerprint.join(format!("dep-{class}"));
+    let marker = fingerprint.join(class);
+    if !regular(document, 1)
+        || !regular(&marker, 16)
+        || !regular(&fingerprint.join("invoked.timestamp"), 0)
+        || !regular(&dep, 1)
+        || !regular(&out.join(format!("{dep_stem}.d")), 1)
+        || !outputs.iter().any(|name| regular(&out.join(name), 1))
+    {
+        return Ok(false);
+    }
+    if !read_limited(&marker, 17).is_ok_and(|bytes| {
+        std::str::from_utf8(&bytes)
+            .ok()
+            .is_some_and(|text| parse_unit_hash_text(text.trim()).is_some())
+    }) {
+        return Ok(false);
+    }
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&read_limited(
+        document,
+        MAX_FINGERPRINT_JSON_BYTES,
+    )?) else {
+        return Ok(false);
+    };
+    let expected_dep = Path::new(profile.file_name().expect("profile name"))
+        .join(dep.strip_prefix(profile).expect("unit under profile"));
+    Ok([
+        "rustc",
+        "target",
+        "profile",
+        "path",
+        "config",
+        "compile_kind",
+    ]
+    .iter()
+    .all(|key| json[*key].is_u64())
+        && ["features", "declared_features"]
+            .iter()
+            .all(|key| json[*key].is_string())
+        && json["deps"].as_array().is_some_and(|deps| {
+            deps.iter().all(|dep| {
+                dep.as_array().is_some_and(|parts| {
+                    parts.len() == 4
+                        && parts[0].is_u64()
+                        && parts[1].is_string()
+                        && parts[2].is_boolean()
+                        && parts[3].is_u64()
+                })
+            })
+        })
+        && json["rustflags"]
+            .as_array()
+            .is_some_and(|flags| flags.iter().all(serde_json::Value::is_string))
+        && json["local"]
+            .as_array()
+            .is_some_and(|local| local.len() == 1)
+        && json["local"][0]["CheckDepInfo"]["fingerprint"].as_str() == Some("mtime")
+        && json["local"][0]["CheckDepInfo"]["dep_info"]
+            .as_str()
+            .map(Path::new)
+            == Some(expected_dep.as_path()))
 }
 
 /// Whether a top-level `build/` entry has the exact legacy build-script shape
@@ -7250,15 +7238,40 @@ crate/src/lib.rs:
         let unit = profile.join("build").join(package).join(hash);
         fs::create_dir_all(unit.join("fingerprint")).unwrap();
         fs::create_dir_all(unit.join("out")).unwrap();
+        for (name, bytes) in [
+            (format!("lib-{package}"), "0123456789abcdef"),
+            (format!("dep-lib-{package}"), "dep info"),
+            ("invoked.timestamp".to_owned(), ""),
+        ] {
+            fs::write(unit.join("fingerprint").join(name), bytes).unwrap();
+        }
+        fs::write(
+            unit.join("out").join(format!("{package}-{hash}.d")),
+            "dep info",
+        )
+        .unwrap();
+        fs::write(
+            unit.join("out").join(format!("lib{package}-{hash}.rlib")),
+            "artifact",
+        )
+        .unwrap();
         fs::write(
             unit.join("fingerprint").join(format!("lib-{package}.json")),
             serde_json::json!({
                 "rustc": 1,
                 "features": "[]",
+                "declared_features": "[]",
                 "target": 1,
                 "profile": 1,
                 "path": 1,
                 "deps": [],
+                "config": 0,
+                "compile_kind": 0,
+                "rustflags": [],
+                "local": [{"CheckDepInfo": {
+                    "dep_info": format!("{}/build/{package}/{hash}/fingerprint/dep-lib-{package}", profile.file_name().unwrap().to_str().unwrap()),
+                    "fingerprint": "mtime",
+                }}],
             })
             .to_string(),
         )
@@ -7270,6 +7283,8 @@ crate/src/lib.rs:
         fs::create_dir_all(unit.join("out")).unwrap();
         fs::write(unit.join("output"), b"fixture output").unwrap();
         fs::write(unit.join("root-output"), b"fixture root output").unwrap();
+        fs::write(unit.join("invoked.timestamp"), b"").unwrap();
+        fs::write(unit.join("stderr"), b"").unwrap();
     }
 
     #[test]
@@ -7338,6 +7353,49 @@ crate/src/lib.rs:
             assert!(
                 error.to_string().contains("build/app-bbbbbbbbbbbbbbbb"),
                 "{child}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_layout_rejects_unknown_siblings_of_legacy_build_markers() {
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path();
+        write_positive_modern_unit(profile, "app", "0123456789abcdef");
+        write_legacy_run_dir(profile, "app", "fedcba9876543210");
+        let old = profile.join("build/app-fedcba9876543210");
+        fs::write(old.join("unexpected"), b"unknown").unwrap();
+        assert_eq!(
+            classify_profile_layout(profile).unwrap_err().kind(),
+            "layout"
+        );
+        fs::remove_file(old.join("unexpected")).unwrap();
+        fs::remove_file(old.join("output")).unwrap();
+        fs::remove_file(old.join("root-output")).unwrap();
+        fs::write(
+            old.join("build-script-build"),
+            b"not a complete compile unit",
+        )
+        .unwrap();
+        assert_eq!(
+            classify_profile_layout(profile).unwrap_err().kind(),
+            "layout"
+        );
+    }
+
+    #[test]
+    fn empty_or_unknown_fingerprint_is_not_modern_evidence() {
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path();
+        fs::create_dir(profile.join("deps")).unwrap();
+        let unit = profile.join("build/app/0123456789abcdef");
+        fs::create_dir_all(unit.join("out")).unwrap();
+        fs::create_dir(unit.join("fingerprint")).unwrap();
+        for json in ["{}", r#"{"deps":[],"local":[]}"#] {
+            fs::write(unit.join("fingerprint/lib-app.json"), json).unwrap();
+            assert_eq!(
+                classify_profile_layout(profile).unwrap_err().kind(),
+                "layout"
             );
         }
     }

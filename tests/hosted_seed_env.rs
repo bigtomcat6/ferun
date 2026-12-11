@@ -821,6 +821,7 @@ impl HostedFixture {
         let mut command = self.command(Path::new("/usr/bin/git"));
         command
             .current_dir(cwd)
+            .args(["-c", "core.hooksPath=/dev/null"])
             .args(args)
             .env("GIT_AUTHOR_NAME", "ferun-hosted-seed-env")
             .env("GIT_AUTHOR_EMAIL", "ferun-hosted-seed-env@ferun.invalid")
@@ -2439,11 +2440,23 @@ fn member_seed_accepts_mixed_legacy_and_modern_donor_and_seeds_only_modern_units
         "the mixed donor must retain genuine legacy and incremental content before seeding"
     );
 
+    // Neither a byte-identical copy of a modern output with a non-Cargo
+    // name, nor a sidecar naming it, belongs to the admitted member plan.
+    let modern_alias = donor_debug.join("libapp.rlib");
+    let stray = donor_debug.join("stray-copy");
+    fs::copy(&modern_alias, &stray).unwrap();
+    let mtime = fs::metadata(&modern_alias).unwrap().modified().unwrap();
+    fs::File::open(&stray).unwrap().set_modified(mtime).unwrap();
+    fs::write(
+        donor_debug.join("stray-copy.d"),
+        format!("{}: src/lib.rs\n", stray.display()),
+    )
+    .unwrap();
     let seed = fixture.seed_members(&donor, &destination, &[]);
     assert_eq!(
         seed["whole_target_clone"].as_bool(),
-        Some(true),
-        "mixed donor seed must publish one whole-target clone: {seed:#}"
+        Some(false),
+        "mixed donor seed must selectively stage verified files: {seed:#}"
     );
 
     let recipient_debug = destination.join("target/debug");
@@ -2453,6 +2466,10 @@ fn member_seed_accepts_mixed_legacy_and_modern_donor_and_seeds_only_modern_units
         "the recipient must contain the validated modern whole units"
     );
     for old_only in [
+        "stray-copy",
+        "stray-copy.d",
+        "libapp.rlib",
+        "libapp.d",
         "tool",
         "tool.d",
         "libscripted.rlib",
@@ -2463,7 +2480,7 @@ fn member_seed_accepts_mixed_legacy_and_modern_donor_and_seeds_only_modern_units
         assert!(
             !recipient_debug.join(old_only).exists()
                 && !recipient_debug.join(old_only).is_symlink(),
-            "old-only output {old_only} must never be seeded"
+            "top-level output {old_only} must never be staged from a mixed donor"
         );
     }
     assert!(

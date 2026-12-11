@@ -110,7 +110,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use super::native_unix::{CheckedParent, ChildKind};
+use super::native_unix::{CheckedParent, ChildKind, ChildSnapshot};
 
 /// Reserved name prefix for private seed staging directories.
 ///
@@ -802,8 +802,7 @@ pub struct WholeTargetPlan {
     prune: Vec<PruneEntry>,
     timestamp_files: Vec<PathBuf>,
     cachedir_tag: FileIdentity,
-    /// Exact donor-minus-prune path set for a mixed-layout clone. A newer or
-    /// unexplained entry makes publication fail closed.
+    /// Exact donor-minus-prune path set when the caller bound a donor snapshot.
     expected_retained: Option<BTreeSet<PathBuf>>,
 }
 
@@ -996,12 +995,31 @@ impl WholeTargetPlan {
         })
     }
 
-    /// Bind the mixed-layout clone to the exact retained path set captured at
-    /// planning time. Pure-modern plans leave this absent.
+    /// Bind the clone to the exact retained path set captured at planning time.
     #[must_use]
     pub fn with_expected_retained(mut self, expected: BTreeSet<PathBuf>) -> Self {
         self.expected_retained = Some(expected);
         self
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn bind_tree(self, tree: &TreeSnapshot) -> Self {
+        let (dirs, files) = self.prune.iter().fold(
+            (BTreeSet::new(), BTreeSet::new()),
+            |(mut dirs, mut files), entry| {
+                match entry.kind {
+                    PruneKind::Directory => dirs.insert(entry.relative.clone()),
+                    PruneKind::File => files.insert(entry.relative.clone()),
+                };
+                (dirs, files)
+            },
+        );
+        let retained = tree
+            .keys()
+            .filter(|path| !is_whole_pruned(path, &dirs, &files))
+            .cloned()
+            .collect();
+        self.with_expected_retained(retained)
     }
 
     #[must_use]
@@ -1411,8 +1429,18 @@ pub fn stage_seed(
     backend: &dyn StagingBackend,
     timestamps: &dyn TimestampSeam,
 ) -> Result<Published, StageError> {
+    stage_seed_with_check(plan, backend, timestamps, &NoPublicationCheck)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn stage_seed_with_check(
+    plan: &SeedPlan,
+    backend: &dyn StagingBackend,
+    timestamps: &dyn TimestampSeam,
+    check: &dyn PublicationCheck,
+) -> Result<Published, StageError> {
     let mut guard = StagingGuard::default();
-    match stage_seed_inner(plan, backend, timestamps, &mut guard) {
+    match stage_seed_inner(plan, backend, timestamps, check, &mut guard) {
         Ok(published) => {
             guard.disarm();
             Ok(published)
@@ -1458,6 +1486,7 @@ fn stage_seed_inner(
     plan: &SeedPlan,
     backend: &dyn StagingBackend,
     timestamps: &dyn TimestampSeam,
+    check: &dyn PublicationCheck,
     guard: &mut StagingGuard,
 ) -> Result<Published, StageError> {
     // The attested roots must still be the objects the plan named, and no
@@ -1636,6 +1665,10 @@ fn stage_seed_inner(
     if staging_now != staging_identity {
         return Err(refused(&staging_root, Refusal::StagingRootReplaced));
     }
+    revalidate_publication(check, &guard.tree, &plan.destination)?;
+    ensure_target_absent(&plan.destination)?;
+    verify_inventory(&staging_root, staging_identity, &guard.tree)?;
+
     // Last donor check: publication releases the cloned bytes, so a donor that
     // moved after the previous check must still refuse the transaction.
     for artifact in plan.artifacts() {
@@ -1712,6 +1745,21 @@ pub trait PublicationCheck {
         destination_parent: &CheckedParent,
         staging_root: &CheckedParent,
     ) -> Result<(), String>;
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn revalidate_publication(
+    check: &dyn PublicationCheck,
+    tree: &StagedTree,
+    destination: &Path,
+) -> Result<(), StageError> {
+    let parent = tree.parent.as_ref().expect("checked destination parent");
+    let root = tree
+        .open_root(parent)
+        .map_err(|source| staging_io("open checked private staging root", destination, source))?;
+    check
+        .revalidate(parent, &root)
+        .map_err(|reason| refused(destination, Refusal::FinalRevalidationFailed { reason }))
 }
 
 /// A no-op final check retained for callers that have no extra binding.
@@ -2062,6 +2110,7 @@ fn stage_whole_target_inner(
     }
 
     let tick = assign_whole_tree_timestamps(plan, &clone_path, timestamps)?;
+    let staged_snapshot = snapshot_tree(&clone_root)?;
 
     // Revalidate the donor, tag, destination, private staging and clone
     // immediately before the atomic no-replace publication.
@@ -2102,22 +2151,13 @@ fn stage_whole_target_inner(
     // Caller-held recipient/Git/graph/config/source-selection binding. The
     // checked descriptor is the exact destination parent staging will publish
     // into; a failure here leaves the target absent and discards staging.
-    let destination_parent = guard
-        .tree
-        .parent
-        .as_ref()
-        .expect("checked destination parent");
-    let staging_root = guard.tree.open_root(destination_parent).map_err(|source| {
-        staging_io("open checked private staging root", &staging_parent, source)
-    })?;
-    check
-        .revalidate(destination_parent, &staging_root)
-        .map_err(|reason| {
-            refused(
-                &plan.destination,
-                Refusal::FinalRevalidationFailed { reason },
-            )
-        })?;
+    revalidate_publication(check, &guard.tree, &plan.destination)?;
+    if let Some(expected) = plan.expected_retained() {
+        verify_whole_retained_paths(&clone_root, expected)?;
+    }
+    if snapshot_tree(&clone_root)? != staged_snapshot {
+        return Err(refused(&clone_path, Refusal::StagedFileChanged));
+    }
     // The callback must not leave destination state behind; preserve the
     // no-replace guarantee by rechecking absence after it runs.
     ensure_target_absent(&plan.destination)?;
@@ -2262,8 +2302,7 @@ fn verify_whole_retained_paths(
     root: &CheckedParent,
     expected: &BTreeSet<PathBuf>,
 ) -> Result<(), StageError> {
-    let mut actual = BTreeSet::new();
-    collect_whole_retained_paths(root, Path::new(""), &mut actual)?;
+    let actual: BTreeSet<_> = snapshot_tree(root)?.into_keys().collect();
     if let Some(extra) = actual.difference(expected).next() {
         return Err(refused(&root.path().join(extra), Refusal::UnexpectedEntry));
     }
@@ -2277,30 +2316,48 @@ fn verify_whole_retained_paths(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn collect_whole_retained_paths(
+pub(super) type TreeSnapshot = BTreeMap<PathBuf, ChildSnapshot>;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn snapshot_tree(root: &CheckedParent) -> Result<TreeSnapshot, StageError> {
+    let mut entries = BTreeMap::new();
+    collect_tree_snapshot(root, Path::new(""), &mut entries)?;
+    Ok(entries)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn collect_tree_snapshot(
     parent: &CheckedParent,
     relative: &Path,
-    actual: &mut BTreeSet<PathBuf>,
+    actual: &mut TreeSnapshot,
 ) -> Result<(), StageError> {
     for name in parent
         .list_names()
         .map_err(|source| staging_io("read retained tree", parent.path(), source))?
     {
         let child = relative.join(&name);
-        actual.insert(child.clone());
         let snapshot = parent.child_snapshot(&name).map_err(|source| {
             staging_io("inspect retained entry", &parent.path().join(&name), source)
         })?;
         if snapshot.kind == ChildKind::Directory {
-            let child_parent = parent.open_child(&name, None).map_err(|source| {
-                staging_io(
-                    "open retained directory",
-                    &parent.path().join(&name),
-                    source,
+            let child_parent = parent
+                .open_child(
+                    &name,
+                    Some(DirIdentity {
+                        volume: snapshot.volume,
+                        file_id: snapshot.file_id,
+                    }),
                 )
-            })?;
-            collect_whole_retained_paths(&child_parent, &child, actual)?;
+                .map_err(|source| {
+                    staging_io(
+                        "open retained directory",
+                        &parent.path().join(&name),
+                        source,
+                    )
+                })?;
+            collect_tree_snapshot(&child_parent, &child, actual)?;
         }
+        actual.insert(child, snapshot);
     }
     Ok(())
 }
@@ -4651,6 +4708,42 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn whole_target_refuses_unplanned_entry_added_during_final_check() {
+        struct AddEntry;
+        impl PublicationCheck for AddEntry {
+            fn revalidate(&self, _: &CheckedParent, root: &CheckedParent) -> Result<(), String> {
+                fs::write(
+                    root.path().join(WHOLE_TREE_STAGE_NAME).join("unexpected"),
+                    b"extra",
+                )
+                .map_err(|err| err.to_string())
+            }
+        }
+        let fixture = Fixture::new();
+        let source = fixture.source();
+        let destination = fixture.destination();
+        fs::write(source.join("CACHEDIR.TAG"), b"fixture").unwrap();
+        let plan = WholeTargetPlan::new(
+            SourceScope::attest(source).unwrap(),
+            &destination,
+            vec![],
+            vec![],
+        )
+        .unwrap()
+        .with_expected_retained(BTreeSet::from([PathBuf::from("CACHEDIR.TAG")]));
+        let error = stage_whole_target_with_check(
+            &plan,
+            &NativeUnixBackend::new(),
+            &RefuseFutureMtimes,
+            &AddEntry,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unexpected"), "{error:?}");
+        assert!(!destination.exists());
     }
 
     #[cfg(target_os = "macos")]

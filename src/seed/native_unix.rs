@@ -126,13 +126,15 @@ pub(super) enum ChildKind {
 }
 
 /// No-follow metadata for one entry, captured relative to a checked parent.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ChildSnapshot {
     pub kind: ChildKind,
     pub volume: u64,
     pub file_id: u128,
     pub size: u64,
     pub mtime_ns: i128,
+    pub ctime_ns: i128,
+    pub hard_links: u64,
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
@@ -298,6 +300,8 @@ impl CheckedParent {
             file_id: stat_inode(&stat),
             size,
             mtime_ns: stat_mtime_ns(&stat),
+            ctime_ns: i128::from(stat.st_ctime) * 1_000_000_000 + i128::from(stat.st_ctime_nsec),
+            hard_links: stat.st_nlink as u64,
             mode: permission_bits(&stat),
             uid: stat.st_uid,
             gid: stat.st_gid,
