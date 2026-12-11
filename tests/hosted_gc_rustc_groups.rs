@@ -28,6 +28,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::fs::MetadataExt as _;
 
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -168,6 +169,7 @@ fn hosted_g4_rustc_group_vetoes_young_sibling_then_evicts_the_old_group() {
     let config = root.path().join("ferun.toml");
     fs::write(&config, "idle_days = 7\nstale_days = 7\n").unwrap();
     let audit = root.path().join("g4-audit.jsonl");
+    let locks = lock_identities(&target);
 
     // The unknown-evidence unit alone must veto the entire target-wide rule
     // while leaving every old group member untouched.
@@ -241,6 +243,7 @@ fn hosted_g4_rustc_group_vetoes_young_sibling_then_evicts_the_old_group() {
         old_units.paths().all(|path| path.exists()),
         "no old-group member may be removed by a young-sibling veto"
     );
+    eprintln!("young release sibling vetoed all debug+release old units");
 
     // Restore the sibling's age. The entire old group is now aged and proven.
     set_mtime(&young_sibling, old);
@@ -282,11 +285,16 @@ fn hosted_g4_rustc_group_vetoes_young_sibling_then_evicts_the_old_group() {
         "the proven current generation must be retained"
     );
 
-    for profile in [target.join("debug"), target.join("release")] {
-        for name in LOCK_NAMES {
-            assert!(profile.join(name).is_file(), "lock {} must survive", name);
-        }
-    }
+    assert_eq!(
+        lock_identities(&target),
+        locks,
+        "all six held lock identities survive"
+    );
+    eprintln!(
+        "aged group: {} debug and {} release units evicted, six lock identities unchanged",
+        old_units.debug.len(),
+        old_units.release.len()
+    );
 
     let audit_rows: Vec<Value> = fs::read_to_string(&audit)
         .unwrap_or_default()
@@ -318,19 +326,22 @@ fn hosted_g4_rustc_group_vetoes_young_sibling_then_evicts_the_old_group() {
         assert_success(&output, "new Cargo fresh recheck");
         let combined = format!("{}{}", output.stdout_lossy(), output.stderr_lossy());
         assert!(
-            !combined.contains("Compiling "),
+            combined.contains("Fresh g4probe") && !combined.contains("Compiling "),
             "new Cargo must report every retained unit Fresh after the old group removal: {combined}"
         );
+        eprintln!("new Cargo release={release}: {combined}");
     }
 
     // The old compiler must be able to rebuild its deleted generation.
     for release in [false, true] {
         let output = run_cargo(&old_cargo, &old_rustc, &workspace, &cargo_home, release);
         assert_success(&output, "old Cargo rebuild after group removal");
+        let combined = format!("{}{}", output.stdout_lossy(), output.stderr_lossy());
         assert!(
-            format!("{}{}", output.stdout_lossy(), output.stderr_lossy()).contains("Compiling "),
-            "the old compiler must actually rebuild its deleted units"
+            combined.contains("Compiling g4probe"),
+            "the old compiler must actually rebuild its deleted units: {combined}"
         );
+        eprintln!("old Cargo release={release}: {combined}");
     }
     for profile in ["debug", "release"] {
         let binary = target.join(profile).join("g4probe");
@@ -344,6 +355,19 @@ fn hosted_g4_rustc_group_vetoes_young_sibling_then_evicts_the_old_group() {
             "old-generation rebuild stdout must stay correct"
         );
     }
+}
+
+fn lock_identities(target: &Path) -> Vec<(u64, u64)> {
+    ["debug", "release"]
+        .into_iter()
+        .flat_map(|profile| {
+            LOCK_NAMES.map(|name| {
+                let lock = fs::symlink_metadata(target.join(profile).join(name)).unwrap();
+                assert!(lock.is_file());
+                (lock.dev(), lock.ino())
+            })
+        })
+        .collect()
 }
 
 #[derive(Debug)]
@@ -486,8 +510,9 @@ fn run_cargo(
         .env("CARGO_NET_OFFLINE", "true")
         .env("CARGO_TERM_COLOR", "never")
         .env("RUSTC", rustc)
-        .env("CARGO_BUILD_RUSTC", rustc)
+        .env("CARGO_CACHE_RUSTC_INFO", "0")
         .arg("build")
+        .arg("--verbose")
         .arg("--offline");
     if release {
         command.arg("--release");
@@ -506,11 +531,11 @@ fn run_ferun(
     audit: &Path,
     cargo_home: &Path,
 ) -> Output {
-    // Deliberately do not carry RUSTC/CARGO_BUILD_RUSTC into the producer
-    // observation: the CLI resolves the concrete Cargo sibling itself, exactly
-    // as production does.
+    // Carry the same explicit compiler and no-cache selection as the producer.
     common::command(ferun)
         .env("CARGO_HOME", cargo_home)
+        .env("RUSTC", sibling_tool(cargo, "rustc"))
+        .env("CARGO_CACHE_RUSTC_INFO", "0")
         .arg("gc")
         .arg(target)
         .arg("--worktree")

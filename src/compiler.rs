@@ -23,7 +23,7 @@
 //! executable named by config. This module therefore never inspects or
 //! executes a compiler before [`crate::cargo_scope::ScopeProof::ahead_of`]
 //! proves the live binding is a strict extension of the metadata proof, and
-//! it refuses every producer redirect it cannot bind exactly. The result is
+//! it requires a trusted, explicit compiler pin and no usable cache. The result is
 //! evidence for the new obsolete-rustc-unit rule only: any failure here
 //! disables that rule and leaves every pre-existing GC eligibility untouched.
 
@@ -35,9 +35,9 @@ use crate::cargo_scope::{FileStamp, ScopeProof};
 use serde_json::Value;
 #[cfg(unix)]
 use std::fs;
-use std::path::PathBuf;
 #[cfg(unix)]
-use std::path::{Component, Path};
+use std::path::Path;
+use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 
@@ -113,36 +113,21 @@ fn round(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
 
 /// Recheck the carried compiler evidence at a mutation boundary.
 ///
-/// This re-runs the already-verified metadata-only binding (`ahead_of`) and
-/// re-observes the exact compiler identity and transcript. It never resolves a
-/// different compiler from the current task and never runs Cargo.
+/// Recheck the carried selection and native identity without executing again.
 #[cfg(unix)]
 pub(crate) fn revalidate_compiler(evidence: &CompilerEvidence) -> Result<(), String> {
     let bridge = evidence
         .bridge
         .as_ref()
         .ok_or_else(|| "compiler evidence carries no live scope bridge".to_owned())?;
-    bridge.ahead_of().map_err(|error| {
-        format!(
-            "live Cargo binding changed since compiler evidence: {error} ({})",
-            error.reason_code()
-        )
-    })?;
-    let (stamp, verbose, token) = probe_compiler(&evidence.path)?;
-    if stamp != evidence.stamp {
+    let (path, stamp) = compiler_identity(bridge)?;
+    if path != evidence.path || stamp != evidence.stamp {
         return Err(format!(
             "compiler {} identity changed since planning",
             evidence.path.display()
         ));
     }
-    if token != evidence.token {
-        return Err(format!(
-            "compiler fingerprint token changed from {} to {}",
-            fingerprint_hex(evidence.token),
-            fingerprint_hex(token)
-        ));
-    }
-    observe_cache(bridge, &verbose)
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -195,16 +180,14 @@ pub(crate) fn bind_compiler(
     {
         return Err("metadata proof target/build identity is not the checked target".to_owned());
     }
-    proof.ahead_of().map_err(|error| {
-        format!(
-            "live Cargo binding is not proven ahead of the metadata proof: {error} ({})",
-            error.reason_code()
-        )
-    })?;
-    refuse_unprovable_producer(proof)?;
-    let path = resolve_compiler_path(proof)?;
-    let (stamp, verbose, token) = probe_compiler(&path)?;
-    observe_cache(proof, &verbose)?;
+    let (path, stamp) = compiler_identity(proof)?;
+    let token = fingerprint_token(&rustc_verbose_version(&path, proof)?);
+    if compiler_identity(proof)? != (path.clone(), stamp) {
+        return Err(format!(
+            "compiler {} changed during the query",
+            path.display()
+        ));
+    }
     Ok(CompilerEvidence {
         path,
         stamp,
@@ -231,13 +214,8 @@ fn refuse_unprovable_producer(binding: &ScopeProof) -> Result<(), String> {
         "CARGO_BUILD_RUSTC",
         "CARGO_BUILD_RUSTC_WRAPPER",
         "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
-        "CARGO_CACHE_RUSTC_INFO",
     ] {
-        if binding
-            .environment()
-            .get(key)
-            .is_some_and(|value| !value.is_empty())
-        {
+        if binding.environment().get(key).is_some() {
             return Err(format!(
                 "environment {key} can change the fingerprinted compiler and is not exactly bound"
             ));
@@ -248,7 +226,7 @@ fn refuse_unprovable_producer(binding: &ScopeProof) -> Result<(), String> {
     // `ahead_of`; the remaining unbound redirect is an `[env]` table or a
     // `build.rustc`/wrapper key, which cannot be distinguished after digesting.
     // Refuse any config that carries an executable selection at all.
-    for (path, bytes) in binding.config_bytes() {
+    for (path, bytes) in binding.config_bytes().map_err(|error| error.to_string())? {
         let config_name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -282,174 +260,119 @@ fn refuse_unprovable_producer(binding: &ScopeProof) -> Result<(), String> {
                 }
             }
         }
-        if let Some(env) = table.get("env").and_then(toml::Value::as_table) {
-            for key in ["RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"] {
-                if env.contains_key(key) {
-                    return Err(format!(
-                        "Cargo config {} sets [env] {key}; the fingerprinted compiler is not \
-                         exactly bound",
-                        path.display()
-                    ));
-                }
-            }
+        if table
+            .get("env")
+            .is_some_and(|env| env.as_table().is_none_or(|env| !env.is_empty()))
+        {
+            return Err(format!(
+                "Cargo config {} can alter the compiler probe through [env]",
+                path.display()
+            ));
         }
     }
     Ok(())
 }
 
-/// Resolve the concrete compiler path without running anything.
+/// Concrete Cargo can use a different PATH compiler. The sibling is only
+/// selected when the observed producer explicitly pins it with RUSTC.
 #[cfg(unix)]
-fn resolve_compiler_path(binding: &ScopeProof) -> Result<PathBuf, String> {
-    if let Some(value) = binding.environment().get("RUSTC") {
-        if value.is_empty() {
-            return Err("RUSTC is set but empty".to_owned());
-        }
-        return Ok(PathBuf::from(value));
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let scratch = RustupScratch::create()?;
-        let selection = crate::seed::rustup_proxy::resolve_selection(
-            binding.invocation().program(),
-            binding.invocation().cwd(),
-            binding.environment(),
-            &scratch.cargo_home,
-        )?;
-        if let Some(selection) = selection {
-            let rustc = selection.rustc.ok_or_else(|| {
-                "rustup selected no implicit rustc for the trusted Cargo".to_owned()
-            })?;
-            return Ok(rustc.path);
-        }
-    }
-
-    let parent = binding.invocation().program().parent().ok_or_else(|| {
+fn compiler_identity(proof: &ScopeProof) -> Result<(PathBuf, FileStamp), String> {
+    proof.ahead_of().map_err(|error| {
         format!(
-            "Cargo {} has no parent directory",
-            binding.invocation().program().display()
+            "live Cargo binding changed: {error} ({})",
+            error.reason_code()
         )
     })?;
-    Ok(parent.join("rustc"))
-}
-
-/// Query the exact compiler twice, requiring one stable identity and one exact
-/// `rustc -vV` transcript.
-#[cfg(unix)]
-fn probe_compiler(path: &Path) -> Result<(FileStamp, Vec<u8>, u64), String> {
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+    let env = proof.environment();
+    if proof.invocation().observed_from_ambient()
+        && !env
+            .iter()
+            .eq(crate::cargo_scope::EnvironmentSnapshot::observe().iter())
     {
-        return Err(format!(
-            "compiler path must be absolute and normalized: {}",
-            path.display()
-        ));
+        return Err("ambient compiler environment changed".to_owned());
     }
-    let canonical = fs::canonicalize(path)
-        .map_err(|error| format!("cannot resolve compiler {}: {error}", path.display()))?;
-    let before = FileStamp::of_file(&canonical)
-        .map_err(|error| format!("cannot stamp compiler {}: {error}", canonical.display()))?;
-    let verbose = rustc_verbose_version(&canonical)?;
-    let after = FileStamp::of_file(&canonical)
-        .map_err(|error| format!("cannot re-stamp compiler {}: {error}", canonical.display()))?;
-    if before != after {
-        return Err(format!(
-            "compiler {} changed while it was queried",
-            canonical.display()
-        ));
+    if env.iter().any(|(key, _)| {
+        let key = key.to_string_lossy();
+        key.starts_with("DYLD_") || key.starts_with("LD_")
+    }) {
+        return Err("compiler dynamic-loader environment is not proven".to_owned());
     }
-    let token = fingerprint_token(&verbose);
-    Ok((after, verbose, token))
+    refuse_unprovable_producer(proof)?;
+    let cargo = proof.invocation().program();
+    let rustc = cargo.with_file_name("rustc");
+    if rustc.to_str().is_none() || env.get("RUSTC") != Some(rustc.as_os_str()) {
+        return Err(
+            "G4 requires RUSTC to explicitly name the absolute concrete Cargo sibling".to_owned(),
+        );
+    }
+    // A matching arbitrary cache entry does not prove the successful -vV
+    // result for Cargo's exact command key. Never use that cache as evidence.
+    if env.get("CARGO_CACHE_RUSTC_INFO") != Some(std::ffi::OsStr::new("0")) {
+        match fs::symlink_metadata(proof.build_directory().join(".rustc_info.json")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err("Cargo probe cache may be used; set CARGO_CACHE_RUSTC_INFO=0 for the trusted producer".to_owned()),
+        }
+    }
+    trusted_native_tool(cargo)?;
+    let stamp = trusted_native_tool(&rustc)?;
+    Ok((rustc, stamp))
 }
 
-/// The live `Cargo build` probe cache must already fingerprint the exact
-/// compiler, and the cache may carry no cached `rustc -vV` outputs.
-///
-/// Cargo's `rustc_fingerprint` hashes path metadata and therefore changes with
-/// a launcher timestamp even when the compiler is unchanged; it cannot name the
-/// producer here. The cached `rustc -vV` transcript can: it must match the
-/// compiler this rule measured exactly. If no cache exists Cargo probes the
-/// same compiler next time; if outputs exist but none matches, the live cache
-/// is for a different producer and the rule refuses.
 #[cfg(unix)]
-fn observe_cache(proof: &ScopeProof, verbose: &[u8]) -> Result<(), String> {
-    let text = std::str::from_utf8(verbose)
-        .map_err(|error| format!("compiler -vV output is not UTF-8: {error}"))?;
-    let path = proof.build_directory().join(".rustc_info.json");
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // No cache means Cargo will probe the exact compiler next time and
-            // derive its unit key from that probe; there is no stale key.
-            return Ok(());
-        }
-        Err(error) => {
+fn trusted_native_tool(path: &Path) -> Result<FileStamp, String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+    for component in path.ancestors() {
+        let meta = fs::symlink_metadata(component)
+            .map_err(|error| format!("{}: {error}", component.display()))?;
+        if (meta.uid() != 0 && meta.uid() != unsafe { libc::geteuid() })
+            || meta.mode() & 0o022 != 0
+            || if component == path {
+                !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o111 == 0
+            } else {
+                !meta.is_dir()
+            }
+        {
             return Err(format!(
-                "cannot inspect Cargo probe cache {}: {error}",
-                path.display()
+                "untrusted compiler tool path component {}",
+                component.display()
             ));
         }
-    };
-    if !meta.is_file() || meta.file_type().is_symlink() {
+        #[cfg(target_os = "macos")]
+        crate::install::check_acl(component).map_err(|error| error.to_string())?;
+    }
+    let stamp = FileStamp::of_file(path).map_err(|error| error.to_string())?;
+    let mut magic = [0; 4];
+    fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .map_err(|error| error.to_string())?;
+    if !matches!(
+        &magic,
+        b"\x7fELF" | b"\xcf\xfa\xed\xfe" | b"\xca\xfe\xba\xbe" | b"\xca\xfe\xba\xbf"
+    ) {
         return Err(format!(
-            "Cargo probe cache {} is not a regular file",
+            "{} is not a supported native executable",
             path.display()
         ));
     }
-    let bytes = fs::read(&path)
-        .map_err(|error| format!("cannot read Cargo probe cache {}: {error}", path.display()))?;
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("cannot parse Cargo probe cache {}: {error}", path.display()))?;
-    value
-        .get("rustc_fingerprint")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| {
-            format!(
-                "Cargo probe cache {} has no rustc_fingerprint",
-                path.display()
-            )
-        })?;
-    let outputs = value
-        .get("outputs")
-        .and_then(Value::as_object)
-        .ok_or_else(|| format!("Cargo probe cache {} has no outputs map", path.display()))?;
-    if !outputs.is_empty() {
-        // The per-argv keys cannot be re-encoded without Cargo's exact word
-        // list, but one output must carry the exact compiler transcript that
-        // matches the fingerprint key. The remaining cfg output cannot change
-        // the token this rule relies on.
-        let transcript = text.trim_end_matches('\n');
-        let exact = outputs.values().any(|output| {
-            output
-                .get("stdout")
-                .and_then(Value::as_str)
-                .is_some_and(|stdout| stdout.trim_end_matches('\n') == transcript)
-        });
-        if !exact {
-            return Err(format!(
-                "Cargo probe cache {} carries {} compiler probes but none matches the exact \
-                 rustc -vV transcript",
-                path.display(),
-                outputs.len()
-            ));
-        }
-    }
-    if value.get("successes").and_then(Value::as_object).is_none() {
-        return Err(format!(
-            "Cargo probe cache {} has no successes map",
-            path.display()
-        ));
-    }
-    Ok(())
+    Ok(stamp)
 }
 
 /// Run the exact compiler `-vV` once. The caller requires an unchanged stamp
 /// before and after this process.
 #[cfg(unix)]
-fn rustc_verbose_version(rustc: &Path) -> Result<Vec<u8>, String> {
+fn rustc_verbose_version(rustc: &Path, proof: &ScopeProof) -> Result<Vec<u8>, String> {
     let output = Command::new(rustc)
+        .env_clear()
+        .envs(proof.environment().iter())
+        .env(
+            "CARGO",
+            proof
+                .environment()
+                .get("CARGO")
+                .unwrap_or(proof.invocation().program().as_os_str()),
+        )
+        .current_dir(proof.invocation().cwd())
         .arg("-vV")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -470,7 +393,7 @@ fn rustc_verbose_version(rustc: &Path) -> Result<Vec<u8>, String> {
             rustc.display()
         ));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = std::str::from_utf8(&output.stdout).map_err(|error| error.to_string())?;
     if !text.starts_with("rustc ") {
         return Err(format!(
             "{} -vV did not identify rustc: {}",
@@ -483,59 +406,6 @@ fn rustc_verbose_version(rustc: &Path) -> Result<Vec<u8>, String> {
 
 fn truncate(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).into_owned()
-}
-
-/// A private empty `CARGO_HOME` for the trusted rustup resolver.
-///
-/// The resolver never receives the observed Cargo home. This mirrors the seed
-/// resolver's isolation without moving or changing seed behavior.
-#[cfg(target_os = "macos")]
-struct RustupScratch {
-    root: PathBuf,
-    cargo_home: PathBuf,
-}
-
-#[cfg(target_os = "macos")]
-impl RustupScratch {
-    fn create() -> Result<Self, String> {
-        use std::os::unix::fs::DirBuilderExt;
-
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let parent = std::env::temp_dir();
-        let root = parent.join(format!(
-            "ferun-gc-compiler-resolution-{}-{nanos}",
-            std::process::id()
-        ));
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700);
-        builder.create(&root).map_err(|error| {
-            format!(
-                "cannot create compiler resolution scratch {}: {error}",
-                root.display()
-            )
-        })?;
-        let cargo_home = root.join("cargo-home");
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700);
-        if let Err(error) = builder.create(&cargo_home) {
-            let _ = fs::remove_dir_all(&root);
-            return Err(format!(
-                "cannot create compiler resolution CARGO_HOME {}: {error}",
-                cargo_home.display()
-            ));
-        }
-        Ok(Self { root, cargo_home })
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for RustupScratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
 }
 
 #[cfg(test)]

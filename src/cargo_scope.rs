@@ -1315,24 +1315,22 @@ impl ScopeProof {
     /// Only a pre-existing regular file that is still byte-identical to its
     /// bound stamp can appear here; an absent input is skipped. A changed input
     /// fails before this is called.
-    #[must_use]
-    pub(crate) fn config_bytes(&self) -> Vec<(&Path, Vec<u8>)> {
+    pub(crate) fn config_bytes(&self) -> io::Result<Vec<(&Path, Vec<u8>)>> {
         let mut bytes = Vec::new();
         for input in &self.config_inputs {
             let Some(stamp) = input.stamp else {
                 continue;
             };
-            let Ok(data) = fs::read(&input.path) else {
-                continue;
-            };
-            let Ok(observed) = FileStamp::of_file(&input.path) else {
-                continue;
-            };
-            if observed == stamp {
-                bytes.push((input.path.as_path(), data));
+            let data = fs::read(&input.path)?;
+            if FileStamp::of_file(&input.path)? != stamp {
+                return Err(io::Error::other(format!(
+                    "bound input {} changed",
+                    input.path.display()
+                )));
             }
+            bytes.push((input.path.as_path(), data));
         }
-        bytes
+        Ok(bytes)
     }
 
     /// Prove the live binding is exactly the metadata proof.

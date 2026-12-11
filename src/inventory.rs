@@ -450,6 +450,12 @@ pub(crate) fn discover(roots: &[PathBuf], excludes: &[PathBuf]) -> io::Result<In
     discover_with_identity(roots, excludes, |_| None)
 }
 
+/// Unfiltered census rooted at the exact checked target, with no ancestor
+/// expansion or nested-root substitution. G4 compares this with its plan.
+pub(crate) fn inspect_unfiltered_target(root: &Path) -> Target {
+    inspect_target(&RootSpec::new(root), &[], &BTreeSet::new(), &mut |_| None)
+}
+
 /// Resolve the candidate target roots a full [`discover`] would inspect,
 /// without reading or classifying any target artifact.
 ///
