@@ -64,7 +64,11 @@ ferun dedupe TARGET ... --apply [--audit FILE] [--json] [--config FILE]
   compilation-time-only exception. Bins, test/lib-test/bench/example harnesses,
   cdylibs, dylibs, staticlibs, and mixed or unknown target/output shapes are
   pruned. Without the flag (and with the legacy `--no-local-reuse` spelling)
-  every local unit is dropped. Registry and git units are preserved verbatim. A
+  every local unit is dropped. A donor that genuinely contains modern whole
+  units built by the supported Cargo plus legacy-only `deps`/`.fingerprint`
+  trees or `build/<package>-<hash>` directories from an older Cargo is accepted;
+  the recognized legacy-only content is never seeded. A pure old-toolchain
+  layout is still refused. Registry and git units are preserved verbatim. A
   seed always writes one JSON object to stdout
   (including a structured refusal), creates no target when nothing publishable
   exists, and never claims Cargo freshness; the recipient Cargo invocation is

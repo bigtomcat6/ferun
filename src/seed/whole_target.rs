@@ -2,9 +2,12 @@
 //!
 //! The hosted trial clones the donor's entire `target` with one native APFS
 //! directory clone, then prunes only proven local path-package units and their
-//! uplift aliases/incremental side state. Registry and git units are never
-//! named in the plan, so they are preserved verbatim: bytes, extended
-//! attributes, ACLs, symlinks and timestamps survive the clone.
+//! uplift aliases/incremental side state. When a donor genuinely contains
+//! modern units plus recognized legacy-only profile content from an older
+//! Cargo, that legacy content is pruned too while the modern units remain.
+//! Registry and git units are never named in the plan, so they are preserved
+//! verbatim: bytes, extended attributes, ACLs, symlinks and timestamps survive
+//! the clone.
 
 use super::member_trial::{self, MemberPlan, UnitFacts};
 use super::native_unix::{CheckedParent, ChildKind};
@@ -202,6 +205,11 @@ fn build_plan(
     timestamp_files: Vec<PathBuf>,
 ) -> Result<WholeTargetPlanOut, member_trial::PlanError> {
     let mut prune = Vec::new();
+    let profile_root = donor_target.join("debug");
+    let layout = member_trial::classify_profile_layout(&profile_root)?;
+    for legacy in layout.legacy {
+        prune.push(PruneEntry::directory(Path::new("debug").join(legacy)));
+    }
     let mut local_admitted = 0_usize;
     let mut local_excluded = 0_usize;
     let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
@@ -251,7 +259,6 @@ fn build_plan(
     // backslash; a local alias we cannot decode or attribute is refused
     // instead of being left behind accidentally. Unrelated/external aliases
     // are left untouched.
-    let profile_root = donor_target.join("debug");
     let local_names = local_target_names(origins, metadata);
     if !pruned_units.is_empty() || !pruned_aliases.is_empty() {
         let canonical_pruned_units = canonical_relative_set(donor_target, &pruned_units)?;
@@ -940,6 +947,9 @@ mod tests {
         let target = donor.join("target");
         fs::create_dir_all(target.join("debug/build/localpkg/aaaaaaaaaaaaaaaa")).unwrap();
         fs::create_dir_all(target.join("debug/build/regpkg/bbbbbbbbbbbbbbbb")).unwrap();
+        fs::create_dir_all(target.join("debug/build/localpkg-cccccccccccccccc/out")).unwrap();
+        fs::create_dir_all(target.join("debug/.fingerprint/localpkg-aaaaaaaaaaaaaaaa")).unwrap();
+        fs::create_dir_all(target.join("debug/deps")).unwrap();
         fs::create_dir_all(target.join("debug/incremental/localpkg-abc123/session")).unwrap();
         fs::write(target.join("debug/libmy app.rlib"), b"rlib").unwrap();
         let alias_target = target.join("debug/libmy app.rlib");
@@ -1008,6 +1018,9 @@ mod tests {
             .map(PruneEntry::relative)
             .collect();
         assert!(pruned.contains(&Path::new("debug/build/localpkg/aaaaaaaaaaaaaaaa")));
+        assert!(pruned.contains(&Path::new("debug/build/localpkg-cccccccccccccccc")));
+        assert!(pruned.contains(&Path::new("debug/.fingerprint")));
+        assert!(pruned.contains(&Path::new("debug/deps")));
         assert!(pruned.contains(&Path::new("debug/incremental/localpkg-abc123")));
         assert!(pruned.contains(&Path::new("debug/libmy app.rlib")));
         assert!(pruned.contains(&Path::new("debug/libmy app.d")));
