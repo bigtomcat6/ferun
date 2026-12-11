@@ -20,10 +20,6 @@ default = ["platform-backend"]
 # verified by their owners. The feature still lets an embedder build a
 # read-only core without any platform backend.
 platform-backend = []
-# Benchmark-only proof instrumentation. It only exposes a counter of payload
-# bytes read by the zero-change proof; ordinary builds remain byte-for-byte
-# behavior-compatible and the counter stays absent.
-benchmark-proof-bytes = []
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

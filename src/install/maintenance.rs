@@ -410,31 +410,46 @@ fn finish_report(report: MaintenanceReport) -> Result<MaintenanceReport, Mainten
 
 /// Complete report published to the private report directory.
 #[cfg(target_os = "macos")]
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PublishedMaintenance {
     pub report: MaintenanceReport,
     pub path: PathBuf,
+    publication: Option<reports::PublishedReport>,
 }
 
-/// Default macOS `maintain`: run the complete report, then publish it atomically
-/// under the private report subdirectory. Never prints the report itself.
+/// Default macOS `maintain`: validate report destinations and protected-tree
+/// separation before any write, run the complete report, then publish it
+/// atomically under the private report subdirectory. Never prints the report.
 #[cfg(target_os = "macos")]
 pub fn run_with_report(
     inputs_path: &Path,
-    state_dir: &Path,
+    home: &Path,
 ) -> Result<PublishedMaintenance, MaintenanceError> {
     let inputs = MaintenanceInputs::load(inputs_path)?;
     let executable = std::env::current_exe().map_err(MaintenanceError::Executable)?;
+    let protected = inputs
+        .targets
+        .iter()
+        .flat_map(|target| [target.worktree.clone(), target.target.clone()])
+        .collect::<Vec<_>>();
+    reports::validate_destinations(home, &protected)?;
     let report = run_executable(&inputs, &executable)?;
-    let path = reports::publish_report(&report, state_dir)?;
-    Ok(PublishedMaintenance { report, path })
+    let publication = reports::publish_report(&report, home, &protected)?;
+    let path = publication.path().to_path_buf();
+    Ok(PublishedMaintenance {
+        report,
+        path,
+        publication: Some(publication),
+    })
 }
 
-/// One compact JSON summary line for a complete run. The caller prints it once
-/// and chooses the exit status from [`MaintenanceReport::has_refusals`].
+/// One compact JSON summary line for a complete run. The final published entry
+/// is rechecked against the held descriptor before this line is returned.
 #[cfg(target_os = "macos")]
-#[must_use]
-pub fn summary_line(published: &PublishedMaintenance) -> String {
+pub fn summary_line(published: &PublishedMaintenance) -> Result<String, MaintenanceError> {
+    if let Some(publication) = &published.publication {
+        publication.recheck()?;
+    }
     let mut executed = 0_usize;
     let mut refused = 0_usize;
     let mut refused_no_change = 0_usize;
@@ -465,7 +480,11 @@ pub fn summary_line(published: &PublishedMaintenance) -> String {
         "report": published.path,
         "report_relative": false,
     });
-    fit_summary(summary, status, Some((&published.report, &published.path)))
+    Ok(fit_summary(
+        summary,
+        status,
+        Some((&published.report, &published.path)),
+    ))
 }
 
 /// One compact JSON failure line. It never contains child diagnostics.
@@ -524,14 +543,6 @@ fn truncate_chars(value: &str, max: usize) -> String {
     let mut text = value.chars().take(max).collect::<String>();
     text.push_str("...");
     text
-}
-
-fn emit_benchmark_counter() {
-    #[cfg(feature = "benchmark-proof-bytes")]
-    if let Some(path) = std::env::var_os("FERUN_PROOF_BYTES_OUT") {
-        let count = proof::benchmark_payload_bytes_read();
-        let _ = fs::write(path, format!("{count}\n"));
-    }
 }
 
 /// One parsed child invocation.
@@ -704,7 +715,6 @@ fn run_executable(
             outcomes: vec![gc.outcome, dedupe.outcome],
         });
     }
-    emit_benchmark_counter();
     Ok(MaintenanceReport {
         schema: SCHEMA,
         targets,
@@ -1705,7 +1715,9 @@ exit 7"#,
         let short_line = summary_line(&PublishedMaintenance {
             report: report.clone(),
             path: PathBuf::from("/reports/x.json"),
-        });
+            publication: None,
+        })
+        .unwrap();
         assert!(short_line.len() < MAX_SUMMARY_BYTES, "{short_line}");
         let short: Value = serde_json::from_str(&short_line).unwrap();
         assert_eq!(short["refused_no_change"], 1);
@@ -1714,7 +1726,9 @@ exit 7"#,
         let line = summary_line(&PublishedMaintenance {
             report,
             path: long.clone(),
-        });
+            publication: None,
+        })
+        .unwrap();
         assert!(line.len() < MAX_SUMMARY_BYTES, "{line}");
         let value: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(value["schema"], SUMMARY_SCHEMA);
@@ -1764,7 +1778,9 @@ exit 7"#,
         let line = summary_line(&PublishedMaintenance {
             report,
             path: PathBuf::from("/reports/x.json"),
-        });
+            publication: None,
+        })
+        .unwrap();
         let value: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(value["status"], "ok");
         assert_eq!(value["targets"], 0);

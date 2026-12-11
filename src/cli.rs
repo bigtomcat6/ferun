@@ -921,23 +921,29 @@ fn run_maintain(args: &Args) -> ExitCode {
 #[cfg(target_os = "macos")]
 fn run_maintain_default(inputs: &std::path::Path) -> ExitCode {
     use crate::install::MaintenanceError;
-    let state_dir = match home_directory().and_then(|home| state_directory(&home)) {
-        Ok(state_dir) => state_dir,
+    let home = match home_directory() {
+        Ok(home) => home,
         Err(message) => {
             let error = MaintenanceError::Reports { message };
             eprintln!("{}", crate::install::failure_summary_line(&error));
             return ExitCode::from(1);
         }
     };
-    match crate::install::run_maintenance_with_report(inputs, &state_dir) {
-        Ok(published) => {
-            println!("{}", crate::install::maintenance_summary_line(&published));
-            if published.report.has_refusals() {
-                ExitCode::from(1)
-            } else {
-                ExitCode::SUCCESS
+    match crate::install::run_maintenance_with_report(inputs, &home) {
+        Ok(published) => match crate::install::maintenance_summary_line(&published) {
+            Ok(summary) => {
+                println!("{summary}");
+                if published.report.has_refusals() {
+                    ExitCode::from(1)
+                } else {
+                    ExitCode::SUCCESS
+                }
             }
-        }
+            Err(error) => {
+                eprintln!("{}", crate::install::failure_summary_line(&error));
+                ExitCode::from(1)
+            }
+        },
         Err(error) => {
             eprintln!("{}", crate::install::failure_summary_line(&error));
             ExitCode::from(1)

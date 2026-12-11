@@ -67,6 +67,7 @@ class LaunchdStatusOnlyProofTests(unittest.TestCase):
         self.service = f"gui/{self.uid}/{self.label}"
         self.state = self.root / "state"
         self.state.mkdir()
+        os.chmod(self.state, 0o700)
         self.worktree = self.root / "wt"
         self.worktree.mkdir()
         self.target = self.worktree / "target"
@@ -536,9 +537,13 @@ class LaunchdStatusOnlyProofTests(unittest.TestCase):
         envelope = envelope.replace(RUNNER_PREFIX.encode(), str(runner).encode())
         sidecar_bytes = sidecar_bytes.replace(RUNNER_PREFIX.encode(), str(runner).encode())
         sidecar.write_bytes(sidecar_bytes)
-        reports = runner / "maintenance-reports"
-        reports.mkdir()
-        (reports / "maintenance-0000000000000000001-0123456789abcdef0123456789abcdef.json").write_bytes(envelope)
+        # The verified receipt's actual Support directory is distinct from the
+        # raw-artifact logs dir; the report is read from the former only.
+        support = self.root / "home" / "Library" / "Application Support" / "ferun"
+        reports = support / "maintenance-reports"
+        reports.mkdir(parents=True)
+        report_name = "maintenance-0000000000000000001-0123456789abcdef0123456789abcdef.json"
+        (reports / report_name).write_bytes(envelope)
         summary = {
             "schema": "ferun.maintenance.summary/v1",
             "status": "refused",
@@ -546,22 +551,47 @@ class LaunchdStatusOnlyProofTests(unittest.TestCase):
             "executed": 1,
             "refused": 0,
             "refused_no_change": 1,
-            "report": "maintenance-0000000000000000001-0123456789abcdef0123456789abcdef.json",
+            "report": report_name,
             "report_relative": True,
         }
         fresh = (json.dumps(summary, sort_keys=True) + "\n").encode()
+        # Reuse the base fixture's raw-artifact logs dir so the old complete-
+        # envelope shape can still be accepted there, but never the summary's
+        # report. The artifact dir has no maintenance-reports copy, so the new
+        # summary must fail closed against only that dir.
+        logs = self.state
+        wrong_support = self.root / "wrong Support" / "ferun"
+        (wrong_support / "maintenance-reports").mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "not a regular file|verified report directory"):
+            self.module["validate_envelope"](
+                fresh, str(worktree), str(target), str(audit), str(sidecar), str(logs),
+                state_dir=str(wrong_support),
+            )
+        # A report-shaped copy that exists only under the artifact dir is not a
+        # source for a summary that names it from the verified Support dir.
+        artifact_reports = logs / "maintenance-reports"
+        artifact_reports.mkdir()
+        (artifact_reports / report_name).write_bytes(b'{"schema":"forged"}')
+        with self.assertRaisesRegex(ValueError, "not a regular file|verified report directory"):
+            self.module["validate_envelope"](
+                fresh, str(worktree), str(target), str(audit), str(sidecar), str(logs),
+                state_dir=str(wrong_support),
+            )
+
         proof = self.module["validate_envelope"](
-            fresh, str(worktree), str(target), str(audit), str(sidecar), str(runner)
+            fresh, str(worktree), str(target), str(audit), str(sidecar), str(runner),
+            state_dir=str(support),
         )
         self.assertIsNotNone(proof)
         self.assertEqual(proof["summary"], summary)
         self.assertEqual(proof["envelope_bytes"], envelope)
         self.assertEqual(proof["summary_bytes"], len(fresh))
 
-        absolute = dict(summary, report=str(reports / summary["report"]), report_relative=False)
+        absolute = dict(summary, report=str(reports / report_name), report_relative=False)
         proof = self.module["validate_envelope"](
             (json.dumps(absolute, sort_keys=True) + "\n").encode(),
             str(worktree), str(target), str(audit), str(sidecar), str(runner),
+            state_dir=str(support),
         )
         self.assertEqual(proof["envelope_bytes"], envelope)
 
@@ -571,20 +601,23 @@ class LaunchdStatusOnlyProofTests(unittest.TestCase):
             self.module["validate_envelope"](
                 (json.dumps(lying, sort_keys=True) + "\n").encode(),
                 str(worktree), str(target), str(audit), str(sidecar), str(runner),
+                state_dir=str(support),
             )
         # An escaping relative report name fails closed.
         escaping = dict(summary, report="../audit-0.json")
-        with self.assertRaisesRegex(ValueError, "escapes"):
+        with self.assertRaisesRegex(ValueError, "escapes|verified report directory"):
             self.module["validate_envelope"](
                 (json.dumps(escaping, sort_keys=True) + "\n").encode(),
                 str(worktree), str(target), str(audit), str(sidecar), str(runner),
+                state_dir=str(support),
             )
-        # An absolute report outside the private report directory fails closed.
+        # An absolute report outside the verified report directory fails closed.
         outside = dict(summary, report=str(audit), report_relative=False)
-        with self.assertRaisesRegex(ValueError, "outside the private report directory"):
+        with self.assertRaisesRegex(ValueError, "verified report directory"):
             self.module["validate_envelope"](
                 (json.dumps(outside, sort_keys=True) + "\n").encode(),
                 str(worktree), str(target), str(audit), str(sidecar), str(runner),
+                state_dir=str(support),
             )
         # An oversized summary fails closed.
         padded = dict(summary, padding="x" * 2000)
@@ -592,7 +625,18 @@ class LaunchdStatusOnlyProofTests(unittest.TestCase):
             self.module["validate_envelope"](
                 (json.dumps(padded, sort_keys=True) + "\n").encode(),
                 str(worktree), str(target), str(audit), str(sidecar), str(runner),
+                state_dir=str(support),
             )
+
+    def test_verified_state_dir_comes_from_the_receipt_bound_log(self) -> None:
+        self._reset_logs()
+        owned = self.module["receipt_ownership"](
+            str(self.receipt), str(self.definition), str(self.inputs),
+            self.service, str(self.stdout), str(self.stderr),
+        )
+        self.assertEqual(
+            owned["state_dir"], os.path.realpath(str(self.state))
+        )
 
 
 class FormalUninstallAbsenceTests(unittest.TestCase):

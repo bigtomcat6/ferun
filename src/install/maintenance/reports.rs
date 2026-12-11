@@ -1,31 +1,40 @@
 //! Private full-report publication and bounded retention for default `maintain`.
 //!
-//! The ordinary `maintain` contract (the same argv the launchd plist records
-//! and a bare manual invocation) keeps stdout/stderr to one short summary. The
-//! complete `ferun.maintenance/v1` report is written to a private owner-only
-//! directory below the existing Ferun state directory:
+//! The ordinary `maintain` contract keeps stdout/stderr to one short summary and
+//! publishes the complete `ferun.maintenance/v1` report below the app's existing
+//! state directory:
 //!
-//! `<HOME>/Library/Application Support/ferun/maintenance-reports/`
+//! `<state>/maintenance-reports/` plus a private `.store/` containing a lock and
+//! the publication registry.
 //!
-//! Publication is atomic and unique: bytes are written and synced on an exclusive
-//! temporary descriptor, verified through that descriptor, linked to a unique
-//! final name, and the directory is synced. Retention keeps the newest 24 exact
-//! report names and never removes logs, unrelated names, non-regular entries, or
-//! symlinks. Every retention check and unlink is relative to the already-held
-//! directory descriptor.
+//! Ownership is explicit, never inferred from a report-like name, mode, owner,
+//! or envelope. Each successful publication records its exact `(name, dev,
+//! ino)` in the registry under the store lock, and retention reopens the entry
+//! through a no-follow descriptor bound to the held directory before unlink.
+//! Any entry whose device/inode identity changed, or that was never registered,
+//! is preserved.
+//!
+//! Destinations and protected worktree/target separation are validated before
+//! any write. Creation, verification, publication, and unlink are anchored to
+//! held no-follow parent descriptors; no `create_dir_all`, recursive chmod, or
+//! path reopen is used after validation.
 
 use super::MaintenanceError;
 use crate::install::inputs;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
+use std::fs::{self, File};
+use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Private report subdirectory below the existing Ferun state directory.
 pub(super) const SUBDIR: &str = "maintenance-reports";
+/// Private store directory (lock and registry) below the report directory.
+pub(super) const STORE_DIR: &str = ".store";
+const REGISTRY_NAME: &str = "published.jsonl";
+const REGISTRY_SCHEMA: &str = "ferun.maintenance.report-registry/v1";
 /// Newest reports retained for complete runs.
 pub(super) const KEEP: usize = 24;
 
@@ -33,6 +42,7 @@ const REPORT_PREFIX: &[u8] = b"maintenance-";
 const REPORT_SUFFIX: &[u8] = b".json";
 const TEMP_PREFIX: &str = ".maintenance-report-";
 const NONCE_HEX_LEN: usize = 32;
+const MAX_REGISTRY_BYTES: u64 = 1024 * 1024;
 static PUBLISH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn failure(message: impl Into<String>) -> MaintenanceError {
@@ -41,13 +51,91 @@ fn failure(message: impl Into<String>) -> MaintenanceError {
     }
 }
 
-/// Validate or create the private report directory and open it without following
-/// links. The returned handle is the anchor for every publication and retention
-/// operation.
-pub(super) fn open_report_dir(state_dir: &Path) -> Result<(File, PathBuf), MaintenanceError> {
-    if !state_dir.is_absolute()
-        || state_dir.to_str().is_none()
-        || state_dir.components().any(|component| {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LeafIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+impl LeafIdentity {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        }
+    }
+}
+
+/// One publication recorded in the private registry.
+#[derive(Debug, Clone)]
+struct Entry {
+    name: String,
+    identity: LeafIdentity,
+}
+
+/// Verified report directory and its private store.
+struct Store {
+    dir: File,
+    dir_path: PathBuf,
+    store: File,
+}
+
+/// A published report whose final entry and held descriptor are the same inode.
+#[derive(Debug)]
+pub(super) struct PublishedReport {
+    path: PathBuf,
+    dir: File,
+    report: File,
+    identity: LeafIdentity,
+}
+
+impl PublishedReport {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Recheck the final entry through the held directory and the held report
+    /// descriptor. Any replacement, unlink, or identity change fails closed.
+    pub(super) fn recheck(&self) -> Result<(), MaintenanceError> {
+        let name = self
+            .path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .ok_or_else(|| failure("published maintenance report has no usable name"))?;
+        let stat = fstatat_leaf(self.dir.as_raw_fd(), name).map_err(|error| {
+            failure(format!(
+                "published maintenance report {} is no longer present: {error}",
+                self.path.display()
+            ))
+        })?;
+        let held = self.report.metadata().map_err(|error| {
+            failure(format!(
+                "cannot fstat published maintenance report {}: {error}",
+                self.path.display()
+            ))
+        })?;
+        if !stat_is_private_regular(&stat)
+            || identity_from_stat(&stat) != self.identity
+            || LeafIdentity::from_metadata(&held) != self.identity
+        {
+            return Err(failure(format!(
+                "published maintenance report {} was replaced before the summary",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Validate report destinations and their separation from every protected
+/// worktree/target before the first write. Nothing is created here.
+pub(crate) fn validate_destinations(
+    home: &Path,
+    protected: &[PathBuf],
+) -> Result<(), MaintenanceError> {
+    if !home.is_absolute()
+        || home.to_str().is_none()
+        || home.components().any(|component| {
             matches!(
                 component,
                 std::path::Component::ParentDir | std::path::Component::CurDir
@@ -55,200 +143,426 @@ pub(super) fn open_report_dir(state_dir: &Path) -> Result<(File, PathBuf), Maint
         })
     {
         return Err(failure(format!(
-            "Ferun state directory {} is not an absolute normalized UTF-8 path",
-            state_dir.display()
+            "user home {} is not an absolute normalized UTF-8 path",
+            home.display()
         )));
     }
-    let existed = fs::symlink_metadata(state_dir).is_ok();
-    if !existed {
-        fs::create_dir_all(state_dir).map_err(|error| {
+    let state = home.join("Library/Application Support/ferun");
+    let reports = state.join(SUBDIR);
+    let store = reports.join(STORE_DIR);
+    for path in [&state, &reports, &store] {
+        inputs::trusted_directory_allow_missing(path).map_err(|error| {
             failure(format!(
-                "cannot create Ferun state directory {}: {error}",
-                state_dir.display()
-            ))
-        })?;
-        fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700)).map_err(|error| {
-            failure(format!(
-                "cannot make Ferun state directory {} private: {error}",
-                state_dir.display()
+                "maintenance report destination {} is not trusted: {error}",
+                path.display()
             ))
         })?;
     }
-    let resolved_state = inputs::trusted_directory(state_dir).map_err(|error| {
+    let canonical_reports = inputs::trusted_directory_allow_missing(&reports).map_err(|error| {
         failure(format!(
-            "Ferun state directory {} is not trusted: {error}",
-            state_dir.display()
+            "maintenance report directory is not trusted: {error}"
         ))
     })?;
-    // macOS spells the user temp directory as /var/... while the canonical
-    // form is /private/var/...; accept that spelling and use the trusted
-    // canonical path for everything published below it.
-    let state_dir = resolved_state;
-
-    let report_dir = state_dir.join(SUBDIR);
-    match fs::symlink_metadata(&report_dir) {
-        Ok(metadata) => {
-            require_private_report_dir(&report_dir, &metadata)?;
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
-            builder.mode(0o700);
-            builder.create(&report_dir).map_err(|error| {
-                failure(format!(
-                    "cannot create private report directory {}: {error}",
-                    report_dir.display()
-                ))
-            })?;
-            let metadata = fs::symlink_metadata(&report_dir).map_err(|error| {
-                failure(format!(
-                    "cannot inspect private report directory {}: {error}",
-                    report_dir.display()
-                ))
-            })?;
-            require_private_report_dir(&report_dir, &metadata)?;
-        }
-        Err(error) => {
+    for path in protected {
+        let canonical = inputs::trusted_directory_allow_missing(path).map_err(|error| {
+            failure(format!(
+                "protected maintenance path {} is not trusted: {error}",
+                path.display()
+            ))
+        })?;
+        if canonical_reports.starts_with(&canonical) || canonical.starts_with(&canonical_reports) {
             return Err(failure(format!(
-                "cannot inspect private report directory {}: {error}",
-                report_dir.display()
+                "maintenance report directory {} overlaps protected path {}",
+                canonical_reports.display(),
+                canonical.display()
             )));
         }
-    }
-    let resolved = inputs::trusted_directory(&report_dir).map_err(|error| {
-        failure(format!(
-            "private report directory {} is not trusted: {error}",
-            report_dir.display()
-        ))
-    })?;
-    if resolved != report_dir {
-        return Err(failure(format!(
-            "private report directory {} is aliased to {}",
-            report_dir.display(),
-            resolved.display()
-        )));
-    }
-    let named = fs::symlink_metadata(&report_dir).map_err(|error| {
-        failure(format!(
-            "cannot inspect private report directory {}: {error}",
-            report_dir.display()
-        ))
-    })?;
-    require_private_report_dir(&report_dir, &named)?;
-    let dir = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&report_dir)
-        .map_err(|error| {
-            failure(format!(
-                "cannot open private report directory {} without following links: {error}",
-                report_dir.display()
-            ))
-        })?;
-    let opened = dir.metadata().map_err(|error| {
-        failure(format!(
-            "cannot fstat private report directory {}: {error}",
-            report_dir.display()
-        ))
-    })?;
-    if opened.dev() != named.dev() || opened.ino() != named.ino() {
-        return Err(failure(format!(
-            "private report directory {} was replaced while opening",
-            report_dir.display()
-        )));
-    }
-    require_private_report_dir(&report_dir, &opened)?;
-    Ok((dir, report_dir))
-}
-
-fn require_private_report_dir(
-    path: &Path,
-    metadata: &fs::Metadata,
-) -> Result<(), MaintenanceError> {
-    if metadata.file_type().is_symlink()
-        || !metadata.is_dir()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o077 != 0
-    {
-        return Err(failure(format!(
-            "private report directory {} must be an owner-only real directory",
-            path.display()
-        )));
     }
     Ok(())
 }
 
-/// Serialize one complete report and publish it atomically under a unique name.
+/// Serialize one complete report, validate destinations, then publish atomically
+/// under a unique name. The returned report keeps the held file descriptor and
+/// identity for the caller's final summary recheck.
 pub(super) fn publish_report(
     report: &super::MaintenanceReport,
-    state_dir: &Path,
-) -> Result<PathBuf, MaintenanceError> {
+    home: &Path,
+    protected: &[PathBuf],
+) -> Result<PublishedReport, MaintenanceError> {
+    validate_destinations(home, protected)?;
     let bytes =
         serde_json::to_vec_pretty(report).map_err(|source| MaintenanceError::Report { source })?;
-    let (dir, dir_path) = open_report_dir(state_dir)?;
-    publish(&dir, &dir_path, &bytes, KEEP)
+    let store = open_store(home)?;
+    let mut entries = read_registry(&store.store)?;
+    let published = publish_locked(&store, &mut entries, &bytes, KEEP)?;
+    rewrite_registry(&store.store, &entries)?;
+    published.recheck()?;
+    Ok(published)
 }
 
-/// Publish already-serialized report bytes. Exposed for concurrency/retention
-/// tests; the path returned is the exact final absolute path.
-pub(super) fn publish(
-    dir: &File,
-    dir_path: &Path,
+fn publish_locked(
+    store: &Store,
+    entries: &mut Vec<Entry>,
     bytes: &[u8],
     keep: usize,
-) -> Result<PathBuf, MaintenanceError> {
+) -> Result<PublishedReport, MaintenanceError> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let temp_nonce = nonce();
     let temp_name = format!("{TEMP_PREFIX}{}-{temp_nonce}", std::process::id());
-    let file = create_exclusive(dir, &temp_name, bytes)?;
-    drop(file);
+    let temp = create_exclusive(store.dir.as_raw_fd(), &temp_name, bytes)?;
+    // Bind the written inode before it is linked: a successful link does not
+    // change the inode, so this is the identity the final name must resolve to.
+    let identity = LeafIdentity::from_metadata(
+        &temp
+            .metadata()
+            .map_err(|error| failure(format!("cannot fstat report temporary: {error}")))?,
+    );
+    drop(temp);
 
     let mut published = None;
     for _attempt in 0..8_u64 {
         let name = format!("maintenance-{nanos:019}-{}.json", nonce());
-        match link_into_place(dir, &temp_name, &name) {
+        match link_into_place(store.dir.as_raw_fd(), &temp_name, &name) {
             Ok(()) => {
-                published = Some(dir_path.join(&name));
+                published = Some(name);
                 break;
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
-                let _ = unlink_at(dir.as_raw_fd(), &temp_name);
+                let _ = unlink_at(store.dir.as_raw_fd(), &temp_name);
                 return Err(failure(format!(
                     "cannot publish maintenance report as {}: {error}",
-                    dir_path.join(&name).display()
+                    store.dir_path.join(&name).display()
                 )));
             }
         }
     }
-    // The temporary name is always removed; the final linked name keeps its own
-    // inode. A failure here leaves the complete final report in place, and the
-    // extra temporary link is ignored by retention because it is not a report
-    // name.
-    let _ = unlink_at(dir.as_raw_fd(), &temp_name);
-    let Some(path) = published else {
+    let Some(name) = published else {
+        let _ = unlink_at(store.dir.as_raw_fd(), &temp_name);
         return Err(failure(format!(
             "cannot choose a unique maintenance report name below {}",
-            dir_path.display()
+            store.dir_path.display()
         )));
     };
-    if let Err(error) = retain(dir, keep) {
+    let report = open_leaf_file(store.dir.as_raw_fd(), &name).map_err(|error| {
+        failure(format!(
+            "cannot open published maintenance report {}: {error}",
+            store.dir_path.join(&name).display()
+        ))
+    })?;
+    let held = LeafIdentity::from_metadata(
+        &report
+            .metadata()
+            .map_err(|error| failure(format!("cannot fstat published report: {error}")))?,
+    );
+    if held != identity {
         return Err(failure(format!(
-            "cannot retain maintenance reports below {}: {error}",
-            dir_path.display()
+            "published maintenance report {} does not resolve to the written inode",
+            store.dir_path.join(&name).display()
         )));
     }
-    Ok(path)
+    entries.push(Entry {
+        name: name.clone(),
+        identity,
+    });
+    // The temporary name shares the inode with the final name; dropping it does
+    // not change the final entry's identity.
+    let _ = unlink_at(store.dir.as_raw_fd(), &temp_name);
+    retain(store, entries, keep, &name)?;
+    let path = store.dir_path.join(&name);
+    let published = PublishedReport {
+        path,
+        dir: store
+            .dir
+            .try_clone()
+            .map_err(|error| failure(format!("cannot retain the report directory: {error}")))?,
+        report,
+        identity,
+    };
+    published.recheck()?;
+    Ok(published)
 }
 
-fn create_exclusive(dir: &File, name: &str, bytes: &[u8]) -> Result<File, MaintenanceError> {
-    let name = std::ffi::CString::new(name).expect("report temp name has no NUL");
+enum Removal {
+    Removed,
+    Missing,
+    Preserved,
+}
+
+/// Keep only the newest `keep` owned publications. The just-published name is
+/// never a removal candidate. Foreign/replaced/missing entries are left on disk,
+/// but all other owned publications (even ones that could not be unlinked) are
+/// kept in the registry so retention never leaks an unbounded set of rows.
+fn retain(
+    store: &Store,
+    entries: &mut Vec<Entry>,
+    keep: usize,
+    published: &str,
+) -> Result<(), MaintenanceError> {
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    entries.dedup_by(|left, right| left.name == right.name);
+    let live = entries
+        .iter()
+        .filter(|entry| entry.name != published)
+        .filter(|entry| {
+            fstatat_leaf(store.dir.as_raw_fd(), &entry.name)
+                .map(|stat| identity_from_stat(&stat) == entry.identity)
+                .unwrap_or(false)
+        })
+        .count();
+    let excess = (live + 1).saturating_sub(keep);
+    let mut kept = Vec::new();
+    let mut removed = 0_usize;
+    for entry in entries.drain(..) {
+        if entry.name == published || removed >= excess {
+            kept.push(entry);
+            continue;
+        }
+        match unlink_owned(store, &entry) {
+            Ok(Removal::Removed) => removed += 1,
+            Ok(Removal::Missing | Removal::Preserved) => kept.push(entry),
+            Err(error) => {
+                return Err(failure(format!(
+                    "cannot retain the current maintenance publication set: {error}"
+                )));
+            }
+        }
+    }
+    kept.sort_by(|left, right| left.name.cmp(&right.name));
+    *entries = kept;
+    Ok(())
+}
+
+/// Unlink one owned publication only when the current entry resolves through a
+/// no-follow descriptor to the exact recorded identity.
+fn unlink_owned(store: &Store, entry: &Entry) -> io::Result<Removal> {
+    let stat = match fstatat_leaf(store.dir.as_raw_fd(), &entry.name) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Removal::Missing),
+        Err(error) => return Err(error),
+    };
+    if !stat_is_private_regular(&stat) || identity_from_stat(&stat) != entry.identity {
+        return Ok(Removal::Preserved);
+    }
+    let file = match open_leaf_file(store.dir.as_raw_fd(), &entry.name) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Removal::Missing),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+        || LeafIdentity::from_metadata(&metadata) != entry.identity
+    {
+        return Ok(Removal::Preserved);
+    }
+    // Final named identity check immediately before the one unlink.
+    let named = fstatat_leaf(store.dir.as_raw_fd(), &entry.name)?;
+    if !stat_is_private_regular(&named) || identity_from_stat(&named) != entry.identity {
+        return Ok(Removal::Preserved);
+    }
+    unlink_at(store.dir.as_raw_fd(), &entry.name)?;
+    Ok(Removal::Removed)
+}
+
+fn open_store(home: &Path) -> Result<Store, MaintenanceError> {
+    let home = inputs::trusted_directory(home).map_err(|error| {
+        failure(format!(
+            "user home {} is not trusted: {error}",
+            home.display()
+        ))
+    })?;
+    let mut dir = open_dir_path(&home).map_err(|error| {
+        failure(format!(
+            "cannot open user home {} without following links: {error}",
+            home.display()
+        ))
+    })?;
+    let mut current = home.clone();
+    for name in ["Library", "Application Support", "ferun"] {
+        current.push(name);
+        dir = open_or_create_child(&dir, name, &current, false)?;
+    }
+    let state = dir;
+    let reports = home.join("Library/Application Support/ferun").join(SUBDIR);
+    let report_dir = open_or_create_child(&state, SUBDIR, &reports, true)?;
+    let store_path = reports.join(STORE_DIR);
+    let store = open_or_create_child(&report_dir, STORE_DIR, &store_path, true)?;
+    lock_store(&store)?;
+    Ok(Store {
+        dir: report_dir,
+        dir_path: reports,
+        store,
+    })
+}
+
+fn open_dir_path(path: &Path) -> io::Result<File> {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn open_or_create_child(
+    parent: &File,
+    name: &str,
+    path: &Path,
+    private: bool,
+) -> Result<File, MaintenanceError> {
+    match mkdirat(parent.as_raw_fd(), name) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {}
+        Err(error) => {
+            return Err(failure(format!(
+                "cannot create maintenance state directory {}: {error}",
+                path.display()
+            )));
+        }
+    }
+    let resolved = inputs::trusted_directory(path)
+        .or_else(|_| inputs::trusted_directory_allow_missing(path))
+        .map_err(|error| {
+            failure(format!(
+                "maintenance state directory {} is not trusted: {error}",
+                path.display()
+            ))
+        })?;
+    if resolved != path {
+        return Err(failure(format!(
+            "maintenance state directory {} is aliased to {}",
+            path.display(),
+            resolved.display()
+        )));
+    }
+    let dir = open_directory_at(parent.as_raw_fd(), name).map_err(|error| {
+        failure(format!(
+            "cannot open maintenance state directory {} without following links: {error}",
+            path.display()
+        ))
+    })?;
+    let metadata = dir
+        .metadata()
+        .map_err(|error| failure(format!("cannot fstat {}: {error}", path.display())))?;
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || (private && metadata.mode() & 0o077 != 0)
+    {
+        return Err(failure(format!(
+            "maintenance state directory {} must be a {}-owned real directory{}",
+            path.display(),
+            unsafe { libc::geteuid() },
+            if private { " with owner-only mode" } else { "" }
+        )));
+    }
+    Ok(dir)
+}
+
+fn open_directory_at(dir_fd: std::os::fd::RawFd, name: &str) -> io::Result<File> {
+    let c_name = cstring(name)?;
     let fd = unsafe {
         libc::openat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
+            dir_fd,
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn mkdirat(dir_fd: std::os::fd::RawFd, name: &str) -> io::Result<()> {
+    let c_name = cstring(name)?;
+    if unsafe { libc::mkdirat(dir_fd, c_name.as_ptr(), 0o700) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn open_leaf_file(dir_fd: std::os::fd::RawFd, name: &str) -> io::Result<File> {
+    let c_name = cstring(name)?;
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn fstatat_leaf(dir_fd: std::os::fd::RawFd, name: &str) -> io::Result<libc::stat> {
+    let c_name = cstring(name)?;
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe {
+        libc::fstatat(
+            dir_fd,
+            c_name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { stat.assume_init() })
+}
+
+fn identity_from_stat(stat: &libc::stat) -> LeafIdentity {
+    LeafIdentity {
+        dev: {
+            #[cfg(target_os = "macos")]
+            {
+                stat.st_dev as u64
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                stat.st_dev
+            }
+        },
+        // libc ino widths differ across Unix targets; `From` is identity on the
+        // wider ones, like the proof identity.
+        #[allow(clippy::useless_conversion)]
+        ino: u64::from(stat.st_ino),
+    }
+}
+
+fn stat_is_private_regular(stat: &libc::stat) -> bool {
+    (u64::from(stat.st_mode) & u64::from(libc::S_IFMT)) == u64::from(libc::S_IFREG)
+        && u64::from(stat.st_nlink) == 1
+        && stat.st_uid == unsafe { libc::geteuid() }
+        && u64::from(stat.st_mode) & 0o077 == 0
+}
+
+fn create_exclusive(
+    dir_fd: std::os::fd::RawFd,
+    name: &str,
+    bytes: &[u8],
+) -> Result<File, MaintenanceError> {
+    let c_name = cstring(name)
+        .map_err(|error| failure(format!("invalid report temporary name: {error}")))?;
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            c_name.as_ptr(),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             0o600,
         )
@@ -260,22 +574,11 @@ fn create_exclusive(dir: &File, name: &str, bytes: &[u8]) -> Result<File, Mainte
         )));
     }
     let mut file = unsafe { File::from_raw_fd(fd) };
-    let write = file
+    let metadata = file
         .write_all(bytes)
         .and_then(|()| file.sync_all())
         .and_then(|()| file.metadata())
-        .map_err(|error| {
-            failure(format!(
-                "cannot write maintenance report temporary: {error}"
-            ))
-        });
-    let metadata = match write {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            let _ = unlink_at(dir.as_raw_fd(), &name.to_string_lossy());
-            return Err(error);
-        }
-    };
+        .map_err(|error| failure(format!("cannot write report temporary: {error}")))?;
     if !metadata.is_file()
         || metadata.nlink() != 1
         || metadata.uid() != unsafe { libc::geteuid() }
@@ -288,29 +591,148 @@ fn create_exclusive(dir: &File, name: &str, bytes: &[u8]) -> Result<File, Mainte
     Ok(file)
 }
 
-fn link_into_place(dir: &File, temp: &str, final_name: &str) -> io::Result<()> {
-    let temp = std::ffi::CString::new(temp).expect("report temp name has no NUL");
-    let final_name = std::ffi::CString::new(final_name).expect("report name has no NUL");
-    let result = unsafe {
-        libc::linkat(
-            dir.as_raw_fd(),
-            temp.as_ptr(),
-            dir.as_raw_fd(),
-            final_name.as_ptr(),
-            0,
-        )
-    };
-    if result != 0 {
+fn link_into_place(dir_fd: std::os::fd::RawFd, temp: &str, final_name: &str) -> io::Result<()> {
+    let temp = cstring(temp)?;
+    let final_name = cstring(final_name)?;
+    if unsafe { libc::linkat(dir_fd, temp.as_ptr(), dir_fd, final_name.as_ptr(), 0) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    // The final name is complete before it is visible; syncing the directory
-    // makes the publication durable without exposing a partial report.
-    let synced = unsafe { libc::fsync(dir.as_raw_fd()) };
-    if synced != 0 {
-        let error = io::Error::last_os_error();
-        // A failed directory sync does not make the published bytes partial;
-        // report it so the caller fails closed.
-        return Err(error);
+    if unsafe { libc::fsync(dir_fd) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn rename_at(
+    from_fd: std::os::fd::RawFd,
+    from: &str,
+    to_fd: std::os::fd::RawFd,
+    to: &str,
+) -> io::Result<()> {
+    let from = cstring(from)?;
+    let to = cstring(to)?;
+    if unsafe { libc::renameat(from_fd, from.as_ptr(), to_fd, to.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn unlink_at(dir_fd: std::os::fd::RawFd, name: &str) -> io::Result<()> {
+    let name = cstring(name)?;
+    if unsafe { libc::unlinkat(dir_fd, name.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn cstring(name: &str) -> io::Result<std::ffi::CString> {
+    std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains NUL"))
+}
+
+fn lock_store(store: &File) -> Result<(), MaintenanceError> {
+    // Serialize publication and retention on the private store directory itself;
+    // no separate lock file can be replaced or raced into a different inode.
+    if unsafe { libc::flock(store.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(failure(format!(
+            "cannot lock the publication store: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+fn read_registry(store: &File) -> Result<Vec<Entry>, MaintenanceError> {
+    let file = match open_leaf_file(store.as_raw_fd(), REGISTRY_NAME) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(failure(format!(
+                "cannot open the private publication registry: {error}"
+            )));
+        }
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| failure(format!("cannot fstat the publication registry: {error}")))?;
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+        || metadata.len() > MAX_REGISTRY_BYTES
+    {
+        return Err(failure(
+            "the private publication registry is not a private, singly-linked regular file",
+        ));
+    }
+    let mut text = String::new();
+    file.take(MAX_REGISTRY_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|error| failure(format!("cannot read the publication registry: {error}")))?;
+    let mut entries = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(line).map_err(|error| {
+            failure(format!("the publication registry line is invalid: {error}"))
+        })?;
+        if value["schema"].as_str() != Some(REGISTRY_SCHEMA) {
+            return Err(failure("the publication registry schema is not recognized"));
+        }
+        let name = value["name"]
+            .as_str()
+            .filter(|name| is_report_name(name.as_bytes()))
+            .ok_or_else(|| failure("the publication registry has an invalid report name"))?
+            .to_owned();
+        let identity = LeafIdentity {
+            dev: value["dev"]
+                .as_u64()
+                .ok_or_else(|| failure("the publication registry has an invalid dev"))?,
+            ino: value["ino"]
+                .as_u64()
+                .ok_or_else(|| failure("the publication registry has an invalid ino"))?,
+        };
+        if seen.insert(name.clone()) {
+            entries.push(Entry { name, identity });
+        }
+    }
+    Ok(entries)
+}
+
+fn rewrite_registry(store: &File, entries: &[Entry]) -> Result<(), MaintenanceError> {
+    let mut bytes = Vec::new();
+    for entry in entries {
+        let line = serde_json::json!({
+            "schema": REGISTRY_SCHEMA,
+            "name": entry.name,
+            "dev": entry.identity.dev,
+            "ino": entry.identity.ino,
+        });
+        serde_json::to_writer(&mut bytes, &line)
+            .map_err(|source| MaintenanceError::Report { source })?;
+        bytes.push(b'\n');
+    }
+    let temp_name = format!(".registry-{}-{}", std::process::id(), nonce());
+    let temp = create_exclusive(store.as_raw_fd(), &temp_name, &bytes)?;
+    drop(temp);
+    if let Err(error) = rename_at(
+        store.as_raw_fd(),
+        &temp_name,
+        store.as_raw_fd(),
+        REGISTRY_NAME,
+    ) {
+        let _ = unlink_at(store.as_raw_fd(), &temp_name);
+        return Err(failure(format!(
+            "cannot replace the publication registry: {error}"
+        )));
+    }
+    if unsafe { libc::fsync(store.as_raw_fd()) } != 0 {
+        return Err(failure(format!(
+            "cannot sync the publication registry directory: {}",
+            io::Error::last_os_error()
+        )));
     }
     Ok(())
 }
@@ -324,87 +746,6 @@ fn nonce() -> String {
     let seed = format!("{nanos}:{}:{counter}", std::process::id());
     let hash = blake3::hash(seed.as_bytes()).to_hex().to_string();
     hash[..NONCE_HEX_LEN].to_owned()
-}
-
-/// Keep only the newest `keep` exact report files. Everything else, including
-/// logs, unrelated files, directories, hard links, and symlinks, is left alone.
-fn retain(dir: &File, keep: usize) -> io::Result<()> {
-    for _ in 0..8 {
-        let names = super::proof::read_directory_entries(dir.as_raw_fd())?;
-        let mut reports = Vec::new();
-        for name in names {
-            if is_report_name(name.as_os_str().as_bytes())
-                && safe_regular_report(dir.as_raw_fd(), &name)?
-            {
-                reports.push(name);
-            }
-        }
-        reports.sort_by(|left, right| {
-            left.as_os_str()
-                .as_bytes()
-                .cmp(right.as_os_str().as_bytes())
-        });
-        if reports.len() <= keep {
-            return Ok(());
-        }
-        let remove = reports.len() - keep;
-        let mut removed = 0_usize;
-        for name in &reports[..remove] {
-            // Re-verify on the anchored descriptor immediately before unlink;
-            // a concurrent replacement is skipped rather than followed.
-            if !safe_regular_report(dir.as_raw_fd(), name)? {
-                continue;
-            }
-            match unlink_at(dir.as_raw_fd(), &name.to_string_lossy()) {
-                Ok(()) => removed += 1,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => removed += 1,
-                Err(error) => return Err(error),
-            }
-        }
-        if removed == 0 {
-            return Ok(());
-        }
-        // Concurrent publishers may add a report after our listing. Their own
-        // prune handles it, but a second anchored pass here tightens the bound
-        // without ever removing anything that is not one of our exact names.
-    }
-    Ok(())
-}
-
-fn safe_regular_report(dir_fd: std::os::fd::RawFd, name: &std::ffi::OsStr) -> io::Result<bool> {
-    let c_name = std::ffi::CString::new(name.as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "report name contains NUL"))?;
-    let fd = unsafe {
-        libc::openat(
-            dir_fd,
-            c_name.as_ptr(),
-            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        let error = io::Error::last_os_error();
-        return match error.kind() {
-            io::ErrorKind::NotFound => Ok(false),
-            _ if error.raw_os_error() == Some(libc::ELOOP) => Ok(false),
-            _ => Err(error),
-        };
-    }
-    let file = unsafe { File::from_raw_fd(fd) };
-    let metadata = file.metadata()?;
-    Ok(metadata.is_file()
-        && metadata.nlink() == 1
-        && metadata.uid() == unsafe { libc::geteuid() }
-        && metadata.mode() & 0o077 == 0)
-}
-
-fn unlink_at(dir_fd: std::os::fd::RawFd, name: &str) -> io::Result<()> {
-    let name = std::ffi::CString::new(name)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "report name contains NUL"))?;
-    let result = unsafe { libc::unlinkat(dir_fd, name.as_ptr(), 0) };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 /// Exact report name shape: `maintenance-<19 digits>-<32 lowercase hex>.json`.
@@ -425,130 +766,214 @@ fn is_report_name(name: &[u8]) -> bool {
             .iter()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
-
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
 
-    #[cfg(target_os = "macos")]
     fn fixture() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        let state = root.join("Library/Application Support/ferun");
-        (dir, state)
+        let home = std::fs::canonicalize(dir.path()).unwrap();
+        (dir, home)
     }
 
-    #[cfg(target_os = "macos")]
-    fn report_names(dir_path: &Path) -> Vec<PathBuf> {
-        let mut names = fs::read_dir(dir_path)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| {
-                path.file_name()
-                    .is_some_and(|name| is_report_name(name.as_bytes()))
-                    && fs::symlink_metadata(path).unwrap().is_file()
-            })
-            .collect::<Vec<_>>();
-        names.sort();
-        names
+    fn report(_home: &Path) -> super::super::MaintenanceReport {
+        super::super::MaintenanceReport {
+            schema: super::super::SCHEMA,
+            targets: Vec::new(),
+        }
     }
 
-    #[cfg(target_os = "macos")]
+    fn reports_dir(home: &Path) -> PathBuf {
+        home.join("Library/Application Support/ferun").join(SUBDIR)
+    }
+
+    fn publish_n(home: &Path, count: u32) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for _ in 0..count {
+            let published = publish_report(&report(home), home, &[]).unwrap();
+            paths.push(published.path().to_path_buf());
+        }
+        paths
+    }
+
+    fn foreign_report_content() -> Vec<u8> {
+        br#"{"schema":"ferun.maintenance/v1","targets":[]}"#.to_vec()
+    }
+
+    fn write_private(path: &Path, bytes: &[u8]) {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        file.write_all(bytes).unwrap();
+    }
+
     #[test]
-    fn publication_is_private_atomic_and_keeps_the_newest_24_report_files() {
-        let (_dir, state) = fixture();
-        let (dir, report_dir) = open_report_dir(&state).unwrap();
-        let log = state.join("job.stdout.log");
-        fs::write(&log, b"launchd log bytes\n").unwrap();
-        let receipt = state.join("install-receipt.json");
-        fs::write(&receipt, b"{}\n").unwrap();
-        let unrelated = state.join("notes.txt");
-        fs::write(&unrelated, b"unrelated\n").unwrap();
-        let symlink_name = format!(
+    fn retention_keeps_the_newest_24_and_leaves_foreign_files_untouched() {
+        let (_dir, home) = fixture();
+        let first = publish_n(&home, 30);
+        let dir = reports_dir(&home);
+        let names = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| is_report_name(name.as_bytes()))
+            .collect::<Vec<_>>();
+        assert_eq!(names.len(), KEEP);
+        // The last published file always survives.
+        assert!(first.last().unwrap().is_file());
+
+        // A foreign envelope-shaped file that is NOT registered must survive
+        // even when its name sorts before every owned report.
+        let foreign = dir.join(format!(
             "maintenance-{:019}-{}.json",
             0_u128,
             "a".repeat(NONCE_HEX_LEN)
+        ));
+        write_private(&foreign, &foreign_report_content());
+        let log = home
+            .join("Library/Application Support/ferun")
+            .join("job.stdout.log");
+        fs::write(&log, b"launchd log\n").unwrap();
+        let notes = dir.join("notes.txt");
+        fs::write(&notes, b"notes\n").unwrap();
+
+        let removed = first[0].clone();
+        publish_n(&home, 1);
+        assert!(
+            !removed.exists(),
+            "the oldest owned publication must be evicted"
         );
-        std::os::unix::fs::symlink(&log, report_dir.join(&symlink_name)).unwrap();
-        let dir_name = format!(
+        assert!(
+            foreign.exists(),
+            "an unregistered foreign report-like file must be preserved"
+        );
+        assert_eq!(fs::read(&log).unwrap(), b"launchd log\n");
+        assert_eq!(fs::read(&notes).unwrap(), b"notes\n");
+    }
+
+    #[test]
+    fn retention_never_removes_a_replaced_entry_with_a_stale_registry_row() {
+        let (_dir, home) = fixture();
+        let mut paths = publish_n(&home, u32::try_from(KEEP).unwrap());
+        let oldest = paths.remove(0);
+        // Replace the oldest owned report with a foreign inode of the same name.
+        fs::remove_file(&oldest).unwrap();
+        write_private(&oldest, &foreign_report_content());
+        let replacement = fs::symlink_metadata(&oldest).unwrap();
+        // A full generation must not delete the replacement even though its stale
+        // registry row still names the old identity.
+        paths.extend(publish_n(&home, 3));
+        let now = fs::symlink_metadata(&oldest).unwrap();
+        assert_eq!(now.ino(), replacement.ino());
+        assert_eq!(now.dev(), replacement.dev());
+        assert_eq!(fs::read(&oldest).unwrap(), foreign_report_content());
+    }
+
+    #[test]
+    fn retention_never_removes_symlinks_directories_or_hardlinks() {
+        let (_dir, home) = fixture();
+        let mut paths = publish_n(&home, u32::try_from(KEEP).unwrap());
+        let dir = reports_dir(&home);
+        let target = home.join("target.txt");
+        fs::write(&target, b"target\n").unwrap();
+        let oldest = paths.remove(0);
+        fs::remove_file(&oldest).unwrap();
+        std::os::unix::fs::symlink(&target, &oldest).unwrap();
+
+        let dir_name = dir.join(format!(
             "maintenance-{:019}-{}.json",
             1_u128,
             "b".repeat(NONCE_HEX_LEN)
-        );
-        fs::create_dir(report_dir.join(&dir_name)).unwrap();
-
-        for index in 0..30_u32 {
-            let bytes = serde_json::json!({"index": index}).to_string();
-            publish(&dir, &report_dir, bytes.as_bytes(), KEEP).unwrap();
-        }
-        let names = report_names(&report_dir);
-        assert_eq!(names.len(), KEEP);
-        for name in &names {
-            let bytes = fs::read(name).unwrap();
-            let row: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert!(row["index"].is_u64(), "{row}");
-        }
-        assert_eq!(fs::read(&log).unwrap(), b"launchd log bytes\n");
-        assert_eq!(fs::read(&receipt).unwrap(), b"{}\n");
-        assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated\n");
+        ));
+        fs::create_dir(&dir_name).unwrap();
+        publish_n(&home, 2);
         assert!(
-            fs::symlink_metadata(report_dir.join(&symlink_name))
+            fs::symlink_metadata(&oldest)
                 .unwrap()
                 .file_type()
-                .is_symlink(),
-            "retention must never remove a symlink"
+                .is_symlink()
         );
-        assert!(report_dir.join(&dir_name).is_dir());
-        for name in report_names(&report_dir) {
-            let metadata = fs::symlink_metadata(&name).unwrap();
-            assert_eq!(metadata.nlink(), 1);
-            assert_eq!(metadata.mode() & 0o077, 0);
-        }
-        let report_metadata = fs::symlink_metadata(&report_dir).unwrap();
-        assert_eq!(report_metadata.mode() & 0o077, 0);
+        assert!(dir_name.is_dir());
+        assert_eq!(fs::read(&target).unwrap(), b"target\n");
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn concurrent_publication_and_retention_never_exceed_the_bound() {
-        let (_dir, state) = fixture();
-        let (dir, report_dir) = open_report_dir(&state).unwrap();
-        let dir = &dir;
-        let report_dir = &report_dir;
+    fn registry_is_serialized_under_the_store_lock() {
+        let (_dir, home) = fixture();
         std::thread::scope(|scope| {
-            for thread_index in 0..8_u64 {
-                scope.spawn(move || {
-                    for iteration in 0..8_u64 {
-                        let bytes =
-                            format!("{{\"thread\":{thread_index},\"iteration\":{iteration}}}");
-                        publish(dir, report_dir, bytes.as_bytes(), KEEP).unwrap();
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..6 {
+                        publish_report(&report(&home), &home, &[]).unwrap();
                     }
                 });
             }
         });
-        let names = report_names(report_dir);
-        assert_eq!(names.len(), KEEP);
-        for name in names {
-            serde_json::from_slice::<serde_json::Value>(&fs::read(&name).unwrap()).unwrap();
-        }
+        let dir = reports_dir(&home);
+        let count = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| is_report_name(name.as_bytes()))
+            .count();
+        assert_eq!(count, KEEP);
+        let store = dir.join(STORE_DIR);
+        let registry = fs::read_to_string(store.join(REGISTRY_NAME)).unwrap();
+        let rows = registry
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count();
+        assert_eq!(rows, KEEP);
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn a_symlinked_or_public_report_directory_is_refused() {
-        let (_dir, state) = fixture();
-        fs::create_dir_all(&state).unwrap();
-        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-        let real = state.join("real");
-        fs::create_dir(&real).unwrap();
-        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
-        std::os::unix::fs::symlink(&real, state.join(SUBDIR)).unwrap();
-        assert!(open_report_dir(&state).is_err());
+    fn report_inside_a_protected_tree_is_refused_before_writing() {
+        let (_dir, home) = fixture();
+        let protected = home.join("Library/Application Support/ferun").join(SUBDIR);
+        std::fs::create_dir_all(&protected).unwrap();
+        assert!(validate_destinations(&home, std::slice::from_ref(&protected)).is_err());
+        assert!(!reports_dir(&home).join(STORE_DIR).exists());
+    }
 
-        fs::remove_file(state.join(SUBDIR)).unwrap();
-        let public = state.join(SUBDIR);
-        fs::create_dir(&public).unwrap();
-        fs::set_permissions(&public, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(open_report_dir(&state).is_err());
+    #[test]
+    fn symlinked_report_directory_is_refused_without_writing() {
+        let (_dir, home) = fixture();
+        let state = home.join("Library/Application Support/ferun");
+        fs::create_dir_all(&state).unwrap();
+        let real = home.join("real-reports");
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, state.join(SUBDIR)).unwrap();
+        assert!(publish_report(&report(&home), &home, &[]).is_err());
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn fresh_publication_rechecks_its_held_identity() {
+        let (_dir, home) = fixture();
+        let published = publish_report(&report(&home), &home, &[]).unwrap();
+        published.recheck().unwrap();
+        // Replace the final entry; the held descriptor no longer matches.
+        let path = published.path().to_path_buf();
+        fs::remove_file(&path).unwrap();
+        write_private(&path, &foreign_report_content());
+        assert!(published.recheck().is_err());
+    }
+
+    #[test]
+    fn publications_stay_private_under_owner_only_directories() {
+        let (_dir, home) = fixture();
+        let published = publish_report(&report(&home), &home, &[]).unwrap();
+        let metadata = fs::symlink_metadata(published.path()).unwrap();
+        assert_eq!(metadata.mode() & 0o077, 0);
+        assert_eq!(metadata.nlink(), 1);
+        let dir = reports_dir(&home);
+        assert_eq!(fs::symlink_metadata(&dir).unwrap().mode() & 0o077, 0);
+        assert_eq!(
+            fs::symlink_metadata(dir.join(STORE_DIR)).unwrap().mode() & 0o077,
+            0
+        );
     }
 }

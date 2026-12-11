@@ -2670,7 +2670,29 @@ def receipt_ownership(receipt_path, definition_path, inputs_path, service,
         "definition_sha256": digest,
         "stdout_log": stdout_log,
         "stderr_log": stderr_log,
+        "state_dir": verify_state_dir(stdout, uid),
     }
+
+
+def verify_state_dir(stdout, uid):
+    """Return the canonical Ferun state dir that owns an owned scheduler log.
+
+    The scheduler log path is receipt-bound and lives directly inside the
+    private state directory; its real parent is the verified Support directory.
+    """
+    parent = os.path.dirname(stdout)
+    resolved = os.path.realpath(parent)
+    try:
+        meta = os.stat(resolved)
+    except OSError as error:
+        raise ValueError(f"verified Ferun state dir is unreadable: {error}") from error
+    if not stat.S_ISDIR(meta.st_mode):
+        raise ValueError(f"verified Ferun state dir is not a directory: {resolved}")
+    if meta.st_uid != uid:
+        raise ValueError(f"verified Ferun state dir is not owned by UID {uid}")
+    if meta.st_mode & 0o077 != 0:
+        raise ValueError(f"verified Ferun state dir is not owner-only: {resolved}")
+    return resolved
 
 
 def exclusive_anchor(value):
@@ -2693,13 +2715,18 @@ def exclusive_window(anchor, where):
     return elapsed
 
 
-def validate_envelope(fresh, worktree, target, audit, sidecar, directory=None):
+def validate_envelope(fresh, worktree, target, audit, sidecar, directory=None,
+                      state_dir=None):
     """Return the one complete successful envelope, or None while partial.
 
     The default product path emits one compact summary line and publishes the
     complete `ferun.maintenance/v1` report under the private report directory.
     Older baseline binaries emit the complete envelope directly. Both shapes
     are accepted; the caller always receives the exact full envelope bytes.
+
+    `directory` is the raw-artifact logs dir (used only for legacy relative
+    names); `state_dir` is the verified receipt's actual Support directory that
+    owns `maintenance-reports/`.
     """
     text = fresh.decode("utf-8", "strict")
     stripped = text.strip()
@@ -2725,19 +2752,28 @@ def validate_envelope(fresh, worktree, target, audit, sidecar, directory=None):
         report = document.get("report")
         if not isinstance(report, str) or not report:
             raise ValueError("maintenance summary has no report path")
-        if document.get("report_relative") is True:
-            if directory is None or os.path.basename(report) != report:
-                raise ValueError("relative maintenance summary report escapes its directory")
-            report_path = os.path.join(directory, "maintenance-reports", report)
-        else:
-            if directory is None:
-                raise ValueError("absolute maintenance summary report needs its state directory")
-            if not os.path.isabs(report):
-                raise ValueError("maintenance summary report path is not absolute")
-            allowed = os.path.join(directory, "maintenance-reports")
-            if (os.path.dirname(os.path.realpath(report)) != os.path.realpath(allowed)):
-                raise ValueError("maintenance summary report is outside the private report directory")
-            report_path = report
+        if state_dir is None:
+            raise ValueError("maintenance summary report needs its verified state directory")
+        report_path = None
+        for base in (state_dir,):
+            allowed = os.path.join(base, "maintenance-reports")
+            if document.get("report_relative") is True:
+                if os.path.basename(report) != report:
+                    raise ValueError("relative maintenance summary report escapes its directory")
+                candidate = os.path.join(allowed, report)
+            else:
+                if not os.path.isabs(report):
+                    raise ValueError("maintenance summary report path is not absolute")
+                candidate = report
+            if (os.path.dirname(os.path.realpath(candidate))
+                    != os.path.realpath(allowed)):
+                continue
+            report_path = candidate
+            break
+        if report_path is None:
+            raise ValueError(
+                "maintenance summary report is outside the verified report directory"
+            )
         if os.path.islink(report_path) or not os.path.isfile(report_path):
             raise ValueError("maintenance summary report is not a regular file")
         with open(report_path, "rb") as stream:
@@ -2876,7 +2912,8 @@ def run(service, index, directory, stdout, stderr, wait, start, budget, reserve,
                 raise ValueError("owned launchd stdout was truncated or rewritten")
             fresh = data[len(prefix):]
             proof = validate_envelope(
-                fresh, worktree, target, audit_path, sidecar_path, directory
+                fresh, worktree, target, audit_path, sidecar_path, directory,
+                state_dir=owned["state_dir"],
             )
             if proof is not None:
                 break

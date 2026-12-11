@@ -36,27 +36,6 @@ use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub const ALGORITHM: &str = "blake3-anchored-metadata-v1";
 
-/// Maximum aggregate stored in the benchmark-only payload counter.
-#[cfg(feature = "benchmark-proof-bytes")]
-static BENCHMARK_PAYLOAD_BYTES_READ: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Benchmark-only count of file payload bytes read by this proof walk.
-///
-/// Always zero in an ordinary metadata build: this module never reads payload
-/// bytes. The feature exists only so an A/B benchmark can prove that number
-/// against the former content-hashing implementation.
-#[cfg(feature = "benchmark-proof-bytes")]
-#[must_use]
-pub fn benchmark_payload_bytes_read() -> u64 {
-    BENCHMARK_PAYLOAD_BYTES_READ.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-#[cfg(feature = "benchmark-proof-bytes")]
-fn benchmark_add_payload_read(bytes: usize) {
-    BENCHMARK_PAYLOAD_BYTES_READ.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
-}
-
 /// Strong digest and count summary for one snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TreeDigest {
@@ -799,8 +778,6 @@ fn verify_file_at(
     // No payload read happens here. The opened handle is only used to bind the
     // name to the recorded identity; ctime/size/inode changes remain visible on
     // the post-walk and in-between snapshot checks.
-    #[cfg(feature = "benchmark-proof-bytes")]
-    benchmark_add_payload_read(0);
     let after = fstat_fd(file.as_raw_fd())
         .map_err(|error| format!("cannot fstat after verify: {error}"))?;
     if after != opened {
@@ -1024,17 +1001,17 @@ mod tests {
         assert!(result.unwrap_err().contains("a/first"));
     }
 
-    /// The metadata proof never reads payload bytes. This unit assertion is
-    /// unconditional at the source level; the benchmark-only counter below only
-    /// records the same fact when that instrumentation feature is enabled.
+    /// The metadata proof never reads payload bytes; the scratch benchmark branch
+    /// asserts that against the former content-hashing implementation.
     #[test]
-    fn metadata_proof_reads_no_payload_bytes() {
+    fn metadata_proof_snapshot_is_stable_without_payload_reads() {
         let dir = tempfile::tempdir().unwrap();
         let root = canonical(&dir);
         std::fs::write(dir.path().join("file"), vec![0x41_u8; 4096]).unwrap();
-        let _ = snapshot(&root);
-        #[cfg(feature = "benchmark-proof-bytes")]
-        assert_eq!(benchmark_payload_bytes_read(), 0);
+        let before = snapshot(&root);
+        let after = snapshot(&root);
+        assert_eq!(before.digest, after.digest);
+        assert_eq!(before.digest.algorithm, ALGORITHM);
     }
 
     #[test]
