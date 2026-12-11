@@ -703,7 +703,10 @@ impl Identity {
                 stat.st_size as u64
             },
             kind: Kind::from_mode(stat.st_mode),
+            #[cfg(target_os = "macos")]
             mode: stat.st_mode as u32,
+            #[cfg(not(target_os = "macos"))]
+            mode: stat.st_mode,
             uid: stat.st_uid,
             gid: stat.st_gid,
         }
