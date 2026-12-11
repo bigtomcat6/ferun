@@ -1267,7 +1267,11 @@ mod tests {
             &worktree,
         )
         .unwrap();
-        assert_eq!(report.status, crate::report::RunStatus::Applied, "{report:#?}");
+        assert_eq!(
+            report.status,
+            crate::report::RunStatus::Applied,
+            "{report:#?}"
+        );
         assert_eq!(report.totals.evicted.items, 2, "{report:#?}");
         assert!(new_unit.is_dir());
         let after = snapshot(&target);

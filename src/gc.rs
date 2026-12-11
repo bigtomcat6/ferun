@@ -14156,8 +14156,11 @@ mod tests {
             incremental_at_plan: anchor,
         };
         assert!(
-            evacuated_profile_transition_is_attributable(&profile_record, &held(Some(incremental_identity)))
-                .is_ok(),
+            evacuated_profile_transition_is_attributable(
+                &profile_record,
+                &held(Some(incremental_identity))
+            )
+            .is_ok(),
             "the original anchored pre-existing incremental cache is the exact permitted transition"
         );
         assert!(
@@ -14178,8 +14181,11 @@ mod tests {
         );
         fs::create_dir_all(profile.join(".fingerprint")).unwrap();
         assert!(
-            evacuated_profile_transition_is_attributable(&profile_record, &held(Some(incremental_identity)))
-                .is_err(),
+            evacuated_profile_transition_is_attributable(
+                &profile_record,
+                &held(Some(incremental_identity))
+            )
+            .is_err(),
             "a coexisting legacy marker means the profile was not an anchored modern profile"
         );
     }
