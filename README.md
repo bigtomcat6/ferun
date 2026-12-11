@@ -82,7 +82,13 @@ ferun dedupe TARGET ... --apply [--audit FILE] [--json] [--config FILE]
   sessions are left behind. Mixed donors containing opaque external units or
   unrecognized build-unit shapes, and pure old-toolchain donors, are refused.
   Pure-modern whole-target clones preserve registry and git units verbatim. A
-  seed always writes one JSON object to stdout
+  seed clones only the donor target's exact `debug/` profile directory and root
+  `CACHEDIR.TAG`; every other donor root entry (release/custom/target-triple
+  directories, `doc`, flycheck targets, nonempty `tmp`, `.rustc_info.json`,
+  `.DS_Store`, rustdoc fingerprints, unknown entries, and links) is outside the
+  seed surface. Those entries are never enumerated for identity, copied, or
+  rejected, and their addition or removal during a seed does not invalidate it.
+  A seed always writes one JSON object to stdout
   (including a structured refusal), creates no target when nothing publishable
   exists, and never claims Cargo freshness; the recipient Cargo invocation is
   the measurement. `seed` is not available on non-macOS platforms and does not

@@ -3470,13 +3470,11 @@ case "$1" in
   metadata)
     shift
     filter_host=0
-    filter_cross=0
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --filter-platform)
           case "$2" in
             fixture-host) filter_host=1;;
-            fixture-cross) filter_cross=1;;
             *) exit 36;;
           esac
           shift
@@ -3485,7 +3483,6 @@ case "$1" in
       shift
     done
     [ "$filter_host" = 1 ] || exit 35
-    [ "$filter_cross" = 1 ] || exit 35
     printf '{"version":1,"workspace_root":"%s","target_directory":"%s","build_directory":"%s"}\n' "$PWD" "${CARGO_TARGET_DIR:-$PWD/target}" "${CARGO_TARGET_DIR:-$PWD/target}";;
   package) printf 'Cargo.toml\n';;
   *) exit 34;;
@@ -3547,7 +3544,9 @@ esac
         assert_eq!(invocation.environment(), &observed);
         assert_eq!(
             inputs.metadata_platforms,
-            vec!["fixture-host".to_owned(), "fixture-cross".to_owned()]
+            vec!["fixture-host".to_owned()],
+            "the seed must filter metadata to the host only and never enumerate \
+             out-of-scope donor root target directories"
         );
         let proof = prove_scope(&invocation, &target).unwrap();
         let _ = proof.revalidate_scope_only(&profile).unwrap();
