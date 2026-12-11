@@ -12,9 +12,10 @@
 //! A non-zero ordinary command is never assumed benign from its prose. The
 //! child's JSON report must carry a typed [`RefusalReport`] naming the exact
 //! operation and target, and maintenance must independently prove the protected
-//! target/build tree unchanged (including roots and Cargo locks, with exact file
-//! bytes, device/inode/link/mtime identity, directory entries, and raw link
-//! targets) before any refusal is recorded. A positively classified report-only
+//! target/build tree unchanged (including roots and Cargo locks, with anchored
+//! path/type/device/inode/link/size/ctime identity, directory entries, and raw
+//! link targets; no regular-file payload bytes are read) before any refusal is
+//! recorded. A positively classified report-only
 //! refusal that proves unchanged is `refused-no-change`; every other typed
 //! pre-mutation refusal (scope proof unavailable, lock busy, audit failure, ...)
 //! is recorded as `refused` on that target, and later operations and targets
