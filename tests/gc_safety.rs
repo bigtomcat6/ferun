@@ -856,6 +856,127 @@ fn set_mtime(path: &Path, time: SystemTime) {
         .unwrap();
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn scoped_gc_serializes_partial_g4_and_ordinary_refusal_separately() {
+    let dir = TempDir::new().unwrap();
+    let worktree = dir.path().canonicalize().unwrap();
+    let target = worktree.join("target");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("CACHEDIR.TAG"), CACHEDIR_TAG).unwrap();
+    for profile in ["debug", "release"] {
+        let path = target.join(profile);
+        fs::create_dir(&path).unwrap();
+        for name in [".cargo-build-lock", ".cargo-lock", ".cargo-artifact-lock"] {
+            fs::write(path.join(name), b"").unwrap();
+        }
+    }
+    let add_unit = |profile: &str, hash: &str, token: u64| {
+        let unit = target.join(profile).join("build/probe").join(hash);
+        fs::create_dir_all(unit.join("fingerprint")).unwrap();
+        fs::create_dir_all(unit.join("out")).unwrap();
+        fs::write(unit.join("fingerprint/lib-probe"), hash).unwrap();
+        fs::write(
+            unit.join("fingerprint/lib-probe.json"),
+            format!(r#"{{"rustc":{token},"deps":[]}}"#),
+        )
+        .unwrap();
+        fs::write(unit.join("out/libprobe.rlib"), b"rlib").unwrap();
+        unit
+    };
+    let a = add_unit("debug", "aaaaaaaaaaaaaaaa", 1001);
+    let b = add_unit("release", "bbbbbbbbbbbbbbbb", 3003);
+    let newest = add_unit("release", "eeeeeeeeeeeeeeee", 2002);
+    let config = worktree.join("ferun.toml");
+    fs::write(&config, "stale_days = 30\n").unwrap();
+    let run = |audit: &Path| {
+        let output = ferun_command(&worktree)
+            .env_clear()
+            .args([
+                "gc",
+                "--json",
+                "--apply",
+                "--cargo",
+                "/bin/sh",
+                "--worktree",
+            ])
+            .arg(&worktree)
+            .arg("--audit")
+            .arg(audit)
+            .arg("--config")
+            .arg(&config)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout)
+            .unwrap_or_else(|error| panic!("expected scoped GC JSON: {error}; {output:?}"))
+    };
+    let assert_ordinary_refusal = |report: &Value| {
+        assert_eq!(report["status"], "refused", "{report:#?}");
+        assert_eq!(report["complete"], false, "{report:#?}");
+        assert_eq!(
+            report["refusal"]["reason"], "scope-proof-unavailable",
+            "{report:#?}"
+        );
+        assert_eq!(
+            report["refusal"]["target"],
+            target.to_str().unwrap(),
+            "{report:#?}"
+        );
+        assert!(
+            report["refusal"]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("multiple profiles"),
+            "{report:#?}"
+        );
+    };
+
+    let audit = worktree.join("gc-audit.jsonl");
+    let no_op = run(&audit);
+    assert_ordinary_refusal(&no_op);
+    assert_eq!(no_op["g4"]["totals"]["planned"]["items"], 0, "{no_op:#?}");
+    assert!(!audit.exists());
+
+    // Removing A changes the observed nlink in B only after G4 preflight;
+    // B's write must then stop without rolling back A.
+    fs::remove_file(b.join("out/libprobe.rlib")).unwrap();
+    fs::hard_link(a.join("out/libprobe.rlib"), b.join("out/libprobe.rlib")).unwrap();
+    let old = SystemTime::now() - Duration::from_secs(40 * 86400);
+    set_mtime(&a, old);
+    set_mtime(&b, old);
+    let blocked_audit = worktree.join("blocked-audit.jsonl");
+    fs::write(&blocked_audit, b"keep").unwrap();
+    fs::hard_link(&blocked_audit, worktree.join("audit-alias")).unwrap();
+    let preflight = run(&blocked_audit);
+    assert!(a.is_dir() && b.is_dir());
+    assert_eq!(fs::read(&blocked_audit).unwrap(), b"keep");
+
+    let partial = run(&audit);
+    assert_eq!(partial["status"], "incomplete", "{partial:#?}");
+    assert_eq!(partial["complete"], false, "{partial:#?}");
+    assert!(partial.get("refusal").is_none(), "{partial:#?}");
+    assert_ordinary_refusal(&partial["ordinary"]);
+    assert_eq!(partial["g4"]["status"], "incomplete", "{partial:#?}");
+    assert_eq!(
+        partial["g4"]["totals"]["evicted"]["items"], 1,
+        "{partial:#?}"
+    );
+    assert_eq!(
+        partial["g4"]["totals"]["skipped"]["items"], 1,
+        "{partial:#?}"
+    );
+    assert!(!a.exists() && b.is_dir() && newest.is_dir() && audit.is_file());
+
+    assert_ordinary_refusal(&preflight);
+    assert_eq!(preflight["g4"]["status"], "refused", "{preflight:#?}");
+    assert_eq!(
+        preflight["g4"]["refusal"]["reason"], "audit-unavailable",
+        "{preflight:#?}"
+    );
+}
+
 #[cfg(not(windows))]
 #[test]
 fn real_cargo_ab_a_keeps_healthy_legacy_units_and_loose_objects() {

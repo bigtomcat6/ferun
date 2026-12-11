@@ -284,9 +284,9 @@ legacy artifacts with the legacy-only `.cargo-lock` (plus
 is the complete three-lock protocol is report-only under ordinary GC even when
 its artifact tree is legacy or modern, because Cargo 1.99 can retain all three
 locks after reusing a colocated directory as a split build directory; the
-refusal reason is `Cargo build/target co-location unproven`. The explicit
-Ordinary scoped GC acquires exactly one exact complete set and then binds
-the observed producer. G4 is filesystem-only and acquires every exact
+refusal reason is `Cargo build/target co-location unproven`. Ordinary scoped
+GC with explicit `--worktree` and `--cargo` acquires one exact complete set and
+binds the observed producer. G4 is filesystem-only and acquires every exact
 complete set in deterministic profile path order for the obsolete-rustc
 whole-unit rule only. Every acquired lock is checked against the exact
 inspection evidence carried from planning (and, on Unix, against the path
@@ -303,20 +303,21 @@ Modern Cargo layouts (`build/<package>/<unit-hash>/...` plus
 the same crate and class, or the absence of a fingerprint edge, is not proof
 that an older unit is dead: alternate features, flags, targets, or profiles can
 still reuse a healthy cached unit. Missing, unreadable, or incomplete
-fingerprint evidence likewise retains it. The filesystem-only G4 binding keeps the historic incremental-directory
-rule (including its unchanged single-profile loose-object limit) and adds one
-narrower whole-unit rule: complete modern units are grouped across the entire
-target by Cargo's integer fingerprint `rustc` token, which is only a group
-key. An aged group is removed only when every member is complete, no member
+fingerprint evidence likewise retains it. Incremental-directory eviction and
+the existing single-profile loose-object cleanup belong only to ordinary GC.
+The separate filesystem-only G4 phase groups complete modern units across the
+entire target by Cargo's integer fingerprint `rustc` token, which is only a
+group key. An aged group is removed only when every member is complete, no member
 belongs to an unbound or mixed profile, and the newest write across every
 member in debug and release is strictly older than `stale_days` and strictly
 earlier than the newest observed group write anywhere in the target. A lone
 group and all groups tied for newest are retained. A missing, unreadable, or
-ambiguous token, a young sibling, an unproven profile, or any group-member
-mismatch preserves the whole group with zero claimed reclaim. Audit rows are
-independently counted per completed member; unattempted members after a first
-error are recorded as skipped, and no group rollback is attempted. The report
-lists other aged candidates with the uncertainty and zero claimed reclaim.
+ambiguous token, a young sibling, or an unproven profile prevents G4 from
+planning that group's eviction. A preflight mismatch prevents all G4 evictions;
+a mismatch after writes begin stops remaining G4 writes without rolling back
+completed evictions. Completed members are audited and counted individually;
+unattempted members after a mismatch or error are recorded as skipped. The
+report lists other aged candidates with the uncertainty and zero claimed reclaim.
 Cargo writes fingerprint unit hashes as little-endian `u64` hex; Ferun parses
 that form for diagnostics, but an incomplete graph is never used as deletion
 authority.

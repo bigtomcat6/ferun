@@ -431,10 +431,16 @@ pub fn run_trusted(
         ),
         Err(error) => return Err(error),
     };
-    if !g4.complete
-        || (!report.complete && report.refusal.is_none() && g4.totals.planned.items != 0)
-    {
-        report.status = RunStatus::Incomplete;
+    if report.refusal.is_some() {
+        // An attempted eviction can leave quarantine changes even if it
+        // failed. G4 can also write skipped rows without deleting anything.
+        if g4.totals.evicted.items != 0 || g4.totals.failed.items != 0 || g4.audit_path.is_some() {
+            let mut combined = report_without_inventory(resolved, config, options);
+            combined.ordinary = Some(Box::new(report));
+            combined.mark_incomplete("see separate G4 and ordinary GC outcomes");
+            report = combined;
+        }
+    } else if !g4.complete || (!report.complete && g4.totals.planned.items != 0) {
         report.mark_incomplete("see separate G4 and ordinary GC outcomes".to_owned());
     }
     report.g4 = Some(Box::new(g4));
@@ -835,6 +841,15 @@ fn prepare_held_scope(
         return Err(GcRefusal::new(
             RefusalReason::ScopeProofUnavailable,
             "profile directory identity changed while proving scope",
+        ));
+    }
+    if let Some(marker) = profile_split_marker(&profile.path)? {
+        return Err(GcRefusal::new(
+            RefusalReason::ScopeProofUnavailable,
+            format!(
+                "reused or split build directory marker appeared at {} while proving scope",
+                marker.display()
+            ),
         ));
     }
     let held_target = HeldTarget {
@@ -14430,6 +14445,94 @@ mod tests {
         let meta = fs::symlink_metadata(path).unwrap();
         assert!(meta.is_file() && !meta.file_type().is_symlink());
         (meta.dev(), meta.ino())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_scoped_gc_refuses_split_marker_at_metadata_boundary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let Some(cargo) = cargo_with_modern_complete_locks() else {
+            eprintln!("skipping: no supported Cargo producer available for the split-marker test");
+            return;
+        };
+        let scratch = TempDir::new().unwrap();
+        let workspace = trusted_workspace(scratch.path());
+        let cargo_home = scratch.path().join("cargo-home");
+        fs::create_dir(&cargo_home).unwrap();
+        let environment = scope_invocation_environment_with_home(&cargo_home);
+        run_cargo_exact(
+            &cargo,
+            &workspace,
+            &["generate-lockfile", "--offline"],
+            &environment,
+        );
+        let target = workspace.join("target");
+        let profile = target.join("debug");
+        add_modern_rustc_unit(&profile, "probe", "aaaaaaaaaaaaaaaa", 1, SystemTime::now());
+        fs::write(target.join("CACHEDIR.TAG"), TAG).unwrap();
+        for name in crate::lock::LOCK_NAMES {
+            fs::write(profile.join(name), b"").unwrap();
+        }
+        let candidate = profile.join("incremental/probe-0123456789abcdef");
+        let session = candidate.join("s-abcdefghijkl");
+        fs::create_dir_all(&session).unwrap();
+        fs::write(session.join("dep-graph.bin"), b"cache").unwrap();
+        let marker = profile.join("split/.cargo-build-lock");
+        assert!(!marker.exists());
+        let shim = scratch.path().join("cargo-metadata-marker");
+        // Forward genuine output unchanged; insert the marker only after a
+        // successful `metadata`, before Ferun can inspect the returned proof.
+        fs::write(
+            &shim,
+            r#"#!/bin/sh
+"$FERUN_TEST_REAL_CARGO" "$@" || exit $?
+if [ "$1" = metadata ]; then
+    /bin/mkdir target/debug/split && : > target/debug/split/.cargo-build-lock
+fi
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        let invocation = CargoInvocation::from_exact(
+            &shim,
+            &workspace,
+            Vec::new(),
+            environment.with("FERUN_TEST_REAL_CARGO", cargo),
+        )
+        .unwrap();
+        let audit = scratch.path().join("split-marker-audit.jsonl");
+        let resolved = crate::roots::resolve_for_apply(std::slice::from_ref(&target)).unwrap();
+        let report = run_trusted_with_invocation(
+            &resolved,
+            &Config {
+                idle_days: 0,
+                ..Config::default()
+            },
+            &GcOptions {
+                apply: true,
+                audit: Some(audit.clone()),
+            },
+            &TrustedGcScope {
+                cargo: shim,
+                worktree: workspace,
+                target_root: target,
+            },
+            &invocation,
+        )
+        .unwrap();
+        let refusal = report.refusal.as_ref().expect("typed ordinary refusal");
+        assert_eq!(report.status, RunStatus::Refused, "{report:#?}");
+        assert_eq!(refusal.reason, RefusalReason::ScopeProofUnavailable);
+        assert!(
+            refusal.detail.contains("while proving scope"),
+            "{report:#?}"
+        );
+        assert!(
+            report.layouts.is_empty(),
+            "must refuse before inventory: {report:#?}"
+        );
+        assert!(marker.is_file() && candidate.is_dir() && !audit.exists());
     }
 
     #[cfg(unix)]
