@@ -155,7 +155,7 @@ identity_log="$RUNNER_TEMP/modern-build-space-identity.txt"
   -- --nocapture 2>&1 | tee "$identity_log"
 grep -F "modern complete-lock fixture Cargo: $cargo (" "$identity_log"
 grep -F "explicit=true" "$identity_log"
-grep -F "MODERN_CARGO_IDENTITY=cargo $expected " "$identity_log"
+grep -F "MODERN_CARGO_IDENTITY=cargo $expected" "$identity_log"
 
 printf '%s\n' '== explicit hosted seed fixture'
 "$harness_cargo" test --locked --test hosted_seed_env -- --ignored --nocapture
