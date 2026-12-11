@@ -410,6 +410,16 @@ fn build_plan(
     }
 
     let tag = preserved_tag(donor_target)?;
+    let debug_identity =
+        staging::directory_identity_of(&donor_target.join("debug")).map_err(|error| {
+            member_trial::PlanError::new(
+                "path",
+                format!(
+                    "donor debug directory {}: {error}",
+                    donor_target.join("debug").display()
+                ),
+            )
+        })?;
     let source_scope = staging::SourceScope::attest(donor_target.to_path_buf())
         .map_err(|error| member_trial::PlanError::new("plan", error.to_string()))?;
     let plan = WholeTargetPlan::new_with_parent_identity(
@@ -419,7 +429,8 @@ fn build_plan(
         timestamp_files,
         Some(destination_parent_identity),
     )
-    .map_err(|error| member_trial::PlanError::new("plan", error.to_string()))?;
+    .map_err(|error| member_trial::PlanError::new("plan", error.to_string()))?
+    .with_debug_identity(debug_identity);
 
     Ok(WholeTargetPlanOut {
         plan,
@@ -563,11 +574,26 @@ fn validate_metadata(
     Ok(donor_target)
 }
 
-/// Bind unpruned and pruned paths, not just debug's positive layout markers.
-#[derive(Debug, PartialEq, Eq)]
+/// Bind unpruned and pruned paths for the seed-scoped donor surface.
+///
+/// The seed only considers the exact `debug/` profile directory and the root
+/// `CACHEDIR.TAG`. Every other root entry (release, custom profiles,
+/// target-triple directories, doc, flycheck, tmp, .rustc_info.json,
+/// .DS_Store, rustdoc fingerprints, bundles, nested analyzers, symlinks, or
+/// any unknown subtree) is deliberately invisible to the seed: it is neither
+/// enumerated for identity, locked, copied, nor refused. Root entry additions
+/// or deletions outside the scoped set never invalidate a plan; only a root
+/// object replacement (directory inode change) refuses. `debug/.DS_Store` is
+/// excluded from the scoped snapshot so it is never cloned or treated as a
+/// refusal.
+#[derive(Debug)]
 pub(super) struct DonorLayout {
     pub(super) kind: member_trial::ProfileKind,
     identity: staging::DirIdentity,
+    debug_acl: Vec<u32>,
+    /// Scoped snapshot containing only `debug/**` (excluding `debug/.DS_Store`)
+    /// and the root `CACHEDIR.TAG`. Other root entries are intentionally
+    /// absent from this snapshot and do not participate in revalidation.
     pub(super) tree: staging::TreeSnapshot,
 }
 
@@ -575,11 +601,87 @@ impl DonorLayout {
     pub(super) fn revalidate(&self, target: &Path) -> Result<(), String> {
         let actual = inspect_target(target)
             .map_err(|err| format!("donor target changed before publication: {err}"))?;
-        if actual != *self {
+        if actual.identity != self.identity
+            || actual.kind != self.kind
+            || actual.debug_acl != self.debug_acl
+        {
             return Err("donor target snapshot changed before publication".to_owned());
+        }
+        if actual.tree.len() != self.tree.len() {
+            return Err("donor target snapshot changed before publication".to_owned());
+        }
+        for (relative, before) in &self.tree {
+            let Some(after) = actual.tree.get(relative) else {
+                return Err("donor target snapshot changed before publication".to_owned());
+            };
+            // The `debug` directory itself is anchored by object identity. Its
+            // own mtime/ctime/size are not gated because creating or removing
+            // the excluded `debug/.DS_Store` (or a transient entry) changes
+            // them without any in-scope content change. Every entry below
+            // `debug` and the root `CACHEDIR.TAG` keep the full snapshot
+            // comparison.
+            let same = if relative == Path::new("debug") {
+                before.kind == after.kind
+                    && before.volume == after.volume
+                    && before.file_id == after.file_id
+                    && before.mode == after.mode
+                    && before.uid == after.uid
+                    && before.gid == after.gid
+            } else {
+                before == after
+            };
+            if !same {
+                return Err("donor target snapshot changed before publication".to_owned());
+            }
         }
         Ok(())
     }
+}
+
+fn recheck_inspection_anchors(
+    donor_target: &Path,
+    root_identity: staging::DirIdentity,
+    debug_identity: staging::DirIdentity,
+) -> Result<(), member_trial::PlanError> {
+    // Recheck BOTH live anchored objects after snapshot+classification. The
+    // checks are no-follow and relative to the held root descriptor; a replaced
+    // root or debug directory is refused even if metadata matches.
+    let live_root = staging::directory_identity_of(donor_target).map_err(|error| {
+        member_trial::PlanError::new(
+            "layout",
+            format!("donor target root changed while inspecting: {error}"),
+        )
+    })?;
+    if live_root != root_identity {
+        return Err(member_trial::PlanError::new(
+            "layout",
+            "donor target root identity changed while inspecting",
+        ));
+    }
+    let reopened = CheckedParent::open_path(donor_target, root_identity)
+        .map_err(|error| io_error(donor_target, error))?;
+    reopened
+        .open_child(OsStr::new("debug"), Some(debug_identity))
+        .map_err(|error| {
+            member_trial::PlanError::new(
+                "layout",
+                format!("donor target debug identity changed while inspecting: {error}"),
+            )
+        })?;
+    let live_debug =
+        staging::directory_identity_of(&donor_target.join("debug")).map_err(|error| {
+            member_trial::PlanError::new(
+                "layout",
+                format!("donor target debug changed while inspecting: {error}"),
+            )
+        })?;
+    if live_debug != debug_identity {
+        return Err(member_trial::PlanError::new(
+            "layout",
+            "donor target debug identity changed while inspecting",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn inspect_target(donor_target: &Path) -> Result<DonorLayout, member_trial::PlanError> {
@@ -587,33 +689,93 @@ pub(super) fn inspect_target(donor_target: &Path) -> Result<DonorLayout, member_
         .map_err(|error| member_trial::PlanError::new("path", error.to_string()))?;
     let root = CheckedParent::open_path(donor_target, identity)
         .map_err(|error| io_error(donor_target, error))?;
-    let tree = staging::snapshot_tree(&root)
-        .map_err(|error| member_trial::PlanError::new("layout", error.to_string()))?;
-    for (relative, snapshot) in &tree {
-        if relative.starts_with("debug") {
-            if relative != Path::new("debug") || snapshot.kind == ChildKind::Directory {
-                continue;
-            }
-        } else if matches!(
-            (relative.to_str(), snapshot.kind),
-            (Some("tmp"), ChildKind::Directory)
-                | (Some(CACHEDIR_TAG | ".rustc_info.json"), ChildKind::File)
-        ) {
-            // Cargo creates an empty target/tmp for integration test scratch.
-            continue;
+
+    // Scoped inspection: only the exact `debug/` directory and the root
+    // `CACHEDIR.TAG` are considered. We never list the donor target root, so
+    // release/custom/triple/doc/flycheck/tmp/.rustc_info.json/.DS_Store at
+    // root/unknown/link subtrees are neither enumerated for identity, locked,
+    // copied, nor refused. Root object replacement (identity change) is still
+    // detected through `identity`.
+    let debug_identity = match root.child_snapshot(OsStr::new("debug")) {
+        Ok(snapshot) if snapshot.kind == ChildKind::Directory => staging::DirIdentity {
+            volume: snapshot.volume,
+            file_id: snapshot.file_id,
+        },
+        Ok(_) => {
+            return Err(member_trial::PlanError::new(
+                "layout",
+                format!(
+                    "donor target debug {} is not a real directory",
+                    donor_target.join("debug").display()
+                ),
+            ));
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(member_trial::PlanError::new(
+                "layout",
+                "donor target is missing the required debug profile directory",
+            ));
+        }
+        Err(error) => return Err(io_error(&donor_target.join("debug"), error)),
+    };
+    let debug_parent = root
+        .open_child(OsStr::new("debug"), Some(debug_identity))
+        .map_err(|error| io_error(&donor_target.join("debug"), error))?;
+    let debug_acl = debug_parent
+        .extended_acl()
+        .map_err(|error| io_error(debug_parent.path(), error))?;
+
+    // Scoped snapshot: `debug` entry itself, then `debug/**` via snapshot_tree
+    // on the debug parent, with `debug/.DS_Store` excluded exactly.
+    let mut tree = staging::TreeSnapshot::new();
+    let root_debug_snapshot = root
+        .child_snapshot(OsStr::new("debug"))
+        .map_err(|error| io_error(&donor_target.join("debug"), error))?;
+    tree.insert(PathBuf::from("debug"), root_debug_snapshot);
+
+    let debug_tree = staging::scoped_debug_snapshot(&debug_parent)
+        .map_err(|error| member_trial::PlanError::new("layout", error.to_string()))?;
+    for (relative, snapshot) in &debug_tree {
+        tree.insert(Path::new("debug").join(relative), *snapshot);
+    }
+
+    // CACHEDIR.TAG at root. Absence is not rejected here (the whole-target
+    // path later requires it through preserved_tag; the mixed member path
+    // tolerates an absent tag), but any present non-regular file, symlink,
+    // directory, or inspection error must fail closed for every donor.
+    match root.child_snapshot(OsStr::new(CACHEDIR_TAG)) {
+        Ok(snapshot) if snapshot.kind == ChildKind::File => {
+            tree.insert(PathBuf::from(CACHEDIR_TAG), snapshot);
+        }
+        Ok(_) => {
+            return Err(member_trial::PlanError::new(
+                "layout",
+                format!(
+                    "donor target CACHEDIR.TAG {} is not a regular non-symlink file",
+                    donor_target.join(CACHEDIR_TAG).display()
+                ),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error(&donor_target.join(CACHEDIR_TAG), error)),
+    }
+
+    let kind = member_trial::classify_profile_layout(&donor_target.join("debug"))?.kind;
+    recheck_inspection_anchors(donor_target, identity, debug_identity)?;
+    if debug_parent
+        .extended_acl()
+        .map_err(|error| io_error(debug_parent.path(), error))?
+        != debug_acl
+    {
         return Err(member_trial::PlanError::new(
             "layout",
-            format!(
-                "unexpected donor target entry {}; only debug and Cargo root control files are supported",
-                donor_target.join(relative).display()
-            ),
+            "donor debug ACL changed",
         ));
     }
-    let kind = member_trial::classify_profile_layout(&donor_target.join("debug"))?.kind;
     Ok(DonorLayout {
         kind,
         identity,
+        debug_acl,
         tree,
     })
 }
@@ -1003,51 +1165,308 @@ mod tests {
     }
 
     #[test]
-    fn populated_unsupported_profile_is_refused() {
-        for (profile, entry) in [
-            ("aarch64-apple-darwin/debug", "liblocal.rlib"),
-            ("release", "liblocal.rlib"),
+    fn out_of_scope_root_entries_are_ignored_not_refused() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let target = temp.path().join("target");
+        fs::create_dir_all(target.join("debug/build/opaque/deps")).unwrap();
+        for (relative, contents) in [
+            ("release/liblocal.rlib", b"release".as_slice()),
             (
-                "aarch64-apple-darwin/custom",
-                "build/localpkg/aaaaaaaaaaaaaaaa/artifact",
+                "aarch64-apple-darwin/debug/liblocal.rlib",
+                b"triple-debug".as_slice(),
             ),
+            (
+                "aarch64-apple-darwin/custom/build/localpkg/aaaaaaaaaaaaaaaa/artifact",
+                b"custom".as_slice(),
+            ),
+            ("doc/index.html", b"doc".as_slice()),
+            ("flycheck0/liblocal.rlib", b"flycheck".as_slice()),
+            ("tmp/scratch", b"tmp".as_slice()),
+            (".rustc_info.json", b"rustc-info".as_slice()),
+            (".DS_Store", b"root-store".as_slice()),
+            (".rustdoc_fingerprint.json", b"future-report".as_slice()),
+            ("unknown/entry", b"unknown".as_slice()),
+            ("bundle.bin", b"bundle".as_slice()),
         ] {
-            let temp = tempfile::TempDir::new().unwrap();
-            let target = temp.path().join("target");
-            let artifact = target.join(profile).join(entry);
-            fs::create_dir_all(artifact.parent().unwrap()).unwrap();
-            fs::write(artifact, b"local unit").unwrap();
-            let error = inspect_target(&target).unwrap_err();
-            assert_eq!(error.kind(), "layout", "{error}");
+            let path = target.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, contents).unwrap();
+        }
+        std::os::unix::fs::symlink("debug/build/opaque", target.join("link")).unwrap();
+        fs::write(target.join("debug/.DS_Store"), b"debug store").unwrap();
+        fs::write(target.join("CACHEDIR.TAG"), b"Signature: fixture\n").unwrap();
+
+        let layout = inspect_target(&target).expect("out-of-scope root entries are ignored");
+        assert!(
+            layout.tree.keys().all(|path| {
+                let path = path.as_path();
+                path == Path::new("debug")
+                    || path.starts_with("debug")
+                    || path == Path::new(CACHEDIR_TAG)
+            }),
+            "scoped snapshot must only contain debug/** and CACHEDIR.TAG: {:?}",
+            layout.tree
+        );
+        assert!(
+            !layout.tree.contains_key(Path::new("debug/.DS_Store")),
+            "exact debug/.DS_Store must be excluded from the scoped snapshot"
+        );
+
+        let missing = temp.path().join("missing-debug");
+        fs::create_dir(&missing).unwrap();
+        let error = inspect_target(&missing).unwrap_err();
+        assert_eq!(error.kind(), "layout", "{error}");
+        assert!(error.to_string().contains("debug"), "{error}");
+    }
+
+    #[test]
+    fn whole_target_binding_ignores_late_out_of_scope_root_entries() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let target = temp.path().join("target");
+        fs::create_dir_all(target.join("debug/build/opaque/deps")).unwrap();
+        fs::write(target.join("CACHEDIR.TAG"), b"Signature: fixture\n").unwrap();
+        let plan = inspect_target(&target).unwrap();
+        plan.revalidate(&target).unwrap();
+
+        for (unexpected, kind) in [
+            ("release", false),
+            ("custom", false),
+            ("aarch64-apple-darwin/release", false),
+            ("aarch64-apple-darwin/custom", false),
+            ("doc", false),
+            ("flycheck0", false),
+            ("tmp/nonempty", false),
+            (".rustc_info.json", true),
+            (".DS_Store", true),
+            (".rustdoc_fingerprint.json", true),
+            ("debug/.DS_Store", true),
+            ("unknown", false),
+        ] {
+            let path = target.join(unexpected);
+            if kind {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, b"ignored").unwrap();
+            } else {
+                fs::create_dir_all(&path).unwrap();
+            }
+            plan.revalidate(&target)
+                .unwrap_or_else(|error| panic!("{unexpected} must not invalidate: {error}"));
+        }
+        std::os::unix::fs::symlink("debug", target.join("link")).unwrap();
+        plan.revalidate(&target)
+            .expect("a late root symlink must not invalidate the seeded donor");
+    }
+
+    #[test]
+    fn whole_target_binding_refuses_late_inside_debug_mutation() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let target = temp.path().join("target");
+        fs::create_dir_all(target.join("debug/build/opaque/deps")).unwrap();
+        fs::write(target.join("CACHEDIR.TAG"), b"Signature: fixture\n").unwrap();
+        let plan = inspect_target(&target).unwrap();
+        plan.revalidate(&target).unwrap();
+
+        fs::write(target.join("debug/late-entry"), b"late").unwrap();
+        assert!(plan.revalidate(&target).unwrap_err().contains("changed"));
+
+        fs::remove_file(target.join("debug/late-entry")).unwrap();
+        fs::write(target.join("CACHEDIR.TAG"), b"Signature: changed\n").unwrap();
+        assert!(plan.revalidate(&target).unwrap_err().contains("changed"));
+    }
+
+    #[test]
+    fn whole_target_binding_refuses_root_object_replacement() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let target = temp.path().join("target");
+        fs::create_dir_all(target.join("debug/build/opaque/deps")).unwrap();
+        fs::write(target.join("CACHEDIR.TAG"), b"Signature: fixture\n").unwrap();
+        let plan = inspect_target(&target).unwrap();
+        plan.revalidate(&target).unwrap();
+
+        let replaced = temp.path().join("target.old");
+        fs::rename(&target, &replaced).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(target.join("debug")).unwrap();
+        fs::write(target.join("CACHEDIR.TAG"), b"Signature: fixture\n").unwrap();
+        assert!(
+            plan.revalidate(&target).unwrap_err().contains("changed"),
+            "a replaced donor target root object must refuse"
+        );
+    }
+
+    #[test]
+    fn anchored_recheck_refuses_replaced_debug_directory() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let target = temp.path().join("target");
+        fs::create_dir_all(target.join("debug/build/opaque/deps")).unwrap();
+        fs::write(target.join("CACHEDIR.TAG"), b"Signature: fixture\n").unwrap();
+        let root_identity = staging::directory_identity_of(&target).unwrap();
+        let debug_identity = staging::directory_identity_of(&target.join("debug")).unwrap();
+        recheck_inspection_anchors(&target, root_identity, debug_identity).unwrap();
+
+        // Replace the debug directory object while keeping equivalent content.
+        let old_debug = temp.path().join("debug.old");
+        fs::rename(target.join("debug"), &old_debug).unwrap();
+        fs::create_dir(target.join("debug")).unwrap();
+        fs::create_dir_all(target.join("debug/build/opaque/deps")).unwrap();
+        let error = recheck_inspection_anchors(&target, root_identity, debug_identity).unwrap_err();
+        assert_eq!(error.kind(), "layout", "{error}");
+        assert!(error.to_string().contains("debug"), "{error}");
+    }
+
+    #[test]
+    fn anchored_recheck_refuses_replaced_root_directory() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let target = temp.path().join("target");
+        fs::create_dir_all(target.join("debug/build/opaque/deps")).unwrap();
+        fs::write(target.join("CACHEDIR.TAG"), b"Signature: fixture\n").unwrap();
+        let root_identity = staging::directory_identity_of(&target).unwrap();
+        let debug_identity = staging::directory_identity_of(&target.join("debug")).unwrap();
+        recheck_inspection_anchors(&target, root_identity, debug_identity).unwrap();
+
+        let old_target = temp.path().join("target.old");
+        fs::rename(&target, &old_target).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(target.join("debug")).unwrap();
+        fs::write(target.join("CACHEDIR.TAG"), b"Signature: fixture\n").unwrap();
+        let error = recheck_inspection_anchors(&target, root_identity, debug_identity).unwrap_err();
+        assert_eq!(error.kind(), "layout", "{error}");
+        assert!(error.to_string().contains("root"), "{error}");
+    }
+
+    #[test]
+    fn debug_ds_store_exact_bytes_are_skipped_but_ambiguous_alias_is_refused() {
+        // Exact `.DS_Store` is an ignored immediate child; even a directory with
+        // children must not appear in the scoped snapshot because it is skipped
+        // before stat/traversal.
+        let exact = tempfile::TempDir::new().unwrap();
+        let exact_target = exact.path().join("target");
+        fs::create_dir_all(exact_target.join("debug/build/opaque/deps")).unwrap();
+        fs::create_dir_all(exact_target.join("debug/.DS_Store/child")).unwrap();
+        fs::write(exact_target.join("CACHEDIR.TAG"), b"Signature: fixture\n").unwrap();
+        let exact_layout = inspect_target(&exact_target).unwrap();
+        assert!(
+            !exact_layout
+                .tree
+                .keys()
+                .any(|path| path.to_string_lossy().contains(".DS_Store")),
+            "exact debug/.DS_Store and its subtree must be skipped: {:?}",
+            exact_layout.tree
+        );
+
+        // A `.ds_store` spelling is not ignored. On a case-insensitive volume
+        // it must be refused rather than risk inspecting the ignored name.
+        let lower = tempfile::TempDir::new().unwrap();
+        let lower_target = lower.path().join("target");
+        fs::create_dir_all(lower_target.join("debug/build/opaque/deps")).unwrap();
+        fs::write(lower_target.join("debug/.ds_store"), b"lower").unwrap();
+        fs::write(lower_target.join("CACHEDIR.TAG"), b"Signature: fixture\n").unwrap();
+        let result = inspect_target(&lower_target);
+        if lower_target.join("debug/.DS_Store").exists() {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("ambiguous"), "{error}");
+        } else {
             assert!(
-                error
-                    .to_string()
-                    .contains(profile.split('/').next().unwrap()),
-                "{error}"
+                result
+                    .unwrap()
+                    .tree
+                    .contains_key(Path::new("debug/.ds_store"))
             );
         }
     }
 
     #[test]
-    fn whole_target_binding_refuses_late_legacy_or_unsupported_root_entries() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let target = temp.path().join("target");
-        fs::create_dir_all(target.join("debug/build/opaque/deps")).unwrap();
-        for unexpected in ["debug/deps", "custom", "aarch64-apple-darwin/release"] {
-            let plan = inspect_target(&target).unwrap();
-            plan.revalidate(&target).unwrap();
-            fs::create_dir_all(target.join(unexpected)).unwrap();
-            assert!(plan.revalidate(&target).unwrap_err().contains("changed"));
-            fs::remove_dir_all(
-                target.join(
-                    unexpected
-                        .split('/')
-                        .next()
-                        .filter(|&part| part != "debug")
-                        .unwrap_or(unexpected),
-                ),
-            )
-            .unwrap();
+    fn donor_layout_rejects_debug_acl_changes_even_when_finder_churn_is_allowed() {
+        let fixture = tempfile::TempDir::new().unwrap();
+        let target = fixture.path().join("target");
+        let debug = target.join("debug");
+        fs::create_dir_all(&debug).unwrap();
+        let before = inspect_target(&target).unwrap();
+        fs::write(debug.join(".DS_Store"), b"finder").unwrap();
+        before.revalidate(&target).unwrap();
+        assert!(
+            std::process::Command::new("/bin/chmod")
+                .args(["+a", "everyone allow list"])
+                .arg(debug)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(before.revalidate(&target).is_err());
+    }
+
+    #[test]
+    fn cachedir_tag_non_file_kinds_fail_closed_for_whole_and_mixed_layouts() {
+        for kind in ["symlink", "directory"] {
+            for mixed in [false, true] {
+                let temp = tempfile::TempDir::new().unwrap();
+                let target = temp.path().join("target");
+                fs::create_dir_all(target.join("debug/build")).unwrap();
+                if mixed {
+                    fs::create_dir_all(target.join("debug/deps")).unwrap();
+                    fs::create_dir_all(target.join("debug/.fingerprint")).unwrap();
+                    write_fixture_modern_unit(&target.join("debug"), "app", "0123456789abcdef");
+                }
+                match kind {
+                    "symlink" => {
+                        std::os::unix::fs::symlink("elsewhere", target.join(CACHEDIR_TAG)).unwrap();
+                    }
+                    "directory" => {
+                        fs::create_dir(target.join(CACHEDIR_TAG)).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                let error = inspect_target(&target).unwrap_err();
+                assert_eq!(error.kind(), "layout", "{kind}/{mixed}: {error}");
+                assert!(
+                    error.to_string().contains(CACHEDIR_TAG),
+                    "{kind}/{mixed}: {error}"
+                );
+            }
         }
+    }
+
+    fn write_fixture_modern_unit(profile: &Path, package: &str, hash: &str) {
+        let unit = profile.join("build").join(package).join(hash);
+        fs::create_dir_all(unit.join("fingerprint")).unwrap();
+        fs::create_dir_all(unit.join("out")).unwrap();
+        for (name, bytes) in [
+            (format!("lib-{package}"), "0123456789abcdef"),
+            (format!("dep-lib-{package}"), "dep info"),
+            ("invoked.timestamp".to_owned(), ""),
+        ] {
+            fs::write(unit.join("fingerprint").join(name), bytes).unwrap();
+        }
+        fs::write(
+            unit.join("out").join(format!("{package}-{hash}.d")),
+            "dep info",
+        )
+        .unwrap();
+        fs::write(
+            unit.join("out").join(format!("lib{package}-{hash}.rlib")),
+            "artifact",
+        )
+        .unwrap();
+        fs::write(
+            unit.join("fingerprint").join(format!("lib-{package}.json")),
+            serde_json::json!({
+                "rustc": 1,
+                "features": "[]",
+                "declared_features": "[]",
+                "target": 1,
+                "profile": 1,
+                "path": 1,
+                "deps": [],
+                "config": 0,
+                "compile_kind": 0,
+                "rustflags": [],
+                "local": [{"CheckDepInfo": {
+                    "dep_info": format!("{}/build/{package}/{hash}/fingerprint/dep-lib-{package}", profile.file_name().unwrap().to_str().unwrap()),
+                    "fingerprint": "mtime",
+                }}],
+            })
+            .to_string(),
+        )
+        .unwrap();
     }
 }

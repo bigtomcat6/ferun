@@ -6,9 +6,10 @@
 //! fetches the host `cfg-if` archive and the registry index metadata, but never
 //! the Windows-only archive or extracted source. The installed `post-checkout` hook is then
 //! exercised through a real `git worktree add`; the seed metadata probes must
-//! retain `--locked --offline` and filter to the host plus supported target
-//! directories actually present in the donor target. Without the filter the
-//! offline metadata probe fails trying to download `windows-link`.
+//! retain `--locked --offline` and filter to the host. The donor target root is
+//! never enumerated, so no other root entry can expand the filter. Without the
+//! host filter the offline metadata probe fails trying to download
+//! `windows-link`.
 //!
 //! The test is inert unless explicitly requested with
 //! `FERUN_HOSTED_SEED_PLATFORMS=1`. Once requested it also requires
