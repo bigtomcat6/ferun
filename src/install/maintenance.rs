@@ -203,7 +203,7 @@ pub enum MaintenanceError {
     Report {
         source: serde_json::Error,
     },
-    /// Default macOS report publication or retention failed.
+    /// Default macOS report publication failed.
     Reports {
         message: String,
     },
@@ -417,18 +417,24 @@ fn finish_report(report: MaintenanceReport) -> Result<MaintenanceReport, Mainten
     Err(MaintenanceError::RefusedTargets)
 }
 
-/// Complete report published to the private report directory.
+/// Longest safe report-failure reason embedded in the one-line summary.
+#[cfg(target_os = "macos")]
+const MAX_REPORT_FAILURE_CHARS: usize = 256;
+
+/// Complete report produced by a default-mode run.
 #[cfg(target_os = "macos")]
 #[derive(Debug)]
 pub struct PublishedMaintenance {
     pub report: MaintenanceReport,
     pub path: PathBuf,
     publication: Option<reports::PublishedReport>,
+    report_failure: Option<String>,
 }
 
 /// Default macOS `maintain`: validate report destinations and protected-tree
-/// separation before any write, run the complete report, then publish it
-/// atomically under the private report subdirectory. Never prints the report.
+/// separation before any write, run the complete report, then best-effort
+/// publish it atomically under the private report subdirectory. Publication
+/// failure never changes the operation's own status or exit code.
 #[cfg(target_os = "macos")]
 pub fn run_with_report(
     inputs_path: &Path,
@@ -443,22 +449,53 @@ pub fn run_with_report(
         .collect::<Vec<_>>();
     reports::validate_destinations(home, &protected)?;
     let report = run_executable(&inputs, &executable)?;
-    let publication = reports::publish_report(&report, home, &protected)?;
-    let path = publication.path().to_path_buf();
+    let (publication, report_failure) = match reports::publish_report(&report, home, &protected) {
+        Ok(publication) => (Some(publication), None),
+        Err(error) => (
+            None,
+            Some(truncate_chars(
+                &error.summary_message(),
+                MAX_REPORT_FAILURE_CHARS,
+            )),
+        ),
+    };
+    let path = publication
+        .as_ref()
+        .map(|publication| publication.path().to_path_buf())
+        .unwrap_or_else(|| reports::expected_report_path(home));
     Ok(PublishedMaintenance {
         report,
         path,
-        publication: Some(publication),
+        publication,
+        report_failure,
     })
 }
 
 /// One compact JSON summary line for a complete run. The final published entry
-/// is rechecked against the held descriptor before this line is returned.
+/// is rechecked against the held descriptor; a lost race or publication failure
+/// becomes `report=failed:<safe reason>` without changing the operation result.
 #[cfg(target_os = "macos")]
-pub fn summary_line(published: &PublishedMaintenance) -> Result<String, MaintenanceError> {
-    if let Some(publication) = &published.publication {
-        publication.recheck()?;
-    }
+#[must_use]
+pub fn summary_line(published: &PublishedMaintenance) -> String {
+    let report = if let Some(publication) = &published.publication {
+        match publication.recheck() {
+            Ok(()) => PublishedReportState::Path {
+                path: &published.path,
+                relative: false,
+            },
+            Err(error) => PublishedReportState::Failed(truncate_chars(
+                &error.summary_message(),
+                MAX_REPORT_FAILURE_CHARS,
+            )),
+        }
+    } else if let Some(failure) = &published.report_failure {
+        PublishedReportState::Failed(failure.clone())
+    } else {
+        PublishedReportState::Path {
+            path: &published.path,
+            relative: false,
+        }
+    };
     let mut executed = 0_usize;
     let mut refused = 0_usize;
     let mut refused_no_change = 0_usize;
@@ -479,21 +516,33 @@ pub fn summary_line(published: &PublishedMaintenance) -> Result<String, Maintena
     } else {
         "ok"
     };
-    let summary = serde_json::json!({
-        "schema": SUMMARY_SCHEMA,
-        "status": status,
-        "targets": published.report.targets.len(),
-        "executed": executed,
-        "refused": refused,
-        "refused_no_change": refused_no_change,
-        "report": published.path,
-        "report_relative": false,
-    });
-    Ok(fit_summary(
-        summary,
-        status,
-        Some((&published.report, &published.path)),
-    ))
+    let summary = match &report {
+        PublishedReportState::Path { path, relative } => serde_json::json!({
+            "schema": SUMMARY_SCHEMA,
+            "status": status,
+            "targets": published.report.targets.len(),
+            "executed": executed,
+            "refused": refused,
+            "refused_no_change": refused_no_change,
+            "report": path,
+            "report_relative": relative,
+        }),
+        PublishedReportState::Failed(reason) => serde_json::json!({
+            "schema": SUMMARY_SCHEMA,
+            "status": status,
+            "targets": published.report.targets.len(),
+            "executed": executed,
+            "refused": refused,
+            "refused_no_change": refused_no_change,
+            "report": format!("failed:{reason}"),
+            "report_relative": false,
+        }),
+        PublishedReportState::None => serde_json::json!({
+            "schema": SUMMARY_SCHEMA,
+            "status": status,
+        }),
+    };
+    fit_summary(summary, status, &report, &published.report)
 }
 
 /// One compact JSON failure line. It never contains child diagnostics.
@@ -506,14 +555,30 @@ pub fn failure_summary_line(error: &MaintenanceError) -> String {
         "status": "failed",
         "message": message,
     });
-    fit_summary(summary, "failed", None)
+    fit_summary(
+        summary,
+        "failed",
+        &PublishedReportState::None,
+        &MaintenanceReport {
+            schema: SCHEMA,
+            targets: Vec::new(),
+        },
+    )
+}
+
+#[cfg(target_os = "macos")]
+enum PublishedReportState<'a> {
+    None,
+    Path { path: &'a Path, relative: bool },
+    Failed(String),
 }
 
 #[cfg(target_os = "macos")]
 fn fit_summary(
     summary: serde_json::Value,
     status: &str,
-    report: Option<(&MaintenanceReport, &Path)>,
+    report_state: &PublishedReportState<'_>,
+    report: &MaintenanceReport,
 ) -> String {
     let line = summary.to_string();
     // The caller prints exactly one line with `println!`; reserve the newline so
@@ -521,7 +586,7 @@ fn fit_summary(
     if line.len() < MAX_SUMMARY_BYTES {
         return line;
     }
-    if let Some((report, path)) = report {
+    if let PublishedReportState::Path { path, .. } = report_state {
         // A very long home directory can exceed the one-line budget. Keep the
         // parseable summary and name the report relative to the private report
         // directory; the scenario/parser resolves it from the known state dir.
@@ -533,6 +598,19 @@ fn fit_summary(
             "report_relative": true,
         });
         let line = relative.to_string();
+        if line.len() < MAX_SUMMARY_BYTES {
+            return line;
+        }
+    }
+    if let PublishedReportState::Failed(reason) = report_state {
+        let reason = truncate_chars(reason, MAX_REPORT_FAILURE_CHARS / 2);
+        let reduced = serde_json::json!({
+            "schema": SUMMARY_SCHEMA,
+            "status": status,
+            "report": format!("failed:{reason}"),
+            "report_relative": false,
+        });
+        let line = reduced.to_string();
         if line.len() < MAX_SUMMARY_BYTES {
             return line;
         }
@@ -1774,6 +1852,7 @@ exit 7"#,
             targets: vec![MaintenanceTargetReport {
                 worktree: PathBuf::from("/repo"),
                 target: PathBuf::from("/repo/target"),
+                g4: None,
                 gc: Value::Null,
                 dedupe: Value::Null,
                 outcomes: vec![
@@ -1798,19 +1877,19 @@ exit 7"#,
             report: report.clone(),
             path: PathBuf::from("/reports/x.json"),
             publication: None,
-        })
-        .unwrap();
+            report_failure: None,
+        });
         assert!(short_line.len() < MAX_SUMMARY_BYTES, "{short_line}");
         let short: Value = serde_json::from_str(&short_line).unwrap();
         assert_eq!(short["refused_no_change"], 1);
         assert_eq!(short["report_relative"], false);
 
         let line = summary_line(&PublishedMaintenance {
-            report,
+            report: report.clone(),
             path: long.clone(),
             publication: None,
-        })
-        .unwrap();
+            report_failure: None,
+        });
         assert!(line.len() < MAX_SUMMARY_BYTES, "{line}");
         let value: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(value["schema"], SUMMARY_SCHEMA);
@@ -1848,6 +1927,47 @@ exit 7"#,
             assert_eq!(value["schema"], SUMMARY_SCHEMA);
             assert_eq!(value["status"], "failed");
         }
+
+        // A publication failure is best effort and never turns a successful
+        // operation into a fatal summary or a non-zero exit.
+        let failed = summary_line(&PublishedMaintenance {
+            report: report_with_refusal(),
+            path: PathBuf::from("/reports/x.json"),
+            publication: None,
+            report_failure: Some("cannot publish maintenance report: immutable slot".into()),
+        });
+        assert!(failed.len() < MAX_SUMMARY_BYTES, "{failed}");
+        let value: Value = serde_json::from_str(&failed).unwrap();
+        assert_eq!(value["schema"], SUMMARY_SCHEMA);
+        assert_eq!(value["status"], "refused");
+        assert!(
+            value["report"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("failed:"),
+            "{failed}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn report_with_refusal() -> MaintenanceReport {
+        MaintenanceReport {
+            schema: SCHEMA,
+            targets: vec![MaintenanceTargetReport {
+                worktree: PathBuf::from("/repo"),
+                target: PathBuf::from("/repo/target"),
+                g4: None,
+                gc: Value::Null,
+                dedupe: Value::Null,
+                outcomes: vec![OperationOutcome {
+                    operation: "dedupe",
+                    outcome: OperationStatus::RefusedNoChange,
+                    refusal: None,
+                    zero_change: None,
+                    evidence_path: None,
+                }],
+            }],
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -1861,8 +1981,8 @@ exit 7"#,
             report,
             path: PathBuf::from("/reports/x.json"),
             publication: None,
-        })
-        .unwrap();
+            report_failure: None,
+        });
         let value: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(value["status"], "ok");
         assert_eq!(value["targets"], 0);

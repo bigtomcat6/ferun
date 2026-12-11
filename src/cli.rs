@@ -936,20 +936,14 @@ fn run_maintain_default(inputs: &std::path::Path) -> ExitCode {
         }
     };
     match crate::install::run_maintenance_with_report(inputs, &home) {
-        Ok(published) => match crate::install::maintenance_summary_line(&published) {
-            Ok(summary) => {
-                println!("{summary}");
-                if published.report.has_refusals() {
-                    ExitCode::from(1)
-                } else {
-                    ExitCode::SUCCESS
-                }
-            }
-            Err(error) => {
-                eprintln!("{}", crate::install::failure_summary_line(&error));
+        Ok(published) => {
+            println!("{}", crate::install::maintenance_summary_line(&published));
+            if published.report.has_refusals() {
                 ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
             }
-        },
+        }
         Err(error) => {
             eprintln!("{}", crate::install::failure_summary_line(&error));
             ExitCode::from(1)
