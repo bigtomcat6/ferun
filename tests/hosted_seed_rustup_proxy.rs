@@ -344,6 +344,8 @@ fn provision_official_rustup(volume: &Path, modern: &Path, old: &Path) -> PathBu
     // Bless the real proxy with the already-provisioned toolchains so later
     // seed phases can resolve pins without downloading more.
     let toolchains = install_root.join("rustup/toolchains");
+    fs::create_dir_all(&toolchains)
+        .unwrap_or_else(|error| panic!("create {}: {error}", toolchains.display()));
     for source in [modern, old] {
         let name = source
             .parent()
