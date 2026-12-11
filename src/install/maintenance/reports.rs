@@ -770,7 +770,7 @@ fn is_report_name(name: &[u8]) -> bool {
 mod tests {
     use super::*;
     use std::fs::OpenOptions;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     fn fixture() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -899,6 +899,34 @@ mod tests {
         );
         assert!(dir_name.is_dir());
         assert_eq!(fs::read(&target).unwrap(), b"target\n");
+    }
+
+    #[test]
+    fn retention_never_removes_hardlinks() {
+        let (_dir, home) = fixture();
+        let paths = publish_n(&home, u32::try_from(KEEP).unwrap());
+        let oldest = paths[0].clone();
+        let target = home.join("hard.txt");
+        fs::write(&target, b"hard\n").unwrap();
+        fs::remove_file(&oldest).unwrap();
+        fs::hard_link(&target, &oldest).unwrap();
+        publish_n(&home, 1);
+        let hard = fs::symlink_metadata(&oldest).unwrap();
+        assert_eq!(hard.nlink(), 2);
+        assert_eq!(fs::read(&target).unwrap(), b"hard\n");
+    }
+
+    #[test]
+    fn retention_never_removes_public_entries() {
+        let (_dir, home) = fixture();
+        let paths = publish_n(&home, u32::try_from(KEEP).unwrap());
+        let oldest = paths[0].clone();
+        let mut permissions = fs::metadata(&oldest).unwrap().permissions();
+        permissions.set_mode(0o644);
+        fs::set_permissions(&oldest, permissions).unwrap();
+        publish_n(&home, 1);
+        let metadata = fs::symlink_metadata(&oldest).unwrap();
+        assert_eq!(metadata.mode() & 0o077, 0o044);
     }
 
     #[test]
