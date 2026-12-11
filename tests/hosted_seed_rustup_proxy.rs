@@ -385,12 +385,12 @@ fn provision_official_rustup(volume: &Path) -> PathBuf {
             "provisioned rustup resolved {expected} to {:?}",
             resolved
         );
-        let output = common::command(&cargo)
-            .args(["+", expected, "--version"])
+        let output = common::command(&resolved)
+            .arg("--version")
             .env("CARGO_HOME", &install_root)
             .env("RUSTUP_HOME", install_root.join("rustup"))
             .output()
-            .unwrap_or_else(|error| panic!("run {cargo:?} +{expected} --version: {error}"));
+            .unwrap_or_else(|error| panic!("run {resolved:?} --version: {error}"));
         assert!(
             output.status.success(),
             "provisioned proxy failed for +{expected}: {}",
