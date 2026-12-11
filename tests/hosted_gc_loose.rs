@@ -54,7 +54,6 @@ const CARGO_ENV: &str = "FERUN_TEST_CARGO";
 const BINARY_ENV: &str = "FERUN_HOSTED_BINARY";
 const SOURCE_ROOT_ENV: &str = "FERUN_HOSTED_SOURCE_ROOT";
 const KEEP_ENV: &str = "FERUN_HOSTED_TEST_KEEP";
-const CARGO_VERSION: &str = "1.100.1";
 
 const LOCK_NAMES: [&str; 3] = [".cargo-build-lock", ".cargo-lock", ".cargo-artifact-lock"];
 
@@ -140,7 +139,7 @@ fn ordinary_cli_gc_apply_prunes_embedded_loose_object() {
             let path = profile.join(name);
             assert!(
                 path.is_file(),
-                "Cargo {CARGO_VERSION} must write the complete three-lock protocol: {name} missing"
+                "the supported Cargo must write the complete three-lock protocol: {name} missing"
             );
             lock_identity(&path)
         })
@@ -153,7 +152,7 @@ fn ordinary_cli_gc_apply_prunes_embedded_loose_object() {
     let loose = dependency_loose_objects(&target);
     assert!(
         !loose.is_empty(),
-        "Cargo {CARGO_VERSION} must leave at least one loose dependency .rcgu.o under build/"
+        "the supported Cargo must leave at least one loose dependency .rcgu.o under build/"
     );
     let all_before = all_loose_objects(&target);
     let bin_objects = unit_loose_objects(&target, |package, class, ctx| {
@@ -176,7 +175,7 @@ fn ordinary_cli_gc_apply_prunes_embedded_loose_object() {
     ] {
         assert!(
             !objects.is_empty(),
-            "Cargo {CARGO_VERSION} must retain a loose .rcgu.o sentinel for the {label} unit"
+            "the supported Cargo must retain a loose .rcgu.o sentinel for the {label} unit"
         );
         assert!(
             objects.iter().all(|path| !loose.contains(path)),
@@ -1026,18 +1025,10 @@ fn run_lldb(lldb: &str, binary: &Path, script: &str) -> Output {
 }
 
 fn assert_cargo_version(cargo: &Path) {
-    let output = common::command(cargo)
-        .arg("--version")
-        .output()
-        .unwrap_or_else(|error| panic!("run {} --version: {error}", cargo.display()));
-    assert_success(&output, "FERUN_TEST_CARGO --version");
-    let text = String::from_utf8_lossy(&output.stdout);
-    let version = text.split_whitespace().nth(1).unwrap_or_default();
-    assert_eq!(
-        version,
-        CARGO_VERSION,
-        "{CARGO_ENV} must be a real Cargo {CARGO_VERSION} binary; got {:?}",
-        text.trim()
+    let observed = common::supported_cargo_identity(cargo);
+    eprintln!(
+        "hosted fixture: supported cargo {observed} at {}",
+        cargo.display()
     );
 }
 

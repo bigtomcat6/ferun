@@ -8,6 +8,6 @@
 pub mod entry;
 pub mod member_trial;
 pub mod native_unix;
-mod rustup_proxy;
+pub(crate) mod rustup_proxy;
 pub mod staging;
 pub mod whole_target;

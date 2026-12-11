@@ -450,6 +450,12 @@ pub(crate) fn discover(roots: &[PathBuf], excludes: &[PathBuf]) -> io::Result<In
     discover_with_identity(roots, excludes, |_| None)
 }
 
+/// Unfiltered census rooted at the exact checked target, with no ancestor
+/// expansion or nested-root substitution. G4 compares this with its plan.
+pub(crate) fn inspect_unfiltered_target(root: &Path) -> Target {
+    inspect_target(&RootSpec::new(root), &[], &BTreeSet::new(), &mut |_| None)
+}
+
 /// Resolve the candidate target roots a full [`discover`] would inspect,
 /// without reading or classifying any target artifact.
 ///
@@ -1513,6 +1519,38 @@ fn detect_profile_layout(profile: &Path, evidence: &mut Vec<Evidence>) -> Layout
         (false, true) => LayoutKind::Modern,
         (false, false) => LayoutKind::Empty,
     }
+}
+
+/// The exact non-mutating layout markers of one profile, for a post-removal
+/// transition check. `modern_units` is part of the answer so a caller can
+/// prove that a profile has no modern unit left.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProfileLayoutMarkers {
+    pub(crate) fingerprint: bool,
+    pub(crate) deps: bool,
+    pub(crate) incremental: bool,
+    pub(crate) legacy_scripts: bool,
+    pub(crate) modern_units: bool,
+}
+
+pub(crate) fn layout_markers(profile: &Path) -> Result<ProfileLayoutMarkers, String> {
+    let fingerprint = is_real_dir(&profile.join(".fingerprint"));
+    let deps = is_real_dir(&profile.join("deps"));
+    let mut evidence = Vec::new();
+    let probe = probe_build_layout(&profile.join("build"), &mut evidence);
+    if !probe.complete {
+        return Err(format!(
+            "build hierarchy under {} is not completely readable",
+            profile.display()
+        ));
+    }
+    Ok(ProfileLayoutMarkers {
+        fingerprint,
+        deps,
+        incremental: is_real_dir(&profile.join("incremental")),
+        legacy_scripts: probe.legacy_scripts,
+        modern_units: probe.modern_units,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

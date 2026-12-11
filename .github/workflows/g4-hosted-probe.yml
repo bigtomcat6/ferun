@@ -1,0 +1,41 @@
+name: g4-hosted-probe
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/g4-hosted-probe.yml
+      - src/gc.rs
+      - src/install/maintenance.rs
+      - src/install/maintenance/proof.rs
+      - tests/hosted_gc_rustc_groups.rs
+
+permissions:
+  contents: read
+
+jobs:
+  g4-hosted-macos:
+    runs-on: macos-26-intel
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify exact SHA with disposable Cargo targets and scheduled argv
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          printf 'probe checkout: %s\n' "$EXPECTED_SHA"
+          rustup toolchain install 1.100.0 1.100.1 --profile minimal --no-self-update
+          export FERUN_G4_OLD_CARGO="$(rustup which --toolchain 1.100.0 cargo)"
+          export FERUN_G4_NEW_CARGO="$(rustup which --toolchain 1.100.1 cargo)"
+          scratch="$(mktemp -d "$RUNNER_TEMP/ferun-g4.XXXXXXXX")"
+          trap 'rm -rf "$scratch"' EXIT
+          mkdir "$scratch/tmp"
+          export TMPDIR="$scratch/tmp" CARGO_TARGET_DIR="$scratch/build"
+          unset RUSTC CARGO_CACHE_RUSTC_INFO
+          cargo test --locked --test hosted_gc_rustc_groups -- --ignored --nocapture

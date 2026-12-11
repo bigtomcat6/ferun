@@ -1,0 +1,202 @@
+# Reusable hosted verification for one modern Cargo release line.
+#
+# Production admission is the exact stable-only list in src/cargo_version.rs.
+# This manual workflow measures the current Rust 1.101 beta by inserting only
+# its exact observed token into an ephemeral copy of that list (restored and
+# byte-checked before the job finishes); it never ships a beta, debug switch,
+# feature, or version bypass. For a future stable release, dispatch with
+# toolchain/expected_version set to the exact stable version and an empty
+# admit_version after the product list has been updated.
+#
+# The regression script also runs the ordinary 1.100.1 PR matrix locally from
+# the workflow: the full suite, the explicit hosted seed/GC/maintenance
+# fixtures, and the ignored lock-first trusted-scope regressions. Evidence is
+# the exact Cargo/rustc identity plus the step summary.
+#
+# No secrets or self-hosted runners are used, and the workflow is read-only.
+
+name: modern-cargo-verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      label:
+        description: "Evidence label (lowercase letters, digits, dot, underscore, hyphen)"
+        required: true
+        default: "beta-1.101"
+      toolchain:
+        description: "rustup toolchain to install (for example beta or 1.101.0)"
+        required: true
+        default: "beta"
+      expected_version:
+        description: "Exact cargo/rustc version token this run must observe"
+        required: true
+        default: "1.101.0-beta.5"
+      admit_version:
+        description: "CI-disposable token to insert into the product list; empty for a shipped stable"
+        required: false
+        default: "1.101.0-beta.5"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: modern-cargo-verification-${{ github.event_name == 'push' && 'beta-1.101' || inputs.label }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  NO_COLOR: "1"
+  FERUN_FIXTURE_FS: apfs
+  FERUN_FIXTURE_EXPECT_COW: "yes"
+  FERUN_FIXTURE_SIZE: 12G
+
+jobs:
+  modern-cargo-macos:
+    name: modern-cargo-macos-${{ github.event_name == 'push' && 'beta-1.101' || inputs.label }}
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check ambient Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'HARNESS_CARGO=%s\n' "$(command -v cargo)" >>"$GITHUB_ENV"
+          rustc --version
+          cargo --version
+          cargo clippy --version
+      - name: Install measured toolchain and pinned eras, capture exact identity
+        shell: bash
+        env:
+          TOOLCHAIN: ${{ github.event_name == 'push' && 'beta' || inputs.toolchain }}
+          EXPECTED_VERSION: ${{ github.event_name == 'push' && '1.101.0-beta.5' || inputs.expected_version }}
+          ADMIT_INPUT: ${{ github.event_name == 'push' && '1.101.0-beta.5' || inputs.admit_version }}
+        run: |
+          set -euo pipefail
+          case "$ADMIT_INPUT" in
+            "") ;;
+            *[!0-9A-Za-z._-]*)
+              printf 'error: admit_version must be empty or an exact version token, got %s\n' "$ADMIT_INPUT" >&2
+              exit 2
+              ;;
+          esac
+          for toolchain in 1.91.1 1.99.0 1.100.1; do
+            rustup toolchain install "$toolchain" --profile minimal --no-self-update
+          done
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+
+          measured_cargo="$(rustup which --toolchain "$TOOLCHAIN" cargo)"
+          measured_rustc="$(rustup which --toolchain "$TOOLCHAIN" rustc)"
+          cargo_identity="$("$measured_cargo" --version)"
+          rustc_identity="$("$measured_rustc" -vV)"
+          case "$cargo_identity" in
+            "cargo $EXPECTED_VERSION "*) ;;
+            *)
+              printf 'error: expected cargo %s, got %s\n' "$EXPECTED_VERSION" "$cargo_identity" >&2
+              exit 1
+              ;;
+          esac
+          case "$rustc_identity" in
+            "rustc $EXPECTED_VERSION "*) ;;
+            *)
+              printf 'error: expected rustc %s, got %s\n' "$EXPECTED_VERSION" "$rustc_identity" >&2
+              exit 1
+              ;;
+          esac
+          host="$("$measured_rustc" -vV | awk -F': ' '/^host: / {print $2}')"
+          if [[ "$host" != "x86_64-apple-darwin" ]]; then
+            printf 'error: measured rustc host is %s, expected x86_64-apple-darwin\n' "$host" >&2
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/modern-cargo-identity"
+          {
+            printf 'toolchain=%s\n' "$TOOLCHAIN"
+            printf 'expected_version=%s\n' "$EXPECTED_VERSION"
+            printf 'cargo=%s\n' "$measured_cargo"
+            printf 'rustc=%s\n' "$measured_rustc"
+            printf '%s\n' '--- cargo -Vv'
+            "$measured_cargo" -Vv
+            printf '%s\n' '--- rustc -vV'
+            "$measured_rustc" -vV
+          } | tee "$RUNNER_TEMP/modern-cargo-identity/identity.txt"
+
+          {
+            printf '%s\n' '### Modern Cargo observed identity'
+            printf '%s\n' '```text'
+            printf '%s\n' "$cargo_identity"
+            printf '%s\n' "$rustc_identity"
+            printf '%s\n' '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+          baseline_cargo="$(rustup which --toolchain 1.100.1 cargo)"
+          legacy_cargo="$(rustup which --toolchain 1.91.1 cargo)"
+          {
+            printf 'FERUN_HOSTED_SEED_PROXY_CARGO=%s\n' "$baseline_cargo"
+            printf 'FERUN_HOSTED_SEED_PROXY_OLD_CARGO=%s\n' "$legacy_cargo"
+          } >>"$GITHUB_ENV"
+          for binding in \
+            FERUN_FIXTURE_LEGACY_CARGO:1.91.1 \
+            FERUN_FIXTURE_TRANSITIONAL_CARGO:1.99.0
+          do
+            variable="${binding%%:*}"
+            toolchain="${binding#*:}"
+            binary="$(rustup which --toolchain "$toolchain" cargo)"
+            version="$("$binary" --version)"
+            case "$version" in
+              "cargo $toolchain "*) ;;
+              *)
+                printf 'error: expected cargo %s, got %s\n' "$toolchain" "$version" >&2
+                exit 1
+                ;;
+            esac
+            printf '%s=%s\n' "$variable" "$binary" >>"$GITHUB_ENV"
+          done
+          {
+            printf 'MEASURED_CARGO=%s\n' "$measured_cargo"
+            printf 'MEASURED_RUSTC=%s\n' "$measured_rustc"
+            printf 'MEASURED_VERSION=%s\n' "$EXPECTED_VERSION"
+            printf 'ADMIT_VERSION=%s\n' "$ADMIT_INPUT"
+          } >>"$GITHUB_ENV"
+      - name: Provision APFS fixture
+        shell: bash
+        run: bash .github/scripts/macos-fixture.sh provision
+      - name: Run modern Cargo full and hosted regression
+        shell: bash
+        env:
+          LABEL: ${{ github.event_name == 'push' && 'beta-1.101' || inputs.label }}
+        run: |
+          set -euo pipefail
+          : "${HARNESS_CARGO:?ambient harness Cargo must be exported}"
+          : "${MEASURED_CARGO:?measured Cargo must be exported}"
+          : "${MEASURED_RUSTC:?measured rustc must be exported}"
+          : "${MEASURED_VERSION:?measured version must be exported}"
+          bash .github/scripts/run-modern-cargo-regression.sh \
+            "$LABEL" \
+            "$MEASURED_CARGO" \
+            "$MEASURED_RUSTC" \
+            "$MEASURED_VERSION" \
+            "${ADMIT_VERSION:-}"
+      - name: Verify the product supported list is unchanged
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code -- src/cargo_version.rs
+          git status --porcelain=v1 --untracked-files=no
+      - name: Upload exact identity evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ferun-modern-cargo-identity-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/modern-cargo-identity
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Clean up APFS fixture
+        if: always()
+        shell: bash
+        run: bash .github/scripts/macos-fixture.sh cleanup

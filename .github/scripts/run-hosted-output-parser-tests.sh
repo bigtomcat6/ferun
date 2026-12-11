@@ -26,6 +26,7 @@ run_suite() {
 }
 
 run_test --lib cargo_scope::tests::cargo_version_parser_accepts_actual_hosted_output
+run_test --lib gc::tests::rustc_group_parser_accepts_actual_cargo_fingerprints
 run_test --lib cargo_scope::tests::parses_actual_hosted_cargo_metadata_sample
 run_test --lib install::hook_runner::tests::df_parser_accepts_actual_hosted_macos_output
 run_test --lib install::hook_runner::tests::git_rev_parse_path_parser_accepts_actual_git_output

@@ -39,13 +39,24 @@ ferun dedupe TARGET ... --apply [--audit FILE] [--json] [--config FILE]
   hash for the same crate/class exists or because no fingerprint edge points at
   it. An explicit `gc TARGET --worktree WORKSPACE --cargo CARGO --apply` instead
   binds one already-tagged modern target to the named default Cargo producer.
-  Ferun acquires that profile's exact complete three-lock set, observes the
-  explicit Cargo binary's metadata under those held locks, and evicts only
-  complete aged incremental directories. It does not auto-discover Cargo from
-  `PATH`, does not run Cargo from a scanned path, and does not widen modern
-  whole-unit, whole-target, or quarantine cleanup. Without the
-  two binding flags, ordinary GC keeps its legacy mutation protocol and never
-  runs Cargo.
+  Ordinary scoped GC binds exactly one top-level profile that already
+  carries the complete three-lock set, observes the explicit Cargo binary's
+  metadata under those held locks, and never runs Cargo from a scanned path.
+  The same validated target also runs the filesystem-only G4 phase, which
+  needs no Cargo scope proof and groups obsolete rustc whole units by their
+  opaque integer fingerprint token.
+  G4 adds one eligibility: complete modern whole units are grouped across
+  the entire target by Cargo's integer fingerprint `rustc` token, which is only
+  a group key. An aged group is removed only when every target-wide member,
+  debug and release included, is complete, its newest write is strictly older
+  than `stale_days`, and it is strictly earlier than the newest observed group
+  write anywhere in the target. A lone group and all groups tied for newest are
+  retained. Every modern profile and filesystem unit in the entire target must
+  be accounted for by the fresh exclude-aware inventory; any unknown, excluded,
+  pruned, mixed, or incomplete evidence preserves the whole group. G4 does not
+  infer compiler versions, current producers, last use, or liveness from
+  tokens, and does not run Cargo. Without the two binding flags, ordinary GC
+  keeps its legacy mutation protocol and never runs Cargo.
   Legacy scattered artifacts, including a zero-length `lib-<crate>` marker, are
   report-only too. Candidates may still be listed with the uncertainty that
   makes them ineligible. A target whose newest build evidence is older than
@@ -64,8 +75,20 @@ ferun dedupe TARGET ... --apply [--audit FILE] [--json] [--config FILE]
   compilation-time-only exception. Bins, test/lib-test/bench/example harnesses,
   cdylibs, dylibs, staticlibs, and mixed or unknown target/output shapes are
   pruned. Without the flag (and with the legacy `--no-local-reuse` spelling)
-  every local unit is dropped. Registry and git units are preserved verbatim. A
-  seed always writes one JSON object to stdout
+  every local unit is dropped. With `--reuse-members`, a donor with genuine
+  old and modern state in `target/debug` can seed reviewed local members by
+  selectively cloning their approved files, not by cloning the whole target.
+  Legacy artifacts, unowned aliases and dep-info sidecars, and incremental
+  sessions are left behind. Mixed donors containing opaque external units or
+  unrecognized build-unit shapes, and pure old-toolchain donors, are refused.
+  Pure-modern whole-target clones preserve registry and git units verbatim. A
+  seed clones only the donor target's exact `debug/` profile directory and root
+  `CACHEDIR.TAG`; every other donor root entry (release/custom/target-triple
+  directories, `doc`, flycheck targets, nonempty `tmp`, `.rustc_info.json`,
+  `.DS_Store`, rustdoc fingerprints, unknown entries, and links) is outside the
+  seed surface. Those entries are never enumerated for identity, copied, or
+  rejected, and their addition or removal during a seed does not invalidate it.
+  A seed always writes one JSON object to stdout
   (including a structured refusal), creates no target when nothing publishable
   exists, and never claims Cargo freshness; the recipient Cargo invocation is
   the measurement. `seed` is not available on non-macOS platforms and does not
@@ -190,11 +213,17 @@ ordinary mutation protocol is a legacy `deps`/`.fingerprint` tree with
 legacy-only `.cargo-lock` (plus `.cargo-artifact-lock` when Cargo left one).
 Modern artifact trees and any complete three-lock set are report-only unless
 the caller supplies the explicit `gc --worktree WORKSPACE --cargo CARGO
---apply` producer binding. That binding admits only one modern debug profile
-with the complete three-lock set and only the existing incremental-directory
-eviction. Network, unknown, split, mixed, unreadable, symlinked, or report-only
-roots are left untouched. Excludes are honored. Symlinks are never followed by
-the scanner or the platform backends.
+--apply` producer binding. Ordinary scoped GC requires the complete
+three-lock set for exactly one top-level profile, holds that exact set through
+one observed producer proof and every recheck, and never broadens the
+existing incremental-directory, modern-loose, quarantine, or legacy
+eligibility. The separate filesystem-only G4 phase, run independently on each
+validated target during maintenance, may bind all complete top-level profiles
+for the obsolete-rustc whole-group rule only; it does not run Cargo or use
+producer witnesses. Mixed legacy/modern scope vetoes the new group rule
+only; unknown, split, unreadable, symlinked, or report-only roots are left
+untouched. Excludes are honored. Symlinks are never followed by the scanner
+or the platform backends.
 
 Apply is additionally scoped before any planning or write. Every mutation root
 must be a direct, already-tagged Cargo target directory; project roots, profile
@@ -255,29 +284,43 @@ legacy artifacts with the legacy-only `.cargo-lock` (plus
 is the complete three-lock protocol is report-only under ordinary GC even when
 its artifact tree is legacy or modern, because Cargo 1.99 can retain all three
 locks after reusing a colocated directory as a split build directory; the
-refusal reason is `Cargo build/target co-location unproven`. The explicit
-`gc --worktree`/`--cargo` path acquires that exact complete set first and then
-binds the observed producer, but still admits only the incremental-directory
-eviction. Every acquired lock is checked against the exact inspection evidence
-carried from planning (and, on Unix, against the path itself), and the whole
-held set is re-observed immediately after acquisition and immediately before
-every write, so a lock that appears, disappears, is replaced, or changes
-layout mid-acquisition refuses the affected operation. The whole held set is
-released when the run ends, and is never used for a fallback or to create a
-missing lock. Read-only planning uses the same inspection rule, so a preview
-and an apply agree on which profiles are lockable.
+refusal reason is `Cargo build/target co-location unproven`. Ordinary scoped
+GC with explicit `--worktree` and `--cargo` acquires one exact complete set and
+binds the observed producer. G4 is filesystem-only and acquires every exact
+complete set in deterministic profile path order for the obsolete-rustc
+whole-unit rule only. Every acquired lock is checked against the exact
+inspection evidence carried from planning (and, on Unix, against the path
+itself), and the whole held set is re-observed immediately after acquisition
+and immediately before every write, so a lock that appears, disappears, is
+replaced, or changes layout mid-acquisition refuses the affected operation.
+The whole held set is released when the run ends, and is never used for a
+fallback or to create a missing lock. Read-only planning uses the same
+inspection rule, so a preview and an apply agree on which profiles are
+lockable.
 
 Modern Cargo layouts (`build/<package>/<unit-hash>/...` plus
 `.cargo-build-lock`) are **report-only** under ordinary GC. A newer unit for
 the same crate and class, or the absence of a fingerprint edge, is not proof
 that an older unit is dead: alternate features, flags, targets, or profiles can
 still reuse a healthy cached unit. Missing, unreadable, or incomplete
-fingerprint evidence likewise retains it. The explicit trusted producer binding
-admits the same modern profile only for complete aged incremental-directory
-eviction; whole units remain report-only. The report lists aged candidates with
-the uncertainty and zero claimed reclaim. Cargo writes fingerprint unit hashes
-as little-endian `u64` hex; Ferun parses that form for diagnostics, but an
-incomplete graph is never used as deletion authority.
+fingerprint evidence likewise retains it. Incremental-directory eviction and
+the existing single-profile loose-object cleanup belong only to ordinary GC.
+The separate filesystem-only G4 phase groups complete modern units across the
+entire target by Cargo's integer fingerprint `rustc` token, which is only a
+group key. An aged group is removed only when every member is complete, no member
+belongs to an unbound or mixed profile, and the newest write across every
+member in debug and release is strictly older than `stale_days` and strictly
+earlier than the newest observed group write anywhere in the target. A lone
+group and all groups tied for newest are retained. A missing, unreadable, or
+ambiguous token, a young sibling, or an unproven profile prevents G4 from
+planning that group's eviction. A preflight mismatch prevents all G4 evictions;
+a mismatch after writes begin stops remaining G4 writes without rolling back
+completed evictions. Completed members are audited and counted individually;
+unattempted members after a mismatch or error are recorded as skipped. The
+report lists other aged candidates with the uncertainty and zero claimed reclaim.
+Cargo writes fingerprint unit hashes as little-endian `u64` hex; Ferun parses
+that form for diagnostics, but an incomplete graph is never used as deletion
+authority.
 
 Legacy scattered artifacts, including a zero-length `lib-<crate>` fingerprint
 marker, are also report-only. Whole legacy incremental directories remain
