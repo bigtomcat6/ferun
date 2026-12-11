@@ -315,7 +315,14 @@ fn provision_official_rustup(volume: &Path, modern: &Path, old: &Path) -> PathBu
     );
     let status = common::command("/bin/sh")
         .arg(&script)
-        .args(["-y", "--profile", "minimal", "--no-modify-path"])
+        .args([
+            "-y",
+            "--profile",
+            "minimal",
+            "--default-toolchain",
+            "none",
+            "--no-modify-path",
+        ])
         .env("CARGO_HOME", &install_root)
         .env("RUSTUP_HOME", install_root.join("rustup"))
         .env("RUSTUP_AUTO_INSTALL", "0")
@@ -362,7 +369,7 @@ fn provision_official_rustup(volume: &Path, modern: &Path, old: &Path) -> PathBu
         .expect("old toolchain name");
     for name in [modern_name, old_name] {
         let status = common::command(&rustup)
-            .args(["toolchain", "link", name, "--force"])
+            .args(["toolchain", "link", name])
             .arg(toolchains.join(name))
             .env("CARGO_HOME", &install_root)
             .env("RUSTUP_HOME", install_root.join("rustup"))
