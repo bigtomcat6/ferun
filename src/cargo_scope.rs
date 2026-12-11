@@ -37,6 +37,17 @@
 //! `.cargo-build-lock`, or `.cargo-artifact-lock` files do not attest
 //! co-location.
 //!
+//! # Cargo version admission
+//!
+//! The proof admits only the exact stable Cargo releases listed by
+//! [`crate::cargo_version::SUPPORTED_STABLE_CARGO_VERSIONS`]. The version
+//! observed from `cargo --version` is parsed exactly and compared by string
+//! equality; there is no range match and no prerelease/beta admission. A
+//! refused proof ([`ScopeError::UnsupportedCargoVersion`]) names the supported
+//! list and the observed identity. The supported list is the same authority the
+//! seed, GC, dedupe, and build-space gates use, so a producer Cargo that one
+//! command refuses cannot pass another.
+//!
 //! # Binding and revalidation
 //!
 //! The proof binds the exact environment, executable stamp and version,
@@ -559,6 +570,18 @@ fn parse_cargo_version(stdout: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(stdout);
     let text = text.trim();
     text.starts_with("cargo ").then(|| text.to_owned())
+}
+
+/// The exact `cargo --version` identity token from real Cargo stdout, or
+/// `None` when `stdout` is not Cargo's own identity line. This is the same
+/// authority the seed gate uses.
+fn cargo_identity_token(stdout: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(stdout).ok()?;
+    text.trim()
+        .strip_prefix("cargo ")?
+        .split_whitespace()
+        .next()
+        .filter(|token| !token.is_empty())
 }
 
 /// Extract the exact host triple from `rustc -vV` output. The first
@@ -1496,6 +1519,14 @@ pub enum ScopeError {
         program: PathBuf,
         reason: String,
     },
+    /// The Cargo binary identified itself with a version outside the exact
+    /// stable supported list. Beta/prerelease and unknown stable releases are
+    /// refused before metadata runs.
+    UnsupportedCargoVersion {
+        program: PathBuf,
+        observed: String,
+        supported: String,
+    },
     CargoFailed {
         status: Option<std::process::ExitStatus>,
         stderr: String,
@@ -1570,6 +1601,7 @@ impl ScopeError {
             Self::UnsupportedPlatform { .. } => "unsupported-platform-identity",
             Self::DuplicateEnvironment { .. } => "duplicate-environment-key",
             Self::CargoUnavailable { .. } => "cargo-unavailable",
+            Self::UnsupportedCargoVersion { .. } => "unsupported-cargo-version",
             Self::CargoFailed { .. } => "cargo-metadata-failed",
             Self::MalformedMetadata { .. } => "malformed-metadata",
             Self::MissingTargetDirectory => "missing-target-directory",
@@ -1623,6 +1655,16 @@ impl fmt::Display for ScopeError {
                     program.display()
                 )
             }
+            Self::UnsupportedCargoVersion {
+                program,
+                observed,
+                supported,
+            } => write!(
+                f,
+                "Cargo binary {} is not a supported stable release: observed cargo {observed}; \
+                 supported exact stable versions: {supported}",
+                program.display()
+            ),
             Self::CargoFailed { status, stderr } => {
                 let status = status
                     .map(|status| status.to_string())
@@ -2303,6 +2345,17 @@ where
             ),
         });
     };
+    let observed = cargo_identity_token(&version_output.stdout).map(str::to_owned);
+    if !observed
+        .as_deref()
+        .is_some_and(crate::cargo_version::is_supported_cargo_version)
+    {
+        return Err(ScopeError::UnsupportedCargoVersion {
+            program: invocation.program.clone(),
+            observed: observed.unwrap_or_else(|| "<unidentified>".to_owned()),
+            supported: crate::cargo_version::supported_cargo_versions(),
+        });
+    }
     if let Some(expected) = &expected
         && let Some(version) = expected.version
         && version_text != version
@@ -2393,21 +2446,25 @@ mod tests {
     ));
 
     fn cargo_for_tests() -> Option<PathBuf> {
-        if let Some(path) = env::var_os("FERUN_TEST_CARGO") {
-            let path = PathBuf::from(path);
-            if path.is_absolute() && path.is_file() {
-                return Some(path);
+        let mut explicit = Vec::new();
+        for key in ["FERUN_TEST_CARGO", "FERUN_FIXTURE_MODERN_CARGO", "CARGO"] {
+            if let Some(path) = env::var_os(key) {
+                explicit.push(PathBuf::from(path));
             }
+        }
+        let mut candidates = Vec::new();
+        if let Some(path) = env::var_os("PATH") {
+            candidates.extend(
+                env::split_paths(&path)
+                    .map(|directory| directory.join("cargo"))
+                    .filter(|candidate| candidate.is_file()),
+            );
         }
         let home = env::var_os("RUSTUP_HOME")
             .map(PathBuf::from)
             .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".rustup")))?;
         let entries = fs::read_dir(home.join("toolchains")).ok()?;
-        let mut candidates = Vec::new();
         for entry in entries.flatten() {
-            if !entry.file_name().to_string_lossy().starts_with("1.100.1") {
-                continue;
-            }
             let cargo =
                 entry
                     .path()
@@ -2418,7 +2475,21 @@ mod tests {
             }
         }
         candidates.sort();
-        candidates.into_iter().next()
+        candidates.dedup();
+        explicit.extend(candidates);
+        explicit.dedup();
+        explicit.into_iter().find(|candidate| {
+            if !candidate.is_absolute() || !candidate.is_file() {
+                return false;
+            }
+            let Ok(output) = Command::new(candidate).arg("--version").output() else {
+                return false;
+            };
+            output.status.success()
+                && crate::cargo_version::cargo_identity_version(&output.stdout)
+                    .as_deref()
+                    .is_some_and(crate::cargo_version::is_supported_cargo_version)
+        })
     }
 
     fn clean_env() -> EnvironmentSnapshot {
@@ -2690,6 +2761,112 @@ mod tests {
         assert_eq!(
             parse_rustc_host("host:   x86_64-unknown-linux-gnu  \n"),
             Some("x86_64-unknown-linux-gnu".to_owned())
+        );
+    }
+
+    /// Render a direct-version refusal exactly as `run_metadata_checked`
+    /// produces it for an observed `cargo --version` token.
+    fn version_refusal(observed: &str) -> ScopeError {
+        if crate::cargo_version::is_supported_cargo_version(observed) {
+            panic!("{observed} is in the supported stable list");
+        }
+        ScopeError::UnsupportedCargoVersion {
+            program: PathBuf::from("/trusted/bin/cargo"),
+            observed: observed.to_owned(),
+            supported: crate::cargo_version::supported_cargo_versions(),
+        }
+    }
+
+    #[test]
+    fn scope_proof_refuses_every_version_outside_the_exact_stable_list() {
+        let supported = crate::cargo_version::SUPPORTED_STABLE_CARGO_VERSIONS;
+        assert!(
+            supported.contains(&"1.100.1"),
+            "the 1.100.1 baseline must stay in the exact stable list"
+        );
+        for supported_version in supported {
+            assert!(
+                crate::cargo_version::is_supported_cargo_version(supported_version),
+                "{supported_version} must be admitted"
+            );
+        }
+        // A beta spelling is never a supported stable release, regardless of
+        // how close its numeric core is to a listed version.
+        for refused in [
+            "1.99.0",
+            "1.100.0",
+            "1.100.1-beta.1",
+            "1.101.1",
+            "9.9.9-beta.5",
+            "1.102.0",
+        ] {
+            assert!(
+                !crate::cargo_version::is_supported_cargo_version(refused),
+                "{refused} must not be admitted by the exact stable list"
+            );
+            let error = version_refusal(refused);
+            assert_eq!(error.reason_code(), "unsupported-cargo-version");
+            let rendered = error.to_string();
+            assert!(
+                rendered.contains(&format!("observed cargo {refused}")),
+                "observed version must be named: {rendered}"
+            );
+            assert!(
+                rendered.contains(&crate::cargo_version::supported_cargo_versions()),
+                "supported list must be named: {rendered}"
+            );
+        }
+        assert_eq!(
+            crate::cargo_version::cargo_identity_version(
+                b"cargo 1.101.0-beta.5 (111443f3d 2026-11-05)\n"
+            )
+            .as_deref(),
+            Some("1.101.0-beta.5")
+        );
+        assert_eq!(
+            crate::cargo_version::cargo_identity_version(b"not-cargo\n"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scope_proof_refuses_a_beta_cargo_before_running_metadata() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let ws = write_workspace(dir.path());
+        let target = make_target(&ws);
+        // A fake Cargo that identifies itself as a Rust 1.101 beta. If the
+        // proof ran `metadata` it would create both marker files; the version
+        // gate must refuse before that.
+        let program = dir.path().join("cargo");
+        fs::write(
+            &program,
+            "#!/bin/sh\ncase \"$1\" in\n  --version) printf 'cargo 9.9.9-beta.5 (111443f3d 2026-11-05)\\n';;\n  *) exit 3;;\nesac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let invocation =
+            CargoInvocation::from_exact(&program, &ws, Vec::new(), clean_env()).unwrap();
+        let error = prove(&ScopeRequest {
+            target_root: &target,
+            invocation: &invocation,
+        })
+        .expect_err("a beta Cargo must not produce a scope proof");
+        let ScopeError::UnsupportedCargoVersion {
+            observed,
+            supported,
+            ..
+        } = &error
+        else {
+            panic!("expected a version refusal, got {error:?}");
+        };
+        assert_eq!(observed, "9.9.9-beta.5");
+        assert_eq!(supported, &crate::cargo_version::supported_cargo_versions());
+        assert!(
+            !ws.join("metadata.metadata-ran").exists(),
+            "metadata must not run for a refused Cargo version"
         );
     }
 

@@ -62,6 +62,20 @@ fn shared_cargo_version_parser_accepts_actual_hosted_output() {
     );
 }
 
+#[test]
+fn shared_modern_cargo_selection_uses_the_exact_stable_product_list() {
+    assert!(
+        ferun::cargo_version::is_supported_cargo_version("1.100.1"),
+        "the hosted baseline must stay in the exact stable list"
+    );
+    for refused in ["1.100.0", "1.101.1", "9.9.9-beta.5"] {
+        assert!(
+            !ferun::cargo_version::is_supported_cargo_version(refused),
+            "{refused} must not be admitted by the shared build-space selection"
+        );
+    }
+}
+
 #[cfg(not(windows))]
 #[test]
 fn shared_cargo_artifact_parser_accepts_actual_hosted_output() {
@@ -2260,17 +2274,46 @@ fn macos_modern_complete_lock_profile_keeps_debug_info_and_refuses_mutation() {
     // dedupe must refuse with zero operations. Debug evidence must survive the
     // refusal: a real nlink=1 unit-owned codegen object, RUST_BACKTRACE, and an
     // LLDB breakpoint must all resolve the fixture lib.rs source line.
-    let cargo =
-        match support::fixture::select_cargo(support::fixture::CargoLockEra::ModernCompleteTree) {
-            Ok(cargo) => cargo,
-            Err(error) => {
-                eprintln!(
-                    "LIMITATION: cannot exercise the modern complete-lock debug evidence: {error}"
-                );
-                return;
-            }
-        };
-    eprintln!("modern complete-lock fixture Cargo: {}", cargo.display());
+    let selected = match support::fixture::select_cargo_checked(
+        support::fixture::CargoLockEra::ModernCompleteTree,
+    ) {
+        Ok(selected) => selected,
+        Err(error) => {
+            eprintln!(
+                "LIMITATION: cannot exercise the modern complete-lock debug evidence: {error}"
+            );
+            return;
+        }
+    };
+    let cargo = selected.path.clone();
+    eprintln!(
+        "modern complete-lock fixture Cargo: {} ({}, explicit={})",
+        cargo.display(),
+        selected.identity.trim(),
+        selected.explicit
+    );
+    eprintln!(
+        "MODERN_CARGO_IDENTITY=cargo {}",
+        selected.token().unwrap_or("<unidentified>")
+    );
+    assert!(
+        selected
+            .token()
+            .is_some_and(ferun::cargo_version::is_supported_cargo_version),
+        "the modern fixture must measure an exact supported stable Cargo; observed {:?}",
+        selected.identity.trim()
+    );
+    if std::env::var_os("FERUN_FIXTURE_MODERN_CARGO").is_some() {
+        assert!(
+            selected.explicit,
+            "the explicit FERUN_FIXTURE_MODERN_CARGO must win over the ambient runner"
+        );
+        assert_eq!(
+            std::fs::canonicalize(&cargo).unwrap(),
+            std::fs::canonicalize(std::env::var_os("FERUN_FIXTURE_MODERN_CARGO").unwrap()).unwrap(),
+            "build-space must build with the exact explicit modern Cargo"
+        );
+    }
     let fixture = fixture_with_cargo("macos-modern-debuginfo", cargo);
     fixture
         .build_and_test_all()

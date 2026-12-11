@@ -58,7 +58,6 @@ const BINARY_ENV: &str = "FERUN_HOSTED_BINARY";
 const SOURCE_ROOT_ENV: &str = "FERUN_HOSTED_SOURCE_ROOT";
 const HOSTED_REQUEST_ENV: &str = "FERUN_HOSTED_SEED_PLATFORMS";
 const KEEP_ENV: &str = "FERUN_HOSTED_TEST_KEEP";
-const CARGO_VERSION: &str = "1.100.1";
 
 const FORBIDDEN_MOUNTS: &[&str] = &[
     "/",
@@ -647,17 +646,10 @@ fn hosted_binary() -> PathBuf {
 }
 
 fn assert_cargo_version(cargo: &Path) {
-    let output = common::command(cargo)
-        .arg("--version")
-        .output()
-        .unwrap_or_else(|error| panic!("run {} --version: {error}", cargo.display()));
-    assert_success(&output, "cargo --version");
-    let text = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(
-        text.split_whitespace().nth(1),
-        Some(CARGO_VERSION),
-        "{CARGO_ENV} must be a real Cargo {CARGO_VERSION} binary; got {:?}",
-        text.trim()
+    let observed = common::supported_cargo_identity(cargo);
+    eprintln!(
+        "hosted fixture: supported cargo {observed} at {}",
+        cargo.display()
     );
 }
 

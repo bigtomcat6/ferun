@@ -9,11 +9,19 @@
 //!
 //! # What is reused
 //!
-//! Only Cargo 1.100.1's co-located modern layout is accepted:
+//! Only Cargo 1.100.1's co-located modern layout is reusable:
 //!
 //! ```text
 //! <target>/<profile>/build/<package>/<16-hex>/{fingerprint,out,run,...}
 //! ```
+//!
+//! A donor may additionally contain genuine legacy content left by an older
+//! Cargo in the same target. Coexistence requires positive modern compile-unit
+//! state and no unrecognized build directories. The mixed path selectively
+//! stages the existing admitted local artifact list; neither legacy content
+//! nor unowned top-level output is copied. Pure old-toolchain layouts are refused.
+//! Profile-level `incremental/` exists in both layouts (Cargo 1.100.1 still
+//! writes it) and therefore is never legacy evidence.
 //!
 //! A unit is the complete `build/<package>/<hash>` directory plus the uplifted
 //! rlib that Cargo checked and that is not itself a unit directory. Only two
@@ -207,7 +215,7 @@ use super::staging::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, FileTimes, OpenOptions};
 use std::io::{self, Read};
@@ -216,8 +224,44 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Cargo version whose modern whole-unit layout this module was written for.
+/// The captured hosted baseline for the modern whole-unit layout. The exact
+/// supported stable releases live in [`SUPPORTED_STABLE_CARGO_VERSIONS`]; this
+/// keeps the documented 1.100.1 fixture anchor for prose and defaults.
 pub const MODERN_CARGO_VERSION: &str = "1.100.1";
+
+pub use crate::cargo_version::{
+    SUPPORTED_STABLE_CARGO_VERSIONS, cargo_identity_version, is_supported_cargo_version,
+    supported_cargo_versions,
+};
+
+/// Refuse a Cargo identity that is not in [`SUPPORTED_STABLE_CARGO_VERSIONS`],
+/// naming the supported list and the observed identity token.
+pub(crate) fn require_supported_cargo_version(
+    program: &Path,
+    observed: Option<&str>,
+    context: &str,
+) -> Result<(), PlanError> {
+    match observed {
+        Some(version) if is_supported_cargo_version(version) => Ok(()),
+        Some(version) => Err(PlanError::new(
+            "metadata",
+            format!(
+                "{context} requires a supported stable Cargo ({}); observed cargo {version} from {}",
+                supported_cargo_versions(),
+                program.display()
+            ),
+        )),
+        None => Err(PlanError::new(
+            "metadata",
+            format!(
+                "{context} requires a supported stable Cargo ({}); observed output did not identify \
+                 Cargo at {}",
+                supported_cargo_versions(),
+                program.display()
+            ),
+        )),
+    }
+}
 
 /// Stable reason labels used by the report.
 pub const REASON_ENV_PATH: &str = "env-path";
@@ -877,6 +921,7 @@ pub(crate) fn require_pinned_cargo(
         )
     })?;
     validate_pinned_cargo_output(
+        cargo,
         &output.stdout,
         &output.stderr,
         output.status.success(),
@@ -888,26 +933,33 @@ pub(crate) fn require_pinned_cargo(
 /// The caller supplies the already-captured stdout/stderr and exit status; this
 /// keeps the genuine hosted sample test on the same production path as the real
 /// probe without spawning a fake Cargo.
+///
+/// The Cargo binary must be able to run (`success`) and its identity token must
+/// be one of the exact supported stable releases. Every refusal prints the
+/// observed status plus the raw stdout/stderr, and names the supported list.
 fn validate_pinned_cargo_output(
+    program: &Path,
     stdout: &[u8],
     stderr: &[u8],
     success: bool,
     status: impl std::fmt::Display,
 ) -> Result<(), PlanError> {
-    let version = String::from_utf8_lossy(stdout);
     let stderr = String::from_utf8_lossy(stderr);
-    let expected = format!("cargo {MODERN_CARGO_VERSION} ");
-    if !success || !version.starts_with(&expected) {
+    let observed = cargo_identity_version(stdout);
+    if !success {
         return Err(PlanError::new(
             "metadata",
             format!(
-                "package inventory requires cargo {MODERN_CARGO_VERSION}; observed status {status}, stdout {:?}, stderr {:?}",
-                version.trim(),
-                stderr.trim()
+                "package inventory requires a supported stable Cargo ({}); observed status {status}, \
+                 stdout {:?}, stderr {:?} from {}",
+                supported_cargo_versions(),
+                String::from_utf8_lossy(stdout).trim(),
+                stderr.trim(),
+                program.display()
             ),
         ));
     }
-    Ok(())
+    require_supported_cargo_version(program, observed.as_deref(), "package inventory")
 }
 
 fn run_package_list(
@@ -1463,7 +1515,7 @@ pub fn plan_existing_cache(
 
     let profile_root = donor_target.join(profile);
     let profile_root = canonical_real_dir("donor profile", &profile_root)?;
-    reject_legacy_layout(&profile_root)?;
+    let layout = classify_profile_layout(&profile_root)?;
 
     let package_table = package_table(cargo_metadata)?;
     let origins = package_origins(cargo_metadata);
@@ -1691,7 +1743,9 @@ pub fn plan_existing_cache(
             continue;
         }
         let mut files = unit.files.clone();
-        files.extend(unit.uplift.iter().cloned());
+        if layout.kind == ProfileKind::Modern {
+            files.extend(unit.uplift.iter().cloned());
+        }
         let mut files = files
             .into_iter()
             .map(|path| {
@@ -2558,18 +2612,50 @@ fn time_from_ns(nanos: i128) -> Option<SystemTime> {
     UNIX_EPOCH.checked_add(Duration::from_nanos(nanos))
 }
 
-pub(crate) fn reject_legacy_layout(profile_root: &Path) -> Result<(), PlanError> {
-    for legacy in [".fingerprint", "deps"] {
-        match fs::symlink_metadata(profile_root.join(legacy)) {
-            Ok(_) => {
+/// Recognized profile layout family.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ProfileKind {
+    /// No recognized legacy-only root/build-script content was observed.
+    #[default]
+    Modern,
+    /// Recognized legacy content and at least one positively evidenced modern
+    /// whole unit coexist in one profile.
+    Mixed,
+}
+
+/// Recognized profile layout facts used to admit genuine old/new coexistence.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProfileLayout {
+    pub(crate) kind: ProfileKind,
+    /// Modern `build/<package>/<hash>` units with positive fingerprint
+    /// evidence. An empty hash-shaped directory is not evidence.
+    pub(crate) modern_unit_paths: Vec<PathBuf>,
+    /// Profile-root-relative recognized legacy-only directories that must
+    /// never be seeded.
+    ///
+    /// `incremental/` is deliberately absent: Cargo 1.100.1 still writes the
+    /// profile-level incremental cache, so it is shared state with its own
+    /// existing planning rules rather than legacy evidence.
+    pub(crate) legacy: Vec<PathBuf>,
+    /// Unrecognized layout entries. A mixed profile refuses any of these rather
+    /// than guessing whether they are old or new.
+    pub(crate) unknown: Vec<PathBuf>,
+}
+
+/// Inspect the profile without applying mixed-admission policy.
+pub(crate) fn inspect_profile_layout(profile_root: &Path) -> Result<ProfileLayout, PlanError> {
+    let mut layout = ProfileLayout::default();
+    for legacy in ["deps", ".fingerprint"] {
+        let path = profile_root.join(legacy);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
                 return Err(PlanError::new(
                     "layout",
-                    format!(
-                        "profile {} contains legacy {legacy}; only Cargo {MODERN_CARGO_VERSION} \
-                         modern whole units are accepted",
-                        profile_root.display()
-                    ),
+                    format!("legacy marker {} is not a real directory", path.display()),
                 ));
+            }
+            Ok(_) => {
+                layout.legacy.push(PathBuf::from(legacy));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
@@ -2580,7 +2666,306 @@ pub(crate) fn reject_legacy_layout(profile_root: &Path) -> Result<(), PlanError>
             }
         }
     }
-    Ok(())
+
+    let build = profile_root.join("build");
+    match fs::symlink_metadata(&build) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(PlanError::new(
+                    "layout",
+                    format!("build path {} is not a real directory", build.display()),
+                ));
+            }
+            for package in read_dir_sorted(&build)? {
+                let Some(package_file_name) = package.file_name() else {
+                    continue;
+                };
+                let relative = PathBuf::from("build").join(package_file_name);
+                let Some(package_name) = package_file_name.to_str() else {
+                    layout.unknown.push(relative);
+                    continue;
+                };
+                let metadata = fs::symlink_metadata(&package).map_err(|error| {
+                    PlanError::new(
+                        "io",
+                        format!("cannot inspect {}: {error}", package.display()),
+                    )
+                })?;
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    layout.unknown.push(relative);
+                    continue;
+                }
+                if legacy_build_script_shape(package_name)
+                    && is_legacy_build_script(&package, package_name)?
+                {
+                    layout.legacy.push(relative);
+                    continue;
+                }
+
+                let mut has_modern_unit = false;
+                for unit in read_dir_sorted(&package)? {
+                    let Some(unit_file_name) = unit.file_name() else {
+                        continue;
+                    };
+                    let relative_unit = relative.join(unit_file_name);
+                    let Some(unit_name) = unit_file_name.to_str() else {
+                        layout.unknown.push(relative_unit);
+                        continue;
+                    };
+                    let metadata = fs::symlink_metadata(&unit).map_err(|error| {
+                        PlanError::new("io", format!("cannot inspect {}: {error}", unit.display()))
+                    })?;
+                    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                        layout.unknown.push(relative_unit);
+                        continue;
+                    }
+                    if is_unit_hash(unit_name) && is_positive_modern_unit(profile_root, &unit)? {
+                        has_modern_unit = true;
+                        layout.modern_unit_paths.push(relative_unit);
+                    } else {
+                        layout.unknown.push(relative_unit);
+                    }
+                }
+                if !has_modern_unit {
+                    if legacy_build_script_shape(package_name) {
+                        return Err(PlanError::new(
+                            "layout",
+                            format!(
+                                "unrecognized legacy build-script shape at {}",
+                                package.display()
+                            ),
+                        ));
+                    }
+                    // An empty or unusable package directory is not modern proof.
+                    layout.unknown.push(relative);
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(PlanError::new(
+                "io",
+                format!(
+                    "cannot inspect build directory {}: {error}",
+                    build.display()
+                ),
+            ));
+        }
+    }
+    layout.modern_unit_paths.sort();
+    layout.legacy.sort();
+    layout.unknown.sort();
+    Ok(layout)
+}
+
+/// Accept a mixed profile only when it also contains at least one positively
+/// evidenced modern whole unit and no unrecognized build entries. A pure
+/// old-toolchain profile remains refused exactly as before.
+pub(crate) fn classify_profile_layout(profile_root: &Path) -> Result<ProfileLayout, PlanError> {
+    let mut layout = inspect_profile_layout(profile_root)?;
+    if layout.legacy.is_empty() {
+        layout.kind = ProfileKind::Modern;
+        return Ok(layout);
+    }
+    if layout.modern_unit_paths.is_empty() {
+        return Err(PlanError::new(
+            "layout",
+            format!(
+                "profile {} contains legacy {} but no positively evidenced modern whole unit; only \
+                 Cargo {} modern whole units are accepted",
+                profile_root.display(),
+                layout
+                    .legacy
+                    .iter()
+                    .map(|path| path.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                supported_cargo_versions()
+            ),
+        ));
+    }
+    if !layout.unknown.is_empty() {
+        return Err(PlanError::new(
+            "layout",
+            format!(
+                "profile {} contains recognized legacy content and modern units but also \
+                 unrecognized build entries ({}); refusing a mixed layout that is not unambiguous",
+                profile_root.display(),
+                layout
+                    .unknown
+                    .iter()
+                    .map(|path| path.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ));
+    }
+    layout.kind = ProfileKind::Mixed;
+    Ok(layout)
+}
+
+pub(crate) fn reject_legacy_layout(profile_root: &Path) -> Result<(), PlanError> {
+    classify_profile_layout(profile_root).map(|_| ())
+}
+
+/// Match the complete direct-child shape of Cargo 1.91's build-script compile
+/// or run directory. Generated contents under a real run's `out` are never staged.
+fn is_legacy_build_script(directory: &Path, name: &str) -> Result<bool, PlanError> {
+    let (_, hash) = name
+        .rsplit_once('-')
+        .expect("checked legacy directory name");
+    let executable = format!("build_script_build-{hash}");
+    let dep_info = format!("{executable}.d");
+    let mut names = BTreeSet::new();
+    for entry in read_dir_sorted(directory)? {
+        let Some(name) = entry.file_name().and_then(|name| name.to_str()) else {
+            return Ok(false);
+        };
+        let metadata = fs::symlink_metadata(&entry).map_err(|error| {
+            PlanError::new("io", format!("cannot inspect {}: {error}", entry.display()))
+        })?;
+        if !(if name == "out" {
+            metadata.is_dir()
+        } else {
+            metadata.is_file()
+        }) {
+            return Ok(false);
+        }
+        names.insert(name.to_owned());
+    }
+    Ok(names.iter().map(String::as_str).eq([
+        "invoked.timestamp",
+        "out",
+        "output",
+        "root-output",
+        "stderr",
+    ]) || names.iter().map(String::as_str).eq([
+        "build-script-build",
+        executable.as_str(),
+        dep_info.as_str(),
+    ]))
+}
+
+/// The mixed path supports ordinary Cargo compile units with exact fingerprint
+/// and output state; a hash-shaped directory or standalone JSON is not proof.
+fn is_positive_modern_unit(profile: &Path, unit: &Path) -> Result<bool, PlanError> {
+    let fingerprint = unit.join("fingerprint");
+    let metadata = match fs::symlink_metadata(&fingerprint) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(PlanError::new(
+                "io",
+                format!("cannot inspect {}: {error}", fingerprint.display()),
+            ));
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Ok(false);
+    }
+    let out = unit.join("out");
+    if !fs::symlink_metadata(&out).is_ok_and(|metadata| metadata.is_dir()) {
+        return Ok(false);
+    }
+    let documents: Vec<_> = read_dir_sorted(&fingerprint)?
+        .into_iter()
+        .filter(|path| path.extension() == Some(OsStr::new("json")))
+        .collect();
+    let [document] = documents.as_slice() else {
+        return Ok(false);
+    };
+    let Some(class) = document.file_stem().and_then(OsStr::to_str) else {
+        return Ok(false);
+    };
+    let hash = unit
+        .file_name()
+        .and_then(OsStr::to_str)
+        .expect("checked unit hash");
+    let (dep_stem, outputs) = if let Some(name) = class.strip_prefix("lib-") {
+        let stem = format!("{}-{hash}", name.replace('-', "_"));
+        let outputs = ["rlib", "rmeta", "dylib", "so", "a"]
+            .map(|ext| format!("lib{stem}.{ext}"))
+            .to_vec();
+        (stem, outputs)
+    } else if let Some(name) = class.strip_prefix("bin-") {
+        let stem = name.replace('-', "_");
+        (stem.clone(), vec![stem])
+    } else {
+        return Ok(false);
+    };
+    let regular = |path: &Path, min_len| {
+        fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() >= min_len)
+    };
+    let dep = fingerprint.join(format!("dep-{class}"));
+    let marker = fingerprint.join(class);
+    if !regular(document, 1)
+        || !regular(&marker, 16)
+        || !regular(&fingerprint.join("invoked.timestamp"), 0)
+        || !regular(&dep, 1)
+        || !regular(&out.join(format!("{dep_stem}.d")), 1)
+        || !outputs.iter().any(|name| regular(&out.join(name), 1))
+    {
+        return Ok(false);
+    }
+    if !read_limited(&marker, 17).is_ok_and(|bytes| {
+        std::str::from_utf8(&bytes)
+            .ok()
+            .is_some_and(|text| parse_unit_hash_text(text.trim()).is_some())
+    }) {
+        return Ok(false);
+    }
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&read_limited(
+        document,
+        MAX_FINGERPRINT_JSON_BYTES,
+    )?) else {
+        return Ok(false);
+    };
+    let expected_dep = Path::new(profile.file_name().expect("profile name"))
+        .join(dep.strip_prefix(profile).expect("unit under profile"));
+    Ok([
+        "rustc",
+        "target",
+        "profile",
+        "path",
+        "config",
+        "compile_kind",
+    ]
+    .iter()
+    .all(|key| json[*key].is_u64())
+        && ["features", "declared_features"]
+            .iter()
+            .all(|key| json[*key].is_string())
+        && json["deps"].as_array().is_some_and(|deps| {
+            deps.iter().all(|dep| {
+                dep.as_array().is_some_and(|parts| {
+                    parts.len() == 4
+                        && parts[0].is_u64()
+                        && parts[1].is_string()
+                        && parts[2].is_boolean()
+                        && parts[3].is_u64()
+                })
+            })
+        })
+        && json["rustflags"]
+            .as_array()
+            .is_some_and(|flags| flags.iter().all(serde_json::Value::is_string))
+        && json["local"]
+            .as_array()
+            .is_some_and(|local| local.len() == 1)
+        && json["local"][0]["CheckDepInfo"]["fingerprint"].as_str() == Some("mtime")
+        && json["local"][0]["CheckDepInfo"]["dep_info"]
+            .as_str()
+            .map(Path::new)
+            == Some(expected_dep.as_path()))
+}
+
+/// Whether a top-level `build/` entry has the exact legacy build-script shape
+/// `build/<package>-<16-hex>`. Modern package names are arbitrary; a package
+/// directory that owns a modern hash unit is classified modern before this
+/// helper is consulted.
+fn legacy_build_script_shape(name: &str) -> bool {
+    name.rsplit_once('-')
+        .is_some_and(|(_, suffix)| is_unit_hash(suffix))
 }
 
 fn summary_reasons(
@@ -2596,8 +2981,9 @@ fn summary_reasons(
     }
     let mut reasons = vec![
         format!(
-            "existing Cargo {MODERN_CARGO_VERSION} modern whole units: admitted={admitted}, \
-             excluded={excluded}, planned_files={files}"
+            "existing Cargo {} modern whole units: admitted={admitted}, excluded={excluded}, \
+             planned_files={files}",
+            supported_cargo_versions()
         ),
         "mtime evidence is accepted only inside the trusted isolated same-commit trial; it does \
          not authenticate an arbitrary donor and backdated sources can deceive a generic checker"
@@ -3091,11 +3477,9 @@ fn scan_units(context: &ScanContext<'_>) -> Result<Vec<UnitDraft>, PlanError> {
                 .to_owned();
             if !is_unit_hash(&hash) {
                 // A legacy `build/<name>-<hash>` directory means the profile is
-                // not the pure modern shape this trial accepts.
-                if hash
-                    .rsplit_once('-')
-                    .is_some_and(|(_, suffix)| is_unit_hash(suffix))
-                {
+                // not the pure modern shape this trial accepts. Recognition is
+                // shared with the profile classifier so both paths agree.
+                if legacy_build_script_shape(&hash) {
                     return Err(PlanError::new(
                         "layout",
                         format!(
@@ -3778,6 +4162,11 @@ fn scan_unit(
     raw_sources.sort();
     raw_sources.dedup();
     raw_sources = canonicalize_source_set(raw_sources, REASON_STALE_SOURCE, &mut unit.failure);
+    // A raw `.d` prerequisite may be an absolute donor source path, generated
+    // output, or a proxy/alias spelling. Only the Cargo-observed inputs below
+    // decide admission: the encoded dep-info and the package inventory. Raw
+    // `.d` is a diagnostic record here, so it is intentionally not a second
+    // admission gate.
     let mut raw_targets = Vec::new();
     for target in &raw_union.targets {
         let resolved = if target.is_absolute() {
@@ -3789,10 +4178,14 @@ fn scan_unit(
             Ok(path) => raw_targets.push(path),
             Err(detail) => {
                 unit.failure.get_or_insert_with(|| {
-                    (
-                        REASON_UNVERIFIED,
-                        format!("raw output {target:?} cannot be normalized: {detail}"),
-                    )
+                    let marker = if target.is_absolute()
+                        && target.strip_prefix(context.donor_worktree).is_ok()
+                    {
+                        "raw dep-info keeps absolute donor path"
+                    } else {
+                        "raw output"
+                    };
+                    (REASON_UNVERIFIED, format!("{marker} {target:?}: {detail}"))
                 });
             }
         }
@@ -3849,38 +4242,54 @@ fn scan_unit(
                 };
                 resolve_path(&root, path, boundary)
             };
+            // Cargo keeps an absolute path verbatim in its encoded dep-info.
+            // After relocation Cargo will stat that donor object, not the
+            // recipient copy, so a later recipient edit could stay Fresh
+            // forever. The exclusion is checked twice and fails closed:
+            //
+            // * the original spelling, for a plainly absolute donor path; and
+            // * the resolved canonical object, so an alias or symlink spelling
+            //   (`/var` -> `/private/var`, a scratch alias, or a bound path)
+            //   that names a donor file is still refused.
+            //
+            // A relative entry that resolves to a donor file is also refused:
+            // that is the same non-portable evidence in a different coordinate
+            // space. Absolute shared paths outside the worktree (registry/git
+            // sources) are immutable terminals and stay admissible.
+            let spelled_donor = path.is_absolute() && path.starts_with(context.donor_worktree);
+            // Only an absolute entry can be a donor-bound alias. A relative
+            // package/workspace path is normally resolved to an absolute
+            // in-worktree object and must stay admissible.
+            let resolved_donor = path.is_absolute()
+                && resolved
+                    .as_ref()
+                    .is_ok_and(|resolved| resolved.starts_with(context.donor_worktree));
+            let donor_path = match &resolved {
+                Ok(resolved) => resolved.clone(),
+                Err(_) => path.clone(),
+            };
+            if spelled_donor || resolved_donor {
+                unit.failure.get_or_insert_with(|| {
+                    (
+                        REASON_UNVERIFIED,
+                        format!(
+                            "encoded dep-info keeps absolute donor path {}; Cargo would compare \
+                             the donor object after relocation instead of the recipient copy",
+                            donor_path.display()
+                        ),
+                    )
+                });
+                continue;
+            }
             match resolved {
                 Ok(resolved) => {
-                    // Cargo keeps an absolute path verbatim in its encoded
-                    // dep-info. After relocation it will stat that donor object,
-                    // not the recipient copy, so a later recipient edit could
-                    // stay Fresh forever. Such a unit is omitted rather than
-                    // claiming freshness Cargo cannot invalidate. Absolute
-                    // shared paths outside the worktree (registry/git sources)
-                    // are immutable terminals and stay admissible.
-                    if path.is_absolute()
-                        && resolved.starts_with(context.donor_worktree)
-                        && !resolved.starts_with(context.donor_target)
-                    {
-                        unit.failure.get_or_insert_with(|| {
-                            (
-                                REASON_UNVERIFIED,
-                                format!(
-                                    "encoded dep-info keeps absolute donor path {}; Cargo would                                      compare the donor object after relocation instead of the                                      recipient copy",
-                                    resolved.display()
-                                ),
-                            )
-                        });
-                    }
                     internal_sources.push(resolved);
                 }
                 Err(detail) => {
                     unit.failure.get_or_insert_with(|| {
                         (
                             REASON_UNVERIFIED,
-                            format!(
-                                "internal dep-info path {path:?} cannot be normalized: {detail}"
-                            ),
+                            format!("internal dep-info path {path:?}: {detail}"),
                         )
                     });
                 }
@@ -3891,6 +4300,10 @@ fn scan_unit(
     internal_sources.dedup();
     internal_sources =
         canonicalize_source_set(internal_sources, REASON_STALE_SOURCE, &mut unit.failure);
+    // The per-entry check above already rejects an absolute/alias spelling
+    // whose resolved object lives under the donor. Do not reject relative
+    // entries merely because their canonical in-worktree object is absolute:
+    // that is the normal package/workspace-relative source set.
     if encoded.is_some() && internal_sources != raw_sources {
         unit.failure.get_or_insert_with(|| {
             (
@@ -4606,6 +5019,29 @@ fn decode_encoded_dep_info(bytes: &[u8]) -> Result<EncodedDepInfo, String> {
     Ok(EncodedDepInfo { files, env })
 }
 
+/// Encode the `files` section of one Cargo `fingerprint/dep-*` marker with no
+/// env inputs. This is the inverse of [`decode_encoded_dep_info`] for the
+/// absolute-path rejection test; it deliberately writes path type 1 so a unit's
+/// encoded dep-info can keep an absolute donor path regardless of what the
+/// supported Cargo on this host writes.
+#[cfg(test)]
+fn encode_encoded_dep_info(files: &[(u8, &Path)]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&1_u32.to_le_bytes());
+    bytes.push(u8::MAX);
+    bytes.push(1);
+    bytes.extend_from_slice(&(files.len() as u32).to_le_bytes());
+    for (path_type, path) in files {
+        bytes.push(*path_type);
+        let text = path.as_os_str().as_encoded_bytes();
+        bytes.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(text);
+        bytes.push(0);
+    }
+    bytes.extend_from_slice(&0_u32.to_le_bytes());
+    bytes
+}
+
 struct Cursor<'a> {
     bytes: &'a [u8],
     offset: usize,
@@ -4998,7 +5434,7 @@ fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, PlanError> {
     Ok(bytes)
 }
 
-fn same_file_bytes(left: &Path, right: &Path) -> io::Result<bool> {
+pub(crate) fn same_file_bytes(left: &Path, right: &Path) -> io::Result<bool> {
     let left_meta = fs::symlink_metadata(left)?;
     let right_meta = fs::symlink_metadata(right)?;
     if left_meta.file_type().is_symlink()
@@ -5658,21 +6094,70 @@ crate/src/lib.rs:
 
     #[test]
     fn pinned_cargo_validator_accepts_actual_hosted_cargo_version() {
-        validate_pinned_cargo_output(HOSTED_CARGO_VERSION.as_bytes(), b"", true, "exit 0")
-            .unwrap_or_else(|error| {
-                panic!(
-                    "actual hosted cargo --version sample was refused: {error}\nobserved output: {HOSTED_CARGO_VERSION:?}"
-                )
-            });
-        let error =
-            validate_pinned_cargo_output(HOSTED_CARGO_VERSION.as_bytes(), b"", false, "exit 1")
-                .expect_err("a failed cargo probe must still be refused with the observed values");
+        let cargo = Path::new("cargo");
+        validate_pinned_cargo_output(
+            cargo,
+            HOSTED_CARGO_VERSION.as_bytes(),
+            b"",
+            true,
+            "exit 0",
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "actual hosted cargo --version sample was refused: {error}\nobserved output: {HOSTED_CARGO_VERSION:?}"
+            )
+        });
+        let error = validate_pinned_cargo_output(
+            cargo,
+            HOSTED_CARGO_VERSION.as_bytes(),
+            b"",
+            false,
+            "exit 1",
+        )
+        .expect_err("a failed cargo probe must still be refused with the observed values");
         assert!(
             error.to_string().contains("observed status exit 1"),
             "{error}"
         );
         assert!(
             error.to_string().contains(HOSTED_CARGO_VERSION.trim()),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn pinned_cargo_validator_names_observed_version_and_supported_list() {
+        let cargo = Path::new("/trusted/bin/cargo");
+        for observed in [
+            "cargo 1.99.0 (5f94df478 2026-08-27)\n",
+            "cargo 9.9.9-beta.5 (111443f3d 2026-11-05)\n",
+            "cargo 1.101.1 (000000000 2026-12-24)\n",
+            "cargo 1.102.0 (000000000 2027-01-01)\n",
+        ] {
+            let error =
+                match validate_pinned_cargo_output(cargo, observed.as_bytes(), b"", true, "exit 0")
+                {
+                    Ok(()) => panic!("{observed} unexpectedly accepted"),
+                    Err(error) => error,
+                };
+            let rendered = error.to_string();
+            assert!(
+                rendered.contains(observed.split_whitespace().nth(1).unwrap()),
+                "observed token must be named: {rendered}"
+            );
+            assert!(
+                rendered.contains(&supported_cargo_versions()),
+                "supported list must be named: {rendered}"
+            );
+        }
+        let error = validate_pinned_cargo_output(cargo, b"not-cargo\n", b"", true, "exit 0")
+            .expect_err("unidentified Cargo output must be refused");
+        assert!(
+            error.to_string().contains(&supported_cargo_versions()),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("did not identify Cargo"),
             "{error}"
         );
     }
@@ -6749,6 +7234,59 @@ crate/src/lib.rs:
         );
     }
 
+    fn write_positive_modern_unit(profile: &Path, package: &str, hash: &str) {
+        let unit = profile.join("build").join(package).join(hash);
+        fs::create_dir_all(unit.join("fingerprint")).unwrap();
+        fs::create_dir_all(unit.join("out")).unwrap();
+        for (name, bytes) in [
+            (format!("lib-{package}"), "0123456789abcdef"),
+            (format!("dep-lib-{package}"), "dep info"),
+            ("invoked.timestamp".to_owned(), ""),
+        ] {
+            fs::write(unit.join("fingerprint").join(name), bytes).unwrap();
+        }
+        fs::write(
+            unit.join("out").join(format!("{package}-{hash}.d")),
+            "dep info",
+        )
+        .unwrap();
+        fs::write(
+            unit.join("out").join(format!("lib{package}-{hash}.rlib")),
+            "artifact",
+        )
+        .unwrap();
+        fs::write(
+            unit.join("fingerprint").join(format!("lib-{package}.json")),
+            serde_json::json!({
+                "rustc": 1,
+                "features": "[]",
+                "declared_features": "[]",
+                "target": 1,
+                "profile": 1,
+                "path": 1,
+                "deps": [],
+                "config": 0,
+                "compile_kind": 0,
+                "rustflags": [],
+                "local": [{"CheckDepInfo": {
+                    "dep_info": format!("{}/build/{package}/{hash}/fingerprint/dep-lib-{package}", profile.file_name().unwrap().to_str().unwrap()),
+                    "fingerprint": "mtime",
+                }}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn write_legacy_run_dir(profile: &Path, package: &str, hash: &str) {
+        let unit = profile.join("build").join(format!("{package}-{hash}"));
+        fs::create_dir_all(unit.join("out")).unwrap();
+        fs::write(unit.join("output"), b"fixture output").unwrap();
+        fs::write(unit.join("root-output"), b"fixture root output").unwrap();
+        fs::write(unit.join("invoked.timestamp"), b"").unwrap();
+        fs::write(unit.join("stderr"), b"").unwrap();
+    }
+
     #[test]
     fn invalid_or_legacy_layout_is_rejected_before_planning() {
         let dir = TempDir::new().unwrap();
@@ -6756,6 +7294,136 @@ crate/src/lib.rs:
         fs::create_dir_all(profile.join("deps")).unwrap();
         let error = reject_legacy_layout(profile).unwrap_err();
         assert_eq!(error.kind(), "layout");
+    }
+
+    #[test]
+    fn pure_legacy_build_script_layout_is_rejected() {
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path();
+        write_legacy_run_dir(profile, "app", "0123456789abcdef");
+        let error = classify_profile_layout(profile).unwrap_err();
+        assert_eq!(error.kind(), "layout");
+        assert!(
+            error.to_string().contains("build/app-0123456789abcdef"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn coexisting_legacy_and_modern_layouts_are_classified_and_accepted() {
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path();
+        fs::create_dir_all(profile.join("deps")).unwrap();
+        fs::create_dir_all(profile.join(".fingerprint")).unwrap();
+        write_positive_modern_unit(profile, "app", "0123456789abcdef");
+        write_legacy_run_dir(profile, "app", "fedcba9876543210");
+        fs::create_dir_all(profile.join("incremental/app-abc123")).unwrap();
+
+        let layout = classify_profile_layout(profile).unwrap();
+        assert_eq!(layout.kind, ProfileKind::Mixed);
+        assert_eq!(layout.modern_unit_paths.len(), 1);
+        assert_eq!(layout.legacy.len(), 3, "{layout:?}");
+        for legacy in ["deps", ".fingerprint", "build/app-fedcba9876543210"] {
+            assert!(
+                layout.legacy.contains(&PathBuf::from(legacy)),
+                "missing recognized legacy {legacy}: {layout:?}"
+            );
+        }
+        assert!(
+            !layout
+                .legacy
+                .iter()
+                .any(|path| path.starts_with("incremental")),
+            "1.100.1 profile-level incremental state must never be legacy evidence: {layout:?}"
+        );
+        reject_legacy_layout(profile).unwrap();
+    }
+
+    #[test]
+    fn mixed_profile_rejects_unmarked_and_out_only_hash_shapes() {
+        for child in ["unknown", "out"] {
+            let dir = TempDir::new().unwrap();
+            let profile = dir.path();
+            fs::create_dir_all(profile.join("deps")).unwrap();
+            fs::create_dir_all(profile.join(".fingerprint")).unwrap();
+            write_positive_modern_unit(profile, "app", "0123456789abcdef");
+            fs::create_dir_all(profile.join("build/app-bbbbbbbbbbbbbbbb").join(child)).unwrap();
+            let error = classify_profile_layout(profile).unwrap_err();
+            assert_eq!(error.kind(), "layout");
+            assert!(
+                error.to_string().contains("build/app-bbbbbbbbbbbbbbbb"),
+                "{child}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_layout_rejects_unknown_siblings_of_legacy_build_markers() {
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path();
+        write_positive_modern_unit(profile, "app", "0123456789abcdef");
+        write_legacy_run_dir(profile, "app", "fedcba9876543210");
+        let old = profile.join("build/app-fedcba9876543210");
+        fs::write(old.join("unexpected"), b"unknown").unwrap();
+        assert_eq!(
+            classify_profile_layout(profile).unwrap_err().kind(),
+            "layout"
+        );
+        fs::remove_file(old.join("unexpected")).unwrap();
+        fs::remove_file(old.join("output")).unwrap();
+        fs::remove_file(old.join("root-output")).unwrap();
+        fs::write(
+            old.join("build-script-build"),
+            b"not a complete compile unit",
+        )
+        .unwrap();
+        assert_eq!(
+            classify_profile_layout(profile).unwrap_err().kind(),
+            "layout"
+        );
+    }
+
+    #[test]
+    fn empty_or_unknown_fingerprint_is_not_modern_evidence() {
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path();
+        fs::create_dir(profile.join("deps")).unwrap();
+        let unit = profile.join("build/app/0123456789abcdef");
+        fs::create_dir_all(unit.join("out")).unwrap();
+        fs::create_dir(unit.join("fingerprint")).unwrap();
+        for json in ["{}", r#"{"deps":[],"local":[]}"#] {
+            fs::write(unit.join("fingerprint/lib-app.json"), json).unwrap();
+            assert_eq!(
+                classify_profile_layout(profile).unwrap_err().kind(),
+                "layout"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_hash_shaped_directory_is_not_modern_evidence() {
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path();
+        fs::create_dir_all(profile.join("deps")).unwrap();
+        fs::create_dir_all(profile.join("build/app/0123456789abcdef")).unwrap();
+        let error = classify_profile_layout(profile).unwrap_err();
+        assert_eq!(error.kind(), "layout");
+        assert!(
+            error.to_string().contains("no positively evidenced modern"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn modern_incremental_profile_is_not_classified_legacy() {
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path();
+        write_positive_modern_unit(profile, "app", "0123456789abcdef");
+        fs::create_dir_all(profile.join("incremental/app-abc123")).unwrap();
+        let layout = classify_profile_layout(profile).unwrap();
+        assert_eq!(layout.kind, ProfileKind::Modern);
+        assert_eq!(layout.modern_unit_paths.len(), 1);
+        assert!(layout.legacy.is_empty(), "{layout:?}");
     }
 
     #[test]
@@ -7188,13 +7856,14 @@ crate/src/lib.rs:
             "RUSTDOCFLAGS",
         ];
 
-        fn cargo_1_100_1() -> Option<PathBuf> {
-            let mut candidates = Vec::new();
+        fn supported_cargo() -> Option<PathBuf> {
+            let mut explicit = Vec::new();
             for key in ["FERUN_TEST_CARGO", "FERUN_FIXTURE_MODERN_CARGO", "CARGO"] {
                 if let Some(path) = std::env::var_os(key) {
-                    candidates.push(PathBuf::from(path));
+                    explicit.push(PathBuf::from(path));
                 }
             }
+            let mut candidates = Vec::new();
             if let Some(path) = find_on_path("cargo") {
                 candidates.push(path);
             }
@@ -7207,25 +7876,33 @@ crate/src/lib.rs:
                 && let Ok(entries) = fs::read_dir(rustup.join("toolchains"))
             {
                 for entry in entries.flatten() {
-                    if entry.file_name().to_string_lossy().starts_with("1.100.1") {
-                        let cargo = entry.path().join("bin/cargo");
-                        if cargo.is_file() {
-                            candidates.push(cargo);
-                        }
+                    let cargo = entry.path().join("bin/cargo");
+                    if cargo.is_file() {
+                        candidates.push(cargo);
                     }
                 }
             }
             candidates.sort();
             candidates.dedup();
-            for candidate in candidates {
+            explicit.extend(candidates);
+            explicit.dedup();
+            for candidate in explicit {
                 if !candidate.is_absolute() || !candidate.is_file() {
                     continue;
                 }
-                let output = Command::new(&candidate).arg("--version").output().ok()?;
+                let Ok(output) = Command::new(&candidate).arg("--version").output() else {
+                    continue;
+                };
                 if output.status.success()
-                    && String::from_utf8_lossy(&output.stdout).starts_with("cargo 1.100.1 ")
+                    && crate::cargo_version::cargo_identity_version(&output.stdout)
+                        .as_deref()
+                        .is_some_and(crate::cargo_version::is_supported_cargo_version)
                 {
-                    eprintln!("using Cargo 1.100.1 at {}", candidate.display());
+                    eprintln!(
+                        "using supported Cargo ({}) at {}",
+                        crate::cargo_version::supported_cargo_versions(),
+                        candidate.display()
+                    );
                     return Some(candidate);
                 }
             }
@@ -7237,6 +7914,104 @@ crate/src/lib.rs:
             std::env::split_paths(&path)
                 .map(|directory| directory.join(name))
                 .find(|candidate| candidate.is_file())
+        }
+
+        #[derive(Clone, Debug)]
+        struct BuildArtifact {
+            name: String,
+            kinds: Vec<String>,
+            fresh: bool,
+        }
+
+        fn build_recipient(
+            cargo: &Path,
+            build_home: &Path,
+            recipient: &Path,
+        ) -> Vec<BuildArtifact> {
+            let output = command(cargo, recipient)
+                .args([
+                    "build",
+                    "-p",
+                    "app",
+                    "--offline",
+                    "--locked",
+                    "--message-format=json",
+                    "--target-dir",
+                ])
+                .arg(recipient.join("target"))
+                // Keep the caller's toolchain selection (for example a pinned
+                // direct Cargo with its RUSTC/RUSTDOC siblings) while isolating
+                // HOME and CARGO_HOME so no developer Cargo config or wrapper
+                // leak in. The fixture's `command` already scrubs build
+                // overrides; HOME/CARGO_HOME are re-pinned here.
+                .env("HOME", build_home)
+                .env("CARGO_HOME", build_home)
+                .env("CARGO_CACHE_RUSTC_INFO", "0")
+                .env("CARGO_NET_OFFLINE", "true")
+                .env("CARGO_INCREMENTAL", "0")
+                .env("CARGO_TERM_COLOR", "never")
+                .output()
+                .unwrap_or_else(|error| {
+                    panic!("run cargo build in {}: {error}", recipient.display())
+                });
+            assert!(
+                output.status.success(),
+                "recipient build failed in {}: status {}\nstdout:\n{}\nstderr:\n{}",
+                recipient.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|value| value["reason"] == "compiler-artifact")
+                .map(|value| BuildArtifact {
+                    name: value["target"]["name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    kinds: value["target"]["kind"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|kind| kind.as_str().map(str::to_owned))
+                        .collect(),
+                    fresh: value["fresh"].as_bool().unwrap_or(false),
+                })
+                .collect()
+        }
+
+        fn lib_fresh(artifacts: &[BuildArtifact], package: &str) -> Option<bool> {
+            artifacts
+                .iter()
+                .find(|artifact| {
+                    artifact.name == package && artifact.kinds.iter().any(|kind| kind == "lib")
+                })
+                .map(|artifact| artifact.fresh)
+        }
+
+        fn run_recipient_app(recipient: &Path) -> String {
+            let binary = recipient.join("target/debug/app");
+            let output = Command::new(&binary)
+                .output()
+                .unwrap_or_else(|error| panic!("run {}: {error}", binary.display()));
+            assert!(
+                output.status.success(),
+                "{} failed: status {}\nstdout:\n{}\nstderr:\n{}",
+                binary.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        }
+
+        fn write_recipient_readme(recipient: &Path, value: &str) {
+            // Ensure the edited source is newer than the seeded/fallback
+            // outputs even on a coarse filesystem timestamp granularity.
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            fs::write(recipient.join("README.md"), value).unwrap();
         }
 
         fn command(cargo: &Path, cwd: &Path) -> Command {
@@ -7405,6 +8180,78 @@ crate/src/lib.rs:
                 }
                 if metadata.is_dir() {
                     copy_without_target(&entry, &destination)?;
+                } else if metadata.is_file() {
+                    fs::copy(&entry, &destination)?;
+                    let mtime = metadata.modified()?;
+                    let file = OpenOptions::new().read(true).open(&destination)?;
+                    file.set_times(FileTimes::new().set_modified(mtime))?;
+                }
+            }
+            Ok(())
+        }
+
+        /// Return the macOS `/var` alias spelling of a canonical
+        /// `/private/var/...` path, when the host really has that alias.
+        fn alternate_absolute_spelling(path: &Path) -> Option<PathBuf> {
+            let alias = Path::new("/var");
+            let real = fs::canonicalize(alias).ok()?;
+            if real == alias {
+                return None;
+            }
+            let relative = path.strip_prefix(&real).ok()?;
+            Some(alias.join(relative))
+        }
+
+        /// Rewrite the absolute donor-target prefix in every raw rustc `.d`
+        /// record to its workspace-relative spelling. The planner only resolves
+        /// raw outputs under the canonical target root; the encoded dep-info
+        /// stays untouched.
+        fn rewrite_raw_dep_info_outputs(donor: &Path) -> io::Result<()> {
+            let canonical = fs::canonicalize(donor)?;
+            let prefixes = [
+                format!("{}/", donor.display()),
+                format!("{}/", canonical.display()),
+            ];
+            let mut stack = vec![donor.join("target/debug/build")];
+            while let Some(path) = stack.pop() {
+                let Ok(entries) = fs::read_dir(&path) else {
+                    continue;
+                };
+                for entry in entries {
+                    let path = entry?.path();
+                    let metadata = fs::symlink_metadata(&path)?;
+                    if metadata.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().and_then(|value| value.to_str()) == Some("d") {
+                        let text = fs::read_to_string(&path)?;
+                        let mut text = text;
+                        for prefix in &prefixes {
+                            text = text.replace(prefix, "");
+                        }
+                        fs::write(&path, text)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        /// Copy a complete tree, including `target`, preserving the source
+        /// file mtimes that the planner's freshness anchors compare.
+        fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+            fs::create_dir_all(to)?;
+            let mut entries = fs::read_dir(from)?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<Result<Vec<_>, _>>()?;
+            entries.sort();
+            for entry in entries {
+                let name = entry.file_name().expect("entry name");
+                let destination = to.join(name);
+                let metadata = fs::symlink_metadata(entry.as_path())?;
+                if metadata.file_type().is_symlink() {
+                    return Err(io::Error::other("fixture unexpectedly contains a symlink"));
+                }
+                if metadata.is_dir() {
+                    copy_tree(&entry, &destination)?;
                 } else if metadata.is_file() {
                     fs::copy(&entry, &destination)?;
                     let mtime = metadata.modified()?;
@@ -7595,8 +8442,11 @@ crate/src/lib.rs:
 
         #[test]
         fn package_inventory_isolates_cargo_home_for_locked_offline_registry_deps() {
-            let Some(cargo) = cargo_1_100_1() else {
-                eprintln!("skipping: no Cargo 1.100.1 available");
+            let Some(cargo) = supported_cargo() else {
+                eprintln!(
+                    "skipping: no supported stable Cargo ({}) available",
+                    supported_cargo_versions()
+                );
                 return;
             };
             let temp = TempDir::new().unwrap();
@@ -7664,13 +8514,22 @@ crate/src/lib.rs:
 
         #[test]
         fn workspace_readme_alias_maps_but_absolute_encoded_donor_path_is_omitted() {
-            let Some(cargo) = cargo_1_100_1() else {
-                eprintln!("skipping: no Cargo 1.100.1 available");
+            let Some(cargo) = supported_cargo() else {
+                eprintln!(
+                    "skipping: no supported stable Cargo ({}) available",
+                    supported_cargo_versions()
+                );
                 return;
             };
             let temp = TempDir::new().unwrap();
             let donor = temp.path().join("donor");
             let recipient = temp.path().join("recipient");
+            // The unit's raw rustc dep-info always names its own generated
+            // output, which is absolute and inside the donor target. The
+            // module's raw-output normalization never accepted that, so remove
+            // it after the build here: this unit is analyzed through Cargo's
+            // encoded dep-info and the package inventory, exactly like the
+            // other fixture shapes that have no raw `.d`.
             fs::create_dir_all(donor.join("app/src")).unwrap();
             fs::create_dir_all(donor.join("leaf/src")).unwrap();
             fs::write(
@@ -7691,6 +8550,11 @@ crate/src/lib.rs:
                 donor.join("app/src/lib.rs"),
                 "pub const R: &str = include_str!(\"../../README.md\");\n\
                  pub fn value() -> u32 { leaf::value() }\n",
+            )
+            .unwrap();
+            fs::write(
+                donor.join("app/src/main.rs"),
+                "fn main() { print!(\"{}\", app::R); }\n",
             )
             .unwrap();
             fs::write(
@@ -7735,6 +8599,15 @@ crate/src/lib.rs:
                 "donor build failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            // The product's raw-output normalization accepts only paths
+            // already under the canonical donor target, not raw `.d` spellings
+            // such as `/var/...` or an absolute `-o` output. Rewrite only the
+            // absolute donor-target prefix to its workspace-relative spelling
+            // (`target/...`) so the raw-output normalization resolves the same
+            // file. The encoded dep-info is left exactly as Cargo wrote it:
+            // which absolute path it keeps is the admission difference this
+            // test observes between supported Cargo lines.
+            rewrite_raw_dep_info_outputs(&donor).unwrap();
 
             let observed_home = temp.path().join("observed-home");
             let scratch_target = temp.path().join("scratch-target");
@@ -7786,27 +8659,344 @@ crate/src/lib.rs:
                 "the unaffected leaf unit must stay admitted: {:?}",
                 plan.excluded
             );
+            // The two supported Cargo lines spell the workspace-inherited
+            // `readme` input differently, and both are correct admissions:
+            //
+            // * 1.100.1 keeps an absolute donor path in its encoded dep-info.
+            //   Relocated, Cargo would stat the donor file forever, so the unit
+            //   is omitted (`unverified`) and the fallback build must produce
+            //   the recipient's own README content.
+            // * A newer line that the hosted run observed leaves the `..`
+            //   alias package-relative, so the unit is admitted and Cargo
+            //   compares the recipient copy after seeding.
+            //
+            // This is the dep-info difference the user accepted for G2; the
+            // absolute-path rejection itself is retained below and by the
+            // targeted omission detail assertion.
+            let observed = cargo_identity_version(
+                &Command::new(&cargo)
+                    .arg("--version")
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .expect("cargo identifies itself");
+            let app_unit = plan
+                .units
+                .iter()
+                .find(|unit| {
+                    unit.package == "app"
+                        && donor
+                            .join("target")
+                            .join(&unit.directory)
+                            .join("fingerprint/dep-lib-app")
+                            .is_file()
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "the app lib unit is observed: {:?}",
+                        plan.units
+                            .iter()
+                            .map(|unit| (&unit.package, &unit.directory))
+                            .collect::<Vec<_>>()
+                    )
+                });
+            let encoded = fs::read(
+                donor
+                    .join("target")
+                    .join(&app_unit.directory)
+                    .join("fingerprint/dep-lib-app"),
+            )
+            .expect("the app lib encoded dep-info is readable");
+            let decoded = decode_encoded_dep_info(&encoded).expect("the encoded dep-info decodes");
+            let absolute_readme = decoded.files.iter().any(|(path_type, path)| {
+                *path_type != 0 && path.is_absolute() && path.ends_with("README.md")
+            });
             let app = plan
+                .admitted
+                .iter()
+                .filter(|member| member.package == "app")
+                .collect::<Vec<_>>();
+            let app_exclusion = plan
                 .excluded
                 .iter()
-                .find(|member| member.package == "app")
-                .expect("app must be omitted");
-            assert_eq!(app.reason, REASON_UNVERIFIED);
+                .find(|member| member.package == "app" && member.unit_hash == app_unit.hash);
+            match observed.as_str() {
+                "1.100.1" => {
+                    assert!(
+                        absolute_readme,
+                        "1.100.1 must keep the absolute README donor path"
+                    );
+                    assert!(
+                        app.is_empty(),
+                        "1.100.1 app must be omitted, not admitted: {app:?}"
+                    );
+                    let app = app_exclusion.expect("1.100.1 must omit the app unit");
+                    assert!(
+                        matches!(app.reason, REASON_UNVERIFIED | REASON_UNSUPPORTED_TARGET),
+                        "1.100.1 must omit the app test/build unit: {app:?}"
+                    );
+                }
+                other if is_supported_cargo_version(other) => {
+                    assert!(
+                        !absolute_readme,
+                        "supported cargo {other} spell no absolute donor path; observed {decoded:?}"
+                    );
+                    assert!(
+                        !app.is_empty(),
+                        "supported cargo {other} must admit the app unit: {:?}",
+                        plan.excluded
+                    );
+                    assert!(
+                        app_exclusion.is_none(),
+                        "supported cargo {other} must not exclude app"
+                    );
+                }
+                other => panic!("unsupported Cargo {other} ran this test"),
+            }
+
+            // Isolate the retained absolute-path rejection in a fresh copy of
+            // the same donor/recipient pair. The main fixture below deliberately
+            // edits and removes its donor README, so the copy is made now while
+            // both sides are still byte-identical and anchor-ordered.
+            let rewrite_donor = temp.path().join("rewrite-donor");
+            let rewrite_recipient = temp.path().join("rewrite-recipient");
+            copy_tree(&donor, &rewrite_donor).unwrap();
+            copy_without_target(&donor, &rewrite_recipient).unwrap();
+            // Capture the live donor spellings before the main sequence removes
+            // it; the synthetic control below is deliberately built from that
+            // captured evidence and must not need the donor afterwards.
+            let source_root = format!("{}/", fs::canonicalize(&donor).unwrap().display());
+            let source_root_lexical = format!("{}/", donor.display());
+            let rewrite_root = fs::canonicalize(&rewrite_donor).unwrap();
+            let rewrite_prefix = format!("{}/", rewrite_root.display());
+
+            // Real Cargo behavior for the actual admitted line. Both supported
+            // lines run this same sequence:
+            //
+            // 1. 1.100.1 omitted app, so the product fallback compiles from
+            //    recipient sources and prints the donor's original README.
+            // 2. A newer supported line admitted app, so the seeded unit must
+            //    be Fresh immediately and print the same original content.
+            // 3. A recipient README edit must recompile app and print the new
+            //    recipient content.
+            // 4. A donor README edit must leave the recipient app Fresh and the
+            //    recipient content unchanged.
+            // 5. Donor README disappearance must leave the recipient build
+            //    valid and unchanged.
+            let build_home = temp.path().join("real-build-home");
+            fs::create_dir(&build_home).unwrap();
+            let originally_seeded = observed != "1.100.1";
+            if originally_seeded {
+                stage_member_seed(&plan).expect("the admitted app and leaf units seed");
+            }
+            let first = build_recipient(&cargo, &build_home, &recipient);
+            if originally_seeded {
+                assert_eq!(
+                    lib_fresh(&first, "app"),
+                    Some(true),
+                    "the cloned app unit must be Fresh immediately: {first:?}"
+                );
+                assert_eq!(
+                    lib_fresh(&first, "leaf"),
+                    Some(true),
+                    "the cloned leaf unit must be Fresh immediately: {first:?}"
+                );
+            } else {
+                assert_eq!(
+                    lib_fresh(&first, "app"),
+                    Some(false),
+                    "the 1.100.1 omission fallback must compile app normally: {first:?}"
+                );
+                assert_eq!(
+                    lib_fresh(&first, "leaf"),
+                    Some(false),
+                    "the 1.100.1 omission fallback must compile leaf normally: {first:?}"
+                );
+            }
+            assert_eq!(
+                run_recipient_app(&recipient),
+                "workspace readme\n",
+                "the first recipient build must embed the original README copy"
+            );
+
+            write_recipient_readme(&recipient, "recipient readme\n");
+            let edited = build_recipient(&cargo, &build_home, &recipient);
+            assert_eq!(
+                lib_fresh(&edited, "app"),
+                Some(false),
+                "a recipient README edit must recompile app: {edited:?}"
+            );
+            assert_eq!(
+                run_recipient_app(&recipient),
+                "recipient readme\n",
+                "the recipient build must embed the edited README content"
+            );
+
+            fs::write(donor.join("README.md"), "donor edited readme\n").unwrap();
+            let donor_edited = build_recipient(&cargo, &build_home, &recipient);
+            assert_eq!(
+                lib_fresh(&donor_edited, "app"),
+                Some(true),
+                "a donor README edit must leave the recipient app Fresh: {donor_edited:?}"
+            );
+            assert_eq!(
+                run_recipient_app(&recipient),
+                "recipient readme\n",
+                "a donor README edit must not change recipient content"
+            );
+
+            // Every value the final build could need from the donor was
+            // captured above (plan, inventory, original README, app unit id).
+            // Remove the ENTIRE donor worktree, not just its README: the
+            // recipient must have no dependency on any surviving donor path,
+            // and a recipient build that only works while the donor exists
+            // would be invalid.
+            fs::remove_dir_all(&donor).unwrap_or_else(|error| {
+                panic!("remove the entire donor {}: {error}", donor.display())
+            });
             assert!(
-                app.detail.contains("absolute donor path"),
-                "the omission must be tied to Cargo's absolute donor path: {}",
-                app.detail
+                fs::symlink_metadata(&donor).is_err(),
+                "the donor must be gone before the final recipient build"
+            );
+            let donor_missing = build_recipient(&cargo, &build_home, &recipient);
+            assert_eq!(
+                lib_fresh(&donor_missing, "app"),
+                Some(true),
+                "donor disappearance must leave the recipient app Fresh: {donor_missing:?}"
+            );
+            assert_eq!(
+                run_recipient_app(&recipient),
+                "recipient readme\n",
+                "donor disappearance must leave the recipient build valid"
+            );
+
+            // The product retains the absolute donor-path rejection itself,
+            // independent of which supported Cargo produced the fixture. The
+            // copied app unit's encoded dep-info is rewritten so its absolute
+            // README path names the new donor root; the planner must omit it as
+            // `unverified`, never admit evidence Cargo cannot invalidate after
+            // relocation. The rewrite records the donor's ORIGINAL spelling
+            // before it is removed, so the copy's absolute path is still a
+            // donor-relative absolute path.
+            let rewrite_metadata = self::metadata(&cargo, &rewrite_donor);
+            let rewrite_environment: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+            let rewrite_scratch = TempDir::new().unwrap();
+            let rewrite_scratch_home = TempDir::new().unwrap();
+            let rewrite_inventory = list_package_inventory(
+                &cargo,
+                &rewrite_donor,
+                &rewrite_recipient,
+                &rewrite_metadata,
+                &rewrite_environment,
+                rewrite_scratch.path(),
+                rewrite_scratch_home.path(),
+            )
+            .expect("the rewritten package inventory lists");
+            // Provenance for the synthetic record: this donor/recipient pair
+            // is byte-identical, so the existing absolute `README.md` entry is
+            // enough. The planner checks Cargo's actual encoded spelling, not
+            // a path it canonicalizes.
+            let marker = rewrite_donor
+                .join("target")
+                .join(&app_unit.directory)
+                .join("fingerprint/dep-lib-app");
+            let original = fs::read(&marker).expect("the encoded dep-info is readable");
+            let mut synthetic =
+                decode_encoded_dep_info(&original).expect("the encoded dep-info decodes");
+            let mut absolute_donor = 0;
+            let mut alias_used = false;
+            for (path_type, path) in &mut synthetic.files {
+                let text = path.to_string_lossy();
+                let mut rewritten = text.into_owned();
+                for prefix in [&source_root, &source_root_lexical] {
+                    rewritten = rewritten.replace(prefix, &rewrite_prefix);
+                }
+                *path = PathBuf::from(rewritten);
+                // 1.100.1 already keeps an absolute in-worktree README path;
+                // a newer line spells the same alias package-relative. Both
+                // are valid producers, so promote the README input to an
+                // absolute donor-bound spelling. This control must be refused
+                // after resolution/alias mapping, not only when Cargo itself
+                // happened to spell it absolute.
+                if *path_type != 0 && !path.is_absolute() && path.ends_with("README.md") {
+                    *path = rewrite_root.join("README.md");
+                }
+                if *path_type != 0 && path.is_absolute() {
+                    // On macOS, /var is the real alias for /private/var. Prefer
+                    // that spelling for the canonical control so the test proves
+                    // the check is on the resolved object, not the string.
+                    if let Some(aliased) = alternate_absolute_spelling(path) {
+                        *path = aliased;
+                        alias_used = true;
+                    }
+                    absolute_donor += 1;
+                }
+            }
+            assert!(
+                absolute_donor > 0,
+                "the copied fixture must provide an absolute donor-bound input: {synthetic:?}"
+            );
+            if alias_used {
+                assert!(
+                    synthetic
+                        .files
+                        .iter()
+                        .all(|(_, path)| { !path.starts_with(&rewrite_root) }),
+                    "at least one absolute control must spell the donor through the alias: {synthetic:?}"
+                );
+            }
+            let encoded_files = synthetic
+                .files
+                .iter()
+                .map(|(path_type, path)| (*path_type, path.as_path()))
+                .collect::<Vec<_>>();
+            fs::write(&marker, encode_encoded_dep_info(&encoded_files)).unwrap();
+            rewrite_raw_dep_info_outputs(&rewrite_donor).unwrap();
+            let rewritten = plan_existing_cache(
+                &rewrite_donor,
+                &rewrite_recipient,
+                "debug",
+                &rewrite_metadata,
+                &rewrite_inventory,
+            )
+            .expect("planning the rewritten fixture succeeds");
+            let omitted = rewritten
+                .excluded
+                .iter()
+                .find(|member| member.package == "app" && member.unit_hash == app_unit.hash)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "an absolute donor path must still omit the app lib unit; excluded: {:?}",
+                        rewritten.excluded
+                    )
+                });
+            assert_eq!(omitted.reason, REASON_UNVERIFIED);
+            assert!(
+                omitted.detail.contains("absolute donor path"),
+                "the omission must name Cargo's absolute donor path: {}",
+                omitted.detail
+            );
+            assert!(
+                rewritten
+                    .admitted
+                    .iter()
+                    .all(|member| member.package != "app"),
+                "the rewritten app unit must not be admitted: {:?}",
+                rewritten.admitted
             );
         }
 
         #[test]
         fn final_inventory_ignores_only_the_held_staging_root_and_refuses_replacement() {
-            let cargo = Path::new(env!("CARGO")).canonicalize().unwrap();
-            let version = Command::new(&cargo).arg("--version").output().unwrap();
-            if !version.stdout.starts_with(b"cargo 1.100.1 ") {
-                eprintln!("skipping: compile the test with the real Cargo 1.100.1");
+            let Some(cargo) = supported_cargo() else {
+                eprintln!(
+                    "skipping: no supported stable Cargo ({}) available",
+                    supported_cargo_versions()
+                );
                 return;
-            }
+            };
+            let cargo = cargo.canonicalize().unwrap();
             let temp = TempDir::new().unwrap();
             let root = temp.path().canonicalize().unwrap();
             let donor = root.join("donor");
@@ -7888,8 +9078,11 @@ crate/src/lib.rs:
 
         #[test]
         fn package_inventory_uses_cargo_include_exclude_and_git_selection() {
-            let Some(cargo) = cargo_1_100_1() else {
-                eprintln!("skipping: no Cargo 1.100.1 available");
+            let Some(cargo) = supported_cargo() else {
+                eprintln!(
+                    "skipping: no supported stable Cargo ({}) available",
+                    supported_cargo_versions()
+                );
                 return;
             };
             let Some(git) = find_on_path("git") else {
@@ -7994,8 +9187,11 @@ crate/src/lib.rs:
 
         #[test]
         fn modern_whole_units_seed_and_real_cargo_reports_the_leaf_fresh() {
-            let Some(cargo) = cargo_1_100_1() else {
-                eprintln!("skipping: no Cargo 1.100.1 available");
+            let Some(cargo) = supported_cargo() else {
+                eprintln!(
+                    "skipping: no supported stable Cargo ({}) available",
+                    supported_cargo_versions()
+                );
                 return;
             };
             let temp = TempDir::new().unwrap();
@@ -8170,8 +9366,11 @@ crate/src/lib.rs:
 
         #[test]
         fn path_environment_value_is_rejected_with_its_consumer() {
-            let Some(cargo) = cargo_1_100_1() else {
-                eprintln!("skipping: no Cargo 1.100.1 available");
+            let Some(cargo) = supported_cargo() else {
+                eprintln!(
+                    "skipping: no supported stable Cargo ({}) available",
+                    supported_cargo_versions()
+                );
                 return;
             };
             let temp = TempDir::new().unwrap();
@@ -8206,8 +9405,11 @@ crate/src/lib.rs:
 
         #[test]
         fn build_script_is_rejected_with_its_consumer() {
-            let Some(cargo) = cargo_1_100_1() else {
-                eprintln!("skipping: no Cargo 1.100.1 available");
+            let Some(cargo) = supported_cargo() else {
+                eprintln!(
+                    "skipping: no supported stable Cargo ({}) available",
+                    supported_cargo_versions()
+                );
                 return;
             };
             let temp = TempDir::new().unwrap();
@@ -8245,8 +9447,11 @@ crate/src/lib.rs:
             check_first: bool,
             expected: &[&str],
         ) {
-            let Some(cargo) = cargo_1_100_1() else {
-                eprintln!("skipping: no Cargo 1.100.1 available");
+            let Some(cargo) = supported_cargo() else {
+                eprintln!(
+                    "skipping: no supported stable Cargo ({}) available",
+                    supported_cargo_versions()
+                );
                 return;
             };
             let temp = TempDir::new().unwrap();
@@ -8501,8 +9706,11 @@ crate/src/lib.rs:
 
         #[test]
         fn target_shape_fixture_reuses_only_ordinary_rlibs_and_exact_proc_macro() {
-            let Some(cargo) = cargo_1_100_1() else {
-                eprintln!("skipping: no Cargo 1.100.1 available");
+            let Some(cargo) = supported_cargo() else {
+                eprintln!(
+                    "skipping: no supported stable Cargo ({}) available",
+                    supported_cargo_versions()
+                );
                 return;
             };
             let temp = TempDir::new().unwrap();
@@ -8676,8 +9884,11 @@ crate/src/lib.rs:
 
         #[test]
         fn dependency_whole_unit_without_uplift_is_fresh() {
-            let Some(cargo) = cargo_1_100_1() else {
-                eprintln!("skipping: no Cargo 1.100.1 available");
+            let Some(cargo) = supported_cargo() else {
+                eprintln!(
+                    "skipping: no supported stable Cargo ({}) available",
+                    supported_cargo_versions()
+                );
                 return;
             };
             let temp = TempDir::new().unwrap();

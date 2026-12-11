@@ -135,3 +135,39 @@ pub fn command_with_inherited(program: impl AsRef<OsStr>, inherited: &[(&str, &P
     sanitize(&mut command);
     command
 }
+
+/// Prove the hosted fixture Cargo is in the product's exact stable supported
+/// list, and return the observed identity token. The check uses the same
+/// authority as `cargo_scope`, seed, GC, dedupe, and build-space admission;
+/// there is no test-only beta or unknown-stable bypass.
+pub fn supported_cargo_identity(cargo: &Path) -> String {
+    let output = command(cargo)
+        .arg("--version")
+        .output()
+        .unwrap_or_else(|error| panic!("run {} --version: {error}", cargo.display()));
+    assert!(
+        output.status.success(),
+        "{} --version failed with {}\nstdout:\n{}\nstderr:\n{}",
+        cargo.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    let observed =
+        ferun::cargo_version::cargo_identity_version(&output.stdout).unwrap_or_else(|| {
+            panic!(
+                "{} --version did not identify Cargo: {:?}",
+                cargo.display(),
+                text.trim()
+            )
+        });
+    assert!(
+        ferun::cargo_version::is_supported_cargo_version(&observed),
+        "{} is not a supported stable Cargo ({}); observed cargo {}",
+        cargo.display(),
+        ferun::cargo_version::supported_cargo_versions(),
+        observed
+    );
+    observed
+}

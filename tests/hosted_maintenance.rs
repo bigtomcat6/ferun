@@ -56,7 +56,6 @@ const WORKER_VALUE: &str = "1";
 const PARENT_ENV_PREFIX: &str = "ferun-maintenance-env-";
 const WORKER_DIR: &str = "worker";
 const PARENT_ENV_TEST: &str = "hosted_maintenance_ignores_parent_cargo_target_and_build_dirs";
-const CARGO_VERSION: &str = "1.100.1";
 const PARENT_ENV_MARKER: &str = concat!(
     "FERUN_HOSTED_MAINTENANCE_ENV_EVIDENCE status=passed ",
     "test=hosted_maintenance_ignores_parent_cargo_target_and_build_dirs ",
@@ -1007,20 +1006,17 @@ fn hosted_binary() -> PathBuf {
 
 fn required_cargo() -> PathBuf {
     let raw = std::env::var_os(CARGO_ENV)
-        .unwrap_or_else(|| panic!("{CARGO_ENV} must name a real Cargo {CARGO_VERSION} executable"));
+        .unwrap_or_else(|| panic!("{CARGO_ENV} must name a real supported Cargo executable"));
     let path = PathBuf::from(raw);
     assert!(path.is_absolute() && path.is_file());
     path
 }
 
 fn assert_cargo_version(cargo: &Path) {
-    let output = common::command(cargo).arg("--version").output().unwrap();
-    assert_success(&output, "cargo --version");
-    let text = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(
-        text.split_whitespace().nth(1),
-        Some(CARGO_VERSION),
-        "{text}"
+    let observed = common::supported_cargo_identity(cargo);
+    eprintln!(
+        "hosted_maintenance: supported cargo {observed} at {}",
+        cargo.display()
     );
 }
 
