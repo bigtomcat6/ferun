@@ -25,9 +25,11 @@ cannot be bound exactly: `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`,
 `CARGO_BUILD_RUSTC*`, `CARGO_CACHE_RUSTC_INFO`, a Cargo `[build]`
 `rustc`/`rustc-wrapper`/`rustc-workspace-wrapper` key, or an `[env]` compiler
 override. It also requires the live `Cargo build` probe cache
-(`.rustc_info.json`) to fingerprint the exact compiler string; a different key
-means Cargo would probe and rewrite the cache before planning units. Any such
-failure disables only this new rule.
+(`.rustc_info.json`) to contain the exact `rustc -vV` transcript for that
+compiler; a cache whose outputs name a different producer is refused. Cargo's
+path-metadata fingerprint is not used as compiler identity because a launcher
+timestamp change forces a harmless re-probe. Any such failure disables only
+this new rule.
 
 The host capture in
 `tests/fixtures/hosted-output/g4-rustc-groups-48562648260/` records both real

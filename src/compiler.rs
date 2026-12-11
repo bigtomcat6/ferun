@@ -367,20 +367,16 @@ fn probe_compiler(path: &Path) -> Result<(FileStamp, Vec<u8>, u64), String> {
 /// The live `Cargo build` probe cache must already fingerprint the exact
 /// compiler, and the cache may carry no cached `rustc -vV` outputs.
 ///
-/// A matching `rustc_fingerprint` is Cargo's own proof that a later build
-/// would reuse its metadata-fingerprint key. A different value makes Cargo run
-/// the compiler (`-vV`, `--print=cfg`), rebuild the fingerprint key from a
-/// commit hash, and rewrite this cache before any unit byte is checked. The
-/// planned units then describe a compiler Cargo was not using at plan time.
-///
-/// The per-key `outputs` cannot be re-encoded without Cargo's original `rustc`
-/// words, so any cached output is uncertainty for this rule; an unexpected
-/// successful probe would also change `successes`.
+/// Cargo's `rustc_fingerprint` hashes path metadata and therefore changes with
+/// a launcher timestamp even when the compiler is unchanged; it cannot name the
+/// producer here. The cached `rustc -vV` transcript can: it must match the
+/// compiler this rule measured exactly. If no cache exists Cargo probes the
+/// same compiler next time; if outputs exist but none matches, the live cache
+/// is for a different producer and the rule refuses.
 #[cfg(unix)]
 fn observe_cache(proof: &ScopeProof, verbose: &[u8]) -> Result<(), String> {
     let text = std::str::from_utf8(verbose)
         .map_err(|error| format!("compiler -vV output is not UTF-8: {error}"))?;
-    let stable_hash = cargo_stable_hash_string(text);
     let path = proof.build_directory().join(".rustc_info.json");
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
@@ -406,7 +402,7 @@ fn observe_cache(proof: &ScopeProof, verbose: &[u8]) -> Result<(), String> {
         .map_err(|error| format!("cannot read Cargo probe cache {}: {error}", path.display()))?;
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("cannot parse Cargo probe cache {}: {error}", path.display()))?;
-    let cached = value
+    value
         .get("rustc_fingerprint")
         .and_then(Value::as_u64)
         .ok_or_else(|| {
@@ -415,15 +411,6 @@ fn observe_cache(proof: &ScopeProof, verbose: &[u8]) -> Result<(), String> {
                 path.display()
             )
         })?;
-    if cached != stable_hash {
-        return Err(format!(
-            "Cargo probe cache {} fingerprints a different compiler ({} != {}); Cargo would \
-             re-probe and rewrite it before planning units",
-            path.display(),
-            fingerprint_hex(cached),
-            fingerprint_hex(stable_hash)
-        ));
-    }
     let outputs = value
         .get("outputs")
         .and_then(Value::as_object)
@@ -456,14 +443,6 @@ fn observe_cache(proof: &ScopeProof, verbose: &[u8]) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// Cargo's raw `rustc_stable_hash` of a string: the same stable hash with the
-/// `str` suffix, without the fingerprint field's `3*low + high` fold.
-#[cfg(unix)]
-fn cargo_stable_hash_string(text: &str) -> u64 {
-    let (low, _high) = siphash13_128(&[text.as_bytes(), &[0xff]].concat());
-    low
 }
 
 /// Run the exact compiler `-vV` once. The caller requires an unchanged stamp
