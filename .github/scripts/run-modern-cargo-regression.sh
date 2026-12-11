@@ -41,8 +41,8 @@ if [[ -n "$admit" && "$admit" != "$expected" ]]; then
   exit 2
 fi
 
-cargo_identity="$("$cargo" --version | head -n 1)"
-rustc_identity="$("$rustc" -vV | head -n 1)"
+cargo_identity="$("$cargo" --version)"
+rustc_identity="$("$rustc" -vV)"
 case "$cargo_identity" in
   "cargo $expected "*) ;;
   *)
@@ -81,31 +81,45 @@ trap restore_list EXIT
 if [[ -n "$admit" ]]; then
   python3 - "$admit" <<'PY'
 from pathlib import Path
+import re
 import sys
 
 token = sys.argv[1]
 path = Path("src/cargo_version.rs")
 text = path.read_text()
-marker = "pub const SUPPORTED_STABLE_CARGO_VERSIONS: &[&str] = &[\n"
-if marker not in text:
-    raise SystemExit("supported-list marker not found")
-entry = f'    "{token}",\n'
-if entry in text:
+match = re.search(
+    r'pub const SUPPORTED_STABLE_CARGO_VERSIONS: &\[&str\] = &\[(.*?)\];', text, re.S
+)
+if match is None:
+    raise SystemExit("supported list is not one parseable array")
+entries = re.findall(r'"([^"]+)"', match.group(1))
+if token in entries:
     raise SystemExit(f"{token} is already in the product list; refusing a redundant CI patch")
-path.write_text(text.replace(marker, marker + entry, 1))
+entries = [token] + entries
+replacement = 'pub const SUPPORTED_STABLE_CARGO_VERSIONS: &[&str] = &[' + ", ".join(
+    f'"{entry}"' for entry in entries
+) + "];"
+path.write_text(text[:match.start()] + replacement + text[match.end():])
 PY
 fi
 
-# The product list itself must now contain the exact version this run measures.
+# The supported list must now parse as Rust and contain the exact token
+# exactly once; a malformed injection fails here instead of at fmt.
 python3 - "$expected" <<'PY'
 from pathlib import Path
+import re
 import sys
 
 token = sys.argv[1]
 text = Path("src/cargo_version.rs").read_text()
-needle = f'    "{token}",'
-if needle not in text:
-    raise SystemExit(f"exact token {token} is absent from the ephemeral supported list")
+match = re.search(
+    r'pub const SUPPORTED_STABLE_CARGO_VERSIONS: &\[&str\] = &\[(.*?)\];', text, re.S
+)
+if match is None:
+    raise SystemExit("supported list is not one parseable array")
+entries = re.findall(r'"([^"]+)"', match.group(1))
+if entries.count(token) != 1:
+    raise SystemExit(f"exact token {token} is not in the ephemeral supported list: {entries}")
 PY
 
 # Direct binaries only: no rustup selector survives into product proofs, and no
@@ -117,9 +131,10 @@ export CARGO_TERM_COLOR=never
 export NO_COLOR=1
 export FERUN_TEST_CARGO="$cargo"
 export FERUN_FIXTURE_MODERN_CARGO="$cargo"
+export FERUN_HOSTED_TEST_VOLUME="${FERUN_FIXTURE_ROOT:?run after provisioning the APFS fixture}"
 export FERUN_FIXTURE_LEGACY_CARGO="${FERUN_FIXTURE_LEGACY_CARGO:?run after the pinned 1.91.1 setup step}"
 export FERUN_FIXTURE_TRANSITIONAL_CARGO="${FERUN_FIXTURE_TRANSITIONAL_CARGO:?run after the pinned 1.99.0 setup step}"
-export FERUN_HOSTED_TEST_VOLUME="${FERUN_FIXTURE_ROOT:?run after provisioning the APFS fixture}"
+fixture_root="${FERUN_HOSTED_TEST_VOLUME}"
 
 printf '%s\n' '== cargo fmt --check'
 "$harness_cargo" fmt --check
@@ -146,7 +161,15 @@ printf '%s\n' '== explicit hosted maintenance and dedupe-refusal fixture'
 "$harness_cargo" test --locked --test hosted_maintenance -- --ignored --nocapture
 
 printf '%s\n' '== ignored lock-first GC trusted scope regressions'
-"$harness_cargo" test --locked --lib -- --ignored --nocapture
+# Invoke the measured Cargo binary directly, not a rustup proxy: the in-process
+# trusted-scope proof observes the test process environment, and a rustup proxy
+# re-adds RUSTUP_TOOLCHAIN, which the scope proof correctly refuses. Point
+# RUSTC/RUSTDOC at the same toolchain so Cargo never re-enters rustup.
+toolchain_bin="$(dirname "$cargo")"
+env -u RUSTUP_TOOLCHAIN -u RUSTUP_HOME \
+  RUSTC="$toolchain_bin/rustc" RUSTDOC="$toolchain_bin/rustdoc" \
+  FERUN_FIXTURE_MODERN_CARGO="$cargo" \
+  "$cargo" test --locked --lib -- --ignored --nocapture
 
 # Restore the production list before the byte comparison. The EXIT trap is a
 # second line of defense for every failure path above.

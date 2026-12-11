@@ -8321,16 +8321,23 @@ crate/src/lib.rs:
             let source_root = format!("{}/", fs::canonicalize(&donor).unwrap().display());
             let rewrite_root = fs::canonicalize(&rewrite_donor).unwrap();
             let rewrite_prefix = format!("{}/", rewrite_root.display());
-            for (_, path) in &mut synthetic.files {
+            for (path_type, path) in &mut synthetic.files {
                 let text = path.to_string_lossy();
                 let rewritten = text.replace(&source_root, &rewrite_prefix);
                 *path = PathBuf::from(rewritten);
+                // 1.100.1 already keeps an absolute in-worktree README path;
+                // a newer line spells the same alias package-relative. Both
+                // are valid producers, so promote the README input to the
+                // absolute spelling this targeted rejection must refuse.
+                if *path_type != 0 && !path.is_absolute() && path.ends_with("README.md") {
+                    *path = rewrite_root.join("README.md");
+                }
             }
             assert!(
                 synthetic.files.iter().any(|(path_type, path)| {
                     *path_type != 0 && path.is_absolute() && path.starts_with(&rewrite_root)
                 }),
-                "the copied fixture must keep absolute paths in its new root: {synthetic:?}"
+                "the copied fixture must provide an absolute input in its new root: {synthetic:?}"
             );
             let encoded_files = synthetic
                 .files

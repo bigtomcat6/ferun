@@ -18,6 +18,12 @@
 name: modern-cargo-verification
 
 on:
+  # Temporary branch-push trigger for pre-merge measurement: GitHub only
+  # exposes workflow_dispatch for workflows already on the default branch.
+  # The final candidate keeps only workflow_dispatch.
+  push:
+    branches:
+      - "ci/g2-modern-cargo-*"
   workflow_dispatch:
     inputs:
       label:
@@ -41,7 +47,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: modern-cargo-verification-${{ inputs.label }}
+  group: modern-cargo-verification-${{ github.event_name == 'push' && 'beta-1.101' || inputs.label }}
   cancel-in-progress: false
 
 env:
@@ -53,7 +59,7 @@ env:
 
 jobs:
   modern-cargo-macos:
-    name: modern-cargo-macos-${{ inputs.label }}
+    name: modern-cargo-macos-${{ github.event_name == 'push' && 'beta-1.101' || inputs.label }}
     runs-on: macos-26-intel
     timeout-minutes: 180
     steps:
@@ -72,9 +78,9 @@ jobs:
       - name: Install measured toolchain and pinned eras, capture exact identity
         shell: bash
         env:
-          TOOLCHAIN: ${{ inputs.toolchain }}
-          EXPECTED_VERSION: ${{ inputs.expected_version }}
-          ADMIT_INPUT: ${{ inputs.admit_version }}
+          TOOLCHAIN: ${{ github.event_name == 'push' && 'beta' || inputs.toolchain }}
+          EXPECTED_VERSION: ${{ github.event_name == 'push' && '1.101.0-beta.5' || inputs.expected_version }}
+          ADMIT_INPUT: ${{ github.event_name == 'push' && '1.101.0-beta.5' || inputs.admit_version }}
         run: |
           set -euo pipefail
           case "$ADMIT_INPUT" in
@@ -91,8 +97,8 @@ jobs:
 
           measured_cargo="$(rustup which --toolchain "$TOOLCHAIN" cargo)"
           measured_rustc="$(rustup which --toolchain "$TOOLCHAIN" rustc)"
-          cargo_identity="$("$measured_cargo" --version | head -n 1)"
-          rustc_identity="$("$measured_rustc" -vV | head -n 1)"
+          cargo_identity="$("$measured_cargo" --version)"
+          rustc_identity="$("$measured_rustc" -vV)"
           case "$cargo_identity" in
             "cargo $EXPECTED_VERSION "*) ;;
             *)
@@ -133,6 +139,12 @@ jobs:
             printf '%s\n' '```'
           } >>"$GITHUB_STEP_SUMMARY"
 
+          baseline_cargo="$(rustup which --toolchain 1.100.1 cargo)"
+          legacy_cargo="$(rustup which --toolchain 1.91.1 cargo)"
+          {
+            printf 'FERUN_HOSTED_SEED_PROXY_CARGO=%s\n' "$baseline_cargo"
+            printf 'FERUN_HOSTED_SEED_PROXY_OLD_CARGO=%s\n' "$legacy_cargo"
+          } >>"$GITHUB_ENV"
           for binding in \
             FERUN_FIXTURE_LEGACY_CARGO:1.91.1 \
             FERUN_FIXTURE_TRANSITIONAL_CARGO:1.99.0
@@ -162,7 +174,7 @@ jobs:
       - name: Run modern Cargo full and hosted regression
         shell: bash
         env:
-          LABEL: ${{ inputs.label }}
+          LABEL: ${{ github.event_name == 'push' && 'beta-1.101' || inputs.label }}
         run: |
           set -euo pipefail
           : "${HARNESS_CARGO:?ambient harness Cargo must be exported}"
