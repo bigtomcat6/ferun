@@ -513,6 +513,11 @@ jobs:
       - name: Build the disposable Ferun binary
         shell: bash
         run: cargo build --locked --bin ferun
+      - name: Check scoped clone refusals and metadata on the APFS fixture
+        shell: bash
+        run: |
+          TMPDIR="${FERUN_FIXTURE_ROOT:?missing APFS fixture}" \
+            cargo test --locked --lib whole_target_ -- --nocapture
       - name: Prove the installed hook seed clones only debug and CACHEDIR.TAG
         shell: bash
         env:

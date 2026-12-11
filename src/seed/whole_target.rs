@@ -590,6 +590,7 @@ fn validate_metadata(
 pub(super) struct DonorLayout {
     pub(super) kind: member_trial::ProfileKind,
     identity: staging::DirIdentity,
+    debug_acl: Vec<u32>,
     /// Scoped snapshot containing only `debug/**` (excluding `debug/.DS_Store`)
     /// and the root `CACHEDIR.TAG`. Other root entries are intentionally
     /// absent from this snapshot and do not participate in revalidation.
@@ -600,7 +601,10 @@ impl DonorLayout {
     pub(super) fn revalidate(&self, target: &Path) -> Result<(), String> {
         let actual = inspect_target(target)
             .map_err(|err| format!("donor target changed before publication: {err}"))?;
-        if actual.identity != self.identity || actual.kind != self.kind {
+        if actual.identity != self.identity
+            || actual.kind != self.kind
+            || actual.debug_acl != self.debug_acl
+        {
             return Err("donor target snapshot changed before publication".to_owned());
         }
         if actual.tree.len() != self.tree.len() {
@@ -717,6 +721,9 @@ pub(super) fn inspect_target(donor_target: &Path) -> Result<DonorLayout, member_
     let debug_parent = root
         .open_child(OsStr::new("debug"), Some(debug_identity))
         .map_err(|error| io_error(&donor_target.join("debug"), error))?;
+    let debug_acl = debug_parent
+        .extended_acl()
+        .map_err(|error| io_error(debug_parent.path(), error))?;
 
     // Scoped snapshot: `debug` entry itself, then `debug/**` via snapshot_tree
     // on the debug parent, with `debug/.DS_Store` excluded exactly.
@@ -755,9 +762,17 @@ pub(super) fn inspect_target(donor_target: &Path) -> Result<DonorLayout, member_
 
     let kind = member_trial::classify_profile_layout(&donor_target.join("debug"))?.kind;
     recheck_inspection_anchors(donor_target, identity, debug_identity)?;
+    if debug_parent
+        .extended_acl()
+        .map_err(|error| io_error(debug_parent.path(), error))?
+        != debug_acl
+    {
+        return Err(member_trial::PlanError::new("layout", "donor debug ACL changed"));
+    }
     Ok(DonorLayout {
         kind,
         identity,
+        debug_acl,
         tree,
     })
 }
@@ -1317,7 +1332,7 @@ mod tests {
     }
 
     #[test]
-    fn debug_ds_store_exact_bytes_are_skipped_before_traversal_but_lowercase_is_scoped() {
+    fn debug_ds_store_exact_bytes_are_skipped_but_ambiguous_alias_is_refused() {
         // Exact `.DS_Store` is an ignored immediate child; even a directory with
         // children must not appear in the scoped snapshot because it is skipped
         // before stat/traversal.
@@ -1336,18 +1351,36 @@ mod tests {
             exact_layout.tree
         );
 
-        // A `.ds_store` spelling is a different entry and must remain in scope.
+        // A `.ds_store` spelling is not ignored. On a case-insensitive volume
+        // it must be refused rather than risk inspecting the ignored name.
         let lower = tempfile::TempDir::new().unwrap();
         let lower_target = lower.path().join("target");
         fs::create_dir_all(lower_target.join("debug/build/opaque/deps")).unwrap();
         fs::write(lower_target.join("debug/.ds_store"), b"lower").unwrap();
         fs::write(lower_target.join("CACHEDIR.TAG"), b"Signature: fixture\n").unwrap();
-        let lower_layout = inspect_target(&lower_target).unwrap();
-        assert!(
-            lower_layout.tree.contains_key(Path::new("debug/.ds_store")),
-            "a lowercase .ds_store spelling is not the exact excluded bytes: {:?}",
-            lower_layout.tree
-        );
+        let result = inspect_target(&lower_target);
+        if lower_target.join("debug/.DS_Store").exists() {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("ambiguous"), "{error}");
+        } else {
+            assert!(result.unwrap().tree.contains_key(Path::new("debug/.ds_store")));
+        }
+    }
+
+    #[test]
+    fn donor_layout_rejects_debug_acl_changes_even_when_finder_churn_is_allowed() {
+        let fixture = tempfile::TempDir::new().unwrap();
+        let target = fixture.path().join("target");
+        let debug = target.join("debug");
+        fs::create_dir_all(&debug).unwrap();
+        let before = inspect_target(&target).unwrap();
+        fs::write(debug.join(".DS_Store"), b"finder").unwrap();
+        before.revalidate(&target).unwrap();
+        assert!(std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow list"])
+            .arg(debug)
+            .status().unwrap().success());
+        assert!(before.revalidate(&target).is_err());
     }
 
     #[test]

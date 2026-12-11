@@ -98,6 +98,9 @@ use std::path::{Path, PathBuf};
 
 use super::staging::{DirIdentity, FileIdentity, StagingBackend};
 
+#[cfg(target_os = "macos")]
+const CLONE_ACL: u32 = 0x0004; // Darwin sys/clonefile.h
+
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 compile_error!("the native Unix seed backend supports only macOS and Linux");
 
@@ -206,24 +209,26 @@ impl CheckedParent {
 
     /// Snapshot of this checked directory itself, without following it.
     pub(super) fn self_snapshot(&self) -> io::Result<ChildSnapshot> {
-        let stat = stat_from_fd(&self.directory)?;
-        if stat_device(&stat) != self.identity.volume {
-            return Err(unsupported("checked directory is not on its volume"));
+        child_snapshot_from_stat(&stat_from_fd(&self.directory)?, self.identity.volume)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn extended_acl(&self) -> io::Result<Vec<u32>> {
+        extended_acl_bytes(&self.directory)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn copy_extended_acl_from(&self, source: &Self) -> io::Result<()> {
+        let acl = ExtendedAcl::read(&source.directory)?;
+        if let Some(acl) = &acl {
+            // SAFETY: the destination is the held fresh directory and the ACL is live.
+            if unsafe { acl_set_fd_np(self.directory.as_raw_fd(), acl.0, ACL_TYPE_EXTENDED) } != 0 {
+                return Err(os_error("set staged debug extended ACL"));
+            }
         }
-        let size = u64::try_from(stat.st_size)
-            .map_err(|_| invalid_data("checked directory has a negative size"))?;
-        Ok(ChildSnapshot {
-            kind: ChildKind::Directory,
-            volume: stat_device(&stat),
-            file_id: stat_inode(&stat),
-            size,
-            mtime_ns: stat_mtime_ns(&stat),
-            ctime_ns: i128::from(stat.st_ctime) * 1_000_000_000 + i128::from(stat.st_ctime_nsec),
-            hard_links: stat.st_nlink as u64,
-            mode: permission_bits(&stat),
-            uid: stat.st_uid,
-            gid: stat.st_gid,
-        })
+        // With no source ACL, the fresh directory must have no inherited ACL.
+        // The caller verifies the resulting ACL in either case.
+        Ok(())
     }
 
     /// Copy the mode, owner, group and modification time of the source directory
@@ -273,51 +278,20 @@ impl CheckedParent {
 
     /// Create a symlink named `name` pointing at `target` under this checked
     /// directory, without following it.
-    pub(super) fn create_symlink(
-        &self,
-        name: &OsStr,
-        target: &Path,
-        mtime_ns: i128,
-    ) -> io::Result<()> {
+    pub(super) fn create_symlink(&self, name: &OsStr, target: &Path) -> io::Result<()> {
         let name = checked_component(name, "staged symlink")?;
         let target_bytes = target.as_os_str().as_bytes();
         let c_target = CString::new(target_bytes)
             .map_err(|_| invalid_input("staged symlink target contains NUL"))?;
-        let staged_name = CString::new(name.as_bytes())
-            .map_err(|_| invalid_input("staged symlink name contains NUL"))?;
-        ensure_absent(self.as_file(), &staged_name, "staged symlink")?;
+        ensure_absent(self.as_file(), &name, "staged symlink")?;
         // SAFETY: descriptors and name are valid; symlinkat does not follow.
         if unsafe { libc::symlinkat(c_target.as_ptr(), self.directory.as_raw_fd(), name.as_ptr()) }
             != 0
         {
             return Err(os_error("symlinkat"));
         }
-        let secs = mtime_ns / 1_000_000_000;
-        let nanos = mtime_ns % 1_000_000_000;
-        let times = [
-            libc::timespec {
-                tv_sec: secs as libc::time_t,
-                tv_nsec: nanos as libc::c_long,
-            },
-            libc::timespec {
-                tv_sec: secs as libc::time_t,
-                tv_nsec: nanos as libc::c_long,
-            },
-        ];
-        // SAFETY: descriptor and name are valid; AT_SYMLINK_NOFOLLOW preserves
-        // the link itself.
-        if unsafe {
-            libc::utimensat(
-                self.directory.as_raw_fd(),
-                name.as_ptr(),
-                times.as_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } != 0
-        {
-            // Non-fatal metadata drift is not a reason to fail the clone.
-            return Ok(());
-        }
+        // Do not set timestamps by name: even a no-follow write can hit a
+        // replacement regular file. Staging verifies the link text instead.
         Ok(())
     }
 
@@ -378,6 +352,11 @@ impl CheckedParent {
 
     /// Enumerate child names through this checked directory descriptor.
     pub(super) fn list_names(&self) -> io::Result<Vec<OsString>> {
+        Ok(self.list_entries()?.into_iter().map(|(name, _)| name).collect())
+    }
+
+    /// Enumerate raw names and the corresponding dirent inode numbers.
+    pub(super) fn list_entries(&self) -> io::Result<Vec<(OsString, u128)>> {
         // dup shares the directory offset, which would hide entries on a second scan.
         let directory = open_directory_at(
             &self.directory,
@@ -388,41 +367,20 @@ impl CheckedParent {
             return Err(invalid_data("directory stream identity changed"));
         }
         require_same_mount(&self.directory, &directory)?;
-        directory_entry_names(directory)
+        directory_entries(directory)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn case_sensitive(&self) -> bool {
+        const PC_CASE_SENSITIVE: libc::c_int = 11; // Darwin sys/unistd.h
+        // SAFETY: the descriptor is valid. An unknown result is not proof.
+        unsafe { libc::fpathconf(self.directory.as_raw_fd(), PC_CASE_SENSITIVE) == 1 }
     }
 
     /// No-follow snapshot of one child relative to this descriptor.
     pub(super) fn child_snapshot(&self, name: &OsStr) -> io::Result<ChildSnapshot> {
         let name = checked_component(name, "child entry")?;
-        let stat = stat_at(&self.directory, &name)?;
-        let kind = if stat_is_symlink(&stat) {
-            ChildKind::Symlink
-        } else if stat_is_directory(&stat) {
-            ChildKind::Directory
-        } else if stat_is_regular(&stat) {
-            ChildKind::File
-        } else {
-            ChildKind::Other
-        };
-        if stat_device(&stat) != self.identity.volume {
-            return Err(unsupported(
-                "child entry is not on the checked parent's volume",
-            ));
-        }
-        let size = u64::try_from(stat.st_size)
-            .map_err(|_| invalid_data("child entry has a negative size"))?;
-        Ok(ChildSnapshot {
-            kind,
-            volume: stat_device(&stat),
-            file_id: stat_inode(&stat),
-            size,
-            mtime_ns: stat_mtime_ns(&stat),
-            ctime_ns: i128::from(stat.st_ctime) * 1_000_000_000 + i128::from(stat.st_ctime_nsec),
-            hard_links: stat.st_nlink as u64,
-            mode: permission_bits(&stat),
-            uid: stat.st_uid,
-            gid: stat.st_gid,
-        })
+        child_snapshot_from_stat(&stat_at(&self.directory, &name)?, self.identity.volume)
     }
 
     /// Read a symlink target through this descriptor without following it.
@@ -595,7 +553,7 @@ impl NativeUnixBackend {
             &source_identity,
             parent.as_file(),
             &name,
-            0x0004,
+            CLONE_ACL,
         )
     }
 
@@ -630,13 +588,24 @@ impl NativeUnixBackend {
         if parent.identity().volume != source_identity.volume {
             return Err(unsupported("staged parent is not on the donor volume"));
         }
-        ensure_absent(parent.as_file(), &name, "staged tree")?;
+        self.clone_open_tree(&parent, &name, &source, source_identity, staged)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clone_open_tree(
+        &self,
+        parent: &CheckedParent,
+        name: &CString,
+        source: &File,
+        source_identity: DirIdentity,
+        staged: &Path,
+    ) -> io::Result<DirIdentity> {
+        ensure_absent(parent.as_file(), name, "staged tree")?;
         // CLONE_ACL is the Darwin `sys/clonefile.h` flag (0x0004): copy the
         // source ACLs in addition to the destination directory's inherited
         // ACLs. Without it a donor ACL would be silently replaced by the
         // staging parent's inherited ACL, which is not a metadata-preserving
         // clone. libc does not expose the constant, so it is named here.
-        const CLONE_ACL: u32 = 0x0004;
         // SAFETY: both descriptors are checked directories on the same local
         // volume and `name` is a validated single component relative to the
         // destination descriptor. fclonefileat clones the descriptor, it does
@@ -656,7 +625,7 @@ impl NativeUnixBackend {
                 staged,
             ));
         }
-        self.verify_cloned_tree(parent.as_file(), &name, &source, expected, source_identity)
+        self.verify_cloned_tree(parent.as_file(), name, source, source_identity)
     }
 
     /// Verify a just-created directory clone and return its identity.
@@ -666,7 +635,6 @@ impl NativeUnixBackend {
         parent: &File,
         name: &CString,
         source: &File,
-        expected: DirIdentity,
         source_identity: DirIdentity,
     ) -> io::Result<DirIdentity> {
         let cloned = open_directory_at(parent, name, "cloned tree")?;
@@ -681,7 +649,7 @@ impl NativeUnixBackend {
         }
         // The clone must never mutate the donor root.
         let source_now = directory_identity_from_stat(&stat_from_fd(source)?)?;
-        if source_now != expected {
+        if source_now != source_identity {
             return Err(invalid_data("donor tree changed during directory clone"));
         }
         Ok(cloned_identity)
@@ -779,6 +747,54 @@ impl StagingBackend for NativeUnixBackend {
         staged_parent: DirIdentity,
     ) -> io::Result<FileIdentity> {
         self.clone_tag_no_copy_checked(donor, expected, staged, staged_parent)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clone_debug_child_no_copy(
+        &self,
+        donor: &CheckedParent,
+        staged: &CheckedParent,
+        name: &OsStr,
+        file_id: u128,
+    ) -> io::Result<()> {
+        donor.verify_same_mount(staged)?;
+        let before = donor.child_snapshot(name)?;
+        if before.file_id != file_id {
+            return Err(invalid_data("enumerated debug entry identity changed"));
+        }
+        let component = checked_component(name, "debug entry")?;
+        let staged_path = staged.path().join(name);
+        match before.kind {
+            ChildKind::Directory => {
+                let identity = DirIdentity { volume: before.volume, file_id };
+                let source = donor.open_child(name, Some(identity))?;
+                if source.self_snapshot()? != before {
+                    return Err(invalid_data("donor debug directory changed before clone"));
+                }
+                self.clone_open_tree(staged, &component, source.as_file(), identity, &staged_path)?;
+            }
+            ChildKind::File => {
+                let source = open_regular_nofollow_at(donor.as_file(), &component, "donor debug file")?;
+                require_same_mount(donor.as_file(), &source)?;
+                let stat = stat_from_fd(&source)?;
+                if child_snapshot_from_stat(&stat, before.volume)? != before {
+                    return Err(invalid_data("donor debug file changed before clone"));
+                }
+                let identity = file_identity_from_stat(&stat)?;
+                let acl = extended_acl_bytes(&source)?;
+                ensure_absent(staged.as_file(), &component, "staged debug file")?;
+                let cloned = clone_open_file(&staged_path, &source, staged.as_file(), &component, CLONE_ACL)?;
+                checked_staged_clone(staged.as_file(), &component, &cloned, &stat, &identity)?;
+                if extended_acl_bytes(&cloned)? != acl
+                    || extended_acl_bytes(&source)? != acl
+                    || child_snapshot_from_stat(&stat_from_fd(&source)?, before.volume)? != before
+                {
+                    return Err(invalid_data("debug file or extended ACL changed during clone"));
+                }
+            }
+            _ => return Err(invalid_data("unexpected donor debug entry type")),
+        }
+        Ok(())
     }
 
     fn publish_no_replace(
@@ -1096,7 +1112,7 @@ unsafe fn clear_errno() {
     }
 }
 
-fn directory_entry_names(directory: File) -> io::Result<Vec<OsString>> {
+fn directory_entries(directory: File) -> io::Result<Vec<(OsString, u128)>> {
     use std::os::unix::ffi::OsStringExt;
     // SAFETY: the owned directory fd is valid and fdopendir takes it on success.
     let stream = unsafe { libc::fdopendir(directory.as_raw_fd()) };
@@ -1128,7 +1144,8 @@ fn directory_entry_names(directory: File) -> io::Result<Vec<OsString>> {
         if bytes == b"." || bytes == b".." {
             continue;
         }
-        names.push(OsString::from_vec(bytes.to_vec()));
+        let inode = unsafe { (*entry).d_ino };
+        names.push((OsString::from_vec(bytes.to_vec()), u128::from(inode)));
     }
     unsafe {
         libc::closedir(stream);
@@ -1139,6 +1156,35 @@ fn directory_entry_names(directory: File) -> io::Result<Vec<OsString>> {
 
 fn permission_bits(stat: &libc::stat) -> u32 {
     stat.st_mode as u32 & 0o7777
+}
+
+fn child_snapshot_from_stat(stat: &libc::stat, volume: u64) -> io::Result<ChildSnapshot> {
+    let kind = if stat_is_symlink(stat) {
+        ChildKind::Symlink
+    } else if stat_is_directory(stat) {
+        ChildKind::Directory
+    } else if stat_is_regular(stat) {
+        ChildKind::File
+    } else {
+        ChildKind::Other
+    };
+    if stat_device(stat) != volume {
+        return Err(unsupported("child entry is not on the checked parent's volume"));
+    }
+    let size = u64::try_from(stat.st_size)
+        .map_err(|_| invalid_data("child entry has a negative size"))?;
+    Ok(ChildSnapshot {
+        kind,
+        volume,
+        file_id: stat_inode(stat),
+        size,
+        mtime_ns: stat_mtime_ns(stat),
+        ctime_ns: i128::from(stat.st_ctime) * 1_000_000_000 + i128::from(stat.st_ctime_nsec),
+        hard_links: stat.st_nlink as u64,
+        mode: permission_bits(stat),
+        uid: stat.st_uid,
+        gid: stat.st_gid,
+    })
 }
 
 fn stat_mtime_ns(stat: &libc::stat) -> i128 {
@@ -1198,30 +1244,67 @@ fn directory_identity_from_stat(stat: &libc::stat) -> io::Result<DirIdentity> {
 /// ACL, and file flag would be lost. Both backends fail closed rather than
 /// claiming a metadata-preserving clone they cannot provide.
 #[cfg(target_os = "macos")]
-fn ensure_donor_metadata_supported(source: &File) -> io::Result<()> {
-    use std::ffi::{c_int, c_void};
+const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
 
-    unsafe extern "C" {
-        fn acl_get_fd_np(fd: c_int, acl_type: c_int) -> *mut c_void;
-        fn acl_free(object: *mut c_void) -> c_int;
-    }
-    const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> *mut libc::c_void;
+    fn acl_set_fd_np(fd: libc::c_int, acl: *mut libc::c_void, acl_type: libc::c_int) -> libc::c_int;
+    fn acl_size(acl: *mut libc::c_void) -> libc::ssize_t;
+    fn acl_copy_ext(buf: *mut libc::c_void, acl: *mut libc::c_void, size: libc::ssize_t)
+        -> libc::ssize_t;
+    fn acl_free(object: *mut libc::c_void) -> libc::c_int;
+}
 
-    // SAFETY: the descriptor is valid and ACL_TYPE_EXTENDED is the documented
-    // extended-ACL type. A null return with ENOENT means no ACL exists.
-    let acl = unsafe { acl_get_fd_np(source.as_raw_fd(), ACL_TYPE_EXTENDED) };
-    if acl.is_null() {
+#[cfg(target_os = "macos")]
+struct ExtendedAcl(*mut libc::c_void);
+
+#[cfg(target_os = "macos")]
+impl ExtendedAcl {
+    fn read(file: &File) -> io::Result<Option<Self>> {
+        // SAFETY: the descriptor is valid and the ACL type is Darwin's extended type.
+        let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
+        if !acl.is_null() {
+            return Ok(Some(Self(acl)));
+        }
         let error = io::Error::last_os_error();
         if error.raw_os_error() == Some(libc::ENOENT) {
-            return Ok(());
+            return Ok(None);
         }
-        return Err(io::Error::other(format!(
-            "cannot inspect donor extended ACL: {error}"
-        )));
+        Err(io::Error::other(format!("cannot inspect extended ACL: {error}")))
     }
-    // SAFETY: the object came from acl_get_fd_np and is not used afterwards.
-    unsafe {
-        acl_free(acl);
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ExtendedAcl {
+    fn drop(&mut self) {
+        // SAFETY: the ACL came from acl_get_fd_np and is uniquely owned.
+        unsafe { acl_free(self.0) };
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn extended_acl_bytes(file: &File) -> io::Result<Vec<u32>> {
+    let Some(acl) = ExtendedAcl::read(file)? else {
+        return Ok(Vec::new());
+    };
+    // SAFETY: the ACL is live, and the size returned is the required buffer size.
+    let size = unsafe { acl_size(acl.0) };
+    if size <= 0 {
+        return Err(os_error("size extended ACL"));
+    }
+    // The external ACL format writes aligned 32-bit fields.
+    let mut bytes = vec![0_u32; (size as usize).div_ceil(4)];
+    if unsafe { acl_copy_ext(bytes.as_mut_ptr().cast(), acl.0, size) } != size {
+        return Err(os_error("serialize extended ACL"));
+    }
+    Ok(bytes)
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_donor_metadata_supported(source: &File) -> io::Result<()> {
+    if ExtendedAcl::read(source)?.is_none() {
+        return Ok(());
     }
     Err(unsupported(
         "donor has an extended ACL that fclonefileat without CLONE_ACL would drop",
@@ -1654,6 +1737,20 @@ fn clone_prepared_with_flags(
     name: &CString,
     flags: u32,
 ) -> io::Result<FileIdentity> {
+    let cloned = clone_open_file(staged, source, parent, name, flags)?;
+    let identity = checked_staged_clone(parent, name, &cloned, source_stat, source_identity)?;
+    revalidate_source(source, donor, source_identity, flags & CLONE_ACL != 0)?;
+    Ok(identity)
+}
+
+#[cfg(target_os = "macos")]
+fn clone_open_file(
+    staged: &Path,
+    source: &File,
+    parent: &File,
+    name: &CString,
+    flags: u32,
+) -> io::Result<File> {
     // SAFETY: source descriptor is a checked regular file, parent is a checked
     // directory on the same local volume, and `name` is a validated single
     // component. `fclonefileat` clones the descriptor, not the pathname.
@@ -1672,10 +1769,7 @@ fn clone_prepared_with_flags(
             format!("fclonefileat failed for {staged:?}: {error}"),
         ));
     }
-    let cloned = open_regular_nofollow_at(parent, name, "staged clone")?;
-    let identity = checked_staged_clone(parent, name, &cloned, source_stat, source_identity)?;
-    revalidate_source(source, donor, source_identity, flags & 0x0004 != 0)?;
-    Ok(identity)
+    open_regular_nofollow_at(parent, name, "staged clone")
 }
 
 #[cfg(target_os = "linux")]
