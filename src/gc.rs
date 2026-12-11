@@ -119,6 +119,8 @@ pub(crate) struct G4Mutation {
     pub(crate) removed: BTreeSet<PathBuf>,
     pub(crate) created_bases: BTreeSet<PathBuf>,
     pub(crate) directories: BTreeMap<PathBuf, fs::Metadata>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) linked_files: BTreeMap<(u64, u64), fs::Metadata>,
 }
 
 /// Explicit trusted inputs for ordinary `gc --apply` scoped admission.
@@ -3231,6 +3233,18 @@ fn unaccounted_unit_file(unit: &Path, entries: &[&Entry]) -> Option<PathBuf> {
         .map(|relative| unit.join(relative))
 }
 
+fn parse_group_token(bytes: &[u8]) -> Option<u64> {
+    // Unlike Value's last-key-wins object parser, a typed field rejects
+    // duplicate `rustc` keys, even if both values happen to agree.
+    #[derive(serde::Deserialize)]
+    struct GroupFingerprint {
+        rustc: u64,
+    }
+    serde_json::from_slice::<GroupFingerprint>(bytes)
+        .ok()
+        .map(|fingerprint| fingerprint.rustc)
+}
+
 fn rustc_unit_problem(meta: &UnitMeta<'_>) -> Option<String> {
     if let Some(opaque) = &meta.opaque {
         Some(format!(
@@ -3248,12 +3262,6 @@ fn rustc_unit_problem(meta: &UnitMeta<'_>) -> Option<String> {
             meta.dir.display()
         ))
     } else {
-        // Unlike Value's last-key-wins object parser, a typed field rejects
-        // duplicate `rustc` keys, even if both values happen to agree.
-        #[derive(serde::Deserialize)]
-        struct GroupFingerprint {
-            rustc: u64,
-        }
         let class = meta.classes.first().expect("one fingerprint class");
         let expected = meta.dir.join("fingerprint").join(format!("{class}.json"));
         let fingerprint_dir = meta.dir.join("fingerprint");
@@ -3266,8 +3274,7 @@ fn rustc_unit_problem(meta: &UnitMeta<'_>) -> Option<String> {
         let token = unique
             .then(|| fs::read(&expected).ok())
             .flatten()
-            .and_then(|bytes| serde_json::from_slice::<GroupFingerprint>(&bytes).ok())
-            .map(|fingerprint| fingerprint.rustc);
+            .and_then(|bytes| parse_group_token(&bytes));
         (token.as_ref() != meta.rustc_tokens.first()).then(|| {
             format!(
                 "modern unit {} has missing or ambiguous fingerprint JSON",
@@ -6021,6 +6028,10 @@ fn apply_plan(
                         excludes: &config.excludes,
                         created: &mut created_bases,
                         guard: Some(&boundary),
+                        g4: match scope {
+                            ScopeMode::Groups(_, effects) => Some(effects),
+                            _ => None,
+                        },
                     })
                 }
                 None => Err(io::Error::new(
@@ -7101,6 +7112,7 @@ fn remove_tree_mount_checked(
     name: &std::ffi::CStr,
     expected: &TreeSnapshot,
     expected_mount: &QuarantineMount,
+    g4: Option<&std::cell::RefCell<G4Mutation>>,
 ) -> io::Result<()> {
     use std::os::fd::AsRawFd;
 
@@ -7132,6 +7144,7 @@ fn remove_tree_mount_checked(
             &files,
             expected_mount,
             delete,
+            g4,
         )? + 1
             != dirs.len() + files.len()
         {
@@ -7149,9 +7162,10 @@ fn visit_payload(
     files: &BTreeMap<&Path, &SnapshotFile>,
     expected_mount: &QuarantineMount,
     delete: bool,
+    g4: Option<&std::cell::RefCell<G4Mutation>>,
 ) -> io::Result<usize> {
     use std::ffi::CString;
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
 
     let mut members = 0;
@@ -7177,6 +7191,7 @@ fn visit_payload(
                 files,
                 expected_mount,
                 delete,
+                g4,
             )?;
             if delete {
                 remove_checked_dir_at(dir_fd, &c_name, expected_identity, expected_mount)?;
@@ -7217,7 +7232,39 @@ fn visit_payload(
                 ));
             }
             if delete {
-                unlink_at(dir_fd, &c_name, 0)?;
+                if let Some(effects) = g4
+                    && stat.st_nlink > 1
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let fd = unsafe {
+                        libc::openat(
+                            dir_fd,
+                            c_name.as_ptr(),
+                            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                        )
+                    };
+                    if fd < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    let opened = unsafe { fs::File::from_raw_fd(fd) };
+                    let before = opened.metadata()?;
+                    if !before.is_file()
+                        || before.dev() != actual.volume
+                        || u128::from(before.ino()) != actual.file_id
+                    {
+                        return Err(quarantine_refusal(
+                            "hard-link identity changed before G4 unlink",
+                        ));
+                    }
+                    unlink_at(dir_fd, &c_name, 0)?;
+                    let after = opened.metadata()?;
+                    effects
+                        .borrow_mut()
+                        .linked_files
+                        .insert((before.dev(), before.ino()), after);
+                } else {
+                    unlink_at(dir_fd, &c_name, 0)?;
+                }
             }
         } else {
             return Err(quarantine_refusal(format!(
@@ -7391,6 +7438,7 @@ struct QuarantineDeleteRequest<'a> {
     excludes: &'a [PathBuf],
     created: &'a mut CreatedBases,
     guard: Option<&'a dyn Fn() -> Result<(), String>>,
+    g4: Option<&'a std::cell::RefCell<G4Mutation>>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -7404,6 +7452,7 @@ fn quarantine_delete(request: QuarantineDeleteRequest<'_>) -> io::Result<()> {
         excludes,
         created,
         guard,
+        g4,
     } = request;
     let moved = create_quarantine_entry(
         profile,
@@ -7415,7 +7464,7 @@ fn quarantine_delete(request: QuarantineDeleteRequest<'_>) -> io::Result<()> {
         created,
         guard,
     )?;
-    finish_quarantine(&moved, destination, &proof.tree)
+    finish_quarantine(&moved, destination, &proof.tree, g4)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -7423,6 +7472,7 @@ fn finish_quarantine(
     moved: &QuarantinedEntry,
     destination: &QuarantineDestination,
     tree: &TreeSnapshot,
+    g4: Option<&std::cell::RefCell<G4Mutation>>,
 ) -> io::Result<()> {
     use std::os::fd::AsRawFd;
 
@@ -7434,7 +7484,7 @@ fn finish_quarantine(
     let manifest = quarantine_name(OsStr::new(QUARANTINE_MANIFEST))?;
     let cleanup = || -> io::Result<()> {
         open_checked_dir_at(base_fd, &entry_name, moved.anchor.dir, mount)?;
-        remove_tree_mount_checked(&moved.entry, &payload, tree, mount)?;
+        remove_tree_mount_checked(&moved.entry, &payload, tree, mount, g4)?;
         open_checked_dir_at(base_fd, &entry_name, moved.anchor.dir, mount)?;
         if directory_entry_names(entry_fd)? != [OsStr::new(QUARANTINE_MANIFEST)] {
             return Err(quarantine_refusal("unexpected quarantine entry contents"));
@@ -7464,6 +7514,7 @@ fn quarantine_delete(request: QuarantineDeleteRequest<'_>) -> io::Result<()> {
         excludes: _excludes,
         created: _created,
         guard: _guard,
+        g4: _g4,
     } = request;
     Err(quarantine_refusal(
         "handle-bound quarantine mutation is unavailable on this platform",
@@ -10697,6 +10748,7 @@ mod tests {
             excludes: &[],
             created: &mut CreatedBases::new(),
             guard: None,
+            g4: None,
         })
         .expect("the controlled kill must arrive at a seam, not fail the transaction");
     }
@@ -11152,14 +11204,14 @@ mod tests {
         let payload = dest.entry.join(QUARANTINE_PAYLOAD);
         let unknown_payload = payload.join("s-abc/unplanned");
         fs::write(&unknown_payload, b"not ferun owned").unwrap();
-        finish_quarantine(&moved, &dest, &proof.tree).unwrap_err();
+        finish_quarantine(&moved, &dest, &proof.tree, None).unwrap_err();
         assert_eq!(fs::read(&unknown_payload).unwrap(), b"not ferun owned");
         assert!(payload.join("s-abc/dep-graph.bin").is_file());
 
         fs::remove_file(unknown_payload).unwrap();
         let unknown_entry = dest.entry.join("caller-residue");
         fs::write(&unknown_entry, b"keep").unwrap();
-        finish_quarantine(&moved, &dest, &proof.tree).unwrap_err();
+        finish_quarantine(&moved, &dest, &proof.tree, None).unwrap_err();
         assert!(!payload.exists());
         assert!(dest.entry.join(QUARANTINE_MANIFEST).is_file());
         assert_eq!(fs::read(&unknown_entry).unwrap(), b"keep");
@@ -11190,6 +11242,7 @@ mod tests {
             excludes: &[],
             created: &mut created,
             guard: Some(&guard),
+            g4: None,
         })
         .expect_err("the final boundary guard must refuse the rename");
 
@@ -11812,14 +11865,14 @@ mod tests {
         let name = quarantine_name(OsStr::new(QUARANTINE_PAYLOAD)).unwrap();
         let mount = &destination.profile.mount;
         let wrong = other_mount(mount);
-        let error = remove_tree_mount_checked(&moved.entry, &name, &proof.tree, &wrong)
+        let error = remove_tree_mount_checked(&moved.entry, &name, &proof.tree, &wrong, None)
             .expect_err("a changed mount identity must refuse recursive deletion");
         assert!(error.to_string().contains("mount"), "{error}");
         assert!(
             payload.join("s-abc/dep-graph.bin").is_file(),
             "refusal must not delete the verified payload"
         );
-        remove_tree_mount_checked(&moved.entry, &name, &proof.tree, mount)
+        remove_tree_mount_checked(&moved.entry, &name, &proof.tree, mount, None)
             .expect("the verified mount allows removal");
         assert!(!payload.exists());
     }
@@ -12691,6 +12744,37 @@ mod tests {
             !decisions[&older].planned,
             "ambiguous target evidence must veto the unrelated group"
         );
+    }
+
+    #[test]
+    fn rustc_group_parser_accepts_actual_cargo_fingerprints() {
+        for (observed, expected) in [
+            (
+                include_str!(
+                    "../tests/fixtures/hosted-output/g4-rustc-groups-48562648260/fingerprint-old-debug-bin-probe.json"
+                ),
+                14543348551017422080,
+            ),
+            (
+                include_str!(
+                    "../tests/fixtures/hosted-output/g4-rustc-groups-48562648260/fingerprint-new-debug-lib-probe.json"
+                ),
+                14996640781889743110,
+            ),
+            // A token is not evidence of a modern layout (this is legacy).
+            (
+                include_str!(
+                    "../tests/fixtures/hosted-output/g4-rustc-groups-48562648260/fingerprint-legacy-1.99.0-bin-probe.json"
+                ),
+                18096061278120783953,
+            ),
+        ] {
+            assert_eq!(
+                parse_group_token(observed.as_bytes()),
+                Some(expected),
+                "observed Cargo fingerprint: {observed}"
+            );
+        }
     }
 
     #[cfg(unix)]

@@ -21,6 +21,8 @@
 
 use crate::gc::G4Mutation;
 use serde::Serialize;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Strong digest and count summary for one snapshot.
@@ -127,12 +129,43 @@ impl Snapshot {
                 entry.dir_entries.insert(index, name);
             }
         }
+        let mut removed_links = BTreeMap::<_, u64>::new();
         expected.retain(|entry| {
-            !effects
-                .removed
-                .iter()
-                .any(|path| full(entry).starts_with(path))
+            let removed = full(entry)
+                .ancestors()
+                .any(|path| effects.removed.contains(path));
+            if removed && entry.version.kind == Kind::File && entry.version.nlink > 1 {
+                *removed_links
+                    .entry((entry.version.dev, entry.version.ino))
+                    .or_default() += 1;
+            }
+            !removed
         });
+        for entry in &mut expected {
+            let key = (entry.version.dev, entry.version.ino);
+            let Some(count) = removed_links.get(&key) else {
+                continue;
+            };
+            let Some(version) = effects.linked_files.get(&key).map(Identity::from_meta) else {
+                return Err(format!(
+                    "G4 unlink of a surviving inode was not recorded: {}",
+                    full(entry).display()
+                ));
+            };
+            let mut expected_version = entry.version;
+            expected_version.nlink = expected_version
+                .nlink
+                .checked_sub(*count)
+                .ok_or("G4 removed more inode links than observed")?;
+            expected_version.ctime_ns = version.ctime_ns;
+            if version != expected_version {
+                return Err(format!(
+                    "G4 surviving hard link metadata changed unexpectedly: {}",
+                    full(entry).display()
+                ));
+            }
+            entry.version = version;
+        }
         for (path, metadata) in &effects.directories {
             let version = Identity::from_meta(metadata);
             if version.kind != Kind::Directory {

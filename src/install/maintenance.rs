@@ -1644,6 +1644,8 @@ esac"#,
             SystemTime::now() - std::time::Duration::from_secs(40 * 86400),
         );
         let newest = make_unit("2222222222222222", 3, SystemTime::now());
+        let surviving_link = fixture.target.join("debug/libprobe.rlib");
+        fs::hard_link(old.join("out/libprobe.rlib"), &surviving_link).unwrap();
         let executable = fixture.root.join("fake-ferun");
         let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
         let refusal = refusal_report_for(
@@ -1677,6 +1679,7 @@ esac"#,
         assert!(artifact.is_file());
         assert!(!old.exists());
         assert!(newest.exists());
+        assert_eq!(fs::read(&surviving_link).unwrap(), b"unit");
 
         make_unit(
             "1111111111111111",
