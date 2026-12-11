@@ -484,6 +484,15 @@ fn installed_hook_seed_clones_only_debug_and_cache_tag_from_the_donor_root() {
     .unwrap();
     fs::create_dir_all(donor_target.join("tmp")).unwrap();
     fs::write(donor_target.join("tmp/leftover"), b"nonempty tmp").unwrap();
+    // A real CACHEDIR.TAG with an extended ACL must keep the old recursive
+    // clone's ACL-preserving semantics.
+    let status = common::command(Path::new("/bin/chmod"))
+        .arg("+a")
+        .arg("everyone allow read")
+        .arg(donor_target.join("CACHEDIR.TAG"))
+        .status()
+        .unwrap_or_else(|error| panic!("install tag ACL: {error}"));
+    assert!(status.success(), "install tag ACL: {status:?}");
 
     let before = snapshot_donor_target_entries(&donor_target);
 
@@ -650,6 +659,16 @@ fn installed_hook_seed_clones_only_debug_and_cache_tag_from_the_donor_root() {
         donor_tag.modified().unwrap(),
         "preserved CACHEDIR.TAG mtime must match the donor"
     );
+    let acl = common::command(Path::new("/bin/ls"))
+        .arg("-le")
+        .arg(destination.join("target/CACHEDIR.TAG"))
+        .output()
+        .unwrap_or_else(|error| panic!("read cloned tag ACL: {error}"));
+    let acl_text = String::from_utf8_lossy(&acl.stdout);
+    assert!(
+        acl_text.contains("everyone allow read"),
+        "cloned CACHEDIR.TAG lost its extended ACL:\n{acl_text}"
+    );
     let staging_residue: Vec<_> = fs::read_dir(&isolated.case)
         .unwrap()
         .flatten()
@@ -740,6 +759,11 @@ fn installed_hook_seed_clones_only_debug_and_cache_tag_from_the_donor_root() {
     // concurrent mutation is proven by the published target instead.
     let mutated_destination = isolated.case.join("hooked-mutated");
     assert!(!mutated_destination.exists());
+    // Remove the ignored exact debug/.DS_Store before recording the second
+    // baseline; the concurrent mutator then creates and removes it repeatedly,
+    // like Finder, during the seed. It must never be opened, cloned, or refused.
+    fs::remove_file(donor_target.join("debug/.DS_Store")).unwrap();
+    let before_mutated = snapshot_donor_target_entries(&donor_target);
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mutations = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mutator = {
@@ -753,6 +777,12 @@ fn installed_hook_seed_clones_only_debug_and_cache_tag_from_the_donor_root() {
                 let _ = fs::write(donor_target.join(&name), b"late");
                 if index.is_multiple_of(2) {
                     let _ = fs::remove_file(donor_target.join(&name));
+                }
+                let ds_store = donor_target.join("debug/.DS_Store");
+                if index.is_multiple_of(2) {
+                    let _ = fs::write(&ds_store, b"finder");
+                } else {
+                    let _ = fs::remove_file(&ds_store);
                 }
                 mutations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 index += 1;
@@ -813,11 +843,31 @@ fn installed_hook_seed_clones_only_debug_and_cache_tag_from_the_donor_root() {
         "a seed racing out-of-scope donor root mutations must still publish only debug/ and \
          CACHEDIR.TAG"
     );
+    assert!(
+        !mutated_destination.join("target/debug/.DS_Store").exists(),
+        "a Finder-created exact debug/.DS_Store must never be cloned"
+    );
 
     // The pre-existing donor entries must still be unchanged after the
-    // concurrent-mutation seed. Newly created late root entries are allowed.
+    // concurrent-mutation seed. Newly created late root entries and the ignored
+    // debug/.DS_Store are allowed to change because they are outside the seed
+    // surface.
     let after_mutated = snapshot_donor_target_entries(&donor_target);
-    for (relative, before_entry) in &before {
+    for (relative, before_entry) in &before_mutated {
+        // Creating and removing the ignored exact debug/.DS_Store legitimately
+        // changes only the debug directory's own mtime/size; the product does
+        // not gate that. Its object identity must still be unchanged.
+        if relative == Path::new("debug") {
+            let after_debug = after_mutated
+                .get(relative)
+                .unwrap_or_else(|| panic!("donor debug disappeared during the mutated seed"));
+            assert_eq!(
+                (before_entry.0, before_entry.1, before_entry.4),
+                (after_debug.0, after_debug.1, after_debug.4),
+                "donor debug object identity/mode changed during the mutated seed"
+            );
+            continue;
+        }
         match after_mutated.get(relative) {
             Some(after_entry) => assert_eq!(
                 before_entry,
@@ -831,6 +881,21 @@ fn installed_hook_seed_clones_only_debug_and_cache_tag_from_the_donor_root() {
             ),
         }
     }
+    eprintln!(
+        "FERUN_HOSTED_ROOT_SCOPE_EVIDENCE {}",
+        serde_json::json!({
+            "schema": "ferun.hosted.root-scope/v1",
+            "external_registry_fresh_units": registry_fresh,
+            "local_rebuilt_units": local_rebuilt,
+            "first_seed_donor_entries_unchanged": before.len(),
+            "mutated_seed_donor_entries_unchanged": before_mutated.len().saturating_sub(1),
+            "mutated_seed_out_of_scope_root_operations": mutations.load(std::sync::atomic::Ordering::Relaxed),
+            "recipient_entries_before_build": recipient_entries,
+            "mutated_recipient_entries_before_build": mutated_entries,
+            "tag_extended_acl_preserved": true,
+            "donor_release_doc_flycheck_cross_present": true,
+        })
+    );
 }
 
 fn snapshot_donor_target_entries(

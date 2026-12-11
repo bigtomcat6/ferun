@@ -440,6 +440,24 @@ pub trait StagingBackend {
         ))
     }
 
+    /// Clone the whole-target `CACHEDIR.TAG` file, preserving its exact bytes
+    /// and metadata (including extended ACLs on macOS), into the absent
+    /// `staged` path. The default refuses: platforms without a reviewed native
+    /// file clone must not seed.
+    fn clone_tag_no_copy(
+        &self,
+        donor: &Path,
+        expected: &FileIdentity,
+        staged: &Path,
+        staged_parent: DirIdentity,
+    ) -> io::Result<FileIdentity> {
+        let _ = (donor, expected, staged, staged_parent);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "native tagged file clone is not implemented by this staging backend",
+        ))
+    }
+
     /// Atomically publish the whole private staging tree as `target`.
     ///
     /// Requirements:
@@ -2115,22 +2133,13 @@ fn stage_whole_target_inner(
             )
         })?;
     let debug_clone_path = clone_path.join("debug");
-    let debug_clone_identity = backend
-        .clone_tree_no_copy(
-            &plan.source.root().join("debug"),
-            debug_identity,
-            &debug_clone_path,
-            clone_identity,
-        )
-        .map_err(|source| StageError::Clone {
-            path: debug_clone_path.clone(),
-            source,
-        })?;
+    let debug_clone_identity =
+        clone_debug_scoped(backend, &donor_debug, &clone_root, &debug_clone_path)?;
 
     verify_donor_cachedir_tag(plan)?;
     let tag_clone_path = clone_path.join(CACHEDIR_TAG);
     let _tag_clone_identity = backend
-        .clone_no_copy(
+        .clone_tag_no_copy(
             &plan.source.root().join("CACHEDIR.TAG"),
             &plan.cachedir_tag,
             &tag_clone_path,
@@ -2140,11 +2149,6 @@ fn stage_whole_target_inner(
             path: tag_clone_path.clone(),
             source,
         })?;
-
-    // `debug/.DS_Store` is excluded everywhere: it is removed from the staged
-    // debug clone and never causes a refusal. Removal is exact-path only and
-    // never enumerates or enters any other staged entry.
-    remove_staged_debug_ds_store(&clone_root)?;
 
     let prune_dirs: BTreeSet<PathBuf> = plan
         .prune()
@@ -2570,37 +2574,161 @@ fn compare_whole_tree(
     Ok(())
 }
 
-/// Remove the exact staged `debug/.DS_Store` path, if present, through checked
-/// descriptors. Absence is not a refusal, and no other entry is enumerated or
-/// entered by this step.
+/// Clone the donor's `debug/` directory one approved immediate child at a time.
+/// The exact `debug/.DS_Store` bytes are skipped before any stat, traversal, or
+/// clone; it is never opened or copied. A `.ds_store` spelling is a different
+/// entry and is handled under the normal debug rules. Immediate directory
+/// children are recursively cloned natively; files use the normal file clone;
+/// symlinks are created with their link text. The staged `debug` directory
+/// itself is fresh, and its metadata is then copied from the donor.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn remove_staged_debug_ds_store(clone_root: &CheckedParent) -> Result<(), StageError> {
-    let debug = clone_root
+fn clone_debug_scoped(
+    backend: &dyn StagingBackend,
+    donor_debug: &CheckedParent,
+    clone_root: &CheckedParent,
+    debug_clone_path: &Path,
+) -> Result<DirIdentity, StageError> {
+    clone_root
+        .mkdir(OsStr::new("debug"))
+        .map_err(|source| staging_io("create staged debug", debug_clone_path, source))?;
+    let staged_debug = clone_root
         .open_child(OsStr::new("debug"), None)
-        .map_err(|source| {
+        .map_err(|source| staging_io("open staged debug", debug_clone_path, source))?;
+    let staged_debug_identity = staged_debug.identity();
+
+    let donor_snapshot = donor_debug
+        .self_snapshot()
+        .map_err(|source| staging_io("inspect donor debug", donor_debug.path(), source))?;
+    let names = donor_debug
+        .list_names()
+        .map_err(|source| staging_io("read donor debug", donor_debug.path(), source))?;
+    for name in names {
+        if name.as_bytes() == b".DS_Store" {
+            // Skip the exact ignored bytes before stat, traversal, or clone.
+            continue;
+        }
+        let snapshot = donor_debug.child_snapshot(&name).map_err(|source| {
             staging_io(
-                "open cloned debug",
-                &clone_root.path().join("debug"),
+                "inspect donor debug entry",
+                &donor_debug.path().join(&name),
                 source,
             )
         })?;
-    match debug.child_snapshot(OsStr::from_bytes(b".DS_Store")) {
-        Ok(_) => debug
-            .remove_tree_entry(OsStr::from_bytes(b".DS_Store"))
-            .map_err(|source| {
-                staging_io(
-                    "remove staged debug .DS_Store",
-                    &debug.path().join(".DS_Store"),
-                    source,
-                )
-            }),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(staging_io(
-            "inspect staged debug .DS_Store",
-            &debug.path().join(".DS_Store"),
-            source,
-        )),
+        let donor_child_path = donor_debug.path().join(&name);
+        let staged_child_path = debug_clone_path.join(&name);
+        match snapshot.kind {
+            ChildKind::Directory => {
+                let expected = DirIdentity {
+                    volume: snapshot.volume,
+                    file_id: snapshot.file_id,
+                };
+                backend
+                    .clone_tree_no_copy(
+                        &donor_child_path,
+                        expected,
+                        &staged_child_path,
+                        staged_debug_identity,
+                    )
+                    .map_err(|source| StageError::Clone {
+                        path: staged_child_path.clone(),
+                        source,
+                    })?;
+            }
+            ChildKind::File => {
+                let expected = FileIdentity {
+                    volume: snapshot.volume,
+                    file_id: snapshot.file_id,
+                    size: snapshot.size,
+                    mtime_ns: snapshot.mtime_ns,
+                    hard_links: snapshot.hard_links,
+                };
+                backend
+                    .clone_no_copy(
+                        &donor_child_path,
+                        &expected,
+                        &staged_child_path,
+                        staged_debug_identity,
+                    )
+                    .map_err(|source| StageError::Clone {
+                        path: staged_child_path.clone(),
+                        source,
+                    })?;
+            }
+            ChildKind::Symlink => {
+                let target = donor_debug.child_link_text(&name).map_err(|source| {
+                    staging_io("read donor debug symlink", &donor_child_path, source)
+                })?;
+                staged_debug
+                    .create_symlink(&name, &target, snapshot.mtime_ns)
+                    .map_err(|source| {
+                        staging_io("create staged debug symlink", &staged_child_path, source)
+                    })?;
+            }
+            ChildKind::Other => {
+                return Err(refused(&staged_child_path, Refusal::UnexpectedEntry));
+            }
+        }
     }
+
+    staged_debug
+        .set_directory_metadata(&donor_snapshot)
+        .map_err(|source| staging_io("restore staged debug metadata", debug_clone_path, source))?;
+    Ok(staged_debug_identity)
+}
+
+/// Scoped snapshot of the donor `debug/` directory. The exact top-level
+/// `.DS_Store` bytes are skipped before stat or traversal; all other entries,
+/// including a `.ds_store` spelling, remain in scope.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn scoped_debug_snapshot(root: &CheckedParent) -> Result<TreeSnapshot, StageError> {
+    let mut entries = BTreeMap::new();
+    collect_scoped_debug_tree(root, Path::new(""), &mut entries, true)?;
+    Ok(entries)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn collect_scoped_debug_tree(
+    parent: &CheckedParent,
+    relative: &Path,
+    entries: &mut TreeSnapshot,
+    top_level: bool,
+) -> Result<(), StageError> {
+    for name in parent
+        .list_names()
+        .map_err(|source| staging_io("read scoped debug tree", parent.path(), source))?
+    {
+        if top_level && name.as_bytes() == b".DS_Store" {
+            continue;
+        }
+        let snapshot = parent.child_snapshot(&name).map_err(|source| {
+            staging_io(
+                "inspect scoped debug entry",
+                &parent.path().join(&name),
+                source,
+            )
+        })?;
+        let child = relative.join(&name);
+        entries.insert(child.clone(), snapshot);
+        if snapshot.kind == ChildKind::Directory {
+            let child_parent = parent
+                .open_child(
+                    &name,
+                    Some(DirIdentity {
+                        volume: snapshot.volume,
+                        file_id: snapshot.file_id,
+                    }),
+                )
+                .map_err(|source| {
+                    staging_io(
+                        "open scoped debug directory",
+                        &parent.path().join(&name),
+                        source,
+                    )
+                })?;
+            collect_scoped_debug_tree(&child_parent, &child, entries, false)?;
+        }
+    }
+    Ok(())
 }
 
 /// Remove one planned relative entry from the clone through checked parents.
@@ -5020,6 +5148,8 @@ mod tests {
         )
         .unwrap();
         std::os::unix::fs::symlink("debug/build/regpkg", donor_target.join("link")).unwrap();
+        std::os::unix::fs::symlink("libregpkg.rlib", donor_target.join("debug/direct-link"))
+            .unwrap();
         fs::write(donor_target.join("debug/.DS_Store"), b"excluded").unwrap();
         let tag_before = fs::symlink_metadata(donor_target.join("CACHEDIR.TAG")).unwrap();
         let donor_identity = directory_identity_of(&donor_target).unwrap();
@@ -5071,6 +5201,19 @@ mod tests {
             tag_after.modified().unwrap(),
             tag_before.modified().unwrap()
         );
+        let direct_link = destination.join("debug/direct-link");
+        assert!(
+            direct_link
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "immediate debug symlinks are cloned by link text"
+        );
+        assert_eq!(
+            fs::read_link(&direct_link).unwrap(),
+            Path::new("libregpkg.rlib")
+        );
         let link = destination.join("link");
         assert!(
             !link.exists() && link.symlink_metadata().is_err(),
@@ -5110,6 +5253,100 @@ mod tests {
         assert_eq!(
             fs::read(donor_target.join("CACHEDIR.TAG")).unwrap(),
             b"Signature: 8a477f597d28d172\n"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn whole_target_skips_exact_ds_store_subtree_but_clones_lowercase_spelling() {
+        // Exact bytes debug/.DS_Store are skipped before traversal, even when it
+        // is a directory with children; no stat/open/clone touches it.
+        let fixture = Fixture::new();
+        let source = fixture.source();
+        let donor_target = source.join("target");
+        fs::create_dir_all(donor_target.join("debug/.DS_Store/child")).unwrap();
+        fs::write(
+            donor_target.join("debug/.DS_Store/child/leak"),
+            b"must not leak",
+        )
+        .unwrap();
+        fs::write(donor_target.join("debug/kept.o"), b"kept").unwrap();
+        fs::write(donor_target.join("CACHEDIR.TAG"), b"fixture").unwrap();
+        let plan = WholeTargetPlan::new(
+            SourceScope::attest(&donor_target).unwrap(),
+            fixture.destination(),
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let published = stage_whole_target(&plan, &NativeUnixBackend::new(), &RefuseFutureMtimes)
+            .expect("exact debug/.DS_Store subtree is skipped");
+        assert!(
+            !published.target.join("debug/.DS_Store").exists(),
+            "exact debug/.DS_Store subtree must not be cloned"
+        );
+        assert_eq!(
+            fs::read(published.target.join("debug/kept.o")).unwrap(),
+            b"kept"
+        );
+
+        // A `.ds_store` spelling is a different entry and is cloned normally.
+        let lower_fixture = Fixture::new();
+        let lower_source = lower_fixture.source();
+        let lower_target = lower_source.join("target");
+        fs::create_dir_all(lower_target.join("debug")).unwrap();
+        fs::write(lower_target.join("debug/.ds_store"), b"lower").unwrap();
+        fs::write(lower_target.join("CACHEDIR.TAG"), b"fixture").unwrap();
+        let plan = WholeTargetPlan::new(
+            SourceScope::attest(&lower_target).unwrap(),
+            lower_fixture.destination(),
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let published = stage_whole_target(&plan, &NativeUnixBackend::new(), &RefuseFutureMtimes)
+            .expect("lowercase .ds_store is scoped normally");
+        assert_eq!(
+            fs::read(published.target.join("debug/.ds_store")).unwrap(),
+            b"lower",
+            "a lowercase spelling is not the exact excluded bytes"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn whole_target_preserves_tag_extended_acl() {
+        let fixture = Fixture::new();
+        let source = fixture.source();
+        let donor_target = source.join("target");
+        fs::create_dir_all(donor_target.join("debug")).unwrap();
+        fs::write(donor_target.join("debug/kept.o"), b"kept").unwrap();
+        fs::write(donor_target.join("CACHEDIR.TAG"), b"fixture tag").unwrap();
+        let status = std::process::Command::new("/bin/chmod")
+            .arg("+a")
+            .arg("everyone allow read")
+            .arg(donor_target.join("CACHEDIR.TAG"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "install tag ACL: {status:?}");
+        let plan = WholeTargetPlan::new(
+            SourceScope::attest(&donor_target).unwrap(),
+            fixture.destination(),
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let published = stage_whole_target(&plan, &NativeUnixBackend::new(), &RefuseFutureMtimes)
+            .expect("whole-target tag with extended ACL is preserved");
+        let output = std::process::Command::new("/bin/ls")
+            .arg("-le")
+            .arg(published.target.join("CACHEDIR.TAG"))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains("everyone allow read"),
+            "cloned CACHEDIR.TAG lost its extended ACL:\n{text}"
         );
     }
 

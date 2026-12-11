@@ -204,6 +204,123 @@ impl CheckedParent {
         &self.path
     }
 
+    /// Snapshot of this checked directory itself, without following it.
+    pub(super) fn self_snapshot(&self) -> io::Result<ChildSnapshot> {
+        let stat = stat_from_fd(&self.directory)?;
+        if stat_device(&stat) != self.identity.volume {
+            return Err(unsupported("checked directory is not on its volume"));
+        }
+        let size = u64::try_from(stat.st_size)
+            .map_err(|_| invalid_data("checked directory has a negative size"))?;
+        Ok(ChildSnapshot {
+            kind: ChildKind::Directory,
+            volume: stat_device(&stat),
+            file_id: stat_inode(&stat),
+            size,
+            mtime_ns: stat_mtime_ns(&stat),
+            ctime_ns: i128::from(stat.st_ctime) * 1_000_000_000 + i128::from(stat.st_ctime_nsec),
+            hard_links: stat.st_nlink as u64,
+            mode: permission_bits(&stat),
+            uid: stat.st_uid,
+            gid: stat.st_gid,
+        })
+    }
+
+    /// Copy the mode, owner, group and modification time of the source directory
+    /// onto this checked directory. Used to keep a freshly created staged debug
+    /// directory close to the donor's native directory clone.
+    pub(super) fn set_directory_metadata(&self, source: &ChildSnapshot) -> io::Result<()> {
+        // SAFETY: descriptor is valid.
+        if unsafe {
+            libc::fchown(
+                self.directory.as_raw_fd(),
+                source.uid as libc::uid_t,
+                source.gid as libc::gid_t,
+            )
+        } != 0
+        {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EPERM) {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("fchown staged debug: {error}"),
+                ));
+            }
+        }
+        let mode = source.mode as libc::mode_t & 0o7777;
+        // SAFETY: descriptor is valid.
+        if unsafe { libc::fchmod(self.directory.as_raw_fd(), mode) } != 0 {
+            return Err(os_error("fchmod staged debug"));
+        }
+        let secs = source.mtime_ns / 1_000_000_000;
+        let nanos = source.mtime_ns % 1_000_000_000;
+        let times = [
+            libc::timespec {
+                tv_sec: secs as libc::time_t,
+                tv_nsec: nanos as libc::c_long,
+            },
+            libc::timespec {
+                tv_sec: secs as libc::time_t,
+                tv_nsec: nanos as libc::c_long,
+            },
+        ];
+        // SAFETY: descriptor is valid and `times` lives for the call.
+        if unsafe { libc::futimens(self.directory.as_raw_fd(), times.as_ptr()) } != 0 {
+            return Err(os_error("futimens staged debug"));
+        }
+        Ok(())
+    }
+
+    /// Create a symlink named `name` pointing at `target` under this checked
+    /// directory, without following it.
+    pub(super) fn create_symlink(
+        &self,
+        name: &OsStr,
+        target: &Path,
+        mtime_ns: i128,
+    ) -> io::Result<()> {
+        let name = checked_component(name, "staged symlink")?;
+        let target_bytes = target.as_os_str().as_bytes();
+        let c_target = CString::new(target_bytes)
+            .map_err(|_| invalid_input("staged symlink target contains NUL"))?;
+        let staged_name = CString::new(name.as_bytes())
+            .map_err(|_| invalid_input("staged symlink name contains NUL"))?;
+        ensure_absent(self.as_file(), &staged_name, "staged symlink")?;
+        // SAFETY: descriptors and name are valid; symlinkat does not follow.
+        if unsafe { libc::symlinkat(c_target.as_ptr(), self.directory.as_raw_fd(), name.as_ptr()) }
+            != 0
+        {
+            return Err(os_error("symlinkat"));
+        }
+        let secs = mtime_ns / 1_000_000_000;
+        let nanos = mtime_ns % 1_000_000_000;
+        let times = [
+            libc::timespec {
+                tv_sec: secs as libc::time_t,
+                tv_nsec: nanos as libc::c_long,
+            },
+            libc::timespec {
+                tv_sec: secs as libc::time_t,
+                tv_nsec: nanos as libc::c_long,
+            },
+        ];
+        // SAFETY: descriptor and name are valid; AT_SYMLINK_NOFOLLOW preserves
+        // the link itself.
+        if unsafe {
+            libc::utimensat(
+                self.directory.as_raw_fd(),
+                name.as_ptr(),
+                times.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            // Non-fatal metadata drift is not a reason to fail the clone.
+            return Ok(());
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn identity(&self) -> DirIdentity {
         self.identity
@@ -440,7 +557,7 @@ impl NativeUnixBackend {
             return Err(unsupported("staged parent is not on the donor volume"));
         }
         ensure_absent(parent.as_file(), &name, "staged clone")?;
-        clone_prepared(
+        clone_prepared_with_flags(
             donor,
             staged,
             &source,
@@ -448,6 +565,37 @@ impl NativeUnixBackend {
             &source_identity,
             parent.as_file(),
             &name,
+            0,
+        )
+    }
+    /// Clone the whole-target tag with CLONE_ACL, preserving an extended ACL
+    /// exactly as the old recursive tree clone did. Only the whole-target
+    /// `CACHEDIR.TAG` may use this path; per-file/member/wrapper clones keep
+    /// refusing donor ACLs.
+    #[cfg(target_os = "macos")]
+    pub fn clone_tag_no_copy_checked(
+        &self,
+        donor: &Path,
+        expected: &FileIdentity,
+        staged: &Path,
+        staged_parent: DirIdentity,
+    ) -> io::Result<FileIdentity> {
+        let (parent_path, name) = split_parent(staged)?;
+        let parent = CheckedParent::open_path(parent_path, staged_parent)?;
+        let (source, source_stat, source_identity) = prepare_tag_clone(donor, expected)?;
+        if parent.identity().volume != source_identity.volume {
+            return Err(unsupported("staged parent is not on the donor volume"));
+        }
+        ensure_absent(parent.as_file(), &name, "staged clone")?;
+        clone_prepared_with_flags(
+            donor,
+            staged,
+            &source,
+            &source_stat,
+            &source_identity,
+            parent.as_file(),
+            &name,
+            0x0004,
         )
     }
 
@@ -620,6 +768,17 @@ impl StagingBackend for NativeUnixBackend {
         staged_parent: DirIdentity,
     ) -> io::Result<DirIdentity> {
         self.clone_tree_no_copy_checked(donor, expected, staged, staged_parent)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clone_tag_no_copy(
+        &self,
+        donor: &Path,
+        expected: &FileIdentity,
+        staged: &Path,
+        staged_parent: DirIdentity,
+    ) -> io::Result<FileIdentity> {
+        self.clone_tag_no_copy_checked(donor, expected, staged, staged_parent)
     }
 
     fn publish_no_replace(
@@ -1274,6 +1433,7 @@ fn revalidate_source(
     source: &File,
     source_path: &Path,
     source_identity: &FileIdentity,
+    allow_acl: bool,
 ) -> io::Result<()> {
     let current = file_identity_from_stat(&stat_from_fd(source)?)?;
     if !current.same_snapshot(source_identity) {
@@ -1283,8 +1443,12 @@ fn revalidate_source(
     }
     // ACLs, extended attributes, and file flags can change without changing
     // the approved size/mtime snapshot. Recheck them so a donor that gains
-    // metadata the clone omitted fails instead of reporting success.
-    ensure_donor_metadata_supported(source)?;
+    // metadata the clone omitted fails instead of reporting success. The
+    // whole-target tag uses CLONE_ACL, so its source ACL is intentionally
+    // preserved rather than refused.
+    if !allow_acl {
+        ensure_donor_metadata_supported(source)?;
+    }
     let path_now = fs::symlink_metadata(source_path)
         .map_err(|error| io::Error::new(error.kind(), format!("revalidate donor: {error}")))?;
     if path_now.file_type().is_symlink() || !path_now.is_file() {
@@ -1461,9 +1625,26 @@ fn prepare_clone(
     ensure_local_filesystem(&source, "donor")?;
     Ok((source, source_stat, source_identity))
 }
+#[cfg(target_os = "macos")]
+fn prepare_tag_clone(
+    donor: &Path,
+    expected: &FileIdentity,
+) -> io::Result<(File, libc::stat, FileIdentity)> {
+    let file = open_regular_nofollow(donor, "donor")?;
+    let stat = stat_from_fd(&file)?;
+    let identity = file_identity_from_stat(&stat)?;
+    if !identity.same_snapshot(expected) {
+        return Err(invalid_data(format!(
+            "donor {donor:?} no longer matches the approved tag identity"
+        )));
+    }
+    ensure_local_filesystem(&file, "donor")?;
+    Ok((file, stat, identity))
+}
 
 #[cfg(target_os = "macos")]
-fn clone_prepared(
+#[allow(clippy::too_many_arguments)]
+fn clone_prepared_with_flags(
     donor: &Path,
     staged: &Path,
     source: &File,
@@ -1471,24 +1652,30 @@ fn clone_prepared(
     source_identity: &FileIdentity,
     parent: &File,
     name: &CString,
+    flags: u32,
 ) -> io::Result<FileIdentity> {
-    // SAFETY: the source descriptor is a checked regular file, the parent
-    // descriptor is a checked directory on the same local volume, and `name` is
-    // a validated single component relative to it. fclonefileat clones the
-    // descriptor, it does not follow a source path.
+    // SAFETY: source descriptor is a checked regular file, parent is a checked
+    // directory on the same local volume, and `name` is a validated single
+    // component. `fclonefileat` clones the descriptor, not the pathname.
     let result =
-        unsafe { libc::fclonefileat(source.as_raw_fd(), parent.as_raw_fd(), name.as_ptr(), 0) };
+        unsafe { libc::fclonefileat(source.as_raw_fd(), parent.as_raw_fd(), name.as_ptr(), flags) };
     if result != 0 {
-        return Err(map_clone_error(
-            io::Error::last_os_error(),
-            "fclonefileat",
-            staged,
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("staged clone already exists: {error}"),
+            ));
+        }
+        return Err(io::Error::new(
+            error.kind(),
+            format!("fclonefileat failed for {staged:?}: {error}"),
         ));
     }
-
-    let cloned = open_regular_nofollow_at(parent, name, "cloned file")?;
-    revalidate_source(source, donor, source_identity)?;
-    checked_staged_clone(parent, name, &cloned, source_stat, source_identity)
+    let cloned = open_regular_nofollow_at(parent, name, "staged clone")?;
+    let identity = checked_staged_clone(parent, name, &cloned, source_stat, source_identity)?;
+    revalidate_source(source, donor, source_identity, flags & 0x0004 != 0)?;
+    Ok(identity)
 }
 
 #[cfg(target_os = "linux")]
@@ -1526,7 +1713,7 @@ fn clone_prepared(
         preserve_linux_metadata(&destination, source_stat)?;
         ensure_acl_absent(&destination, access_acl, "cloned file")?;
         ensure_xattrs_absent(&destination, "cloned file")?;
-        revalidate_source(source, donor, source_identity)?;
+        revalidate_source(source, donor, source_identity, false)?;
         checked_staged_clone(parent, name, &destination, source_stat, source_identity)
     })();
     result.map_err(
@@ -2689,7 +2876,7 @@ mod tests {
         // Exercise the destination path independently of donor file flags
         // (e.g. the automatic extent flag on ext4-backed overlayfs).
         let source = File::open(&donor).unwrap();
-        let error = clone_prepared(
+        let error = clone_prepared_with_flags(
             &donor,
             &staged,
             &source,
@@ -2697,6 +2884,7 @@ mod tests {
             &expected,
             &parent,
             &CString::new("clone").unwrap(),
+            0,
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
