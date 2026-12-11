@@ -27,6 +27,8 @@
 //! scope to a target-only ordinary GC run. No other refusal falls back.
 
 mod proof;
+#[cfg(target_os = "macos")]
+mod reports;
 
 use super::inputs::{InputsError, MaintenanceInputs, MaintenanceTarget};
 use crate::audit::AuditLog;
@@ -49,6 +51,12 @@ pub const EVIDENCE_SCHEMA: &str = "ferun.maintenance.evidence/v1";
 /// Suffix appended to the configured operation audit path. The child GC/dedupe
 /// audit keeps `ferun.audit/v1`; maintenance evidence is a separate stream.
 pub const EVIDENCE_SUFFIX: &str = ".maintenance.jsonl";
+/// Compact default-mode summary schema. The complete report remains
+/// `ferun.maintenance/v1` in its private report file (or on stdout with
+/// `--json`).
+pub const SUMMARY_SCHEMA: &str = "ferun.maintenance.summary/v1";
+/// Combined default-mode stdout/stderr budget. One summary line is emitted.
+pub const MAX_SUMMARY_BYTES: usize = 1024;
 
 /// Machine-readable maintenance result.
 #[derive(Debug, Clone, Serialize)]
@@ -184,6 +192,10 @@ pub enum MaintenanceError {
     Report {
         source: serde_json::Error,
     },
+    /// Default macOS report publication or retention failed.
+    Reports {
+        message: String,
+    },
 }
 
 impl std::fmt::Display for MaintenanceError {
@@ -287,6 +299,77 @@ impl std::fmt::Display for MaintenanceError {
             Self::Report { source } => {
                 write!(f, "cannot serialize maintenance report: {source}")
             }
+            Self::Reports { message } => write!(f, "cannot publish maintenance report: {message}"),
+        }
+    }
+}
+
+impl MaintenanceError {
+    /// Short, child-diagnostic-free text for the default-mode one-line summary.
+    ///
+    /// Child stdout/stderr are deliberately excluded from every arm. The
+    /// explicit `--json` path keeps its complete diagnostics on stderr.
+    fn summary_message(&self) -> String {
+        match self {
+            Self::Inputs(error) => error.to_string(),
+            Self::Executable(_) => "cannot resolve the running ferun executable".to_owned(),
+            Self::Target {
+                worktree,
+                target,
+                message,
+            } => format!(
+                "cannot scope maintenance target {} in {}: {message}",
+                target.display(),
+                worktree.display()
+            ),
+            Self::Spawn {
+                command, worktree, ..
+            } => format!("cannot run ferun {command} for {}", worktree.display()),
+            Self::Failed {
+                command,
+                worktree,
+                status,
+                ..
+            } => format!(
+                "ferun {command} failed for {} ({status})",
+                worktree.display()
+            ),
+            Self::InvalidReport {
+                command, worktree, ..
+            } => format!(
+                "ferun {command} returned invalid JSON for {}",
+                worktree.display()
+            ),
+            Self::InvalidOutcome {
+                command, worktree, ..
+            } => format!(
+                "ferun {command} returned an unacceptable report for {}",
+                worktree.display()
+            ),
+            Self::Refused {
+                command,
+                worktree,
+                reason,
+                ..
+            } => format!(
+                "ferun {command} refused for {} ({reason:?})",
+                worktree.display()
+            ),
+            Self::Proof {
+                command,
+                worktree,
+                message,
+            } => format!(
+                "ferun {command} zero-change proof failed for {}: {message}",
+                worktree.display()
+            ),
+            Self::ExecutableChanged { path, .. } => format!(
+                "ferun executable {} changed during maintenance",
+                path.display()
+            ),
+            Self::RefusedTargets => "one or more maintenance targets were refused".to_owned(),
+            Self::Report { .. } => "cannot serialize maintenance report".to_owned(),
+            Self::Reports { message } => format!("cannot publish maintenance report: {message}"),
         }
     }
 }
@@ -320,6 +403,127 @@ fn finish_report(report: MaintenanceReport) -> Result<MaintenanceReport, Mainten
         .map_err(|source| MaintenanceError::Report { source })?;
     println!("{text}");
     Err(MaintenanceError::RefusedTargets)
+}
+
+/// Complete report published to the private report directory.
+#[derive(Debug, Clone)]
+pub struct PublishedMaintenance {
+    pub report: MaintenanceReport,
+    pub path: PathBuf,
+}
+
+/// Default macOS `maintain`: run the complete report, then publish it atomically
+/// under the private report subdirectory. Never prints the report itself.
+#[cfg(target_os = "macos")]
+pub fn run_with_report(
+    inputs_path: &Path,
+    state_dir: &Path,
+) -> Result<PublishedMaintenance, MaintenanceError> {
+    let inputs = MaintenanceInputs::load(inputs_path)?;
+    let executable = std::env::current_exe().map_err(MaintenanceError::Executable)?;
+    let report = run_executable(&inputs, &executable)?;
+    let path = reports::publish_report(&report, state_dir)?;
+    Ok(PublishedMaintenance { report, path })
+}
+
+/// One compact JSON summary line for a complete run. The caller prints it once
+/// and chooses the exit status from [`MaintenanceReport::has_refusals`].
+#[must_use]
+pub fn summary_line(published: &PublishedMaintenance) -> String {
+    let mut executed = 0_usize;
+    let mut refused = 0_usize;
+    let mut refused_no_change = 0_usize;
+    for outcome in published
+        .report
+        .targets
+        .iter()
+        .flat_map(|target| &target.outcomes)
+    {
+        match outcome.outcome {
+            OperationStatus::Executed => executed += 1,
+            OperationStatus::Refused => refused += 1,
+            OperationStatus::RefusedNoChange => refused_no_change += 1,
+        }
+    }
+    let status = if published.report.has_refusals() {
+        "refused"
+    } else {
+        "ok"
+    };
+    let summary = serde_json::json!({
+        "schema": SUMMARY_SCHEMA,
+        "status": status,
+        "targets": published.report.targets.len(),
+        "executed": executed,
+        "refused": refused,
+        "refused_no_change": refused_no_change,
+        "report": published.path,
+        "report_relative": false,
+    });
+    fit_summary(summary, status, Some((&published.report, &published.path)))
+}
+
+/// One compact JSON failure line. It never contains child diagnostics.
+#[must_use]
+pub fn failure_summary_line(error: &MaintenanceError) -> String {
+    let message = truncate_chars(&error.summary_message(), 512);
+    let summary = serde_json::json!({
+        "schema": SUMMARY_SCHEMA,
+        "status": "failed",
+        "message": message,
+    });
+    fit_summary(summary, "failed", None)
+}
+
+fn fit_summary(
+    summary: serde_json::Value,
+    status: &str,
+    report: Option<(&MaintenanceReport, &Path)>,
+) -> String {
+    let line = summary.to_string();
+    // The caller prints exactly one line with `println!`; reserve the newline so
+    // the combined stdout/stderr summary never exceeds the hard budget.
+    if line.len() < MAX_SUMMARY_BYTES {
+        return line;
+    }
+    if let Some((report, path)) = report {
+        // A very long home directory can exceed the one-line budget. Keep the
+        // parseable summary and name the report relative to the private report
+        // directory; the scenario/parser resolves it from the known state dir.
+        let relative = serde_json::json!({
+            "schema": SUMMARY_SCHEMA,
+            "status": status,
+            "targets": report.targets.len(),
+            "report": path.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or(""),
+            "report_relative": true,
+        });
+        let line = relative.to_string();
+        if line.len() < MAX_SUMMARY_BYTES {
+            return line;
+        }
+    }
+    serde_json::json!({
+        "schema": SUMMARY_SCHEMA,
+        "status": status,
+    })
+    .to_string()
+}
+
+fn truncate_chars(value: &str, max: usize) -> String {
+    if value.chars().count() <= max {
+        return value.to_owned();
+    }
+    let mut text = value.chars().take(max).collect::<String>();
+    text.push_str("...");
+    text
+}
+
+fn emit_benchmark_counter() {
+    #[cfg(feature = "benchmark-proof-bytes")]
+    if let Some(path) = std::env::var_os("FERUN_PROOF_BYTES_OUT") {
+        let count = proof::benchmark_payload_bytes_read();
+        let _ = fs::write(path, format!("{count}\n"));
+    }
 }
 
 /// One parsed child invocation.
@@ -492,6 +696,7 @@ fn run_executable(
             outcomes: vec![gc.outcome, dedupe.outcome],
         });
     }
+    emit_benchmark_counter();
     Ok(MaintenanceReport {
         schema: SCHEMA,
         targets,
@@ -1457,6 +1662,107 @@ exit 7"#,
         assert!(text.contains("not-json"), "{text}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn default_summary_lines_fit_budget_without_child_diagnostics() {
+        let long = PathBuf::from("/")
+            .join("a".repeat(500))
+            .join("b".repeat(500))
+            .join("maintenance-1234567890123456789-0123456789abcdef0123456789abcdef.json");
+        let report = MaintenanceReport {
+            schema: SCHEMA,
+            targets: vec![MaintenanceTargetReport {
+                worktree: PathBuf::from("/repo"),
+                target: PathBuf::from("/repo/target"),
+                gc: Value::Null,
+                dedupe: Value::Null,
+                outcomes: vec![
+                    OperationOutcome {
+                        operation: "gc",
+                        outcome: OperationStatus::Executed,
+                        refusal: None,
+                        zero_change: None,
+                        evidence_path: None,
+                    },
+                    OperationOutcome {
+                        operation: "dedupe",
+                        outcome: OperationStatus::RefusedNoChange,
+                        refusal: None,
+                        zero_change: None,
+                        evidence_path: None,
+                    },
+                ],
+            }],
+        };
+        let short_line = summary_line(&PublishedMaintenance {
+            report: report.clone(),
+            path: PathBuf::from("/reports/x.json"),
+        });
+        assert!(short_line.len() < MAX_SUMMARY_BYTES, "{short_line}");
+        let short: Value = serde_json::from_str(&short_line).unwrap();
+        assert_eq!(short["refused_no_change"], 1);
+        assert_eq!(short["report_relative"], false);
+
+        let line = summary_line(&PublishedMaintenance {
+            report,
+            path: long.clone(),
+        });
+        assert!(line.len() < MAX_SUMMARY_BYTES, "{line}");
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["schema"], SUMMARY_SCHEMA);
+        assert_eq!(value["status"], "refused");
+        assert_eq!(value["report_relative"], true, "{line}");
+        // The reduced record keeps the schema, status, and bound.
+        assert!(value.get("refused_no_change").is_none(), "{line}");
+
+        use std::os::unix::process::ExitStatusExt;
+        for error in [
+            MaintenanceError::Failed {
+                command: "gc",
+                worktree: PathBuf::from("/repo"),
+                status: ExitStatus::from_raw(1 << 8),
+                stdout: "CHILD_STDOUT_SENTINEL".into(),
+                stderr: "CHILD_STDERR_SENTINEL".into(),
+            },
+            MaintenanceError::InvalidOutcome {
+                command: "dedupe",
+                worktree: PathBuf::from("/repo"),
+                message: "CHILD_STDOUT_SENTINEL".into(),
+            },
+            MaintenanceError::Refused {
+                command: "gc",
+                worktree: PathBuf::from("/repo"),
+                reason: RefusalReason::Unknown,
+                detail: "CHILD_STDERR_SENTINEL".into(),
+            },
+        ] {
+            let line = failure_summary_line(&error);
+            assert!(line.len() < MAX_SUMMARY_BYTES, "{line}");
+            assert!(!line.contains("CHILD_STDOUT_SENTINEL"), "{line}");
+            assert!(!line.contains("CHILD_STDERR_SENTINEL"), "{line}");
+            let value: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(value["schema"], SUMMARY_SCHEMA);
+            assert_eq!(value["status"], "failed");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_summary_ok_status_reflects_executed_completion() {
+        let report = MaintenanceReport {
+            schema: SCHEMA,
+            targets: Vec::new(),
+        };
+        let line = summary_line(&PublishedMaintenance {
+            report,
+            path: PathBuf::from("/reports/x.json"),
+        });
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["status"], "ok");
+        assert_eq!(value["targets"], 0);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn invalid_inputs_refuse_before_resolving_or_running_a_child() {
         let fixture = fixture();

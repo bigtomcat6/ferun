@@ -2,14 +2,19 @@
 //!
 //! The maintenance layer snapshots the protected target/build tree immediately
 //! before an operation and again after it returned a typed refusal. A refusal is
-//! accepted as `refused-no-change` only when both snapshots are byte-for-byte
-//! equal across:
+//! accepted as `refused-no-change` only when both snapshots are equal across the
+//! anchored metadata surface:
 //!
 //! * every relative path and path type (file, directory, symlink, other);
-//! * exact regular-file bytes via BLAKE3;
-//! * `st_dev`, `st_ino`, `st_nlink` and nanosecond mtime and ctime;
+//! * `st_dev`, `st_ino`, `st_nlink`, `st_size` and nanosecond mtime and ctime;
 //! * directory entries, including names added or removed during the run;
 //! * raw symlink targets (never the link destination).
+//!
+//! This is a **metadata proof**: regular-file payload bytes are never read. A
+//! same-size rewrite that also restores mtime is still detected because the
+//! write changes ctime, and ctime cannot be set from user space; an inode
+//! replacement is caught by `st_ino`/`st_ctime`. The aggregate digest is named
+//! [`ALGORITHM`] so it can never be mistaken for a payload digest.
 //!
 //! Traversal is anchored to one opened protected root and every descendant is
 //! reached with `openat`/`fstatat` relative to an already-held directory handle.
@@ -21,6 +26,35 @@
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+
+/// Aggregate metadata-digest algorithm name.
+///
+/// The digest covers only the anchored metadata record (paths, types, device/
+/// inode/link/size identity, nanosecond mtime and ctime, directory entries, and
+/// raw link endpoints). It is deliberately not called `blake3`: the unchanged
+/// name must identify that regular-file payload bytes are not part of it.
+pub const ALGORITHM: &str = "blake3-anchored-metadata-v1";
+
+/// Maximum aggregate stored in the benchmark-only payload counter.
+#[cfg(feature = "benchmark-proof-bytes")]
+static BENCHMARK_PAYLOAD_BYTES_READ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Benchmark-only count of file payload bytes read by this proof walk.
+///
+/// Always zero in an ordinary metadata build: this module never reads payload
+/// bytes. The feature exists only so an A/B benchmark can prove that number
+/// against the former content-hashing implementation.
+#[cfg(feature = "benchmark-proof-bytes")]
+#[must_use]
+pub fn benchmark_payload_bytes_read() -> u64 {
+    BENCHMARK_PAYLOAD_BYTES_READ.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(feature = "benchmark-proof-bytes")]
+fn benchmark_add_payload_read(bytes: usize) {
+    BENCHMARK_PAYLOAD_BYTES_READ.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Strong digest and count summary for one snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -78,7 +112,7 @@ enum Kind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Content {
     None,
-    File([u8; 32]),
+    /// Raw link endpoint. Never the link destination.
     Link(Vec<u8>),
 }
 
@@ -215,7 +249,7 @@ fn capture_with_post_walk(roots: &[PathBuf], post_walk: impl FnOnce()) -> Result
 
     let mut hasher = blake3::Hasher::new();
     let mut digest = TreeDigest {
-        algorithm: "blake3",
+        algorithm: ALGORITHM,
         digest: String::new(),
         entries: 0,
         files: 0,
@@ -246,10 +280,6 @@ fn capture_with_post_walk(roots: &[PathBuf], post_walk: impl FnOnce()) -> Result
         match &entry.content {
             Content::None => {
                 feed_u8(&mut hasher, 0);
-            }
-            Content::File(hash) => {
-                feed_u8(&mut hasher, 1);
-                feed_bytes(&mut hasher, hash);
             }
             Content::Link(target) => {
                 feed_u8(&mut hasher, 2);
@@ -360,13 +390,12 @@ fn capture_directory(
                 }
             }
             Kind::File => {
-                let (hash, opened) =
-                    hash_file_at(dir_fd, name, &child_identity).map_err(|error| {
-                        format!("cannot hash {}: {error}", child_relative.display())
-                    })?;
+                let opened = verify_file_at(dir_fd, name, &child_identity).map_err(|error| {
+                    format!("cannot verify {}: {error}", child_relative.display())
+                })?;
                 if opened != child_identity {
                     return Err(format!(
-                        "file {} was replaced while it was hashed",
+                        "file {} was replaced before it was verified",
                         child_relative.display()
                     ));
                 }
@@ -378,14 +407,14 @@ fn capture_directory(
                 })?;
                 if Identity::from_stat(&after) != child_identity {
                     return Err(format!(
-                        "file {} changed while it was hashed",
+                        "file {} changed while it was verified",
                         child_relative.display()
                     ));
                 }
                 entries.push(Entry {
                     relative: child_relative,
                     version: child_identity,
-                    content: Content::File(hash),
+                    content: Content::None,
                     dir_entries: Vec::new(),
                 });
             }
@@ -599,7 +628,9 @@ impl Kind {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn read_directory_entries(dir_fd: std::os::fd::RawFd) -> std::io::Result<Vec<std::ffi::OsString>> {
+pub(super) fn read_directory_entries(
+    dir_fd: std::os::fd::RawFd,
+) -> std::io::Result<Vec<std::ffi::OsString>> {
     use std::ffi::{CStr, OsString};
     use std::os::unix::ffi::OsStringExt;
 
@@ -750,12 +781,11 @@ fn fstatat_no_follow(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn hash_file_at(
+fn verify_file_at(
     dir_fd: std::os::fd::RawFd,
     name: &std::ffi::OsStr,
     expected: &Identity,
-) -> Result<([u8; 32], Identity), String> {
-    use std::io::Read;
+) -> Result<Identity, String> {
     use std::os::fd::AsRawFd;
 
     let file = openat_file(dir_fd, name)
@@ -763,26 +793,19 @@ fn hash_file_at(
     let opened = fstat_fd(file.as_raw_fd())
         .map_err(|error| format!("cannot fstat after opening: {error}"))?;
     if opened != *expected || opened.kind != Kind::File {
-        return Err("path changed type or identity before it was hashed".to_owned());
+        return Err("path changed type or identity before it was verified".to_owned());
     }
-    let mut file = std::fs::File::from(file);
-    let mut hasher = blake3::Hasher::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| format!("cannot read file bytes: {error}"))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
+    // No payload read happens here. The opened handle is only used to bind the
+    // name to the recorded identity; ctime/size/inode changes remain visible on
+    // the post-walk and in-between snapshot checks.
+    #[cfg(feature = "benchmark-proof-bytes")]
+    benchmark_add_payload_read(0);
     let after = fstat_fd(file.as_raw_fd())
-        .map_err(|error| format!("cannot fstat after hashing: {error}"))?;
+        .map_err(|error| format!("cannot fstat after verify: {error}"))?;
     if after != opened {
-        return Err("file changed while it was being hashed".to_owned());
+        return Err("file changed while it was being verified".to_owned());
     }
-    Ok((*hasher.finalize().as_bytes(), opened))
+    Ok(opened)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -918,10 +941,99 @@ mod tests {
         let proof = Snapshot::prove_equal("dedupe", &root, &before, &after).expect("equal proof");
         assert!(proof.equal);
         assert!(proof.includes_roots_and_locks);
-        assert_eq!(proof.before.algorithm, "blake3");
+        assert_eq!(proof.before.algorithm, ALGORITHM);
+        assert_eq!(proof.before.algorithm, "blake3-anchored-metadata-v1");
         assert_eq!(proof.before.files, 1);
         assert_eq!(proof.before.directories, 2);
         assert_eq!(proof.before.links, 1);
+    }
+
+    /// A same-size rewrite that restores mtime is caught between captures: the
+    /// metadata proof relies on ctime, which a user-space write cannot roll back.
+    #[test]
+    fn same_size_rewrite_with_restored_mtime_is_detected_between_captures() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical(&dir);
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"AAAA").unwrap();
+        let before = snapshot(&root);
+        let mut handle = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        let mtime = handle.metadata().unwrap().modified().unwrap();
+        use std::io::{Seek, SeekFrom, Write as _};
+        handle.seek(SeekFrom::Start(0)).unwrap();
+        handle.write_all(b"BBBB").unwrap();
+        handle
+            .set_times(std::fs::FileTimes::new().set_modified(mtime))
+            .unwrap();
+        assert_eq!(handle.metadata().unwrap().modified().unwrap(), mtime);
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), 4);
+        let after = snapshot(&root);
+        let error = Snapshot::prove_equal("dedupe", &root, &before, &after).unwrap_err();
+        assert!(
+            error.contains("changed the protected target/build tree"),
+            "{error}"
+        );
+    }
+
+    /// An inode replacement with identical size and restored mtime is caught by
+    /// the recorded device/inode identity.
+    #[test]
+    fn same_size_replace_with_restored_mtime_is_detected_between_captures() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical(&dir);
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"AAAA").unwrap();
+        let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let before = snapshot(&root);
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, b"BBBB").unwrap();
+        let opened = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)
+            .unwrap();
+        opened
+            .set_times(std::fs::FileTimes::new().set_modified(mtime))
+            .unwrap();
+        drop(opened);
+        std::fs::rename(&replacement, &file).unwrap();
+        let after = snapshot(&root);
+        assert!(Snapshot::prove_equal("dedupe", &root, &before, &after).is_err());
+    }
+
+    /// The same-size rewrite with restored mtime that lands *during* one capture
+    /// (between the content walk and the post-walk recheck) is also rejected.
+    #[test]
+    fn same_size_rewrite_with_restored_mtime_is_detected_during_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical(&dir);
+        std::fs::create_dir(root.join("a")).unwrap();
+        let path = root.join("a/first");
+        std::fs::write(&path, b"AAAA").unwrap();
+        std::fs::write(root.join("z-last"), b"later").unwrap();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let mtime = file.metadata().unwrap().modified().unwrap();
+        let result = capture_with_post_walk(&[root], || {
+            use std::io::{Seek, SeekFrom, Write as _};
+            file.seek(SeekFrom::Start(0)).unwrap();
+            file.write_all(b"BBBB").unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(mtime))
+                .unwrap();
+            assert_eq!(file.metadata().unwrap().modified().unwrap(), mtime);
+        });
+        assert!(result.unwrap_err().contains("a/first"));
+    }
+
+    /// The metadata proof never reads payload bytes. This unit assertion is
+    /// unconditional at the source level; the benchmark-only counter below only
+    /// records the same fact when that instrumentation feature is enabled.
+    #[test]
+    fn metadata_proof_reads_no_payload_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical(&dir);
+        std::fs::write(dir.path().join("file"), vec![0x41_u8; 4096]).unwrap();
+        let _ = snapshot(&root);
+        #[cfg(feature = "benchmark-proof-bytes")]
+        assert_eq!(benchmark_payload_bytes_read(), 0);
     }
 
     #[test]

@@ -544,7 +544,7 @@ class ScenarioInstallHookTests(unittest.TestCase):
 
     def _hash_state(self) -> dict:
         return {
-            "algorithm": "blake3",
+            "algorithm": "blake3-anchored-metadata-v1",
             "digest": "a" * 64,
             "entries": 10,
             "files": 6,
@@ -622,6 +622,25 @@ class ScenarioInstallHookTests(unittest.TestCase):
         result = self._verify_outcomes(self._outcomes(equal=False))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("equal is not true", result.stderr)
+
+    def test_legacy_blake3_content_state_still_parses(self) -> None:
+        """An older baseline binary's content digest remains a valid shape."""
+        outcomes = self._outcomes()
+        document = json.loads(outcomes.read_text())
+        document[1]["zero_change"]["before"]["algorithm"] = "blake3"
+        document[1]["zero_change"]["after"]["algorithm"] = "blake3"
+        outcomes.write_text(json.dumps(document))
+        result = self._verify_outcomes(outcomes)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_unknown_state_algorithm_is_rejected(self) -> None:
+        outcomes = self._outcomes()
+        document = json.loads(outcomes.read_text())
+        document[1]["zero_change"]["before"]["algorithm"] = "sha256"
+        outcomes.write_text(json.dumps(document))
+        result = self._verify_outcomes(outcomes)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("algorithm", result.stderr)
 
     def test_launchd_deadline_protects_whole_job_budget(self) -> None:
         """The status-only helper still refuses to run past the whole budget.

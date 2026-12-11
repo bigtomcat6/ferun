@@ -2693,8 +2693,14 @@ def exclusive_window(anchor, where):
     return elapsed
 
 
-def validate_envelope(fresh, worktree, target, audit, sidecar):
-    """Return the one complete successful envelope, or None while partial."""
+def validate_envelope(fresh, worktree, target, audit, sidecar, directory=None):
+    """Return the one complete successful envelope, or None while partial.
+
+    The default product path emits one compact summary line and publishes the
+    complete `ferun.maintenance/v1` report under the private report directory.
+    Older baseline binaries emit the complete envelope directly. Both shapes
+    are accepted; the caller always receives the exact full envelope bytes.
+    """
     text = fresh.decode("utf-8", "strict")
     stripped = text.strip()
     if not stripped:
@@ -2710,6 +2716,47 @@ def validate_envelope(fresh, worktree, target, audit, sidecar):
         raise ValueError("fresh maintenance stdout appended more than one envelope")
     if not isinstance(document, dict):
         raise ValueError("fresh maintenance stdout is not a JSON object")
+    summary = None
+    if document.get("schema") == "ferun.maintenance.summary/v1":
+        if len(fresh) > 1024:
+            raise ValueError("maintenance summary exceeds the 1024-byte budget")
+        if document.get("status") not in ("ok", "refused"):
+            raise ValueError("maintenance summary status is not ok/refused")
+        report = document.get("report")
+        if not isinstance(report, str) or not report:
+            raise ValueError("maintenance summary has no report path")
+        if document.get("report_relative") is True:
+            if directory is None or os.path.basename(report) != report:
+                raise ValueError("relative maintenance summary report escapes its directory")
+            report_path = os.path.join(directory, "maintenance-reports", report)
+        else:
+            if directory is None:
+                raise ValueError("absolute maintenance summary report needs its state directory")
+            if not os.path.isabs(report):
+                raise ValueError("maintenance summary report path is not absolute")
+            allowed = os.path.join(directory, "maintenance-reports")
+            if (os.path.dirname(os.path.realpath(report)) != os.path.realpath(allowed)):
+                raise ValueError("maintenance summary report is outside the private report directory")
+            report_path = report
+        if os.path.islink(report_path) or not os.path.isfile(report_path):
+            raise ValueError("maintenance summary report is not a regular file")
+        with open(report_path, "rb") as stream:
+            envelope = stream.read()
+        summary = document
+        text = envelope.decode("utf-8", "strict")
+        stripped = text.strip()
+        if not stripped:
+            raise ValueError("maintenance summary report is empty")
+        try:
+            document, end = decoder.raw_decode(stripped)
+        except json.JSONDecodeError:
+            raise ValueError("maintenance summary report is not one complete JSON envelope")
+        if stripped[end:].strip():
+            raise ValueError("maintenance summary report appended more than one envelope")
+        if not isinstance(document, dict):
+            raise ValueError("maintenance summary report is not a JSON object")
+    else:
+        envelope = fresh
     if document.get("schema") != "ferun.maintenance/v1":
         raise ValueError("fresh maintenance envelope schema is not ferun.maintenance/v1")
     targets = document.get("targets")
@@ -2744,6 +2791,15 @@ def validate_envelope(fresh, worktree, target, audit, sidecar):
             or not os.path.isfile(sidecar) or os.path.islink(sidecar)
             or refused.get("refusal") != dedupe.get("refusal")):
         raise ValueError("fresh maintenance dedupe report does not match the proof sidecar")
+    expected_refused = any(
+        isinstance(outcome, dict)
+        and outcome.get("outcome") in ("refused", "refused-no-change")
+        for outcome in outcomes
+    )
+    if summary is not None:
+        expected_status = "refused" if expected_refused else "ok"
+        if summary.get("status") != expected_status:
+            raise ValueError("maintenance summary status does not match its report")
     expected = {
         "schema": "ferun.maintenance.evidence/v1", "schema_version": 1,
         "kind": "refused-no-change", "operation": "dedupe",
@@ -2755,7 +2811,10 @@ def validate_envelope(fresh, worktree, target, audit, sidecar):
         if not row.endswith("\n") or stream.read(1) or json.loads(row) != expected:
             raise ValueError("fresh maintenance proof sidecar is not exactly one matching refusal row")
     return {
-        "envelope_sha256": hashlib.sha256(fresh).hexdigest(),
+        "envelope_sha256": hashlib.sha256(envelope).hexdigest(),
+        "envelope_bytes": envelope,
+        "summary": summary,
+        "summary_bytes": len(fresh) if summary is not None else 0,
         "envelope_worktree": target_row["worktree"],
         "envelope_target": target_row["target"],
         "envelope_audit": gc.get("audit_path"),
@@ -2816,7 +2875,9 @@ def run(service, index, directory, stdout, stderr, wait, start, budget, reserve,
             if not data.startswith(prefix):
                 raise ValueError("owned launchd stdout was truncated or rewritten")
             fresh = data[len(prefix):]
-            proof = validate_envelope(fresh, worktree, target, audit_path, sidecar_path)
+            proof = validate_envelope(
+                fresh, worktree, target, audit_path, sidecar_path, directory
+            )
             if proof is not None:
                 break
             time.sleep(min(1, remaining("awaiting completion")))
@@ -2826,7 +2887,9 @@ def run(service, index, directory, stdout, stderr, wait, start, budget, reserve,
             log_snapshot(stderr, uid, owned["stderr_log"])[1]
         )
     remaining("final measured observation")
-    (directory / f"maintenance-{index}.appended.json").write_bytes(fresh)
+    (directory / f"maintenance-{index}.appended.json").write_bytes(proof["envelope_bytes"])
+    if proof["summary"] is not None:
+        (directory / f"maintenance-{index}.summary.json").write_bytes(fresh)
     window_final = exclusive_window(anchor, "final measured observation")
     result = {
         "schema": "ferun.scenario-one.launchd-status-proof/v1",
@@ -2845,6 +2908,7 @@ def run(service, index, directory, stdout, stderr, wait, start, budget, reserve,
         "stdout_bytes_before": len(prefix),
         "stdout_bytes_after": len(data),
         "fresh_bytes": len(data) - len(prefix),
+        "summary_bytes": proof["summary_bytes"],
         "envelope_sha256": proof["envelope_sha256"],
         "envelope_worktree": proof["envelope_worktree"],
         "envelope_target": proof["envelope_target"],
@@ -3745,8 +3809,11 @@ def real(path):
 def hash_state(value, label):
     if not isinstance(value, dict):
         raise ValueError(f"{label} is not an object")
-    if value.get("algorithm") != "blake3":
-        raise ValueError(f"{label}.algorithm is not blake3")
+    algorithm = value.get("algorithm")
+    if algorithm not in ("blake3", "blake3-anchored-metadata-v1"):
+        raise ValueError(
+            f"{label}.algorithm is not blake3 or blake3-anchored-metadata-v1"
+        )
     digest = value.get("digest")
     if not isinstance(digest, str) or not BLAKE3_HEX.match(digest):
         raise ValueError(f"{label}.digest is not 64 lowercase hex")

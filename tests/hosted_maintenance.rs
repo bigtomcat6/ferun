@@ -143,24 +143,15 @@ fn maintain_reports_positive_gc_and_proved_dedupe_refusal() {
     )
     .unwrap();
 
-    let output = run_maintain(&ferun, &cargo, &cargo_home, &inputs);
+    let home = private_fixture_home(root.path());
+    let output = run_maintain_with(&ferun, &cargo, &cargo_home, &inputs, Some(&home));
     assert!(
         !output.status.success(),
         "a report-only dedupe refusal must make the completed run non-zero: {output:#?}"
     );
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("one or more maintenance targets were refused"),
-        "the non-zero exit must name the completed refusal: {output:#?}"
-    );
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-        panic!(
-            "completed refusal run must emit one full JSON report: {error}\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )
-    });
-    assert_eq!(report["schema"], "ferun.maintenance/v1");
+    let summary = default_summary(&output, &home);
+    assert_eq!(summary["status"], "refused", "{summary}");
+    let report = published_report(&summary, &home);
     let targets = report["targets"].as_array().unwrap();
     assert_eq!(targets.len(), 2);
     let modern_report = targets
@@ -190,6 +181,10 @@ fn maintain_reports_positive_gc_and_proved_dedupe_refusal() {
     assert_eq!(
         dedupe_outcome["zero_change"]["before"]["digest"],
         dedupe_outcome["zero_change"]["after"]["digest"]
+    );
+    assert_eq!(
+        dedupe_outcome["zero_change"]["before"]["algorithm"],
+        "blake3-anchored-metadata-v1"
     );
     assert!(
         dedupe_outcome["zero_change"]["before"]["entries"]
@@ -266,18 +261,14 @@ fn maintain_reports_positive_gc_and_proved_dedupe_refusal() {
         ),
     )
     .unwrap();
-    let output = run_maintain(&ferun, &cargo, &cargo_home, &bad_inputs);
+    let output = run_maintain_with(&ferun, &cargo, &cargo_home, &bad_inputs, Some(&home));
     assert!(
         !output.status.success(),
         "an unwritable real audit destination must stay non-zero: {output:#?}"
     );
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-        panic!(
-            "unwritable audit must still emit one full JSON report: {error}\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )
-    });
+    let summary = default_summary(&output, &home);
+    assert_eq!(summary["status"], "refused", "{summary}");
+    let report = published_report(&summary, &home);
     let target = &report["targets"].as_array().unwrap()[0];
     for operation in ["gc", "dedupe"] {
         let outcome = target["outcomes"]
@@ -330,24 +321,14 @@ fn maintain_reports_positive_gc_and_proved_dedupe_refusal() {
         ),
     )
     .unwrap();
-    let output = run_maintain(&ferun, &cargo, &cargo_home, &refused_inputs);
+    let output = run_maintain_with(&ferun, &cargo, &cargo_home, &refused_inputs, Some(&home));
     assert!(
         !output.status.success(),
         "a middle ScopeProofUnavailable refusal must make the completed run non-zero: {output:#?}"
     );
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("one or more maintenance targets were refused"),
-        "the non-zero exit must name the completed refusal: {output:#?}"
-    );
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-        panic!(
-            "completed refusal run must emit one full JSON report: {error}\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )
-    });
-    assert_eq!(report["schema"], "ferun.maintenance/v1");
+    let summary = default_summary(&output, &home);
+    assert_eq!(summary["status"], "refused", "{summary}");
+    let report = published_report(&summary, &home);
     let targets = report["targets"].as_array().unwrap();
     assert_eq!(targets.len(), 3, "{report:#?}");
     let middle = targets
@@ -549,6 +530,7 @@ fn run_parent_env_worker() {
     let modern_target = modern.join("target");
     let inputs = root.join("inputs.json");
     let audit = root.join("parent-env-audit.jsonl");
+    let home = private_fixture_home(outer_root.as_path());
     let mut file = fs::File::options()
         .write(true)
         .create_new(true)
@@ -566,25 +548,15 @@ fn run_parent_env_worker() {
     )
     .unwrap();
     drop(file);
-    let output = run_maintain(&ferun, &cargo, &cargo_home, &inputs);
+    let output = run_maintain_with(&ferun, &cargo, &cargo_home, &inputs, Some(&home));
     assert_eq!(
         output.status.code(),
         Some(1),
         "a report-only dedupe refusal must make the completed run non-zero: {output:#?}"
     );
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("one or more maintenance targets were refused"),
-        "the non-zero exit must name the completed refusal: {output:#?}"
-    );
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-        panic!(
-            "completed refusal run must emit one full JSON report: {error}\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )
-    });
-    assert_eq!(report["schema"], "ferun.maintenance/v1");
+    let summary = default_summary(&output, &home);
+    assert_eq!(summary["status"], "refused", "{summary}");
+    let report = published_report(&summary, &home);
     let targets = report["targets"].as_array().unwrap();
     assert_eq!(targets.len(), 1, "{report:#?}");
     assert_eq!(
@@ -810,7 +782,27 @@ fn tree_entries(root: &Path) -> Vec<TreeEntry> {
     entries
 }
 
-fn run_maintain(ferun: &Path, cargo: &Path, cargo_home: &Path, inputs: &Path) -> Output {
+/// Disposable HOME for the private report directory. `Application Support`
+/// exists; the report path itself is created by the product.
+fn private_fixture_home(root: &Path) -> PathBuf {
+    let home = root.join("home");
+    if !home.exists() {
+        fs::create_dir(&home).unwrap();
+    }
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(home.join("Library/Application Support")).unwrap();
+    home
+}
+
+/// Run the exact default `maintain` argv. With `home`, the process HOME points
+/// at the disposable fixture so the private report directory is isolated.
+fn run_maintain_with(
+    ferun: &Path,
+    cargo: &Path,
+    cargo_home: &Path,
+    inputs: &Path,
+    home: Option<&Path>,
+) -> Output {
     let mut command = common::command(ferun);
     command
         .env_remove(WORKER_ENV)
@@ -821,10 +813,80 @@ fn run_maintain(ferun: &Path, cargo: &Path, cargo_home: &Path, inputs: &Path) ->
         .env("CARGO_HOME", cargo_home)
         .env("CARGO_INCREMENTAL", "1")
         .env("CARGO_CACHE_RUSTC_INFO", "0");
+    if let Some(home) = home {
+        command.env("HOME", home);
+    }
     apply_trusted_toolchain(&mut command, cargo);
     command
         .output()
         .unwrap_or_else(|error| panic!("run {} maintain: {error}", ferun.display()))
+}
+
+/// Default-mode contract: exactly one compact `ferun.maintenance.summary/v1`
+/// line on stdout, nothing on stderr, and the complete report only in the
+/// private report directory. Returns the parsed summary.
+fn default_summary(output: &Output, home: &Path) -> Value {
+    assert_eq!(
+        output.stderr.len(),
+        0,
+        "default maintain must not leak child diagnostics on stderr: {output:#?}"
+    );
+    assert!(
+        output.stdout.len() <= 1024,
+        "default maintain stdout must stay within the 1024-byte summary budget: {} bytes",
+        output.stdout.len()
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    let lines = text.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 1, "exactly one summary line: {text:?}");
+    let summary: Value = serde_json::from_str(lines[0]).unwrap_or_else(|error| {
+        panic!("default maintain stdout is not one JSON summary: {error}\nstdout:\n{text}")
+    });
+    assert_eq!(
+        summary["schema"], "ferun.maintenance.summary/v1",
+        "{summary}"
+    );
+    assert!(
+        summary["report"]
+            .as_str()
+            .is_some_and(|path| path.ends_with(".json")),
+        "summary must name the private report: {summary}"
+    );
+    if summary["report_relative"].as_bool() != Some(true) {
+        let report = summary["report"].as_str().unwrap();
+        assert!(
+            Path::new(report).starts_with(
+                home.join("Library/Application Support/ferun")
+                    .join("maintenance-reports")
+            ),
+            "summary report must be below the private report directory: {summary}"
+        );
+    }
+    summary
+}
+
+/// Parse and bind the complete private report for one default-mode run.
+fn published_report(summary: &Value, home: &Path) -> Value {
+    let relative = &summary["report_relative"];
+    let name = summary["report"].as_str().expect("summary report path");
+    let path = if relative.as_bool() == Some(true) {
+        home.join("Library/Application Support/ferun/maintenance-reports")
+            .join(name)
+    } else {
+        PathBuf::from(name)
+    };
+    let metadata = fs::symlink_metadata(&path)
+        .unwrap_or_else(|error| panic!("private report {} is absent: {error}", path.display()));
+    assert!(metadata.is_file(), "private report must be a regular file");
+    assert_eq!(metadata.mode() & 0o077, 0);
+    assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+    let report: Value = serde_json::from_slice(
+        &fs::read(&path)
+            .unwrap_or_else(|error| panic!("read private report {}: {error}", path.display())),
+    )
+    .unwrap_or_else(|error| panic!("private report {} is not JSON: {error}", path.display()));
+    assert_eq!(report["schema"], "ferun.maintenance/v1", "{report:#?}");
+    report
 }
 
 fn apply_trusted_toolchain(command: &mut Command, cargo: &Path) {

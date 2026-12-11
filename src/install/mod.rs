@@ -29,6 +29,11 @@ pub use inputs::{InputsError, MaintenanceInputs, MaintenanceTarget};
 pub use maintenance::{
     MaintenanceError, MaintenanceReport, MaintenanceTargetReport, run as run_maintenance,
 };
+#[cfg(target_os = "macos")]
+pub use maintenance::{
+    PublishedMaintenance, failure_summary_line, run_with_report as run_maintenance_with_report,
+    summary_line as maintenance_summary_line,
+};
 pub use receipt::ReceiptError;
 pub use scheduler::{
     LaunchdOrphan, NonRegistration, Platform, RegistrationState, Scheduler, SchedulerError,

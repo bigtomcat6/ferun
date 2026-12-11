@@ -106,8 +106,9 @@ class LaunchdStatusOnlyProofTests(unittest.TestCase):
                     "refusal": "modern-layout",
                 },
                 "outcomes": [
-                    {"operation": "gc", "status": "executed"},
-                    {"evidence_path": str(self.sidecar),
+                    {"operation": "gc", "outcome": "executed"},
+                    {"operation": "dedupe", "outcome": "refused-no-change",
+                     "evidence_path": str(self.sidecar),
                      "refusal": "modern-layout", "zero_change": True},
                 ],
             }],
@@ -226,6 +227,43 @@ class LaunchdStatusOnlyProofTests(unittest.TestCase):
         proof = self._run(launch)
         self.assertEqual(proof["targets"][0]["worktree"], str(self.worktree))
         self.assertEqual(proof["targets"][0]["target"], str(self.target))
+
+    def test_default_summary_is_accepted_and_appends_the_full_report(self) -> None:
+        self._reset_logs()
+        reports = self.state / "maintenance-reports"
+        reports.mkdir()
+        report_name = (
+            "maintenance-0000000000000000001-"
+            "0123456789abcdef0123456789abcdef.json"
+        )
+        (reports / report_name).write_bytes(
+            (json.dumps(self.envelope, sort_keys=True) + "\n").encode()
+        )
+
+        def launch(args, timeout):
+            if args[:1] == ["kickstart"]:
+                self.audit.write_text("{}\n", encoding="utf-8")
+                self.sidecar.write_bytes(self._sidecar_row())
+                summary = {
+                    "schema": "ferun.maintenance.summary/v1",
+                    "status": "refused",
+                    "targets": 1,
+                    "executed": 1,
+                    "refused": 0,
+                    "refused_no_change": 1,
+                    "report": report_name,
+                    "report_relative": True,
+                }
+                with self.stdout.open("ab") as stream:
+                    stream.write((json.dumps(summary, sort_keys=True) + "\n").encode())
+            return 0
+
+        proof = self._run(launch)
+        # The appended evidence always carries the complete envelope, never only
+        # the summary.
+        self.assertEqual(proof["schema"], "ferun.maintenance/v1")
+        self.assertEqual(proof["targets"][0]["target"], str(self.target))
+        self.assertEqual(proof["targets"][0]["worktree"], str(self.worktree))
 
     def test_rotated_log_is_rejected(self) -> None:
         self._reset_logs()
@@ -474,11 +512,87 @@ class LaunchdStatusOnlyProofTests(unittest.TestCase):
         envelope = envelope.replace(RUNNER_PREFIX.encode(), str(runner).encode())
         sidecar_bytes = sidecar_bytes.replace(RUNNER_PREFIX.encode(), str(runner).encode())
         sidecar.write_bytes(sidecar_bytes)
+        # The older baseline binary writes the complete envelope to stdout; the
+        # parser must keep accepting that shape.
         proof = self.module["validate_envelope"](
             envelope, str(worktree), str(target), str(audit), str(sidecar)
         )
         self.assertIsNotNone(proof)
         self.assertEqual(proof["envelope_target"], str(target))
+        self.assertIsNone(proof["summary"])
+        self.assertEqual(proof["envelope_bytes"], envelope)
+
+    def test_default_summary_binds_the_private_report(self) -> None:
+        runner = Path(os.path.realpath(self.root)) / "runner"
+        worktree = runner / "apfs" / "leptos" / "wt-0"
+        target = worktree / "target"
+        target.mkdir(parents=True)
+        audit = runner / "maintenance" / "audit-0.json"
+        audit.parent.mkdir(parents=True)
+        audit.write_bytes(b"")
+        sidecar = Path(str(audit) + ".maintenance.jsonl")
+        envelope = (PRODUCT / "raw" / "product.maintenance_envelope.stdout").read_bytes()
+        sidecar_bytes = (PRODUCT / "raw" / "product.maintenance_sidecar.stdout").read_bytes()
+        envelope = envelope.replace(RUNNER_PREFIX.encode(), str(runner).encode())
+        sidecar_bytes = sidecar_bytes.replace(RUNNER_PREFIX.encode(), str(runner).encode())
+        sidecar.write_bytes(sidecar_bytes)
+        reports = runner / "maintenance-reports"
+        reports.mkdir()
+        (reports / "maintenance-0000000000000000001-0123456789abcdef0123456789abcdef.json").write_bytes(envelope)
+        summary = {
+            "schema": "ferun.maintenance.summary/v1",
+            "status": "refused",
+            "targets": 1,
+            "executed": 1,
+            "refused": 0,
+            "refused_no_change": 1,
+            "report": "maintenance-0000000000000000001-0123456789abcdef0123456789abcdef.json",
+            "report_relative": True,
+        }
+        fresh = (json.dumps(summary, sort_keys=True) + "\n").encode()
+        proof = self.module["validate_envelope"](
+            fresh, str(worktree), str(target), str(audit), str(sidecar), str(runner)
+        )
+        self.assertIsNotNone(proof)
+        self.assertEqual(proof["summary"], summary)
+        self.assertEqual(proof["envelope_bytes"], envelope)
+        self.assertEqual(proof["summary_bytes"], len(fresh))
+
+        absolute = dict(summary, report=str(reports / summary["report"]), report_relative=False)
+        proof = self.module["validate_envelope"](
+            (json.dumps(absolute, sort_keys=True) + "\n").encode(),
+            str(worktree), str(target), str(audit), str(sidecar), str(runner),
+        )
+        self.assertEqual(proof["envelope_bytes"], envelope)
+
+        # A summary that lies about its own status fails closed.
+        lying = dict(summary, status="ok")
+        with self.assertRaisesRegex(ValueError, "status does not match"):
+            self.module["validate_envelope"](
+                (json.dumps(lying, sort_keys=True) + "\n").encode(),
+                str(worktree), str(target), str(audit), str(sidecar), str(runner),
+            )
+        # An escaping relative report name fails closed.
+        escaping = dict(summary, report="../audit-0.json")
+        with self.assertRaisesRegex(ValueError, "escapes"):
+            self.module["validate_envelope"](
+                (json.dumps(escaping, sort_keys=True) + "\n").encode(),
+                str(worktree), str(target), str(audit), str(sidecar), str(runner),
+            )
+        # An absolute report outside the private report directory fails closed.
+        outside = dict(summary, report=str(audit), report_relative=False)
+        with self.assertRaisesRegex(ValueError, "outside the private report directory"):
+            self.module["validate_envelope"](
+                (json.dumps(outside, sort_keys=True) + "\n").encode(),
+                str(worktree), str(target), str(audit), str(sidecar), str(runner),
+            )
+        # An oversized summary fails closed.
+        padded = dict(summary, padding="x" * 2000)
+        with self.assertRaisesRegex(ValueError, "budget"):
+            self.module["validate_envelope"](
+                (json.dumps(padded, sort_keys=True) + "\n").encode(),
+                str(worktree), str(target), str(audit), str(sidecar), str(runner),
+            )
 
 
 class FormalUninstallAbsenceTests(unittest.TestCase):
