@@ -2675,11 +2675,24 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn rustc_host_parser_accepts_actual_hosted_output() {
-        assert_eq!(
-            parse_rustc_host(HOSTED_RUSTC_VV).as_deref(),
-            Some("x86_64-apple-darwin"),
-            "observed rustc -vV output:\n{HOSTED_RUSTC_VV}"
-        );
+        for observed in [
+            HOSTED_RUSTC_VV,
+            include_str!(
+                "../tests/fixtures/hosted-output/g4-rustc-groups-48562648260/rustc-vV-1.100.0.txt"
+            ),
+            include_str!(
+                "../tests/fixtures/hosted-output/g4-rustc-groups-48562648260/rustc-vV-1.100.1.txt"
+            ),
+            include_str!(
+                "../tests/fixtures/hosted-output/g4-rustc-groups-48562648260/rustc-vV-1.99.0.txt"
+            ),
+        ] {
+            assert_eq!(
+                parse_rustc_host(observed).as_deref(),
+                Some("x86_64-apple-darwin"),
+                "observed rustc -vV output:\n{observed}"
+            );
+        }
         assert_eq!(parse_rustc_host("rustc 1.100.1\n"), None);
         assert_eq!(
             parse_rustc_host("host:   x86_64-unknown-linux-gnu  \n"),

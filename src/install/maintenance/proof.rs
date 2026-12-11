@@ -19,7 +19,10 @@
 //! not proof that nothing changed. Known Cargo lock files are counted so the
 //! proof explicitly covers the root and lock surface.
 
+use crate::gc::G4Mutation;
 use serde::Serialize;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Strong digest and count summary for one snapshot.
@@ -86,6 +89,147 @@ impl Snapshot {
     /// Capture the given existing root without following links.
     pub fn capture(roots: &[PathBuf]) -> Result<Self, String> {
         capture_impl(roots)
+    }
+
+    /// Compare against a projection of the original tree, not against the
+    /// planner's intended deletions or a blanket quarantine/path exemption.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn verify_g4(&self, after: &Self, effects: &G4Mutation) -> Result<(), String> {
+        let same_scope = self.roots == after.roots;
+        let [root] = self.roots.as_slice() else {
+            return Err("G4 proof needs one exact target".into());
+        };
+        if !same_scope {
+            return Err("G4 proof target changed".into());
+        }
+        let full = |entry: &Entry| root.join(&entry.relative);
+        let mut expected = self.entries.clone();
+        for path in effects.removed.iter().chain(&effects.created_bases) {
+            let parent = path.parent().ok_or("G4 effect has no parent")?;
+            let entry = expected
+                .iter_mut()
+                .find(|entry| full(entry) == parent)
+                .ok_or_else(|| format!("G4 parent missing: {}", parent.display()))?;
+            let name = path_bytes(Path::new(
+                path.file_name().ok_or("G4 effect has no basename")?,
+            ))
+            .to_vec();
+            if effects.removed.contains(path) {
+                let index = entry.dir_entries.binary_search(&name).map_err(|_| {
+                    format!("removed G4 unit was not in baseline: {}", path.display())
+                })?;
+                entry.dir_entries.remove(index);
+            } else {
+                let Err(index) = entry.dir_entries.binary_search(&name) else {
+                    return Err(format!(
+                        "new G4 base was already present: {}",
+                        path.display()
+                    ));
+                };
+                entry.dir_entries.insert(index, name);
+            }
+        }
+        let mut removed_links = BTreeMap::<_, u64>::new();
+        expected.retain(|entry| {
+            let removed = full(entry)
+                .ancestors()
+                .any(|path| effects.removed.contains(path));
+            if removed && entry.version.kind == Kind::File && entry.version.nlink > 1 {
+                *removed_links
+                    .entry((entry.version.dev, entry.version.ino))
+                    .or_default() += 1;
+            }
+            !removed
+        });
+        for entry in &mut expected {
+            let key = (entry.version.dev, entry.version.ino);
+            let Some(count) = removed_links.get(&key) else {
+                continue;
+            };
+            let Some(version) = effects.linked_files.get(&key).map(Identity::from_meta) else {
+                return Err(format!(
+                    "G4 unlink of a surviving inode was not recorded: {}",
+                    full(entry).display()
+                ));
+            };
+            let mut expected_version = entry.version;
+            expected_version.nlink = expected_version
+                .nlink
+                .checked_sub(*count)
+                .ok_or("G4 removed more inode links than observed")?;
+            expected_version.ctime_ns = version.ctime_ns;
+            if version != expected_version {
+                return Err(format!(
+                    "G4 surviving hard link metadata changed unexpectedly: {}",
+                    full(entry).display()
+                ));
+            }
+            entry.version = version;
+        }
+        for (path, metadata) in &effects.directories {
+            let version = Identity::from_meta(metadata);
+            if version.kind != Kind::Directory {
+                return Err(format!("G4 changed a non-directory: {}", path.display()));
+            }
+            if effects.created_bases.contains(path) {
+                expected.push(Entry {
+                    relative: path
+                        .strip_prefix(root)
+                        .map_err(|_| "G4 base outside proof target")?
+                        .to_owned(),
+                    version,
+                    content: Content::None,
+                    dir_entries: Vec::new(),
+                });
+            } else {
+                let entry = expected
+                    .iter_mut()
+                    .find(|entry| full(entry) == *path)
+                    .ok_or_else(|| format!("recorded G4 directory missing: {}", path.display()))?;
+                // The recorded post-action metadata may only explain the
+                // changes a child removal can cause. Identity, permission,
+                // and ownership must still equal the pre-G4 baseline; they
+                // are never rebaselined to whatever the ordinary action left
+                // behind.
+                if (
+                    entry.version.kind,
+                    entry.version.dev,
+                    entry.version.ino,
+                    entry.version.mode,
+                    entry.version.uid,
+                    entry.version.gid,
+                ) != (
+                    version.kind,
+                    version.dev,
+                    version.ino,
+                    version.mode,
+                    version.uid,
+                    version.gid,
+                ) {
+                    return Err(format!(
+                        "G4 changed durable directory metadata for {}: {:?}",
+                        path.display(),
+                        version
+                    ));
+                }
+                let mut attributed = entry.version;
+                attributed.nlink = version.nlink;
+                attributed.mtime_ns = version.mtime_ns;
+                attributed.ctime_ns = version.ctime_ns;
+                attributed.size = version.size;
+                entry.version = attributed;
+            }
+        }
+        expected.sort_by(|a, b| a.relative.cmp(&b.relative));
+        if expected != after.entries {
+            return Err("protected tree differs from the exact recorded G4 changes".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn verify_g4(&self, _after: &Self, _effects: &G4Mutation) -> Result<(), String> {
+        Err("G4 proof is unavailable on this platform".into())
     }
 
     /// Build a proof only when both snapshots cover the same roots and are
@@ -233,8 +377,15 @@ fn capture_with_post_walk(roots: &[PathBuf], post_walk: impl FnOnce()) -> Result
             mtime_ns,
             ctime_ns,
             size,
+            ..
         } = entry.version;
         feed_str(&mut hasher, "entry");
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            feed_u64(&mut hasher, u64::from(entry.version.mode));
+            feed_u64(&mut hasher, u64::from(entry.version.uid));
+            feed_u64(&mut hasher, u64::from(entry.version.gid));
+        }
         feed_bytes(&mut hasher, path_bytes(&entry.relative));
         feed_u8(&mut hasher, kind_byte(kind));
         feed_u64(&mut hasher, dev);
@@ -514,6 +665,15 @@ pub(super) struct Identity {
     size: u64,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     kind: Kind,
+    /// Durable permission and ownership fields. G4 may only change directory
+    /// timestamps, link counts, and size through its own child removals; a
+    /// mode/uid/gid change is never attributable to a unit eviction.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mode: u32,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    uid: u32,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    gid: u32,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -543,6 +703,12 @@ impl Identity {
                 stat.st_size as u64
             },
             kind: Kind::from_mode(stat.st_mode),
+            #[cfg(target_os = "macos")]
+            mode: stat.st_mode as u32,
+            #[cfg(not(target_os = "macos"))]
+            mode: stat.st_mode,
+            uid: stat.st_uid,
+            gid: stat.st_gid,
         }
     }
 
@@ -556,6 +722,9 @@ impl Identity {
             ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
             size: meta.size(),
             kind: Kind::from_file_type(meta.file_type()),
+            mode: meta.mode(),
+            uid: meta.uid(),
+            gid: meta.gid(),
         }
     }
 }
@@ -1008,5 +1177,129 @@ mod tests {
     fn empty_scope_is_rejected() {
         let error = Snapshot::capture(&[]).unwrap_err();
         assert!(error.contains("exactly one root"), "{error}");
+    }
+
+    #[test]
+    fn g4_never_rebaselines_an_unrelated_directory_mode_change() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical(&dir);
+        let profile = root.join("profile");
+        std::fs::create_dir(&profile).unwrap();
+        std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let before = snapshot(&root);
+        std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let recorded = std::fs::symlink_metadata(&profile).unwrap();
+        let after = snapshot(&root);
+        let mut effects = G4Mutation::default();
+        effects.directories.insert(profile.clone(), recorded);
+        let error = before.verify_g4(&after, &effects).unwrap_err();
+        assert!(
+            error.contains("durable directory metadata") && error.contains("profile"),
+            "an unrelated permission change must never be accepted as an expected G4 directory              change: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn set_tree_mtime(path: &Path, time: SystemTime) {
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        if meta.is_dir() {
+            for entry in std::fs::read_dir(path).unwrap() {
+                set_tree_mtime(&entry.unwrap().path(), time);
+            }
+        }
+        std::fs::OpenOptions::new()
+            .read(true)
+            .open(path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(time))
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_g4_eviction_still_proves_exactly_with_durable_directory_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = canonical(&dir);
+        let target = worktree.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(
+            target.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        let add_unit = |profile: &Path, hash: &str, token: u64, time: SystemTime| {
+            let unit = profile.join("build/probe").join(hash);
+            std::fs::create_dir_all(unit.join("out")).unwrap();
+            std::fs::create_dir_all(unit.join("fingerprint")).unwrap();
+            std::fs::write(unit.join("fingerprint/lib-probe"), hash.as_bytes()).unwrap();
+            std::fs::write(
+                unit.join("fingerprint/lib-probe.json"),
+                format!(r#"{{"rustc":{token},"deps":[]}}"#),
+            )
+            .unwrap();
+            std::fs::write(unit.join("out/libprobe.rlib"), b"rlib").unwrap();
+            set_tree_mtime(&unit, time);
+            unit
+        };
+        let old = SystemTime::now() - std::time::Duration::from_secs(40 * 86400);
+        let current = SystemTime::now();
+        for profile in ["debug", "release"] {
+            let profile = target.join(profile);
+            std::fs::create_dir(&profile).unwrap();
+            for lock in crate::lock::LOCK_NAMES {
+                std::fs::write(profile.join(lock), b"").unwrap();
+            }
+            let old_unit = add_unit(&profile, "aaaaaaaaaaaaaaaa", 1001, old);
+            assert!(old_unit.is_dir());
+        }
+        let release = target.join("release");
+        let new_unit = add_unit(&release, "bbbbbbbbbbbbbbbb", 2002, current);
+        let before = snapshot(&target);
+        let audit = worktree.join("g4-audit.jsonl");
+        let resolved = crate::roots::resolve_for_apply(std::slice::from_ref(&target)).unwrap();
+        let (report, effects) = crate::gc::run_g4_only(
+            &resolved,
+            &crate::config::Config::default(),
+            &crate::gc::GcOptions {
+                apply: true,
+                audit: Some(audit),
+            },
+            &target,
+            &worktree,
+        )
+        .unwrap();
+        assert_eq!(
+            report.status,
+            crate::report::RunStatus::Applied,
+            "{report:#?}"
+        );
+        assert_eq!(report.totals.evicted.items, 2, "{report:#?}");
+        assert!(new_unit.is_dir());
+        let after = snapshot(&target);
+        before
+            .verify_g4(&after, &effects)
+            .expect("a real G4 eviction must still prove its own directory effects exactly");
+    }
+
+    #[test]
+    fn g4_accepts_only_the_directory_fields_its_own_removal_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical(&dir);
+        let profile = root.join("profile");
+        let unit = profile.join("unit");
+        std::fs::create_dir_all(&unit).unwrap();
+        std::fs::write(unit.join("artifact"), b"rlib").unwrap();
+        let before = snapshot(&root);
+        std::fs::remove_dir_all(&unit).unwrap();
+        let recorded = std::fs::symlink_metadata(&profile).unwrap();
+        let after = snapshot(&root);
+        let mut effects = G4Mutation::default();
+        effects.removed.insert(unit.clone());
+        effects.directories.insert(profile.clone(), recorded);
+        before
+            .verify_g4(&after, &effects)
+            .expect("an attributable child removal must still prove exactly");
     }
 }

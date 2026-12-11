@@ -626,6 +626,12 @@ fn run(args: Args) -> ExitCode {
                 _ => None,
             };
             let result = match &trusted {
+                Some(scope)
+                    if std::env::var_os(crate::gc::ORDINARY_MAINTENANCE_GC).as_deref()
+                        == Some(std::ffi::OsStr::new("1")) =>
+                {
+                    crate::gc::run_trusted_ordinary(&resolved, &config, &options, scope)
+                }
                 Some(scope) => crate::gc::run_trusted(&resolved, &config, &options, scope),
                 None => crate::gc::run(&resolved, &config, &options),
             };

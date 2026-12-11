@@ -4,7 +4,9 @@
 //! Every target comes from the owner-controlled [`MaintenanceInputs`] file,
 //! which was already checked for ownership, regular-file shape, absolute
 //! normalized paths, uniqueness, and separation from every repository. For each
-//! validated target this module re-executes the same running executable through
+//! validated target this module first applies the filesystem-only G4 rule, then
+//! proves the exact resulting mutation before trusting or starting ordinary GC.
+//! It re-executes the same running executable through
 //! the ordinary CLI, so GC/dedupe keep their exact locking, audit, refusal, and
 //! exit behavior. Maintenance never discovers Cargo, a worktree, a target, or an
 //! audit destination on its own.
@@ -30,7 +32,7 @@ mod proof;
 
 use super::inputs::{InputsError, MaintenanceInputs, MaintenanceTarget};
 use crate::audit::AuditLog;
-use crate::report::{Command, REPORT_SCHEMA, RefusalReason, RefusalReport};
+use crate::report::{Command, CommandReport, REPORT_SCHEMA, RefusalReason, RefusalReport};
 use serde::Serialize;
 use serde_json::Value;
 use std::ffi::OsString;
@@ -68,13 +70,17 @@ impl MaintenanceReport {
     pub fn has_refusals(&self) -> bool {
         self.targets
             .iter()
-            .flat_map(|target| &target.outcomes)
-            .any(|outcome| {
-                matches!(
-                    outcome.outcome,
-                    OperationStatus::Refused | OperationStatus::RefusedNoChange
-                )
-            })
+            .any(|target| target.g4.as_ref().is_some_and(|report| !report.complete))
+            || self
+                .targets
+                .iter()
+                .flat_map(|target| &target.outcomes)
+                .any(|outcome| {
+                    matches!(
+                        outcome.outcome,
+                        OperationStatus::Refused | OperationStatus::RefusedNoChange
+                    )
+                })
     }
 }
 
@@ -84,6 +90,8 @@ impl MaintenanceReport {
 pub struct MaintenanceTargetReport {
     pub worktree: PathBuf,
     pub target: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub g4: Option<CommandReport>,
     pub gc: Value,
     pub dedupe: Value,
     pub outcomes: Vec<OperationOutcome>,
@@ -437,7 +445,7 @@ fn run_executable(
     inputs: &MaintenanceInputs,
     executable: &Path,
 ) -> Result<MaintenanceReport, MaintenanceError> {
-    let guard = ExecutableGuard::capture(executable)?;
+    let mut executable_guard = None;
     let protected = inputs
         .targets
         .iter()
@@ -455,38 +463,110 @@ fn run_executable(
         .collect::<Vec<_>>();
     let mut targets = Vec::with_capacity(inputs.targets.len());
     for target in &inputs.targets {
-        guard.recheck()?;
         let root = canonical_target(target)?;
-        let gc = run_operation(
-            executable,
-            "gc",
-            target,
-            &root,
-            &gc_args(target),
-            Some(&gc_target_only_args(target)),
-            None,
-            &protected,
-            &guard,
-        )?;
-        // Rebaseline dedupe on the tree as GC left it. GC may have legitimately
-        // evicted a complete incremental directory, so the original pre-GC
-        // snapshot must never be reused for dedupe's equality proof. This also
-        // holds after GC recorded a refusal: the proven tree is the fresh base.
-        let dedupe = run_operation(
-            executable,
-            "dedupe",
-            target,
-            &root,
-            &dedupe_args(target),
-            None,
-            Some(gc.after.clone()),
-            &protected,
-            &guard,
-        )?;
-        guard.recheck()?;
+        let before = capture_proof("g4", target, &root)?;
+        // Resolve the original validated path through the same strict, direct
+        // apply-root gate as ordinary GC, never through workspace discovery.
+        let (g4, ordinary_baseline) =
+            match crate::roots::resolve_for_apply(std::slice::from_ref(&target.target)) {
+                Ok(mut resolved) => {
+                    if resolved.targets.len() != 1
+                        || fs::canonicalize(&resolved.targets[0]).ok().as_ref() != Some(&root)
+                    {
+                        return Err(MaintenanceError::Proof {
+                            command: "g4",
+                            worktree: target.worktree.clone(),
+                            message: "resolved G4 target differs from the pre-G4 snapshot root"
+                                .to_owned(),
+                        });
+                    }
+                    resolved.targets[0] = root.clone();
+                    let options = crate::gc::GcOptions {
+                        apply: true,
+                        audit: Some(target.audit.clone()),
+                    };
+                    let (report, effects) = crate::gc::run_g4_only(
+                        &resolved,
+                        &crate::config::Config::default(),
+                        &options,
+                        &root,
+                        &target.worktree,
+                    )
+                    .map_err(|error| MaintenanceError::Proof {
+                        command: "g4",
+                        worktree: target.worktree.clone(),
+                        message: error.to_string(),
+                    })?;
+                    let after = capture_proof("g4", target, &root).and_then(|after| {
+                        before.verify_g4(&after, &effects).map_err(|message| {
+                            MaintenanceError::Proof {
+                                command: "g4",
+                                worktree: target.worktree.clone(),
+                                message,
+                            }
+                        })?;
+                        Ok(after)
+                    });
+                    (Some(report), after)
+                }
+                // Preserve the ordinary child's refusal/exit contract for inputs
+                // that don't pass the strict target gate; G4 did not write.
+                Err(_) => (None, Ok(before)),
+            };
+        let run_ordinary = || -> Result<_, MaintenanceError> {
+            let ordinary_baseline = ordinary_baseline?;
+            if executable_guard.is_none() {
+                executable_guard = Some(ExecutableGuard::capture(executable)?);
+            }
+            let guard = executable_guard.as_ref().expect("captured executable");
+            guard.recheck()?;
+            let gc = run_operation(
+                executable,
+                "gc",
+                target,
+                &root,
+                &gc_args(target),
+                Some(&gc_target_only_args(target)),
+                Some(ordinary_baseline),
+                &protected,
+                guard,
+            )?;
+            // Rebaseline dedupe on the tree as GC left it. GC may have legitimately
+            // evicted a complete incremental directory, so the original pre-GC
+            // snapshot must never be reused for dedupe's equality proof. This also
+            // holds after GC recorded a refusal: the proven tree is the fresh base.
+            let dedupe = run_operation(
+                executable,
+                "dedupe",
+                target,
+                &root,
+                &dedupe_args(target),
+                None,
+                Some(gc.after.clone()),
+                &protected,
+                guard,
+            )?;
+            guard.recheck()?;
+            Ok((gc, dedupe))
+        };
+        let (gc, dedupe) = match run_ordinary() {
+            Ok(operations) => operations,
+            Err(error) => {
+                if let Some(report) = &g4
+                    && (report.totals.planned.items != 0 || !report.complete)
+                    && let Ok(text) = serde_json::to_string(report)
+                {
+                    eprintln!(
+                        "ferun maintain: G4 outcome before ordinary maintenance aborted: {text}"
+                    );
+                }
+                return Err(error);
+            }
+        };
         targets.push(MaintenanceTargetReport {
             worktree: target.worktree.clone(),
             target: target.target.clone(),
+            g4,
             gc: gc.value,
             dedupe: dedupe.value,
             outcomes: vec![gc.outcome, dedupe.outcome],
@@ -831,6 +911,7 @@ fn run_child(
 ) -> Result<ChildOutput, MaintenanceError> {
     let output = ProcessCommand::new(executable)
         .args(args)
+        .env(crate::gc::ORDINARY_MAINTENANCE_GC, "1")
         .stdin(Stdio::null())
         .output()
         .map_err(|source| MaintenanceError::Spawn {
@@ -1517,6 +1598,103 @@ esac"#,
             .windows(2)
             .any(|window| window[0] == "gc" && window[1] == fixture.target.to_string_lossy());
         assert!(target_only, "{lines}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn g4_rebaselines_a_typed_gc_refusal_and_does_not_trust_an_extra_unlink() {
+        let fixture = fixture();
+        fs::write(
+            fixture.target.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        let profile = fixture.target.join("debug");
+        for name in crate::lock::LOCK_NAMES {
+            fs::write(profile.join(name), b"").unwrap();
+        }
+        let make_unit = |hash: &str, token: u64, time| {
+            let unit = profile.join("build/probe").join(hash);
+            fs::create_dir_all(unit.join("fingerprint")).unwrap();
+            fs::create_dir_all(unit.join("out")).unwrap();
+            for (name, data) in [
+                ("fingerprint/lib-probe", hash.to_owned()),
+                (
+                    "fingerprint/lib-probe.json",
+                    format!(r#"{{"rustc":{token},"deps":[]}}"#),
+                ),
+                ("out/libprobe.rlib", "unit".to_owned()),
+            ] {
+                let path = unit.join(name);
+                fs::write(&path, data).unwrap();
+                fs::File::open(path)
+                    .unwrap()
+                    .set_times(fs::FileTimes::new().set_modified(time))
+                    .unwrap();
+            }
+            fs::File::open(&unit)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(time))
+                .unwrap();
+            unit
+        };
+        let old = make_unit(
+            "1111111111111111",
+            44,
+            SystemTime::now() - std::time::Duration::from_secs(40 * 86400),
+        );
+        let newest = make_unit("2222222222222222", 3, SystemTime::now());
+        let surviving_link = fixture.target.join("debug/libprobe.rlib");
+        fs::hard_link(old.join("out/libprobe.rlib"), &surviving_link).unwrap();
+        let executable = fixture.root.join("fake-ferun");
+        let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
+        let refusal = refusal_report_for(
+            "gc",
+            &fixture.target,
+            "scope-proof-unavailable",
+            "ordinary Cargo was not trusted",
+        );
+        let artifact = fixture.target.join("artifact");
+        let child = |extra: &str| {
+            format!(
+                "case \"$1\" in\ngc)\n  test ! -e '{}' && test -d '{}' || exit 58\n  {}\n  printf '%s\\n' '{}'\n  exit 1;;\ndedupe) printf '%s\\n' '{}' ;;\nesac",
+                old.display(),
+                newest.display(),
+                extra,
+                refusal,
+                success_report("dedupe", &fixture)
+            )
+        };
+        fake_executable(&executable, &child(":"));
+        let report = run_executable(&inputs, &executable).unwrap();
+        assert!(report.has_refusals());
+        assert_eq!(
+            report.targets[0].g4.as_ref().unwrap().totals.evicted.items,
+            1
+        );
+        assert_eq!(
+            report.targets[0].outcomes[0].outcome,
+            OperationStatus::Refused
+        );
+        assert!(artifact.is_file());
+        assert!(!old.exists());
+        assert!(newest.exists());
+        assert_eq!(fs::read(&surviving_link).unwrap(), b"unit");
+
+        make_unit(
+            "1111111111111111",
+            44,
+            SystemTime::now() - std::time::Duration::from_secs(40 * 86400),
+        );
+        fake_executable(
+            &executable,
+            &child(&format!("rm -f '{}'", artifact.display())),
+        );
+        let error = run_executable(&inputs, &executable).unwrap_err();
+        assert!(
+            matches!(error, MaintenanceError::Proof { command: "gc", .. }),
+            "{error}"
+        );
     }
 
     #[cfg(unix)]
