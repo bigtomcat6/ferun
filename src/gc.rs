@@ -282,6 +282,8 @@ struct HeldTarget {
     locks: Vec<ProfileLock>,
     /// Exact per-profile identity and lock evidence, in deterministic path order.
     profiles: BTreeMap<PathBuf, HeldProfile>,
+    /// Initial exact unit census for G4. Ordinary GC never fills it.
+    group_unit_dirs: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
 }
 
 /// Fatal GC setup failure. Candidate-level failures live in the report.
@@ -483,7 +485,7 @@ pub(crate) fn run_g4_only(
         revalidate_held_set_before_write(&held.locks).map_err(|error| error.to_string())?;
         Ok((held, fresh))
     };
-    let (held, fresh) = match prepare() {
+    let (mut held, fresh) = match prepare() {
         Ok(value) => value,
         Err(error) => {
             report.unresolved.push(UnresolvedReport {
@@ -500,6 +502,18 @@ pub(crate) fn run_g4_only(
     apply_rustc_groups(&mut plan, groups, target);
     if plan.is_empty() {
         return Ok((report, mutation.into_inner()));
+    }
+    // The successful analysis proved this inventory against the unfiltered
+    // census. Retain the original membership, including protected units.
+    for profile in &target.profiles {
+        let build = profile.path.join("build");
+        let dirs = profile
+            .entries
+            .iter()
+            .filter_map(|entry| modern_unit_of(&profile.path, entry))
+            .map(|(package, hash)| build.join(package).join(hash))
+            .collect();
+        held.group_unit_dirs.insert(profile.path.clone(), dirs);
     }
     for item in &plan {
         report.totals.planned.add(item.report.bytes);
@@ -896,6 +910,7 @@ fn acquire_held_target(
         target: checked_target,
         locks,
         profiles,
+        group_unit_dirs: BTreeMap::new(),
     })
 }
 
@@ -1116,6 +1131,14 @@ fn validate_fresh_held_inventory(
     target: &Target,
     expected: &BTreeMap<PathBuf, HeldProfile>,
 ) -> Result<(), GcRefusal> {
+    validate_fresh_held_inventory_after_removals(target, expected, &BTreeSet::new())
+}
+
+fn validate_fresh_held_inventory_after_removals(
+    target: &Target,
+    expected: &BTreeMap<PathBuf, HeldProfile>,
+    evacuated_profiles: &BTreeSet<PathBuf>,
+) -> Result<(), GcRefusal> {
     if !target.known_layout {
         return Err(GcRefusal::new(
             RefusalReason::ScopeProofUnavailable,
@@ -1186,7 +1209,9 @@ fn validate_fresh_held_inventory(
     }
     for (profile_path, held) in expected {
         let profile = fresh[profile_path.as_path()];
-        if profile.layout != LayoutKind::Modern {
+        if profile.layout != LayoutKind::Modern
+            && !(profile.layout == LayoutKind::Empty && evacuated_profiles.contains(profile_path))
+        {
             return Err(GcRefusal::new(
                 RefusalReason::ScopeProofUnavailable,
                 format!(
@@ -3001,8 +3026,9 @@ fn whole_target_membership(
     observation: &RustcGroupObservation<'_>,
     bound: &BTreeMap<PathBuf, HeldProfile>,
     config: &Config,
+    evacuated_profiles: &BTreeSet<PathBuf>,
 ) -> Option<String> {
-    if let Err(reason) = compare_unfiltered_group_target(target, bound) {
+    if let Err(reason) = compare_unfiltered_group_target(target, bound, evacuated_profiles) {
         return Some(reason);
     }
     if observation.inventory_files == 0 {
@@ -3053,10 +3079,12 @@ fn whole_target_membership(
 fn compare_unfiltered_group_target(
     target: &Target,
     bound: &BTreeMap<PathBuf, HeldProfile>,
+    evacuated_profiles: &BTreeSet<PathBuf>,
 ) -> Result<(), String> {
     let identity = DirectoryIdentity::of_dir(&target.root).map_err(|error| error.to_string())?;
     let full = inventory::inspect_unfiltered_target(&target.root);
-    validate_fresh_held_inventory(&full, bound).map_err(|refusal| refusal.detail)?;
+    validate_fresh_held_inventory_after_removals(&full, bound, evacuated_profiles)
+        .map_err(|refusal| refusal.detail)?;
     if let Some(evidence) = full.evidence.iter().find(|evidence| {
         !matches!(
             evidence,
@@ -3310,7 +3338,13 @@ fn analyze_rustc_groups(
 
     let mut group_veto = observation.problem.clone();
     if group_veto.is_none() {
-        group_veto = whole_target_membership(target, &observation, bound_profiles, config);
+        group_veto = whole_target_membership(
+            target,
+            &observation,
+            bound_profiles,
+            config,
+            &BTreeSet::new(),
+        );
     }
 
     // A single uncertain unit anywhere in the target can hide another member
@@ -6521,6 +6555,15 @@ fn revalidate_group_scope(
             }
         }
     }
+    // Removing the last unit legitimately changes a modern profile to Empty.
+    // No other layout transition is authorized, nor is an empty profile whose
+    // complete original membership cannot be explained by our own removals.
+    let evacuated_profiles = held
+        .group_unit_dirs
+        .iter()
+        .filter(|(_, units)| !units.is_empty() && units.is_subset(removed))
+        .map(|(profile, _)| profile.clone())
+        .collect();
     revalidate_group_membership(
         target,
         &held.profiles,
@@ -6528,6 +6571,7 @@ fn revalidate_group_scope(
         group,
         remaining,
         SystemTime::now(),
+        &evacuated_profiles,
     )?;
     crate::lock::revalidate_held_set_before_write(&held.locks)
         .map_err(|error| format!("held lock evidence changed before group mutation: {error}"))
@@ -6562,13 +6606,12 @@ fn revalidate_group_membership(
     group: u64,
     remaining: &BTreeMap<PathBuf, DirIdentity>,
     now: SystemTime,
+    evacuated_profiles: &BTreeSet<PathBuf>,
 ) -> Result<(), String> {
     let observation = observe_rustc_groups(target);
-    if let Some(reason) = observation
-        .problem
-        .clone()
-        .or_else(|| whole_target_membership(target, &observation, bound, config))
-    {
+    if let Some(reason) = observation.problem.clone().or_else(|| {
+        whole_target_membership(target, &observation, bound, config, evacuated_profiles)
+    }) {
         return Err(reason);
     }
     let mut found = BTreeSet::new();
@@ -9727,6 +9770,7 @@ mod tests {
                     identity: DirectoryIdentity::of_dir(&fixture.target).unwrap(),
                 },
                 locks,
+                group_unit_dirs: BTreeMap::new(),
                 profiles: BTreeMap::from([(
                     fixture.profile.clone(),
                     HeldProfile {
@@ -12841,6 +12885,7 @@ mod tests {
                 GROUP_OLD_TOKEN,
                 remaining,
                 fixture.now,
+                &BTreeSet::new(),
             )
         };
         assert!(check(&remaining).is_ok());
@@ -13273,7 +13318,7 @@ mod tests {
         let release_old =
             add_modern_rustc_unit(&fixture.release, "probe", "bbbbbbbbbbbbbbbb", u64::MAX, old);
         let newest = add_modern_rustc_unit(
-            &fixture.debug,
+            &fixture.release,
             "probe",
             "cccccccccccccccc",
             1,
