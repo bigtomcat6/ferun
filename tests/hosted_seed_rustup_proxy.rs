@@ -346,34 +346,49 @@ fn provision_official_rustup(volume: &Path, modern: &Path, old: &Path) -> PathBu
     let toolchains = install_root.join("rustup/toolchains");
     fs::create_dir_all(&toolchains)
         .unwrap_or_else(|error| panic!("create {}: {error}", toolchains.display()));
-    for (name, source) in [(MODERN_VERSION, modern), (OLD_VERSION, old)] {
+    for (expected, source) in [(MODERN_VERSION, modern), (OLD_VERSION, old)] {
+        let name = source
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .unwrap_or_else(|| panic!("toolchain name for {}", source.display()));
         let destination = toolchains.join(name);
         if !destination.exists() {
             copy_toolchain(source, &destination);
         }
-        let status = common::command(&rustup)
-            .args(["toolchain", "link", name])
-            .arg(&destination)
-            .env("CARGO_HOME", &install_root)
-            .env("RUSTUP_HOME", install_root.join("rustup"))
-            .status()
-            .unwrap_or_else(|error| panic!("link toolchain {name}: {error}"));
-        assert!(status.success(), "rustup toolchain link {name} failed");
-        let output = common::command(&cargo)
-            .args(["+", name, "--version"])
+        let resolved = common::command(&rustup)
+            .args(["which", "--toolchain", expected, "cargo"])
             .env("CARGO_HOME", &install_root)
             .env("RUSTUP_HOME", install_root.join("rustup"))
             .output()
-            .unwrap_or_else(|error| panic!("run {cargo:?} +{name} --version: {error}"));
+            .unwrap_or_else(|error| panic!("rustup which --toolchain {expected} cargo: {error}"));
+        assert!(
+            resolved.status.success(),
+            "provisioned rustup cannot resolve {expected}: {}",
+            String::from_utf8_lossy(&resolved.stderr)
+        );
+        let resolved = PathBuf::from(String::from_utf8_lossy(&resolved.stdout).trim());
+        assert!(
+            resolved.is_file() && resolved.starts_with(&toolchains),
+            "provisioned rustup resolved {expected} to {:?}, outside {}",
+            resolved,
+            toolchains.display()
+        );
+        let output = common::command(&cargo)
+            .args(["+", expected, "--version"])
+            .env("CARGO_HOME", &install_root)
+            .env("RUSTUP_HOME", install_root.join("rustup"))
+            .output()
+            .unwrap_or_else(|error| panic!("run {cargo:?} +{expected} --version: {error}"));
         assert!(
             output.status.success(),
-            "provisioned proxy failed for +{name}: {}",
+            "provisioned proxy failed for +{expected}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(
-            text.starts_with(&format!("cargo {name} ")),
-            "provisioned proxy +{name} reports {text:?}"
+            text.starts_with(&format!("cargo {expected} ")),
+            "provisioned proxy +{expected} reports {text:?}"
         );
     }
     // The fixture resolves its installed proxy from these variables.
