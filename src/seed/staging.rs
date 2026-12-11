@@ -2151,9 +2151,9 @@ fn stage_whole_target_inner(
         })?;
     let debug_clone_path = clone_path.join("debug");
     #[cfg(target_os = "macos")]
-    let debug_acl = donor_debug.extended_acl().map_err(|source| {
-        staging_io("inspect donor debug ACL", donor_debug.path(), source)
-    })?;
+    let debug_acl = donor_debug
+        .extended_acl()
+        .map_err(|source| staging_io("inspect donor debug ACL", donor_debug.path(), source))?;
     let debug_clone_identity =
         clone_debug_scoped(backend, &donor_debug, &clone_root, &debug_clone_path)?;
 
@@ -2283,9 +2283,9 @@ fn stage_whole_target_inner(
         (&donor_debug, Refusal::DonorChanged),
         (&staged_debug, Refusal::StagedFileChanged),
     ] {
-        let acl = parent.extended_acl().map_err(|source| {
-            staging_io("revalidate debug ACL", parent.path(), source)
-        })?;
+        let acl = parent
+            .extended_acl()
+            .map_err(|source| staging_io("revalidate debug ACL", parent.path(), source))?;
         if acl != debug_acl {
             return Err(refused(parent.path(), reason));
         }
@@ -2517,7 +2517,8 @@ fn compare_whole_tree(
     let donor_entries = if debug_root {
         scoped_debug_entries(donor)?
     } else {
-        donor.list_entries()
+        donor
+            .list_entries()
             .map_err(|source| staging_io("read donor tree", donor.path(), source))?
     };
     let clone_entries = clone
@@ -2556,12 +2557,16 @@ fn compare_whole_tree(
                 }
             }
             ChildKind::Directory => {
-                let donor_child = donor.open_child(name, Some(child_dir_identity(donor_snapshot))).map_err(|source| {
-                    staging_io("open donor directory", &donor.path().join(name), source)
-                })?;
-                let clone_child = clone.open_child(name, Some(child_dir_identity(clone_snapshot))).map_err(|source| {
-                    staging_io("open cloned directory", &clone.path().join(name), source)
-                })?;
+                let donor_child = donor
+                    .open_child(name, Some(child_dir_identity(donor_snapshot)))
+                    .map_err(|source| {
+                        staging_io("open donor directory", &donor.path().join(name), source)
+                    })?;
+                let clone_child = clone
+                    .open_child(name, Some(child_dir_identity(clone_snapshot)))
+                    .map_err(|source| {
+                        staging_io("open cloned directory", &clone.path().join(name), source)
+                    })?;
                 if donor_child.identity().file_id == clone_child.identity().file_id {
                     return Err(refused(clone_child.path(), Refusal::StagedFileChanged));
                 }
@@ -2595,7 +2600,11 @@ fn compare_whole_tree(
         }
     }
 
-    if !clone_entries.iter().map(|(name, _)| name).eq(expected_clone) {
+    if !clone_entries
+        .iter()
+        .map(|(name, _)| name)
+        .eq(expected_clone)
+    {
         return Err(refused(clone.path(), Refusal::UnexpectedEntry));
     }
     Ok(())
@@ -2606,9 +2615,9 @@ const FINDER_METADATA_NAME: &[u8] = b".DS_Store";
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn scoped_debug_entries(parent: &CheckedParent) -> Result<Vec<(OsString, u128)>, StageError> {
-    let entries = parent.list_entries().map_err(|source| {
-        staging_io("read scoped debug tree", parent.path(), source)
-    })?;
+    let entries = parent
+        .list_entries()
+        .map_err(|source| staging_io("read scoped debug tree", parent.path(), source))?;
     filter_scoped_debug_entries(parent, entries)
 }
 
@@ -2619,7 +2628,9 @@ fn filter_scoped_debug_entries(
 ) -> Result<Vec<(OsString, u128)>, StageError> {
     entries.retain(|(name, _)| name.as_bytes() != FINDER_METADATA_NAME);
     #[cfg(target_os = "macos")]
-    if let Some((name, _)) = entries.iter().find(|(name, _)| may_alias_finder_name(name.as_bytes()))
+    if let Some((name, _)) = entries
+        .iter()
+        .find(|(name, _)| may_alias_finder_name(name.as_bytes()))
         && !parent.case_sensitive()
     {
         // The dirent inode cannot detect a case-only rename of the same object.
@@ -2627,7 +2638,10 @@ fn filter_scoped_debug_entries(
         return Err(staging_io(
             "inspect scoped debug entry",
             &parent.path().join(name),
-            io::Error::new(io::ErrorKind::InvalidData, "ambiguous alias of exact debug/.DS_Store"),
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ambiguous alias of exact debug/.DS_Store",
+            ),
         ));
     }
     Ok(entries)
@@ -2641,9 +2655,9 @@ fn may_alias_finder_name(name: &[u8]) -> bool {
     // Do not guess at Unicode folding or ignorable characters. The printable
     // ASCII bytes of a potential APFS alias must still occur in order.
     let mut exact = FINDER_METADATA_NAME.iter();
-    name.iter().filter(|byte| byte.is_ascii_graphic()).all(|byte| {
-        exact.any(|candidate| byte.eq_ignore_ascii_case(candidate))
-    })
+    name.iter()
+        .filter(|byte| byte.is_ascii_graphic())
+        .all(|byte| exact.any(|candidate| byte.eq_ignore_ascii_case(candidate)))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2653,7 +2667,11 @@ fn enumerated_child_snapshot(
     file_id: u128,
 ) -> Result<ChildSnapshot, StageError> {
     let snapshot = parent.child_snapshot(name).map_err(|source| {
-        staging_io("inspect enumerated entry", &parent.path().join(name), source)
+        staging_io(
+            "inspect enumerated entry",
+            &parent.path().join(name),
+            source,
+        )
     })?;
     if snapshot.file_id != file_id {
         return Err(refused(&parent.path().join(name), Refusal::DonorChanged));
@@ -2663,7 +2681,10 @@ fn enumerated_child_snapshot(
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn child_dir_identity(snapshot: ChildSnapshot) -> DirIdentity {
-    DirIdentity { volume: snapshot.volume, file_id: snapshot.file_id }
+    DirIdentity {
+        volume: snapshot.volume,
+        file_id: snapshot.file_id,
+    }
 }
 
 /// Clone the donor's `debug/` directory one approved immediate child at a time.
@@ -2725,9 +2746,9 @@ fn clone_debug_scoped(
         .set_directory_metadata(&donor_snapshot)
         .map_err(|source| staging_io("restore staged debug metadata", debug_clone_path, source))?;
     #[cfg(target_os = "macos")]
-    staged_debug.copy_extended_acl_from(donor_debug).map_err(|source| {
-        staging_io("restore staged debug ACL", debug_clone_path, source)
-    })?;
+    staged_debug
+        .copy_extended_acl_from(donor_debug)
+        .map_err(|source| staging_io("restore staged debug ACL", debug_clone_path, source))?;
     Ok(staged_debug_identity)
 }
 
@@ -2751,9 +2772,9 @@ fn collect_scoped_debug_tree(
     let names = if top_level {
         scoped_debug_entries(parent)?
     } else {
-        parent.list_entries().map_err(|source| {
-            staging_io("read scoped debug tree", parent.path(), source)
-        })?
+        parent
+            .list_entries()
+            .map_err(|source| staging_io("read scoped debug tree", parent.path(), source))?
     };
     for (name, inode) in names {
         let snapshot = enumerated_child_snapshot(parent, &name, inode)?;
@@ -5367,8 +5388,9 @@ mod tests {
     fn whole_target_rejects_stale_debug_dirents_before_clone() {
         let fixture = Fixture::new();
         let debug = fixture.source();
-        let parent = CheckedParent::open(&debug, directory_identity_of(&debug).unwrap(), "test debug")
-            .unwrap();
+        let parent =
+            CheckedParent::open(&debug, directory_identity_of(&debug).unwrap(), "test debug")
+                .unwrap();
         let lower = debug.join(".ds_store");
         fs::write(&lower, b"finder metadata").unwrap();
         let exact = debug.join(".DS_Store");
@@ -5388,7 +5410,10 @@ mod tests {
         fs::write(&retained, b"replacement").unwrap();
         assert!(matches!(
             enumerated_child_snapshot(&parent, &name, inode),
-            Err(StageError::Refused { reason: Refusal::DonorChanged, .. })
+            Err(StageError::Refused {
+                reason: Refusal::DonorChanged,
+                ..
+            })
         ));
     }
 
@@ -5405,20 +5430,43 @@ mod tests {
         let external_before = identity_of(&external).unwrap();
         let donor_link = debug.join("link");
         std::os::unix::fs::symlink(&external, &donor_link).unwrap();
-        assert!(std::process::Command::new("/usr/bin/touch")
-            .args(["-h", "-t", "200001010000"])
-            .arg(&donor_link)
-            .status().unwrap().success());
-        let donor_link_mtime = fs::symlink_metadata(&donor_link).unwrap().modified().unwrap();
-        let plan = WholeTargetPlan::new(
-            SourceScope::attest(&donor_target).unwrap(), fixture.destination(), vec![], vec![],
-        ).unwrap();
-        let published = stage_whole_target(&plan, &NativeUnixBackend::new(), &RefuseFutureMtimes)
+        assert!(
+            std::process::Command::new("/usr/bin/touch")
+                .args(["-h", "-t", "200001010000"])
+                .arg(&donor_link)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let donor_link_mtime = fs::symlink_metadata(&donor_link)
+            .unwrap()
+            .modified()
             .unwrap();
+        let plan = WholeTargetPlan::new(
+            SourceScope::attest(&donor_target).unwrap(),
+            fixture.destination(),
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let published =
+            stage_whole_target(&plan, &NativeUnixBackend::new(), &RefuseFutureMtimes).unwrap();
         let staged_link = published.target.join("debug/link");
         assert_eq!(fs::read_link(&staged_link).unwrap(), external);
-        assert_ne!(fs::symlink_metadata(staged_link).unwrap().modified().unwrap(), donor_link_mtime);
-        assert_eq!(fs::symlink_metadata(donor_link).unwrap().modified().unwrap(), donor_link_mtime);
+        assert_ne!(
+            fs::symlink_metadata(staged_link)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            donor_link_mtime
+        );
+        assert_eq!(
+            fs::symlink_metadata(donor_link)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            donor_link_mtime
+        );
         assert_eq!(identity_of(&external).unwrap(), external_before);
     }
 
@@ -5460,7 +5508,10 @@ mod tests {
                 .output()
                 .unwrap();
             let text = String::from_utf8_lossy(&output.stdout);
-            assert!(text.contains(ace), "cloned {relative} lost its ACL:\n{text}");
+            assert!(
+                text.contains(ace),
+                "cloned {relative} lost its ACL:\n{text}"
+            );
         }
     }
 

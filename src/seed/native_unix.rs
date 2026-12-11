@@ -352,7 +352,11 @@ impl CheckedParent {
 
     /// Enumerate child names through this checked directory descriptor.
     pub(super) fn list_names(&self) -> io::Result<Vec<OsString>> {
-        Ok(self.list_entries()?.into_iter().map(|(name, _)| name).collect())
+        Ok(self
+            .list_entries()?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect())
     }
 
     /// Enumerate raw names and the corresponding dirent inode numbers.
@@ -766,7 +770,10 @@ impl StagingBackend for NativeUnixBackend {
         let staged_path = staged.path().join(name);
         match before.kind {
             ChildKind::Directory => {
-                let identity = DirIdentity { volume: before.volume, file_id };
+                let identity = DirIdentity {
+                    volume: before.volume,
+                    file_id,
+                };
                 let source = donor.open_child(name, Some(identity))?;
                 if source.self_snapshot()? != before {
                     return Err(invalid_data("donor debug directory changed before clone"));
@@ -774,7 +781,8 @@ impl StagingBackend for NativeUnixBackend {
                 self.clone_open_tree(staged, &component, source.as_file(), identity, &staged_path)?;
             }
             ChildKind::File => {
-                let source = open_regular_nofollow_at(donor.as_file(), &component, "donor debug file")?;
+                let source =
+                    open_regular_nofollow_at(donor.as_file(), &component, "donor debug file")?;
                 require_same_mount(donor.as_file(), &source)?;
                 let stat = stat_from_fd(&source)?;
                 if child_snapshot_from_stat(&stat, before.volume)? != before {
@@ -783,13 +791,21 @@ impl StagingBackend for NativeUnixBackend {
                 let identity = file_identity_from_stat(&stat)?;
                 let acl = extended_acl_bytes(&source)?;
                 ensure_absent(staged.as_file(), &component, "staged debug file")?;
-                let cloned = clone_open_file(&staged_path, &source, staged.as_file(), &component, CLONE_ACL)?;
+                let cloned = clone_open_file(
+                    &staged_path,
+                    &source,
+                    staged.as_file(),
+                    &component,
+                    CLONE_ACL,
+                )?;
                 checked_staged_clone(staged.as_file(), &component, &cloned, &stat, &identity)?;
                 if extended_acl_bytes(&cloned)? != acl
                     || extended_acl_bytes(&source)? != acl
                     || child_snapshot_from_stat(&stat_from_fd(&source)?, before.volume)? != before
                 {
-                    return Err(invalid_data("debug file or extended ACL changed during clone"));
+                    return Err(invalid_data(
+                        "debug file or extended ACL changed during clone",
+                    ));
                 }
             }
             _ => return Err(invalid_data("unexpected donor debug entry type")),
@@ -1169,10 +1185,12 @@ fn child_snapshot_from_stat(stat: &libc::stat, volume: u64) -> io::Result<ChildS
         ChildKind::Other
     };
     if stat_device(stat) != volume {
-        return Err(unsupported("child entry is not on the checked parent's volume"));
+        return Err(unsupported(
+            "child entry is not on the checked parent's volume",
+        ));
     }
-    let size = u64::try_from(stat.st_size)
-        .map_err(|_| invalid_data("child entry has a negative size"))?;
+    let size =
+        u64::try_from(stat.st_size).map_err(|_| invalid_data("child entry has a negative size"))?;
     Ok(ChildSnapshot {
         kind,
         volume,
@@ -1249,10 +1267,14 @@ const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> *mut libc::c_void;
-    fn acl_set_fd_np(fd: libc::c_int, acl: *mut libc::c_void, acl_type: libc::c_int) -> libc::c_int;
+    fn acl_set_fd_np(fd: libc::c_int, acl: *mut libc::c_void, acl_type: libc::c_int)
+    -> libc::c_int;
     fn acl_size(acl: *mut libc::c_void) -> libc::ssize_t;
-    fn acl_copy_ext(buf: *mut libc::c_void, acl: *mut libc::c_void, size: libc::ssize_t)
-        -> libc::ssize_t;
+    fn acl_copy_ext(
+        buf: *mut libc::c_void,
+        acl: *mut libc::c_void,
+        size: libc::ssize_t,
+    ) -> libc::ssize_t;
     fn acl_free(object: *mut libc::c_void) -> libc::c_int;
 }
 
@@ -1271,7 +1293,9 @@ impl ExtendedAcl {
         if error.raw_os_error() == Some(libc::ENOENT) {
             return Ok(None);
         }
-        Err(io::Error::other(format!("cannot inspect extended ACL: {error}")))
+        Err(io::Error::other(format!(
+            "cannot inspect extended ACL: {error}"
+        )))
     }
 }
 

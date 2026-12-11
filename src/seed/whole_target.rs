@@ -767,7 +767,10 @@ pub(super) fn inspect_target(donor_target: &Path) -> Result<DonorLayout, member_
         .map_err(|error| io_error(debug_parent.path(), error))?
         != debug_acl
     {
-        return Err(member_trial::PlanError::new("layout", "donor debug ACL changed"));
+        return Err(member_trial::PlanError::new(
+            "layout",
+            "donor debug ACL changed",
+        ));
     }
     Ok(DonorLayout {
         kind,
@@ -1363,7 +1366,12 @@ mod tests {
             let error = result.unwrap_err();
             assert!(error.to_string().contains("ambiguous"), "{error}");
         } else {
-            assert!(result.unwrap().tree.contains_key(Path::new("debug/.ds_store")));
+            assert!(
+                result
+                    .unwrap()
+                    .tree
+                    .contains_key(Path::new("debug/.ds_store"))
+            );
         }
     }
 
@@ -1376,10 +1384,14 @@ mod tests {
         let before = inspect_target(&target).unwrap();
         fs::write(debug.join(".DS_Store"), b"finder").unwrap();
         before.revalidate(&target).unwrap();
-        assert!(std::process::Command::new("/bin/chmod")
-            .args(["+a", "everyone allow list"])
-            .arg(debug)
-            .status().unwrap().success());
+        assert!(
+            std::process::Command::new("/bin/chmod")
+                .args(["+a", "everyone allow list"])
+                .arg(debug)
+                .status()
+                .unwrap()
+                .success()
+        );
         assert!(before.revalidate(&target).is_err());
     }
 
