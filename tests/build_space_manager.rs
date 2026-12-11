@@ -62,6 +62,20 @@ fn shared_cargo_version_parser_accepts_actual_hosted_output() {
     );
 }
 
+#[test]
+fn shared_modern_cargo_selection_uses_the_exact_stable_product_list() {
+    assert!(
+        ferun::cargo_version::is_supported_cargo_version("1.100.1"),
+        "the hosted baseline must stay in the exact stable list"
+    );
+    for refused in ["1.100.0", "1.101.1", "9.9.9-beta.5"] {
+        assert!(
+            !ferun::cargo_version::is_supported_cargo_version(refused),
+            "{refused} must not be admitted by the shared build-space selection"
+        );
+    }
+}
+
 #[cfg(not(windows))]
 #[test]
 fn shared_cargo_artifact_parser_accepts_actual_hosted_output() {

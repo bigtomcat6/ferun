@@ -64,7 +64,6 @@ const CARGO_ENV: &str = "FERUN_TEST_CARGO";
 const BINARY_ENV: &str = "FERUN_HOSTED_BINARY";
 const SOURCE_ROOT_ENV: &str = "FERUN_HOSTED_SOURCE_ROOT";
 const KEEP_ENV: &str = "FERUN_HOSTED_TEST_KEEP";
-const CARGO_VERSION: &str = "1.100.1";
 
 /// Real generated functions in the disposable binary. Enough compiled work
 /// keeps the incremental session large enough for a meaningful APFS reclaim
@@ -168,7 +167,7 @@ fn ordinary_cli_gc_apply_evicts_real_cargo_100_incremental() {
             let path = profile.join(name);
             assert!(
                 path.is_file(),
-                "Cargo {CARGO_VERSION} must write the complete three-lock protocol: {name} missing"
+                "the supported Cargo must write the complete three-lock protocol: {name} missing"
             );
             lock_identity(&path)
         })
@@ -550,18 +549,10 @@ fn expected_fixture_stdout() -> String {
 }
 
 fn assert_cargo_version(cargo: &Path) {
-    let output = common::command(cargo)
-        .arg("--version")
-        .output()
-        .unwrap_or_else(|error| panic!("run {} --version: {error}", cargo.display()));
-    assert_success(&output, "FERUN_TEST_CARGO --version");
-    let text = String::from_utf8_lossy(&output.stdout);
-    let version = text.split_whitespace().nth(1).unwrap_or_default();
-    assert_eq!(
-        version,
-        CARGO_VERSION,
-        "{CARGO_ENV} must be a real Cargo {CARGO_VERSION} binary; got {:?}",
-        text.trim()
+    let observed = common::supported_cargo_identity(cargo);
+    eprintln!(
+        "hosted fixture: supported cargo {observed} at {}",
+        cargo.display()
     );
 }
 
@@ -587,7 +578,7 @@ fn incremental_sessions(profile: &Path) -> Vec<(PathBuf, PathBuf)> {
     for crate_entry in fs::read_dir(profile.join("incremental"))
         .unwrap_or_else(|error| {
             panic!(
-                "Cargo {CARGO_VERSION} must create {}/incremental: {error}",
+                "the supported Cargo must create {}/incremental: {error}",
                 profile.display()
             )
         })

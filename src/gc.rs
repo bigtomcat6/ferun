@@ -6832,33 +6832,57 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn supported_cargo_binary(cargo: &Path) -> bool {
+        if !cargo.is_absolute() || !cargo.is_file() {
+            return false;
+        }
+        let Ok(output) = std::process::Command::new(cargo).arg("--version").output() else {
+            return false;
+        };
+        output.status.success()
+            && crate::cargo_version::cargo_identity_version(&output.stdout)
+                .as_deref()
+                .is_some_and(crate::cargo_version::is_supported_cargo_version)
+    }
+
     /// Locate a local Cargo that produces the observed modern complete-lock
-    /// profile. Mirrors the cargo_scope test discovery and never installs or
-    /// selects a toolchain globally.
+    /// profile and is in the exact stable supported list. Mirrors the
+    /// cargo_scope test discovery and never installs or selects a toolchain
+    /// globally.
     #[cfg(unix)]
     fn cargo_with_modern_complete_locks() -> Option<PathBuf> {
-        if let Some(path) = std::env::var_os("FERUN_TEST_CARGO") {
-            let path = PathBuf::from(path);
-            if path.is_absolute() && path.is_file() {
-                return Some(path);
+        let mut explicit = Vec::new();
+        for key in ["FERUN_TEST_CARGO", "FERUN_FIXTURE_MODERN_CARGO", "CARGO"] {
+            if let Some(path) = std::env::var_os(key) {
+                explicit.push(PathBuf::from(path));
             }
+        }
+        let mut candidates = Vec::new();
+        if let Some(path) = std::env::var_os("PATH") {
+            candidates.extend(
+                std::env::split_paths(&path)
+                    .map(|directory| directory.join("cargo"))
+                    .filter(|candidate| candidate.is_file()),
+            );
         }
         let home = std::env::var_os("RUSTUP_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".rustup")))?;
         let entries = fs::read_dir(home.join("toolchains")).ok()?;
-        let mut candidates = Vec::new();
         for entry in entries.flatten() {
-            if !entry.file_name().to_string_lossy().starts_with("1.100.1") {
-                continue;
-            }
             let cargo = entry.path().join("bin/cargo");
             if cargo.is_file() {
                 candidates.push(cargo);
             }
         }
         candidates.sort();
-        candidates.into_iter().next()
+        candidates.dedup();
+        explicit.extend(candidates);
+        explicit.dedup();
+        explicit
+            .into_iter()
+            .find(|candidate| supported_cargo_binary(candidate))
     }
 
     #[cfg(unix)]
@@ -10670,9 +10694,13 @@ mod tests {
             .output()
             .unwrap_or_else(|error| panic!("run {} --version: {error}", cargo.display()));
         let text = String::from_utf8_lossy(&output.stdout);
+        let observed =
+            crate::cargo_version::cargo_identity_version(&output.stdout).unwrap_or_default();
         assert!(
-            text.starts_with("cargo 1.100."),
-            "the explicit lock-first regression requires Cargo 1.100.x, got {text}"
+            output.status.success() && crate::cargo_version::is_supported_cargo_version(&observed),
+            "the explicit lock-first regression requires a supported stable Cargo ({}); observed {:?}",
+            crate::cargo_version::supported_cargo_versions(),
+            text.trim()
         );
     }
 

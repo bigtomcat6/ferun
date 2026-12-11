@@ -696,26 +696,6 @@ fn cargo_program_from_env() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("cargo"))
 }
 
-/// Interpret a Cargo version string like `cargo 1.99.0 (5f94df478 2026-08-27)`.
-fn cargo_version(cargo: &Path) -> Result<(u64, u64, u64), String> {
-    let output = Command::new(cargo)
-        .arg("--version")
-        .output()
-        .map_err(|error| format!("run {} --version: {error}", cargo.display()))?;
-    if !output.status.success() {
-        return Err(format!(
-            "{} --version exited with {}\nstdout:\n{}\nstderr:\n{}",
-            cargo.display(),
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    cargo_version_text(&text)
-        .ok_or_else(|| format!("unexpected cargo version output (observed {text:?})"))
-}
-
 /// Find a locally installed Cargo that writes the requested Cargo lock
 /// protocol. This reads the installed rustup toolchains only; it never runs
 /// `rustup`, never installs a toolchain, and never writes Cargo or rustup
@@ -736,6 +716,13 @@ pub fn installed_cargo(kind: CargoLockEra) -> Result<Option<PathBuf>, String> {
                 path.display()
             ));
         }
+        // A modern whole-unit fixture is only valid when the binary is in the
+        // product's exact stable supported list. The explicit variable is not a
+        // version bypass: beta/unknown binaries are refused here exactly as the
+        // product refuses them.
+        if kind.is_modern_complete() {
+            validate_modern_cargo(&path)?;
+        }
         return Ok(Some(path));
     }
     let home = env::var_os("RUSTUP_HOME")
@@ -750,16 +737,21 @@ pub fn installed_cargo(kind: CargoLockEra) -> Result<Option<PathBuf>, String> {
     };
     let mut candidates = Vec::new();
     for entry in entries.flatten() {
-        let version = Command::new(entry.path().join("bin/cargo"))
-            .arg("--version")
-            .output()
-            .ok()
-            .and_then(|output| output.status.success().then_some(output.stdout))
-            .and_then(|stdout| cargo_version_text(&String::from_utf8_lossy(&stdout)));
-        let Some(version) = version else {
+        let cargo = entry.path().join("bin/cargo");
+        let Ok(output) = Command::new(&cargo).arg("--version").output() else {
             continue;
         };
-        if kind.accepts(version.0, version.1) {
+        if !output.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let Some(version) = cargo_version_text(&text) else {
+            continue;
+        };
+        let modern_supported = kind.is_modern_complete()
+            && modern_cargo_token(&text)
+                .is_some_and(ferun::cargo_version::is_supported_cargo_version);
+        if modern_supported || (!kind.is_modern_complete() && kind.accepts(version.0, version.1)) {
             let path = entry.path().join("bin/cargo");
             if path.is_file() {
                 candidates.push((version, path));
@@ -768,6 +760,50 @@ pub fn installed_cargo(kind: CargoLockEra) -> Result<Option<PathBuf>, String> {
     }
     candidates.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
     Ok(candidates.into_iter().next().map(|(_, path)| path))
+}
+
+/// The exact `cargo --version` identity token from real Cargo stdout.
+pub fn modern_cargo_token(text: &str) -> Option<&str> {
+    text.trim()
+        .strip_prefix("cargo ")?
+        .split_whitespace()
+        .next()
+        .filter(|token| !token.is_empty())
+}
+
+/// Refuse an explicit modern fixture Cargo outside the product's exact stable
+/// supported list. The error names the observed version and the supported list.
+fn validate_modern_cargo(cargo: &Path) -> Result<(), String> {
+    let output = Command::new(cargo)
+        .arg("--version")
+        .output()
+        .map_err(|error| format!("run {} --version: {error}", cargo.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} --version exited with {}\nstdout:\n{}\nstderr:\n{}",
+            cargo.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let observed = modern_cargo_token(&text).ok_or_else(|| {
+        format!(
+            "{} --version did not identify Cargo: {text:?}",
+            cargo.display()
+        )
+    })?;
+    if ferun::cargo_version::is_supported_cargo_version(observed) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} is not a supported stable Cargo ({}); observed cargo {}",
+            cargo.display(),
+            ferun::cargo_version::supported_cargo_versions(),
+            observed
+        ))
+    }
 }
 
 /// Parse `cargo 1.99.0 (...)` into `(major, minor, patch)`.
@@ -811,6 +847,20 @@ impl CargoLockEra {
         }
     }
 
+    /// Whether this era is the modern whole-unit layout that must be produced
+    /// by an exact stable supported Cargo. Test selection is not a hidden
+    /// version bypass: this era is validated against the product list.
+    fn is_modern_complete(self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self == Self::ModernCompleteTree
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
     /// Environment override naming an exact Cargo binary, for hosts whose
     /// toolchains are outside the rustup layout. Explicit binary only: no
     /// global toolchain selector and no rustup invocation.
@@ -841,10 +891,19 @@ impl CargoLockEra {
 /// newest installed Cargo that does.
 pub fn select_cargo(kind: CargoLockEra) -> Result<PathBuf, String> {
     let runner = cargo_program_from_env();
-    if let Ok((major, minor, _)) = cargo_version(&runner)
-        && kind.accepts(major, minor)
-    {
-        return Ok(runner);
+    if let Ok(output) = runner_output(&runner) {
+        let text = String::from_utf8_lossy(&output.stdout);
+        if kind.is_modern_complete() {
+            if modern_cargo_token(&text)
+                .is_some_and(ferun::cargo_version::is_supported_cargo_version)
+            {
+                return Ok(runner);
+            }
+        } else if let Some((major, minor, _)) = cargo_version_text(&text)
+            && kind.accepts(major, minor)
+        {
+            return Ok(runner);
+        }
     }
     if let Some(path) = installed_cargo(kind)? {
         return Ok(path);
@@ -856,6 +915,23 @@ pub fn select_cargo(kind: CargoLockEra) -> Result<PathBuf, String> {
         runner.display(),
         kind.override_variable()
     ))
+}
+
+fn runner_output(cargo: &Path) -> Result<Output, String> {
+    let output = Command::new(cargo)
+        .arg("--version")
+        .output()
+        .map_err(|error| format!("run {} --version: {error}", cargo.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} --version exited with {}\nstdout:\n{}\nstderr:\n{}",
+            cargo.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(output)
 }
 
 fn null_device() -> &'static str {

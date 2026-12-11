@@ -934,8 +934,8 @@ impl Fixture<'_> {
         );
         let stderr = String::from_utf8_lossy(&seed.stderr);
         assert!(
-            stderr.contains("package inventory requires cargo 1.100.1"),
-            "the old-pin refusal must name the modern Cargo gate; observed stderr:\n{}",
+            stderr.contains("package inventory requires a supported stable Cargo"),
+            "the old-pin refusal must name the supported stable Cargo gate; observed stderr:\n{}",
             preview(&seed.stderr)
         );
         assert!(

@@ -104,8 +104,6 @@ const ORDINARY_ENV_RECIPIENT: &str = "recipient-value";
 const PROC_MACRO_INPUT: &str = "donor-expansion\n";
 const PROC_MACRO_INPUT_RECIPIENT: &str = "recipient-expansion\n";
 
-const CARGO_VERSION: &str = "1.100.1";
-
 /// Mount points that are never acceptable even though they are APFS mount
 /// points: the root volume and the host data/system volumes would not be a
 /// disposable fixture owned by the caller.
@@ -654,23 +652,9 @@ impl HostedFixture {
     }
 
     fn assert_cargo_100_1(&self) {
-        let output = self
-            .command(&self.cargo)
-            .arg("--version")
-            .output()
-            .unwrap_or_else(|error| panic!("run {} --version: {error}", self.cargo.display()));
-        assert_success(&output, "FERUN_TEST_CARGO --version");
-        let text = String::from_utf8_lossy(&output.stdout);
-        let version = text.split_whitespace().nth(1).unwrap_or_default();
-        assert_eq!(
-            version,
-            CARGO_VERSION,
-            "{CARGO_ENV} must be a real Cargo {CARGO_VERSION} binary; got {:?}",
-            text.trim()
-        );
+        let observed = common::supported_cargo_identity(&self.cargo);
         eprintln!(
-            "hosted_seed_env: cargo {} at {}",
-            text.trim(),
+            "hosted_seed_env: supported cargo {observed} at {}",
             self.cargo.display()
         );
     }

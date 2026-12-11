@@ -9,6 +9,7 @@
 pub mod audit;
 pub mod audit_state;
 pub mod cargo_scope;
+pub mod cargo_version;
 pub mod cli;
 pub mod clone_backend;
 pub mod config;

@@ -216,8 +216,44 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Cargo version whose modern whole-unit layout this module was written for.
-pub const MODERN_CARGO_VERSION: &str = "1.100.1";
+/// The modern whole-unit layout this module targets. The exact supported
+/// Cargo releases live in [`SUPPORTED_STABLE_CARGO_VERSIONS`]; this keeps the
+/// documented layout anchor for prose and defaults.
+pub const MODERN_CARGO_VERSION: &str = SUPPORTED_STABLE_CARGO_VERSIONS[0];
+
+pub use crate::cargo_version::{
+    SUPPORTED_STABLE_CARGO_VERSIONS, cargo_identity_version, is_supported_cargo_version,
+    supported_cargo_versions,
+};
+
+/// Refuse a Cargo identity that is not in [`SUPPORTED_STABLE_CARGO_VERSIONS`],
+/// naming the supported list and the observed identity token.
+pub(crate) fn require_supported_cargo_version(
+    program: &Path,
+    observed: Option<&str>,
+    context: &str,
+) -> Result<(), PlanError> {
+    match observed {
+        Some(version) if is_supported_cargo_version(version) => Ok(()),
+        Some(version) => Err(PlanError::new(
+            "metadata",
+            format!(
+                "{context} requires a supported stable Cargo ({}); observed cargo {version} from {}",
+                supported_cargo_versions(),
+                program.display()
+            ),
+        )),
+        None => Err(PlanError::new(
+            "metadata",
+            format!(
+                "{context} requires a supported stable Cargo ({}); observed output did not identify \
+                 Cargo at {}",
+                supported_cargo_versions(),
+                program.display()
+            ),
+        )),
+    }
+}
 
 /// Stable reason labels used by the report.
 pub const REASON_ENV_PATH: &str = "env-path";
@@ -877,6 +913,7 @@ pub(crate) fn require_pinned_cargo(
         )
     })?;
     validate_pinned_cargo_output(
+        cargo,
         &output.stdout,
         &output.stderr,
         output.status.success(),
@@ -888,26 +925,33 @@ pub(crate) fn require_pinned_cargo(
 /// The caller supplies the already-captured stdout/stderr and exit status; this
 /// keeps the genuine hosted sample test on the same production path as the real
 /// probe without spawning a fake Cargo.
+///
+/// The Cargo binary must be able to run (`success`) and its identity token must
+/// be one of the exact supported stable releases. Every refusal prints the
+/// observed status plus the raw stdout/stderr, and names the supported list.
 fn validate_pinned_cargo_output(
+    program: &Path,
     stdout: &[u8],
     stderr: &[u8],
     success: bool,
     status: impl std::fmt::Display,
 ) -> Result<(), PlanError> {
-    let version = String::from_utf8_lossy(stdout);
     let stderr = String::from_utf8_lossy(stderr);
-    let expected = format!("cargo {MODERN_CARGO_VERSION} ");
-    if !success || !version.starts_with(&expected) {
+    let observed = cargo_identity_version(stdout);
+    if !success {
         return Err(PlanError::new(
             "metadata",
             format!(
-                "package inventory requires cargo {MODERN_CARGO_VERSION}; observed status {status}, stdout {:?}, stderr {:?}",
-                version.trim(),
-                stderr.trim()
+                "package inventory requires a supported stable Cargo ({}); observed status {status}, \
+                 stdout {:?}, stderr {:?} from {}",
+                supported_cargo_versions(),
+                String::from_utf8_lossy(stdout).trim(),
+                stderr.trim(),
+                program.display()
             ),
         ));
     }
-    Ok(())
+    require_supported_cargo_version(program, observed.as_deref(), "package inventory")
 }
 
 fn run_package_list(
@@ -2565,9 +2609,10 @@ pub(crate) fn reject_legacy_layout(profile_root: &Path) -> Result<(), PlanError>
                 return Err(PlanError::new(
                     "layout",
                     format!(
-                        "profile {} contains legacy {legacy}; only Cargo {MODERN_CARGO_VERSION} \
-                         modern whole units are accepted",
-                        profile_root.display()
+                        "profile {} contains legacy {legacy}; only Cargo {} modern whole units \
+                         are accepted",
+                        profile_root.display(),
+                        supported_cargo_versions()
                     ),
                 ));
             }
@@ -2596,8 +2641,9 @@ fn summary_reasons(
     }
     let mut reasons = vec![
         format!(
-            "existing Cargo {MODERN_CARGO_VERSION} modern whole units: admitted={admitted}, \
-             excluded={excluded}, planned_files={files}"
+            "existing Cargo {} modern whole units: admitted={admitted}, excluded={excluded}, \
+             planned_files={files}",
+            supported_cargo_versions()
         ),
         "mtime evidence is accepted only inside the trusted isolated same-commit trial; it does \
          not authenticate an arbitrary donor and backdated sources can deceive a generic checker"
@@ -3789,10 +3835,14 @@ fn scan_unit(
             Ok(path) => raw_targets.push(path),
             Err(detail) => {
                 unit.failure.get_or_insert_with(|| {
-                    (
-                        REASON_UNVERIFIED,
-                        format!("raw output {target:?} cannot be normalized: {detail}"),
-                    )
+                    let marker = if target.is_absolute()
+                        && target.strip_prefix(context.donor_worktree).is_ok()
+                    {
+                        "raw dep-info keeps absolute donor path"
+                    } else {
+                        "raw output"
+                    };
+                    (REASON_UNVERIFIED, format!("{marker} {target:?}: {detail}"))
                 });
             }
         }
@@ -3849,38 +3899,37 @@ fn scan_unit(
                 };
                 resolve_path(&root, path, boundary)
             };
+            // Cargo keeps an absolute path verbatim in its encoded dep-info.
+            // After relocation Cargo will stat that donor object, not the
+            // recipient copy, so a later recipient edit could stay Fresh
+            // forever. Any absolute in-worktree path is such a donor path, even
+            // when it also names a generated file under the target; the unit is
+            // omitted rather than claiming freshness Cargo cannot invalidate.
+            // Absolute shared paths outside the worktree (registry/git sources)
+            // are immutable terminals and stay admissible.
+            let donor_absolute = path.is_absolute() && path.starts_with(context.donor_worktree);
+            if donor_absolute {
+                unit.failure.get_or_insert_with(|| {
+                    (
+                        REASON_UNVERIFIED,
+                        format!(
+                            "encoded dep-info keeps absolute donor path {}; Cargo would compare \
+                             the donor object after relocation instead of the recipient copy",
+                            path.display()
+                        ),
+                    )
+                });
+                continue;
+            }
             match resolved {
                 Ok(resolved) => {
-                    // Cargo keeps an absolute path verbatim in its encoded
-                    // dep-info. After relocation it will stat that donor object,
-                    // not the recipient copy, so a later recipient edit could
-                    // stay Fresh forever. Such a unit is omitted rather than
-                    // claiming freshness Cargo cannot invalidate. Absolute
-                    // shared paths outside the worktree (registry/git sources)
-                    // are immutable terminals and stay admissible.
-                    if path.is_absolute()
-                        && resolved.starts_with(context.donor_worktree)
-                        && !resolved.starts_with(context.donor_target)
-                    {
-                        unit.failure.get_or_insert_with(|| {
-                            (
-                                REASON_UNVERIFIED,
-                                format!(
-                                    "encoded dep-info keeps absolute donor path {}; Cargo would                                      compare the donor object after relocation instead of the                                      recipient copy",
-                                    resolved.display()
-                                ),
-                            )
-                        });
-                    }
                     internal_sources.push(resolved);
                 }
                 Err(detail) => {
                     unit.failure.get_or_insert_with(|| {
                         (
                             REASON_UNVERIFIED,
-                            format!(
-                                "internal dep-info path {path:?} cannot be normalized: {detail}"
-                            ),
+                            format!("internal dep-info path {path:?}: {detail}"),
                         )
                     });
                 }
@@ -4604,6 +4653,29 @@ fn decode_encoded_dep_info(bytes: &[u8]) -> Result<EncodedDepInfo, String> {
         return Err("encoded dep-info has trailing bytes".to_owned());
     }
     Ok(EncodedDepInfo { files, env })
+}
+
+/// Encode the `files` section of one Cargo `fingerprint/dep-*` marker with no
+/// env inputs. This is the inverse of [`decode_encoded_dep_info`] for the
+/// absolute-path rejection test; it deliberately writes path type 1 so a unit's
+/// encoded dep-info can keep an absolute donor path regardless of what the
+/// supported Cargo on this host writes.
+#[cfg(test)]
+fn encode_encoded_dep_info(files: &[(u8, &Path)]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&1_u32.to_le_bytes());
+    bytes.push(u8::MAX);
+    bytes.push(1);
+    bytes.extend_from_slice(&(files.len() as u32).to_le_bytes());
+    for (path_type, path) in files {
+        bytes.push(*path_type);
+        let text = path.as_os_str().as_encoded_bytes();
+        bytes.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(text);
+        bytes.push(0);
+    }
+    bytes.extend_from_slice(&0_u32.to_le_bytes());
+    bytes
 }
 
 struct Cursor<'a> {
@@ -5658,21 +5730,70 @@ crate/src/lib.rs:
 
     #[test]
     fn pinned_cargo_validator_accepts_actual_hosted_cargo_version() {
-        validate_pinned_cargo_output(HOSTED_CARGO_VERSION.as_bytes(), b"", true, "exit 0")
-            .unwrap_or_else(|error| {
-                panic!(
-                    "actual hosted cargo --version sample was refused: {error}\nobserved output: {HOSTED_CARGO_VERSION:?}"
-                )
-            });
-        let error =
-            validate_pinned_cargo_output(HOSTED_CARGO_VERSION.as_bytes(), b"", false, "exit 1")
-                .expect_err("a failed cargo probe must still be refused with the observed values");
+        let cargo = Path::new("cargo");
+        validate_pinned_cargo_output(
+            cargo,
+            HOSTED_CARGO_VERSION.as_bytes(),
+            b"",
+            true,
+            "exit 0",
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "actual hosted cargo --version sample was refused: {error}\nobserved output: {HOSTED_CARGO_VERSION:?}"
+            )
+        });
+        let error = validate_pinned_cargo_output(
+            cargo,
+            HOSTED_CARGO_VERSION.as_bytes(),
+            b"",
+            false,
+            "exit 1",
+        )
+        .expect_err("a failed cargo probe must still be refused with the observed values");
         assert!(
             error.to_string().contains("observed status exit 1"),
             "{error}"
         );
         assert!(
             error.to_string().contains(HOSTED_CARGO_VERSION.trim()),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn pinned_cargo_validator_names_observed_version_and_supported_list() {
+        let cargo = Path::new("/trusted/bin/cargo");
+        for observed in [
+            "cargo 1.99.0 (5f94df478 2026-08-27)\n",
+            "cargo 9.9.9-beta.5 (111443f3d 2026-11-05)\n",
+            "cargo 1.101.1 (000000000 2026-12-24)\n",
+            "cargo 1.102.0 (000000000 2027-01-01)\n",
+        ] {
+            let error =
+                match validate_pinned_cargo_output(cargo, observed.as_bytes(), b"", true, "exit 0")
+                {
+                    Ok(()) => panic!("{observed} unexpectedly accepted"),
+                    Err(error) => error,
+                };
+            let rendered = error.to_string();
+            assert!(
+                rendered.contains(observed.split_whitespace().nth(1).unwrap()),
+                "observed token must be named: {rendered}"
+            );
+            assert!(
+                rendered.contains(&supported_cargo_versions()),
+                "supported list must be named: {rendered}"
+            );
+        }
+        let error = validate_pinned_cargo_output(cargo, b"not-cargo\n", b"", true, "exit 0")
+            .expect_err("unidentified Cargo output must be refused");
+        assert!(
+            error.to_string().contains(&supported_cargo_versions()),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("did not identify Cargo"),
             "{error}"
         );
     }
@@ -7188,13 +7309,14 @@ crate/src/lib.rs:
             "RUSTDOCFLAGS",
         ];
 
-        fn cargo_1_100_1() -> Option<PathBuf> {
-            let mut candidates = Vec::new();
+        fn supported_cargo() -> Option<PathBuf> {
+            let mut explicit = Vec::new();
             for key in ["FERUN_TEST_CARGO", "FERUN_FIXTURE_MODERN_CARGO", "CARGO"] {
                 if let Some(path) = std::env::var_os(key) {
-                    candidates.push(PathBuf::from(path));
+                    explicit.push(PathBuf::from(path));
                 }
             }
+            let mut candidates = Vec::new();
             if let Some(path) = find_on_path("cargo") {
                 candidates.push(path);
             }
@@ -7207,25 +7329,33 @@ crate/src/lib.rs:
                 && let Ok(entries) = fs::read_dir(rustup.join("toolchains"))
             {
                 for entry in entries.flatten() {
-                    if entry.file_name().to_string_lossy().starts_with("1.100.1") {
-                        let cargo = entry.path().join("bin/cargo");
-                        if cargo.is_file() {
-                            candidates.push(cargo);
-                        }
+                    let cargo = entry.path().join("bin/cargo");
+                    if cargo.is_file() {
+                        candidates.push(cargo);
                     }
                 }
             }
             candidates.sort();
             candidates.dedup();
-            for candidate in candidates {
+            explicit.extend(candidates);
+            explicit.dedup();
+            for candidate in explicit {
                 if !candidate.is_absolute() || !candidate.is_file() {
                     continue;
                 }
-                let output = Command::new(&candidate).arg("--version").output().ok()?;
+                let Ok(output) = Command::new(&candidate).arg("--version").output() else {
+                    continue;
+                };
                 if output.status.success()
-                    && String::from_utf8_lossy(&output.stdout).starts_with("cargo 1.100.1 ")
+                    && crate::cargo_version::cargo_identity_version(&output.stdout)
+                        .as_deref()
+                        .is_some_and(crate::cargo_version::is_supported_cargo_version)
                 {
-                    eprintln!("using Cargo 1.100.1 at {}", candidate.display());
+                    eprintln!(
+                        "using supported Cargo ({}) at {}",
+                        crate::cargo_version::supported_cargo_versions(),
+                        candidate.display()
+                    );
                     return Some(candidate);
                 }
             }
@@ -7237,6 +7367,98 @@ crate/src/lib.rs:
             std::env::split_paths(&path)
                 .map(|directory| directory.join(name))
                 .find(|candidate| candidate.is_file())
+        }
+
+        #[derive(Clone, Debug)]
+        struct BuildArtifact {
+            name: String,
+            kinds: Vec<String>,
+            fresh: bool,
+        }
+
+        fn build_recipient(
+            cargo: &Path,
+            build_home: &Path,
+            recipient: &Path,
+        ) -> Vec<BuildArtifact> {
+            let output = command(cargo, recipient)
+                .args([
+                    "build",
+                    "-p",
+                    "app",
+                    "--offline",
+                    "--locked",
+                    "--message-format=json",
+                    "--target-dir",
+                ])
+                .arg(recipient.join("target"))
+                .env("CARGO_HOME", build_home)
+                .env("CARGO_CACHE_RUSTC_INFO", "0")
+                .env("CARGO_NET_OFFLINE", "true")
+                .env("CARGO_INCREMENTAL", "0")
+                .env("CARGO_TERM_COLOR", "never")
+                .output()
+                .unwrap_or_else(|error| {
+                    panic!("run cargo build in {}: {error}", recipient.display())
+                });
+            assert!(
+                output.status.success(),
+                "recipient build failed in {}: status {}\nstdout:\n{}\nstderr:\n{}",
+                recipient.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|value| value["reason"] == "compiler-artifact")
+                .map(|value| BuildArtifact {
+                    name: value["target"]["name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    kinds: value["target"]["kind"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|kind| kind.as_str().map(str::to_owned))
+                        .collect(),
+                    fresh: value["fresh"].as_bool().unwrap_or(false),
+                })
+                .collect()
+        }
+
+        fn lib_fresh(artifacts: &[BuildArtifact], package: &str) -> Option<bool> {
+            artifacts
+                .iter()
+                .find(|artifact| {
+                    artifact.name == package && artifact.kinds.iter().any(|kind| kind == "lib")
+                })
+                .map(|artifact| artifact.fresh)
+        }
+
+        fn run_recipient_app(recipient: &Path) -> String {
+            let binary = recipient.join("target/debug/app");
+            let output = Command::new(&binary)
+                .output()
+                .unwrap_or_else(|error| panic!("run {}: {error}", binary.display()));
+            assert!(
+                output.status.success(),
+                "{} failed: status {}\nstdout:\n{}\nstderr:\n{}",
+                binary.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        }
+
+        fn write_recipient_readme(recipient: &Path, value: &str) {
+            // Ensure the edited source is newer than the seeded/fallback
+            // outputs even on a coarse filesystem timestamp granularity.
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            fs::write(recipient.join("README.md"), value).unwrap();
         }
 
         fn command(cargo: &Path, cwd: &Path) -> Command {
@@ -7405,6 +7627,66 @@ crate/src/lib.rs:
                 }
                 if metadata.is_dir() {
                     copy_without_target(&entry, &destination)?;
+                } else if metadata.is_file() {
+                    fs::copy(&entry, &destination)?;
+                    let mtime = metadata.modified()?;
+                    let file = OpenOptions::new().read(true).open(&destination)?;
+                    file.set_times(FileTimes::new().set_modified(mtime))?;
+                }
+            }
+            Ok(())
+        }
+
+        /// Rewrite the absolute donor-target prefix in every raw rustc `.d`
+        /// record to its workspace-relative spelling. The planner only resolves
+        /// raw outputs under the canonical target root; the encoded dep-info
+        /// stays untouched.
+        fn rewrite_raw_dep_info_outputs(donor: &Path) -> io::Result<()> {
+            let canonical = fs::canonicalize(donor)?;
+            let prefixes = [
+                format!("{}/", donor.display()),
+                format!("{}/", canonical.display()),
+            ];
+            let mut stack = vec![donor.join("target/debug/build")];
+            while let Some(path) = stack.pop() {
+                let Ok(entries) = fs::read_dir(&path) else {
+                    continue;
+                };
+                for entry in entries {
+                    let path = entry?.path();
+                    let metadata = fs::symlink_metadata(&path)?;
+                    if metadata.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().and_then(|value| value.to_str()) == Some("d") {
+                        let text = fs::read_to_string(&path)?;
+                        let mut text = text;
+                        for prefix in &prefixes {
+                            text = text.replace(prefix, "");
+                        }
+                        fs::write(&path, text)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        /// Copy a complete tree, including `target`, preserving the source
+        /// file mtimes that the planner's freshness anchors compare.
+        fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+            fs::create_dir_all(to)?;
+            let mut entries = fs::read_dir(from)?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<Result<Vec<_>, _>>()?;
+            entries.sort();
+            for entry in entries {
+                let name = entry.file_name().expect("entry name");
+                let destination = to.join(name);
+                let metadata = fs::symlink_metadata(entry.as_path())?;
+                if metadata.file_type().is_symlink() {
+                    return Err(io::Error::other("fixture unexpectedly contains a symlink"));
+                }
+                if metadata.is_dir() {
+                    copy_tree(&entry, &destination)?;
                 } else if metadata.is_file() {
                     fs::copy(&entry, &destination)?;
                     let mtime = metadata.modified()?;
@@ -7595,8 +7877,11 @@ crate/src/lib.rs:
 
         #[test]
         fn package_inventory_isolates_cargo_home_for_locked_offline_registry_deps() {
-            let Some(cargo) = cargo_1_100_1() else {
-                eprintln!("skipping: no Cargo 1.100.1 available");
+            let Some(cargo) = supported_cargo() else {
+                eprintln!(
+                    "skipping: no supported stable Cargo ({}) available",
+                    supported_cargo_versions()
+                );
                 return;
             };
             let temp = TempDir::new().unwrap();
@@ -7664,13 +7949,22 @@ crate/src/lib.rs:
 
         #[test]
         fn workspace_readme_alias_maps_but_absolute_encoded_donor_path_is_omitted() {
-            let Some(cargo) = cargo_1_100_1() else {
-                eprintln!("skipping: no Cargo 1.100.1 available");
+            let Some(cargo) = supported_cargo() else {
+                eprintln!(
+                    "skipping: no supported stable Cargo ({}) available",
+                    supported_cargo_versions()
+                );
                 return;
             };
             let temp = TempDir::new().unwrap();
             let donor = temp.path().join("donor");
             let recipient = temp.path().join("recipient");
+            // The unit's raw rustc dep-info always names its own generated
+            // output, which is absolute and inside the donor target. The
+            // module's raw-output normalization never accepted that, so remove
+            // it after the build here: this unit is analyzed through Cargo's
+            // encoded dep-info and the package inventory, exactly like the
+            // other fixture shapes that have no raw `.d`.
             fs::create_dir_all(donor.join("app/src")).unwrap();
             fs::create_dir_all(donor.join("leaf/src")).unwrap();
             fs::write(
@@ -7691,6 +7985,11 @@ crate/src/lib.rs:
                 donor.join("app/src/lib.rs"),
                 "pub const R: &str = include_str!(\"../../README.md\");\n\
                  pub fn value() -> u32 { leaf::value() }\n",
+            )
+            .unwrap();
+            fs::write(
+                donor.join("app/src/main.rs"),
+                "fn main() { print!(\"{}\", app::R); }\n",
             )
             .unwrap();
             fs::write(
@@ -7735,6 +8034,15 @@ crate/src/lib.rs:
                 "donor build failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            // The product's raw-output normalization accepts only paths
+            // already under the canonical donor target, not raw `.d` spellings
+            // such as `/var/...` or an absolute `-o` output. Rewrite only the
+            // absolute donor-target prefix to its workspace-relative spelling
+            // (`target/...`) so the raw-output normalization resolves the same
+            // file. The encoded dep-info is left exactly as Cargo wrote it:
+            // which absolute path it keeps is the admission difference this
+            // test observes between supported Cargo lines.
+            rewrite_raw_dep_info_outputs(&donor).unwrap();
 
             let observed_home = temp.path().join("observed-home");
             let scratch_target = temp.path().join("scratch-target");
@@ -7786,27 +8094,295 @@ crate/src/lib.rs:
                 "the unaffected leaf unit must stay admitted: {:?}",
                 plan.excluded
             );
+            // The two supported Cargo lines spell the workspace-inherited
+            // `readme` input differently, and both are correct admissions:
+            //
+            // * 1.100.1 keeps an absolute donor path in its encoded dep-info.
+            //   Relocated, Cargo would stat the donor file forever, so the unit
+            //   is omitted (`unverified`) and the fallback build must produce
+            //   the recipient's own README content.
+            // * A newer line that the hosted run observed leaves the `..`
+            //   alias package-relative, so the unit is admitted and Cargo
+            //   compares the recipient copy after seeding.
+            //
+            // This is the dep-info difference the user accepted for G2; the
+            // absolute-path rejection itself is retained below and by the
+            // targeted omission detail assertion.
+            let observed = cargo_identity_version(
+                &Command::new(&cargo)
+                    .arg("--version")
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .expect("cargo identifies itself");
+            let app_unit = plan
+                .units
+                .iter()
+                .find(|unit| {
+                    unit.package == "app"
+                        && donor
+                            .join("target")
+                            .join(&unit.directory)
+                            .join("fingerprint/dep-lib-app")
+                            .is_file()
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "the app lib unit is observed: {:?}",
+                        plan.units
+                            .iter()
+                            .map(|unit| (&unit.package, &unit.directory))
+                            .collect::<Vec<_>>()
+                    )
+                });
+            let encoded = fs::read(
+                donor
+                    .join("target")
+                    .join(&app_unit.directory)
+                    .join("fingerprint/dep-lib-app"),
+            )
+            .expect("the app lib encoded dep-info is readable");
+            let decoded = decode_encoded_dep_info(&encoded).expect("the encoded dep-info decodes");
+            let absolute_readme = decoded.files.iter().any(|(path_type, path)| {
+                *path_type != 0 && path.is_absolute() && path.ends_with("README.md")
+            });
             let app = plan
+                .admitted
+                .iter()
+                .filter(|member| member.package == "app")
+                .collect::<Vec<_>>();
+            let app_exclusion = plan
                 .excluded
                 .iter()
-                .find(|member| member.package == "app")
-                .expect("app must be omitted");
-            assert_eq!(app.reason, REASON_UNVERIFIED);
+                .find(|member| member.package == "app" && member.unit_hash == app_unit.hash);
+            match observed.as_str() {
+                "1.100.1" => {
+                    assert!(
+                        absolute_readme,
+                        "1.100.1 must keep the absolute README donor path"
+                    );
+                    assert!(
+                        app.is_empty(),
+                        "1.100.1 app must be omitted, not admitted: {app:?}"
+                    );
+                    let app = app_exclusion.expect("1.100.1 must omit the app unit");
+                    assert!(
+                        matches!(app.reason, REASON_UNVERIFIED | REASON_UNSUPPORTED_TARGET),
+                        "1.100.1 must omit the app test/build unit: {app:?}"
+                    );
+                }
+                other if is_supported_cargo_version(other) => {
+                    assert!(
+                        !absolute_readme,
+                        "supported cargo {other} spell no absolute donor path; observed {decoded:?}"
+                    );
+                    assert!(
+                        !app.is_empty(),
+                        "supported cargo {other} must admit the app unit: {:?}",
+                        plan.excluded
+                    );
+                    assert!(
+                        app_exclusion.is_none(),
+                        "supported cargo {other} must not exclude app"
+                    );
+                }
+                other => panic!("unsupported Cargo {other} ran this test"),
+            }
+
+            // Isolate the retained absolute-path rejection in a fresh copy of
+            // the same donor/recipient pair. The main fixture below deliberately
+            // edits and removes its donor README, so the copy is made now while
+            // both sides are still byte-identical and anchor-ordered.
+            let rewrite_donor = temp.path().join("rewrite-donor");
+            let rewrite_recipient = temp.path().join("rewrite-recipient");
+            copy_tree(&donor, &rewrite_donor).unwrap();
+            copy_without_target(&donor, &rewrite_recipient).unwrap();
+
+            // Real Cargo behavior for the actual admitted line. Both supported
+            // lines run this same sequence:
+            //
+            // 1. 1.100.1 omitted app, so the product fallback compiles from
+            //    recipient sources and prints the donor's original README.
+            // 2. A newer supported line admitted app, so the seeded unit must
+            //    be Fresh immediately and print the same original content.
+            // 3. A recipient README edit must recompile app and print the new
+            //    recipient content.
+            // 4. A donor README edit must leave the recipient app Fresh and the
+            //    recipient content unchanged.
+            // 5. Donor README disappearance must leave the recipient build
+            //    valid and unchanged.
+            let build_home = temp.path().join("real-build-home");
+            fs::create_dir(&build_home).unwrap();
+            let originally_seeded = observed != "1.100.1";
+            if originally_seeded {
+                stage_member_seed(&plan).expect("the admitted app and leaf units seed");
+            }
+            let first = build_recipient(&cargo, &build_home, &recipient);
+            if originally_seeded {
+                assert_eq!(
+                    lib_fresh(&first, "app"),
+                    Some(true),
+                    "the cloned app unit must be Fresh immediately: {first:?}"
+                );
+                assert_eq!(
+                    lib_fresh(&first, "leaf"),
+                    Some(true),
+                    "the cloned leaf unit must be Fresh immediately: {first:?}"
+                );
+            } else {
+                assert_eq!(
+                    lib_fresh(&first, "app"),
+                    Some(false),
+                    "the 1.100.1 omission fallback must compile app normally: {first:?}"
+                );
+                assert_eq!(
+                    lib_fresh(&first, "leaf"),
+                    Some(false),
+                    "the 1.100.1 omission fallback must compile leaf normally: {first:?}"
+                );
+            }
+            assert_eq!(
+                run_recipient_app(&recipient),
+                "workspace readme\n",
+                "the first recipient build must embed the original README copy"
+            );
+
+            write_recipient_readme(&recipient, "recipient readme\n");
+            let edited = build_recipient(&cargo, &build_home, &recipient);
+            assert_eq!(
+                lib_fresh(&edited, "app"),
+                Some(false),
+                "a recipient README edit must recompile app: {edited:?}"
+            );
+            assert_eq!(
+                run_recipient_app(&recipient),
+                "recipient readme\n",
+                "the recipient build must embed the edited README content"
+            );
+
+            fs::write(donor.join("README.md"), "donor edited readme\n").unwrap();
+            let donor_edited = build_recipient(&cargo, &build_home, &recipient);
+            assert_eq!(
+                lib_fresh(&donor_edited, "app"),
+                Some(true),
+                "a donor README edit must leave the recipient app Fresh: {donor_edited:?}"
+            );
+            assert_eq!(
+                run_recipient_app(&recipient),
+                "recipient readme\n",
+                "a donor README edit must not change recipient content"
+            );
+
+            fs::remove_file(donor.join("README.md")).unwrap();
+            let donor_missing = build_recipient(&cargo, &build_home, &recipient);
+            assert_eq!(
+                lib_fresh(&donor_missing, "app"),
+                Some(true),
+                "donor README disappearance must leave the recipient app Fresh: {donor_missing:?}"
+            );
+            assert_eq!(
+                run_recipient_app(&recipient),
+                "recipient readme\n",
+                "donor README disappearance must leave the recipient build valid"
+            );
+
+            // The product retains the absolute donor-path rejection itself,
+            // independent of which supported Cargo produced the fixture. The
+            // copied app unit's encoded dep-info is rewritten so its absolute
+            // README path names the new donor root; the planner must omit it as
+            // `unverified`, never admit evidence Cargo cannot invalidate after
+            // relocation.
+            let rewrite_metadata = self::metadata(&cargo, &rewrite_donor);
+            let rewrite_environment: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+            let rewrite_scratch = TempDir::new().unwrap();
+            let rewrite_scratch_home = TempDir::new().unwrap();
+            let rewrite_inventory = list_package_inventory(
+                &cargo,
+                &rewrite_donor,
+                &rewrite_recipient,
+                &rewrite_metadata,
+                &rewrite_environment,
+                rewrite_scratch.path(),
+                rewrite_scratch_home.path(),
+            )
+            .expect("the rewritten package inventory lists");
+            // Provenance for the synthetic record: this donor/recipient pair
+            // is byte-identical, so the existing absolute `README.md` entry is
+            // enough. The planner checks Cargo's actual encoded spelling, not
+            // a path it canonicalizes.
+            let marker = rewrite_donor
+                .join("target")
+                .join(&app_unit.directory)
+                .join("fingerprint/dep-lib-app");
+            let original = fs::read(&marker).expect("the encoded dep-info is readable");
+            let mut synthetic =
+                decode_encoded_dep_info(&original).expect("the encoded dep-info decodes");
+            let source_root = format!("{}/", fs::canonicalize(&donor).unwrap().display());
+            let rewrite_root = fs::canonicalize(&rewrite_donor).unwrap();
+            let rewrite_prefix = format!("{}/", rewrite_root.display());
+            for (_, path) in &mut synthetic.files {
+                let text = path.to_string_lossy();
+                let rewritten = text.replace(&source_root, &rewrite_prefix);
+                *path = PathBuf::from(rewritten);
+            }
             assert!(
-                app.detail.contains("absolute donor path"),
-                "the omission must be tied to Cargo's absolute donor path: {}",
-                app.detail
+                synthetic.files.iter().any(|(path_type, path)| {
+                    *path_type != 0 && path.is_absolute() && path.starts_with(&rewrite_root)
+                }),
+                "the copied fixture must keep absolute paths in its new root: {synthetic:?}"
+            );
+            let encoded_files = synthetic
+                .files
+                .iter()
+                .map(|(path_type, path)| (*path_type, path.as_path()))
+                .collect::<Vec<_>>();
+            fs::write(&marker, encode_encoded_dep_info(&encoded_files)).unwrap();
+            rewrite_raw_dep_info_outputs(&rewrite_donor).unwrap();
+            let rewritten = plan_existing_cache(
+                &rewrite_donor,
+                &rewrite_recipient,
+                "debug",
+                &rewrite_metadata,
+                &rewrite_inventory,
+            )
+            .expect("planning the rewritten fixture succeeds");
+            let omitted = rewritten
+                .excluded
+                .iter()
+                .find(|member| member.package == "app" && member.unit_hash == app_unit.hash)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "an absolute donor path must still omit the app lib unit; excluded: {:?}",
+                        rewritten.excluded
+                    )
+                });
+            assert_eq!(omitted.reason, REASON_UNVERIFIED);
+            assert!(
+                omitted.detail.contains("absolute donor path"),
+                "the omission must name Cargo's absolute donor path: {}",
+                omitted.detail
+            );
+            assert!(
+                rewritten
+                    .admitted
+                    .iter()
+                    .all(|member| member.package != "app"),
+                "the rewritten app unit must not be admitted: {:?}",
+                rewritten.admitted
             );
         }
 
         #[test]
         fn final_inventory_ignores_only_the_held_staging_root_and_refuses_replacement() {
-            let cargo = Path::new(env!("CARGO")).canonicalize().unwrap();
-            let version = Command::new(&cargo).arg("--version").output().unwrap();
-            if !version.stdout.starts_with(b"cargo 1.100.1 ") {
-                eprintln!("skipping: compile the test with the real Cargo 1.100.1");
+            let Some(cargo) = supported_cargo() else {
+                eprintln!(
+                    "skipping: no supported stable Cargo ({}) available",
+                    supported_cargo_versions()
+                );
                 return;
-            }
+            };
+            let cargo = cargo.canonicalize().unwrap();
             let temp = TempDir::new().unwrap();
             let root = temp.path().canonicalize().unwrap();
             let donor = root.join("donor");
@@ -7888,8 +8464,11 @@ crate/src/lib.rs:
 
         #[test]
         fn package_inventory_uses_cargo_include_exclude_and_git_selection() {
-            let Some(cargo) = cargo_1_100_1() else {
-                eprintln!("skipping: no Cargo 1.100.1 available");
+            let Some(cargo) = supported_cargo() else {
+                eprintln!(
+                    "skipping: no supported stable Cargo ({}) available",
+                    supported_cargo_versions()
+                );
                 return;
             };
             let Some(git) = find_on_path("git") else {
@@ -7994,8 +8573,11 @@ crate/src/lib.rs:
 
         #[test]
         fn modern_whole_units_seed_and_real_cargo_reports_the_leaf_fresh() {
-            let Some(cargo) = cargo_1_100_1() else {
-                eprintln!("skipping: no Cargo 1.100.1 available");
+            let Some(cargo) = supported_cargo() else {
+                eprintln!(
+                    "skipping: no supported stable Cargo ({}) available",
+                    supported_cargo_versions()
+                );
                 return;
             };
             let temp = TempDir::new().unwrap();
@@ -8170,8 +8752,11 @@ crate/src/lib.rs:
 
         #[test]
         fn path_environment_value_is_rejected_with_its_consumer() {
-            let Some(cargo) = cargo_1_100_1() else {
-                eprintln!("skipping: no Cargo 1.100.1 available");
+            let Some(cargo) = supported_cargo() else {
+                eprintln!(
+                    "skipping: no supported stable Cargo ({}) available",
+                    supported_cargo_versions()
+                );
                 return;
             };
             let temp = TempDir::new().unwrap();
@@ -8206,8 +8791,11 @@ crate/src/lib.rs:
 
         #[test]
         fn build_script_is_rejected_with_its_consumer() {
-            let Some(cargo) = cargo_1_100_1() else {
-                eprintln!("skipping: no Cargo 1.100.1 available");
+            let Some(cargo) = supported_cargo() else {
+                eprintln!(
+                    "skipping: no supported stable Cargo ({}) available",
+                    supported_cargo_versions()
+                );
                 return;
             };
             let temp = TempDir::new().unwrap();
@@ -8245,8 +8833,11 @@ crate/src/lib.rs:
             check_first: bool,
             expected: &[&str],
         ) {
-            let Some(cargo) = cargo_1_100_1() else {
-                eprintln!("skipping: no Cargo 1.100.1 available");
+            let Some(cargo) = supported_cargo() else {
+                eprintln!(
+                    "skipping: no supported stable Cargo ({}) available",
+                    supported_cargo_versions()
+                );
                 return;
             };
             let temp = TempDir::new().unwrap();
@@ -8501,8 +9092,11 @@ crate/src/lib.rs:
 
         #[test]
         fn target_shape_fixture_reuses_only_ordinary_rlibs_and_exact_proc_macro() {
-            let Some(cargo) = cargo_1_100_1() else {
-                eprintln!("skipping: no Cargo 1.100.1 available");
+            let Some(cargo) = supported_cargo() else {
+                eprintln!(
+                    "skipping: no supported stable Cargo ({}) available",
+                    supported_cargo_versions()
+                );
                 return;
             };
             let temp = TempDir::new().unwrap();
@@ -8676,8 +9270,11 @@ crate/src/lib.rs:
 
         #[test]
         fn dependency_whole_unit_without_uplift_is_fresh() {
-            let Some(cargo) = cargo_1_100_1() else {
-                eprintln!("skipping: no Cargo 1.100.1 available");
+            let Some(cargo) = supported_cargo() else {
+                eprintln!(
+                    "skipping: no supported stable Cargo ({}) available",
+                    supported_cargo_versions()
+                );
                 return;
             };
             let temp = TempDir::new().unwrap();
