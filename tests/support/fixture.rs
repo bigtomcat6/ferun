@@ -784,6 +784,7 @@ pub fn explicit_cargo(kind: CargoLockEra) -> Result<Option<PathBuf>, String> {
 
 /// The validated selected Cargo and its exact `cargo --version` identity line.
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct SelectedCargo {
     pub path: PathBuf,
     pub identity: String,
@@ -791,6 +792,7 @@ pub struct SelectedCargo {
     pub explicit: bool,
 }
 
+#[allow(dead_code)]
 impl SelectedCargo {
     /// The exact identity token (`1.100.1`, `1.101.0`, ...).
     pub fn token(&self) -> Option<&str> {
