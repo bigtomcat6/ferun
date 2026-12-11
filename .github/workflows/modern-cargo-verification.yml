@@ -18,12 +18,6 @@
 name: modern-cargo-verification
 
 on:
-  # Temporary branch-push trigger for pre-merge measurement: GitHub only
-  # exposes workflow_dispatch for workflows already on the default branch.
-  # The final candidate keeps only workflow_dispatch.
-  push:
-    branches:
-      - "ci/g2-modern-cargo-*"
   workflow_dispatch:
     inputs:
       label:
