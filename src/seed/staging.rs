@@ -99,9 +99,13 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -111,6 +115,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use super::native_unix::{CheckedParent, ChildKind, ChildSnapshot};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use super::whole_target::CACHEDIR_TAG;
 
 /// Reserved name prefix for private seed staging directories.
 ///
@@ -804,6 +810,11 @@ pub struct WholeTargetPlan {
     cachedir_tag: FileIdentity,
     /// Exact donor-minus-prune path set when the caller bound a donor snapshot.
     expected_retained: Option<BTreeSet<PathBuf>>,
+    /// Caller-planned identity of the donor's exact `debug/` directory. When
+    /// present, staging anchors the directory clone and revalidations to it.
+    /// The whole-target seed only considers and clones this directory and the
+    /// root `CACHEDIR.TAG`; all other donor root entries are ignored.
+    debug_identity: Option<DirIdentity>,
 }
 
 impl WholeTargetPlan {
@@ -992,6 +1003,7 @@ impl WholeTargetPlan {
             timestamp_files,
             cachedir_tag,
             expected_retained: None,
+            debug_identity: None,
         })
     }
 
@@ -1000,6 +1012,18 @@ impl WholeTargetPlan {
     pub fn with_expected_retained(mut self, expected: BTreeSet<PathBuf>) -> Self {
         self.expected_retained = Some(expected);
         self
+    }
+
+    /// Bind the exact `debug/` directory identity planned by the caller.
+    #[must_use]
+    pub fn with_debug_identity(mut self, identity: DirIdentity) -> Self {
+        self.debug_identity = Some(identity);
+        self
+    }
+
+    #[must_use]
+    pub fn debug_identity(&self) -> Option<DirIdentity> {
+        self.debug_identity
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2051,22 +2075,77 @@ fn stage_whole_target_inner(
             source,
         })?;
 
+    // Scoped clone: the seed clones ONLY the exact donor `debug/` directory
+    // and the root `CACHEDIR.TAG` into a freshly created recipient target
+    // root. The donor target root itself is never cloned recursively, so
+    // release/custom/triple/doc/flycheck/tmp/.rustc_info.json/.DS_Store at
+    // root/unknown/link subtrees are never entered, copied, or verified.
     let clone_path = staging_parent.join(WHOLE_TREE_STAGE_NAME);
     guard.clone_path = Some(clone_path.clone());
-    let clone_identity = backend
-        .clone_tree_no_copy(
-            plan.source.root(),
-            plan.source.identity(),
-            &clone_path,
-            staging_identity,
-        )
-        .map_err(|source| StageError::Clone {
-            path: clone_path.clone(),
-            source,
-        })?;
+    let staging = CheckedParent::open(&staging_parent, staging_identity, "private staging root")
+        .map_err(|source| staging_io("open private staging root", &staging_parent, source))?;
+    staging
+        .mkdir(OsStr::new(WHOLE_TREE_STAGE_NAME))
+        .map_err(|source| staging_io("create staged target root", &clone_path, source))?;
+    let clone_root = staging
+        .open_child(OsStr::new(WHOLE_TREE_STAGE_NAME), None)
+        .map_err(|source| staging_io("open staged target root", &clone_path, source))?;
+    let clone_identity = clone_root.identity();
     guard.clone_identity = Some(clone_identity);
 
+    let debug_identity = match plan.debug_identity() {
+        Some(identity) => identity,
+        None => directory_identity_of(&plan.source.root().join("debug")).map_err(|error| {
+            identity_stage(
+                "inspect donor debug directory",
+                &plan.source.root().join("debug"),
+                error,
+            )
+        })?,
+    };
+    let donor_root = CheckedParent::open(plan.source.root(), plan.source.identity(), "donor tree")
+        .map_err(|source| staging_io("open donor tree", plan.source.root(), source))?;
+    let donor_debug = donor_root
+        .open_child(OsStr::new("debug"), Some(debug_identity))
+        .map_err(|source| {
+            staging_io(
+                "open donor debug",
+                &plan.source.root().join("debug"),
+                source,
+            )
+        })?;
+    let debug_clone_path = clone_path.join("debug");
+    let debug_clone_identity = backend
+        .clone_tree_no_copy(
+            &plan.source.root().join("debug"),
+            debug_identity,
+            &debug_clone_path,
+            clone_identity,
+        )
+        .map_err(|source| StageError::Clone {
+            path: debug_clone_path.clone(),
+            source,
+        })?;
+
     verify_donor_cachedir_tag(plan)?;
+    let tag_clone_path = clone_path.join(CACHEDIR_TAG);
+    let _tag_clone_identity = backend
+        .clone_no_copy(
+            &plan.source.root().join("CACHEDIR.TAG"),
+            &plan.cachedir_tag,
+            &tag_clone_path,
+            clone_identity,
+        )
+        .map_err(|source| StageError::Clone {
+            path: tag_clone_path.clone(),
+            source,
+        })?;
+
+    // `debug/.DS_Store` is excluded everywhere: it is removed from the staged
+    // debug clone and never causes a refusal. Removal is exact-path only and
+    // never enumerates or enters any other staged entry.
+    remove_staged_debug_ds_store(&clone_root)?;
+
     let prune_dirs: BTreeSet<PathBuf> = plan
         .prune()
         .iter()
@@ -2079,18 +2158,18 @@ fn stage_whole_target_inner(
         .filter(|entry| entry.kind == PruneKind::File)
         .map(|entry| entry.relative.clone())
         .collect();
-    let donor_root = CheckedParent::open(plan.source.root(), plan.source.identity(), "donor tree")
-        .map_err(|source| staging_io("open donor tree", plan.source.root(), source))?;
-    let clone_root = CheckedParent::open(&clone_path, clone_identity, "cloned tree")
-        .map_err(|source| staging_io("open cloned tree", &clone_path, source))?;
-    // Compare the complete clone with the donor before pruning. Hard-linked
-    // entries are allowed; mount checks happen on every directory descent.
+    let staged_debug = clone_root
+        .open_child(OsStr::new("debug"), Some(debug_clone_identity))
+        .map_err(|source| staging_io("open cloned debug", &debug_clone_path, source))?;
+    // Compare only the scoped debug subtree with the donor before pruning.
+    // Hard-linked entries are allowed; mount checks happen on every descent.
     compare_whole_tree(
-        &donor_root,
-        &clone_root,
-        Path::new(""),
+        &donor_debug,
+        &staged_debug,
+        Path::new("debug"),
         &BTreeSet::new(),
         &BTreeSet::new(),
+        &BTreeSet::from([PathBuf::from("debug/.DS_Store")]),
     )?;
     verify_cloned_cachedir_tag(plan, &clone_path)?;
 
@@ -2099,11 +2178,12 @@ fn stage_whole_target_inner(
         remove_relative_tree_entry(&clone_root, entry)?;
     }
     compare_whole_tree(
-        &donor_root,
-        &clone_root,
-        Path::new(""),
+        &donor_debug,
+        &staged_debug,
+        Path::new("debug"),
         &prune_dirs,
         &prune_files,
+        &BTreeSet::from([PathBuf::from("debug/.DS_Store")]),
     )?;
     if let Some(expected) = plan.expected_retained() {
         verify_whole_retained_paths(&clone_root, expected)?;
@@ -2112,12 +2192,30 @@ fn stage_whole_target_inner(
     let tick = assign_whole_tree_timestamps(plan, &clone_path, timestamps)?;
     let staged_snapshot = snapshot_tree(&clone_root)?;
 
-    // Revalidate the donor, tag, destination, private staging and clone
-    // immediately before the atomic no-replace publication.
+    // Revalidate the scoped donor surface (root object identity, exact debug
+    // directory identity and CACHEDIR.TAG), the destination, private staging
+    // and staged clone immediately before the atomic no-replace publication.
+    // Root entry additions or deletions outside the scoped surface (release,
+    // custom, triples, doc, tmp, .DS_Store, unknown links, ...) are not
+    // inspected and never invalidate the seed.
     let source_now = directory_identity_of(plan.source.root())
         .map_err(|error| identity_stage("revalidate source scope", plan.source.root(), error))?;
     if source_now != plan.source.identity() {
         return Err(refused(plan.source.root(), Refusal::SourceRootChanged));
+    }
+    let donor_debug_now =
+        directory_identity_of(&plan.source.root().join("debug")).map_err(|error| {
+            identity_stage(
+                "revalidate donor debug",
+                &plan.source.root().join("debug"),
+                error,
+            )
+        })?;
+    if donor_debug_now != debug_identity {
+        return Err(refused(
+            &plan.source.root().join("debug"),
+            Refusal::DonorChanged,
+        ));
     }
     verify_donor_cachedir_tag(plan)?;
     ensure_whole_destination_outside_source(plan)?;
@@ -2148,6 +2246,9 @@ fn stage_whole_target_inner(
     if clone_now != clone_identity {
         return Err(refused(&clone_path, Refusal::StagingRootReplaced));
     }
+    clone_root
+        .open_child(OsStr::new("debug"), Some(debug_clone_identity))
+        .map_err(|source| staging_io("revalidate cloned debug", &debug_clone_path, source))?;
     // Caller-held recipient/Git/graph/config/source-selection binding. The
     // checked descriptor is the exact destination parent staging will publish
     // into; a failure here leaves the target absent and discards staging.
@@ -2377,17 +2478,23 @@ fn compare_whole_tree(
     relative: &Path,
     prune_dirs: &BTreeSet<PathBuf>,
     prune_files: &BTreeSet<PathBuf>,
+    excluded: &BTreeSet<PathBuf>,
 ) -> Result<(), StageError> {
     let donor_entries = donor
         .list_names()
         .map_err(|source| staging_io("read donor tree", donor.path(), source))?;
-    let clone_entries = clone
+    let mut clone_entries = clone
         .list_names()
         .map_err(|source| staging_io("read cloned tree", clone.path(), source))?;
 
     let mut expected_clone = Vec::new();
     for name in &donor_entries {
         let child_relative = relative.join(name);
+        if excluded.contains(&child_relative) {
+            // Exact excluded paths are intentionally absent on both sides.
+            clone_entries.retain(|clone_name| clone_name != name);
+            continue;
+        }
         if is_whole_pruned(&child_relative, prune_dirs, prune_files) {
             continue;
         }
@@ -2433,6 +2540,7 @@ fn compare_whole_tree(
                     &child_relative,
                     prune_dirs,
                     prune_files,
+                    excluded,
                 )?;
             }
             ChildKind::File => {
@@ -2460,6 +2568,39 @@ fn compare_whole_tree(
         return Err(refused(clone.path(), Refusal::UnexpectedEntry));
     }
     Ok(())
+}
+
+/// Remove the exact staged `debug/.DS_Store` path, if present, through checked
+/// descriptors. Absence is not a refusal, and no other entry is enumerated or
+/// entered by this step.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn remove_staged_debug_ds_store(clone_root: &CheckedParent) -> Result<(), StageError> {
+    let debug = clone_root
+        .open_child(OsStr::new("debug"), None)
+        .map_err(|source| {
+            staging_io(
+                "open cloned debug",
+                &clone_root.path().join("debug"),
+                source,
+            )
+        })?;
+    match debug.child_snapshot(OsStr::from_bytes(b".DS_Store")) {
+        Ok(_) => debug
+            .remove_tree_entry(OsStr::from_bytes(b".DS_Store"))
+            .map_err(|source| {
+                staging_io(
+                    "remove staged debug .DS_Store",
+                    &debug.path().join(".DS_Store"),
+                    source,
+                )
+            }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(staging_io(
+            "inspect staged debug .DS_Store",
+            &debug.path().join(".DS_Store"),
+            source,
+        )),
+    }
 }
 
 /// Remove one planned relative entry from the clone through checked parents.
@@ -4698,11 +4839,12 @@ mod tests {
         let clone = open_tree("clone");
         let none = BTreeSet::new();
         let root = Path::new("");
-        compare_whole_tree(&donor, &clone, root, &none, &none).unwrap();
+        let excluded = BTreeSet::new();
+        compare_whole_tree(&donor, &clone, root, &none, &none, &excluded).unwrap();
         // Simulate a prune that left the entry behind, reusing both root tokens.
         let prune = BTreeSet::from([PathBuf::from("local")]);
         assert!(matches!(
-            compare_whole_tree(&donor, &clone, root, &prune, &none),
+            compare_whole_tree(&donor, &clone, root, &prune, &none, &excluded),
             Err(StageError::Refused {
                 reason: Refusal::UnexpectedEntry,
                 ..
@@ -4726,15 +4868,19 @@ mod tests {
         let fixture = Fixture::new();
         let source = fixture.source();
         let destination = fixture.destination();
-        fs::write(source.join("CACHEDIR.TAG"), b"fixture").unwrap();
+        fs::create_dir_all(source.join("target/debug")).unwrap();
+        fs::write(source.join("target/CACHEDIR.TAG"), b"fixture").unwrap();
         let plan = WholeTargetPlan::new(
-            SourceScope::attest(source).unwrap(),
+            SourceScope::attest(source.join("target")).unwrap(),
             &destination,
             vec![],
             vec![],
         )
         .unwrap()
-        .with_expected_retained(BTreeSet::from([PathBuf::from("CACHEDIR.TAG")]));
+        .with_expected_retained(BTreeSet::from([
+            PathBuf::from("debug"),
+            PathBuf::from("CACHEDIR.TAG"),
+        ]));
         let error = stage_whole_target_with_check(
             &plan,
             &NativeUnixBackend::new(),
@@ -4744,6 +4890,71 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("unexpected"), "{error:?}");
         assert!(!destination.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn whole_target_seed_ignores_out_of_scope_donor_root_mutation_during_staging() {
+        // The seed must not revalidate or reject donor root entries outside
+        // the exact `debug/` + `CACHEDIR.TAG` surface. Mutating such a root
+        // entry while staging is running therefore must not fail the seed.
+        struct MutateOutsideRoot<'a> {
+            donor_target: &'a Path,
+        }
+        impl PublicationCheck for MutateOutsideRoot<'_> {
+            fn revalidate(&self, _: &CheckedParent, _: &CheckedParent) -> Result<(), String> {
+                fs::create_dir_all(self.donor_target.join("release")).map_err(|e| e.to_string())?;
+                fs::write(self.donor_target.join("release/late-rlib"), b"late")
+                    .map_err(|e| e.to_string())?;
+                fs::write(self.donor_target.join("tmp-late-file"), b"late")
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            }
+        }
+        let fixture = Fixture::new();
+        let source = fixture.source();
+        let donor_target = source.join("target");
+        fs::create_dir_all(donor_target.join("debug/build/regpkg/fedcba9876543210")).unwrap();
+        fs::write(
+            donor_target.join("debug/build/regpkg/fedcba9876543210/reg.o"),
+            b"registry",
+        )
+        .unwrap();
+        fs::write(donor_target.join("CACHEDIR.TAG"), b"fixture").unwrap();
+        let plan = WholeTargetPlan::new(
+            SourceScope::attest(&donor_target).unwrap(),
+            fixture.destination(),
+            vec![],
+            vec![],
+        )
+        .unwrap()
+        .with_expected_retained(BTreeSet::from([
+            PathBuf::from("debug"),
+            PathBuf::from("debug/build"),
+            PathBuf::from("debug/build/regpkg"),
+            PathBuf::from("debug/build/regpkg/fedcba9876543210"),
+            PathBuf::from("debug/build/regpkg/fedcba9876543210/reg.o"),
+            PathBuf::from("CACHEDIR.TAG"),
+        ]));
+        let check = MutateOutsideRoot {
+            donor_target: &donor_target,
+        };
+        let published = stage_whole_target_with_check(
+            &plan,
+            &NativeUnixBackend::new(),
+            &RefuseFutureMtimes,
+            &check,
+        )
+        .expect("out-of-scope donor root mutations during staging must not fail the seed");
+        assert!(published.target.join("debug").is_dir());
+        assert!(
+            !published.target.join("release").exists(),
+            "donor release entries must never be cloned"
+        );
+        assert!(
+            donor_target.join("release/late-rlib").is_file(),
+            "the fixture mutation must have occurred"
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -4809,6 +5020,7 @@ mod tests {
         )
         .unwrap();
         std::os::unix::fs::symlink("debug/build/regpkg", donor_target.join("link")).unwrap();
+        fs::write(donor_target.join("debug/.DS_Store"), b"excluded").unwrap();
         let tag_before = fs::symlink_metadata(donor_target.join("CACHEDIR.TAG")).unwrap();
         let donor_identity = directory_identity_of(&donor_target).unwrap();
 
@@ -4860,9 +5072,33 @@ mod tests {
             tag_before.modified().unwrap()
         );
         let link = destination.join("link");
-        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(
+            !link.exists() && link.symlink_metadata().is_err(),
+            "donor root entries other than debug and CACHEDIR.TAG are never cloned"
+        );
+        assert!(
+            !destination.join(".DS_Store").exists(),
+            "donor root .DS_Store must not be cloned"
+        );
+        assert!(
+            !destination.join("debug/.DS_Store").exists(),
+            "donor debug/.DS_Store must not be cloned"
+        );
+        assert!(
+            !destination.join("debug").join(".DS_Store").exists(),
+            "staged debug must exclude the exact debug/.DS_Store entry"
+        );
+        // The donor root symlink and its contents are unchanged.
+        let donor_link = donor_target.join("link");
+        assert!(
+            donor_link
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(
-            fs::read_link(&link).unwrap(),
+            fs::read_link(&donor_link).unwrap(),
             Path::new("debug/build/regpkg")
         );
         // The donor root and its contents are unchanged.

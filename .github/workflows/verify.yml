@@ -438,6 +438,94 @@ jobs:
         shell: bash
         run: bash .github/scripts/macos-fixture.sh cleanup
 
+  verify-seed-root-scope-macos:
+    name: verify-seed-root-scope-macos
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/'))
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    env:
+      FERUN_FIXTURE_FS: apfs
+      FERUN_FIXTURE_EXPECT_COW: "yes"
+      FERUN_FIXTURE_CROSS_TARGET: aarch64-apple-darwin
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Rust toolchain
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+      - name: Install pinned Cargo eras and the other Apple target
+        shell: bash
+        run: |
+          for toolchain in 1.91.1 1.100.1; do
+            rustup toolchain install "$toolchain" --profile minimal
+          done
+          rustup target add aarch64-apple-darwin --toolchain 1.100.1
+          for binding in \
+            FERUN_FIXTURE_LEGACY_CARGO:1.91.1 \
+            FERUN_FIXTURE_MODERN_CARGO:1.100.1 \
+            FERUN_FIXTURE_CROSS_TARGET:aarch64-apple-darwin
+          do
+            variable="${binding%%:*}"
+            value="${binding#*:}"
+            if [[ "$variable" == "FERUN_FIXTURE_CROSS_TARGET" ]]; then
+              printf '%s=%s\n' "$variable" "$value" >>"$GITHUB_ENV"
+              continue
+            fi
+            cargo="$(rustup which --toolchain "$value" cargo)"
+            version="$("$cargo" --version)"
+            case "$version" in
+              "cargo $value "*) ;;
+              *)
+                printf 'error: expected cargo %s, got %s\n' "$value" "$version" >&2
+                exit 1
+                ;;
+            esac
+            printf '%s=%s\n' "$variable" "$cargo" >>"$GITHUB_ENV"
+          done
+      - name: Provision APFS fixture
+        shell: bash
+        run: bash .github/scripts/macos-fixture.sh provision
+      - name: Install the official archived rustup proxy
+        shell: bash
+        run: |
+          fixture="$(mktemp -d "${FERUN_FIXTURE_ROOT:?missing APFS fixture}/ferun-seed-root-scope-rustup.XXXXXXXX")"
+          curl --disable --fail --silent --show-error --location --retry 3 \
+            --proto '=https' --proto-redir '=https' \
+            "https://static.rust-lang.org/rustup/archive/1.29.0/x86_64-apple-darwin/rustup-init" \
+            --output "$fixture/rustup-init"
+          printf '%s  %s\n' \
+            33cf85df9142bc6d29cbc62fa5ca1d4c29622cddb55213a4c1a43c457fb9b2d7 \
+            "$fixture/rustup-init" | shasum -a 256 -c -
+          chmod 700 "$fixture/rustup-init"
+          mkdir "$fixture/home" "$fixture/cargo-home" "$fixture/rustup-home" "$fixture/tmp"
+          env -i PATH=/usr/bin:/bin TMPDIR="$fixture/tmp" \
+            HOME="$fixture/home" CARGO_HOME="$fixture/cargo-home" RUSTUP_HOME="$fixture/rustup-home" \
+            "$fixture/rustup-init" -y --profile minimal --default-toolchain none --no-modify-path
+          printf 'FERUN_FIXTURE_RUSTUP_CARGO_HOME=%s\n' "$fixture/cargo-home" >>"$GITHUB_ENV"
+      - name: Build the disposable Ferun binary
+        shell: bash
+        run: cargo build --locked --bin ferun
+      - name: Prove the installed hook seed clones only debug and CACHEDIR.TAG
+        shell: bash
+        env:
+          FERUN_HOSTED_SEED_ROOT_SCOPE: "1"
+        run: |
+          cargo test --locked --test hosted_seed_rustup_proxy \
+            installed_hook_seed_clones_only_debug_and_cache_tag_from_the_donor_root \
+            -- --ignored --nocapture
+      - name: Clean up fixture
+        if: always()
+        shell: bash
+        run: bash .github/scripts/macos-fixture.sh cleanup
+
   verify-windows-refs:
     name: verify-windows-refs
     if: >-

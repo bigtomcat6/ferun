@@ -610,7 +610,7 @@ fn parse_rustc_host(version: &str) -> Option<String> {
 pub(crate) fn metadata_filter_platforms(
     rustc: &Path,
     environment: &EnvironmentSnapshot,
-    target_root: &Path,
+    _target_root: &Path,
 ) -> Result<Vec<String>, String> {
     let version = run_rustc(rustc, environment, &["-vV"])?;
     if !version.starts_with("rustc ") {
@@ -639,52 +639,14 @@ pub(crate) fn metadata_filter_platforms(
             rustc.display()
         ));
     }
-
-    let entries = match fs::read_dir(target_root) {
-        Ok(entries) => entries,
-        // Tests and callers that have not built a donor yet still get the
-        // required host filter. Production seeds already proved the donor
-        // target exists before this call.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(vec![host]);
-        }
-        Err(error) => {
-            return Err(format!(
-                "cannot read donor target root {} for supported target directories: {error}",
-                target_root.display()
-            ));
-        }
-    };
-    let mut triples = BTreeSet::new();
-    for entry in entries {
-        let entry = entry.map_err(|error| {
-            format!(
-                "cannot read an entry in donor target root {}: {error}",
-                target_root.display()
-            )
-        })?;
-        let file_type = entry.file_type().map_err(|error| {
-            format!(
-                "cannot inspect donor target entry {}: {error}",
-                entry.path().display()
-            )
-        })?;
-        // `DirEntry::file_type` does not follow symlinks. This deliberately
-        // excludes symlinked platform directories.
-        if !file_type.is_dir() {
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if name != host && builtins.contains(name.as_str()) {
-            triples.insert(name);
-        }
-    }
-
-    let mut platforms = vec![host];
-    platforms.extend(triples);
-    Ok(platforms)
+    // The seed surface is the donor's exact `debug/` profile and root
+    // `CACHEDIR.TAG`. The donor target root is never enumerated, so no other
+    // root entry (release, custom profiles, target-triple directories, doc,
+    // tmp, .rustc_info.json, .DS_Store, unknown entries, or links) can affect
+    // the metadata filter. Host-only filtering is sufficient for the debug
+    // units the seed may reuse; target-specific dependencies of other
+    // platforms are rebuilt by the recipient's own Cargo invocation.
+    Ok(vec![host])
 }
 
 /// The Cargo home inferable from an invocation's environment.
