@@ -346,41 +346,19 @@ fn provision_official_rustup(volume: &Path, modern: &Path, old: &Path) -> PathBu
     let toolchains = install_root.join("rustup/toolchains");
     fs::create_dir_all(&toolchains)
         .unwrap_or_else(|error| panic!("create {}: {error}", toolchains.display()));
-    for source in [modern, old] {
-        let name = source
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::file_name)
-            .unwrap_or_else(|| panic!("toolchain name for {}", source.display()));
+    for (name, source) in [(MODERN_VERSION, modern), (OLD_VERSION, old)] {
         let destination = toolchains.join(name);
         if !destination.exists() {
             copy_toolchain(source, &destination);
         }
-    }
-    let modern_name = modern
-        .parent()
-        .and_then(Path::parent)
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .expect("modern toolchain name");
-    let old_name = old
-        .parent()
-        .and_then(Path::parent)
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .expect("old toolchain name");
-    for name in [modern_name, old_name] {
         let status = common::command(&rustup)
             .args(["toolchain", "link", name])
-            .arg(toolchains.join(name))
+            .arg(&destination)
             .env("CARGO_HOME", &install_root)
             .env("RUSTUP_HOME", install_root.join("rustup"))
             .status()
             .unwrap_or_else(|error| panic!("link toolchain {name}: {error}"));
         assert!(status.success(), "rustup toolchain link {name} failed");
-    }
-    // Prove the blessed proxy resolves each pinned toolchain.
-    for (name, expected) in [(modern_name, MODERN_VERSION), (old_name, OLD_VERSION)] {
         let output = common::command(&cargo)
             .args(["+", name, "--version"])
             .env("CARGO_HOME", &install_root)
@@ -394,7 +372,7 @@ fn provision_official_rustup(volume: &Path, modern: &Path, old: &Path) -> PathBu
         );
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(
-            text.starts_with(&format!("cargo {expected} ")),
+            text.starts_with(&format!("cargo {name} ")),
             "provisioned proxy +{name} reports {text:?}"
         );
     }
