@@ -5,13 +5,17 @@
 //! uplift aliases/incremental side state. When a donor genuinely contains
 //! modern units plus recognized legacy-only profile content from an older
 //! Cargo, that legacy content is pruned too while the modern units remain.
-//! Registry and git units are never named in the plan, so they are preserved
-//! verbatim: bytes, extended attributes, ACLs, symlinks and timestamps survive
-//! the clone.
+//! Mixed plans additionally prove every retained or omitted top-level output
+//! against a modern unit's own output or a legacy `deps` artifact; unexplained
+//! material refuses publication. The plan also binds the exact retained path
+//! set and re-runs the mixed decision against the live donor immediately before
+//! publish. Registry and git units are never named in the unit plan, so they
+//! are preserved verbatim: bytes, extended attributes, ACLs, symlinks and
+//! timestamps survive the clone.
 
 use super::member_trial::{self, MemberPlan, UnitFacts};
 use super::native_unix::{CheckedParent, ChildKind};
-use super::staging::{self, PruneEntry, WholeTargetPlan};
+use super::staging::{self, PruneEntry, PruneKind, WholeTargetPlan};
 use blake3::Hasher;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,6 +31,395 @@ const MAX_CACHEDIR_TAG_BYTES: u64 = 64 * 1024;
 const EXAMPLE_ALIAS_DIR: &str = "debug/examples";
 /// Stable exclusion label for the basic arm, which drops every local unit.
 pub const REASON_LOCAL_PATH: &str = "local-path";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopLevelAction {
+    KeepControl,
+    KeepModern,
+    PruneLegacy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TopLevelEntry {
+    identity: member_trial::LayoutIdentity,
+    action: TopLevelAction,
+}
+
+/// Bindable mixed-layout decision: recognized legacy directories plus an exact
+/// top-level ownership decision for every retained or omitted profile entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MixedLayoutPlan {
+    pub(crate) profile: member_trial::ProfileLayout,
+    top_level: BTreeMap<PathBuf, TopLevelEntry>,
+}
+
+type OutputIndex = BTreeMap<(u64, i128), Vec<PathBuf>>;
+
+/// Plan a mixed donor only when the classifier found positively evidenced
+/// modern units and no unrecognized build entries.
+pub(crate) fn plan_mixed_layout(
+    profile_root: &Path,
+) -> Result<Option<MixedLayoutPlan>, member_trial::PlanError> {
+    let profile = member_trial::classify_profile_layout(profile_root)?;
+    if profile.kind != member_trial::ProfileKind::Mixed {
+        return Ok(None);
+    }
+    let top_level = plan_top_level(profile_root, &profile)?;
+    Ok(Some(MixedLayoutPlan { profile, top_level }))
+}
+
+/// Re-run the mixed decision against the live donor at the publication
+/// boundary. Any changed legacy/modern/top-level decision refuses publication.
+pub(crate) fn revalidate_mixed_layout(
+    profile_root: &Path,
+    expected: &MixedLayoutPlan,
+) -> Result<(), String> {
+    match plan_mixed_layout(profile_root) {
+        Ok(Some(current)) if &current == expected => Ok(()),
+        Ok(Some(_)) => {
+            Err("mixed legacy/modern layout decision changed before publication".to_owned())
+        }
+        Ok(None) => Err("mixed legacy/modern layout disappeared before publication".to_owned()),
+        Err(error) => Err(format!(
+            "mixed legacy/modern layout decision changed before publication: {error}"
+        )),
+    }
+}
+
+fn plan_top_level(
+    profile_root: &Path,
+    profile: &member_trial::ProfileLayout,
+) -> Result<BTreeMap<PathBuf, TopLevelEntry>, member_trial::PlanError> {
+    let modern_outputs = collect_modern_outputs(profile_root, &profile.modern_unit_paths)?;
+    let legacy_outputs = collect_legacy_deps_outputs(profile_root, profile)?;
+    let mut decisions = BTreeMap::new();
+    let mut deferred_dep_info = Vec::new();
+
+    for path in read_dir_sorted(profile_root)? {
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        if matches!(name.to_str(), Some("deps" | ".fingerprint" | "build")) {
+            continue;
+        }
+        let relative = PathBuf::from(name);
+        let metadata = fs::symlink_metadata(&path).map_err(|error| io_error(&path, error))?;
+        if metadata.file_type().is_symlink() {
+            return Err(unexpected_mixed(&relative, "is a symlink"));
+        }
+        if metadata.is_dir() {
+            if matches!(name.to_str(), Some("incremental" | "examples")) {
+                decisions.insert(
+                    relative,
+                    TopLevelEntry {
+                        identity: member_trial::layout_identity(&path)?,
+                        action: TopLevelAction::KeepControl,
+                    },
+                );
+                continue;
+            }
+            return Err(unexpected_mixed(&relative, "is an unrecognized directory"));
+        }
+        if !metadata.is_file() {
+            return Err(unexpected_mixed(
+                &relative,
+                "is not a regular file or directory",
+            ));
+        }
+        if is_cargo_control_file(name) {
+            // Locks and Cargo's bookkeeping files are explained shared control
+            // state, not part of the legacy/modern layout decision.
+            continue;
+        }
+        if matches_index(&path, &modern_outputs)? {
+            decisions.insert(
+                relative,
+                TopLevelEntry {
+                    identity: member_trial::layout_identity(&path)?,
+                    action: TopLevelAction::KeepModern,
+                },
+            );
+            continue;
+        }
+        if matches_index(&path, &legacy_outputs)? {
+            decisions.insert(
+                relative,
+                TopLevelEntry {
+                    identity: member_trial::layout_identity(&path)?,
+                    action: TopLevelAction::PruneLegacy,
+                },
+            );
+            continue;
+        }
+        if name.to_str().is_some_and(|name| name.ends_with(".d")) {
+            deferred_dep_info.push((relative, path));
+            continue;
+        }
+        return Err(unexpected_mixed(
+            &relative,
+            "is neither a modern uplift nor proven legacy output",
+        ));
+    }
+
+    let canonical_profile = fs::canonicalize(profile_root).map_err(|error| {
+        member_trial::PlanError::new(
+            "path",
+            format!(
+                "cannot canonicalize mixed profile {}: {error}",
+                profile_root.display()
+            ),
+        )
+    })?;
+    for (relative, path) in deferred_dep_info {
+        let bytes = fs::read(&path).map_err(|error| io_error(&path, error))?;
+        let target = parse_dep_info_target(&bytes).map_err(|detail| {
+            unexpected_mixed(
+                &relative,
+                &format!("has an invalid dep-info target: {detail}"),
+            )
+        })?;
+        let canonical_target = fs::canonicalize(&target).map_err(|error| {
+            unexpected_mixed(
+                &relative,
+                &format!(
+                    "dep-info target {} cannot be resolved: {error}",
+                    target.display()
+                ),
+            )
+        })?;
+        let target_relative = canonical_target
+            .strip_prefix(&canonical_profile)
+            .map_err(|_| unexpected_mixed(&relative, "dep-info target escapes the profile"))?;
+        if target_relative.components().count() != 1 {
+            return Err(unexpected_mixed(
+                &relative,
+                "dep-info target does not name a direct profile entry",
+            ));
+        }
+        let Some(target_entry) = decisions.get(target_relative) else {
+            return Err(unexpected_mixed(
+                &relative,
+                "dep-info target ownership cannot be proven",
+            ));
+        };
+        let action = match target_entry.action {
+            TopLevelAction::KeepModern => TopLevelAction::KeepModern,
+            TopLevelAction::PruneLegacy => TopLevelAction::PruneLegacy,
+            TopLevelAction::KeepControl => {
+                return Err(unexpected_mixed(
+                    &relative,
+                    "dep-info target is a control file, not a compiled output",
+                ));
+            }
+        };
+        decisions.insert(
+            relative,
+            TopLevelEntry {
+                identity: member_trial::layout_identity(&path)?,
+                action,
+            },
+        );
+    }
+    Ok(decisions)
+}
+
+fn unexpected_mixed(relative: &Path, detail: &str) -> member_trial::PlanError {
+    member_trial::PlanError::new(
+        "layout",
+        format!(
+            "mixed donor top-level entry {} {detail}; refusing to publish unrecognized material",
+            relative.display()
+        ),
+    )
+}
+
+fn is_cargo_control_file(name: &OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(".cargo-lock" | ".cargo-build-lock" | ".cargo-artifact-lock" | ".rustc_info.json")
+    )
+}
+
+fn collect_modern_outputs(
+    profile_root: &Path,
+    unit_paths: &[PathBuf],
+) -> Result<OutputIndex, member_trial::PlanError> {
+    let mut index = BTreeMap::new();
+    for unit_path in unit_paths {
+        let out = profile_root.join(unit_path).join("out");
+        let metadata = match fs::symlink_metadata(&out) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_error(&out, error)),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_regular_files_no_follow(&out, &mut files)?;
+        for file in files {
+            index_output(&mut index, &file)?;
+        }
+    }
+    Ok(index)
+}
+
+fn collect_legacy_deps_outputs(
+    profile_root: &Path,
+    profile: &member_trial::ProfileLayout,
+) -> Result<OutputIndex, member_trial::PlanError> {
+    let mut index = BTreeMap::new();
+    if !profile.legacy.iter().any(|path| path == Path::new("deps")) {
+        return Ok(index);
+    }
+    let deps = profile_root.join("deps");
+    let metadata = fs::symlink_metadata(&deps).map_err(|error| io_error(&deps, error))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(unexpected_mixed(
+            Path::new("deps"),
+            "is not a real directory",
+        ));
+    }
+    for entry in read_dir_sorted(&deps)? {
+        let metadata = fs::symlink_metadata(&entry).map_err(|error| io_error(&entry, error))?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            continue;
+        }
+        index_output(&mut index, &entry)?;
+    }
+    Ok(index)
+}
+
+fn index_output(index: &mut OutputIndex, path: &Path) -> Result<(), member_trial::PlanError> {
+    let identity = staging::identity_of(path).map_err(|error| {
+        member_trial::PlanError::new(
+            "io",
+            format!("cannot identify layout output {}: {error}", path.display()),
+        )
+    })?;
+    index
+        .entry((identity.size, identity.mtime_ns))
+        .or_default()
+        .push(path.to_path_buf());
+    Ok(())
+}
+
+fn collect_regular_files_no_follow(
+    root: &Path,
+    files: &mut Vec<PathBuf>,
+) -> Result<(), member_trial::PlanError> {
+    for entry in read_dir_sorted(root)? {
+        let metadata = fs::symlink_metadata(&entry).map_err(|error| io_error(&entry, error))?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            collect_regular_files_no_follow(&entry, files)?;
+        } else if metadata.is_file() {
+            files.push(entry);
+        }
+    }
+    Ok(())
+}
+
+fn matches_index(path: &Path, index: &OutputIndex) -> Result<bool, member_trial::PlanError> {
+    let identity = staging::identity_of(path).map_err(|error| {
+        member_trial::PlanError::new(
+            "io",
+            format!("cannot identify layout entry {}: {error}", path.display()),
+        )
+    })?;
+    let Some(candidates) = index.get(&(identity.size, identity.mtime_ns)) else {
+        return Ok(false);
+    };
+    for candidate in candidates {
+        if member_trial::same_file_bytes(candidate, path).map_err(|error| {
+            member_trial::PlanError::new(
+                "io",
+                format!(
+                    "cannot compare layout output {} with {}: {error}",
+                    candidate.display(),
+                    path.display()
+                ),
+            )
+        })? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn collect_retained_paths(
+    donor_target: &Path,
+    prune: &[PruneEntry],
+) -> Result<BTreeSet<PathBuf>, member_trial::PlanError> {
+    let prune_dirs: BTreeSet<PathBuf> = prune
+        .iter()
+        .filter(|entry| entry.kind() == PruneKind::Directory)
+        .map(|entry| entry.relative().to_path_buf())
+        .collect();
+    let prune_files: BTreeSet<PathBuf> = prune
+        .iter()
+        .filter(|entry| entry.kind() == PruneKind::File)
+        .map(|entry| entry.relative().to_path_buf())
+        .collect();
+    let mut retained = BTreeSet::new();
+    collect_retained_under(
+        donor_target,
+        Path::new(""),
+        &prune_dirs,
+        &prune_files,
+        &mut retained,
+    )?;
+    Ok(retained)
+}
+
+fn collect_retained_under(
+    directory: &Path,
+    relative: &Path,
+    prune_dirs: &BTreeSet<PathBuf>,
+    prune_files: &BTreeSet<PathBuf>,
+    retained: &mut BTreeSet<PathBuf>,
+) -> Result<(), member_trial::PlanError> {
+    for entry in read_dir_sorted(directory)? {
+        let Some(name) = entry.file_name() else {
+            continue;
+        };
+        let child = relative.join(name);
+        if retained_is_pruned(&child, prune_dirs, prune_files) {
+            continue;
+        }
+        retained.insert(child.clone());
+        let metadata = fs::symlink_metadata(&entry).map_err(|error| io_error(&entry, error))?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            collect_retained_under(&entry, &child, prune_dirs, prune_files, retained)?;
+        }
+    }
+    Ok(())
+}
+
+fn retained_is_pruned(
+    relative: &Path,
+    prune_dirs: &BTreeSet<PathBuf>,
+    prune_files: &BTreeSet<PathBuf>,
+) -> bool {
+    if prune_files.contains(relative) {
+        return true;
+    }
+    let mut ancestor = Some(relative);
+    while let Some(path) = ancestor {
+        if prune_dirs.contains(path) {
+            return true;
+        }
+        ancestor = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
+    }
+    false
+}
 
 /// Whether the whole-target arm preserves all local units (none pruned) or
 /// only the planner-approved ones (the rest pruned).
@@ -53,6 +446,9 @@ pub struct WholeTargetPlanOut {
     pub external_units: usize,
     pub reasons: BTreeMap<String, usize>,
     pub tag: PreservedTag,
+    /// Bindable mixed-layout decision when this donor genuinely coexists with
+    /// a recognized old layout. `None` preserves the pure-modern path.
+    pub(crate) mixed_layout: Option<MixedLayoutPlan>,
 }
 
 /// Preserved `CACHEDIR.TAG` evidence consumed alongside `whole_target_clone`.
@@ -206,9 +602,16 @@ fn build_plan(
 ) -> Result<WholeTargetPlanOut, member_trial::PlanError> {
     let mut prune = Vec::new();
     let profile_root = donor_target.join("debug");
-    let layout = member_trial::classify_profile_layout(&profile_root)?;
-    for legacy in layout.legacy {
-        prune.push(PruneEntry::directory(Path::new("debug").join(legacy)));
+    let mixed_layout = plan_mixed_layout(&profile_root)?;
+    if let Some(mixed) = &mixed_layout {
+        for legacy in &mixed.profile.legacy {
+            prune.push(PruneEntry::directory(Path::new("debug").join(legacy)));
+        }
+        for (relative, entry) in &mixed.top_level {
+            if entry.action == TopLevelAction::PruneLegacy {
+                prune.push(PruneEntry::file(Path::new("debug").join(relative)));
+            }
+        }
     }
     let mut local_admitted = 0_usize;
     let mut local_excluded = 0_usize;
@@ -416,10 +819,15 @@ fn build_plan(
         prune.push(PruneEntry::file(uplift.clone()));
     }
 
+    let expected_retained = if mixed_layout.is_some() {
+        Some(collect_retained_paths(donor_target, &prune)?)
+    } else {
+        None
+    };
     let tag = preserved_tag(donor_target)?;
     let source_scope = staging::SourceScope::attest(donor_target.to_path_buf())
         .map_err(|error| member_trial::PlanError::new("plan", error.to_string()))?;
-    let plan = WholeTargetPlan::new_with_parent_identity(
+    let mut plan = WholeTargetPlan::new_with_parent_identity(
         source_scope,
         destination_target,
         prune,
@@ -427,6 +835,9 @@ fn build_plan(
         Some(destination_parent_identity),
     )
     .map_err(|error| member_trial::PlanError::new("plan", error.to_string()))?;
+    if let Some(expected) = expected_retained {
+        plan = plan.with_expected_retained(expected);
+    }
 
     Ok(WholeTargetPlanOut {
         plan,
@@ -444,6 +855,7 @@ fn build_plan(
             .count(),
         reasons,
         tag,
+        mixed_layout,
     })
 }
 
@@ -935,6 +1347,121 @@ mod tests {
         assert!(parse_dep_info_target(b"").is_err());
     }
 
+    fn write_positive_unit(profile: &Path, package: &str, hash: &str) {
+        let unit = profile.join("build").join(package).join(hash);
+        fs::create_dir_all(unit.join("fingerprint")).unwrap();
+        fs::create_dir_all(unit.join("out")).unwrap();
+        fs::write(
+            unit.join("fingerprint").join(format!("lib-{package}.json")),
+            br#"{"rustc":1,"features":"[]","target":1,"profile":1,"path":1,"deps":[]}"#,
+        )
+        .unwrap();
+        fs::write(
+            unit.join("out").join(format!("lib{package}-{hash}.rlib")),
+            b"modern-rlib",
+        )
+        .unwrap();
+    }
+
+    fn write_dep_info(path: &Path, target: &Path) {
+        fs::write(path, format!("{}: src/lib.rs\n", target.display())).unwrap();
+    }
+
+    #[test]
+    fn mixed_top_level_old_only_outputs_are_proven_and_pruned() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let profile = temp.path();
+        fs::create_dir_all(profile.join(".fingerprint")).unwrap();
+        fs::create_dir_all(profile.join("deps")).unwrap();
+        fs::create_dir_all(profile.join("incremental/old-abc123")).unwrap();
+        fs::create_dir_all(profile.join("examples")).unwrap();
+        fs::write(profile.join(".cargo-lock"), b"").unwrap();
+        write_positive_unit(profile, "app", "0123456789abcdef");
+
+        let modern_top = profile.join("libapp.rlib");
+        fs::hard_link(
+            profile.join("build/app/0123456789abcdef/out/libapp-0123456789abcdef.rlib"),
+            &modern_top,
+        )
+        .unwrap();
+        write_dep_info(&profile.join("libapp.d"), &modern_top);
+
+        let deps = profile.join("deps");
+        fs::write(deps.join("tool-1111111111111111"), b"old-tool").unwrap();
+        fs::write(deps.join("libold-2222222222222222.rlib"), b"old-rlib").unwrap();
+        let old_tool = profile.join("tool");
+        fs::hard_link(deps.join("tool-1111111111111111"), &old_tool).unwrap();
+        write_dep_info(&profile.join("tool.d"), &old_tool);
+        let old_lib = profile.join("libold.rlib");
+        fs::hard_link(deps.join("libold-2222222222222222.rlib"), &old_lib).unwrap();
+        write_dep_info(&profile.join("libold.d"), &old_lib);
+
+        let legacy_script = profile.join("build/scripted-3333333333333333");
+        fs::create_dir_all(legacy_script.join("out")).unwrap();
+        fs::write(legacy_script.join("output"), b"legacy").unwrap();
+        fs::write(legacy_script.join("root-output"), b"legacy-root").unwrap();
+
+        let mixed = plan_mixed_layout(profile)
+            .expect("mixed plan")
+            .expect("mixed layout");
+        assert_eq!(mixed.profile.kind, member_trial::ProfileKind::Mixed);
+        for kept in ["libapp.rlib", "libapp.d", "incremental", "examples"] {
+            let entry = mixed.top_level.get(Path::new(kept)).expect(kept);
+            assert_ne!(entry.action, TopLevelAction::PruneLegacy, "{kept}");
+        }
+        for omitted in ["tool", "tool.d", "libold.rlib", "libold.d"] {
+            assert_eq!(
+                mixed
+                    .top_level
+                    .get(Path::new(omitted))
+                    .map(|entry| entry.action),
+                Some(TopLevelAction::PruneLegacy),
+                "{omitted}"
+            );
+        }
+        assert!(
+            mixed
+                .profile
+                .legacy
+                .contains(&PathBuf::from("build/scripted-3333333333333333"))
+        );
+    }
+
+    #[test]
+    fn mixed_top_level_unknown_or_changed_artifact_refuses() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let profile = temp.path();
+        fs::create_dir_all(profile.join(".fingerprint")).unwrap();
+        fs::create_dir_all(profile.join("deps")).unwrap();
+        write_positive_unit(profile, "app", "0123456789abcdef");
+        let modern_top = profile.join("libapp.rlib");
+        fs::hard_link(
+            profile.join("build/app/0123456789abcdef/out/libapp-0123456789abcdef.rlib"),
+            &modern_top,
+        )
+        .unwrap();
+        fs::write(profile.join("mystery"), b"unknown material").unwrap();
+        let error = plan_mixed_layout(profile).unwrap_err();
+        assert_eq!(error.kind(), "layout");
+        assert!(error.to_string().contains("mystery"), "{error}");
+
+        let mixed = {
+            fs::remove_file(profile.join("mystery")).unwrap();
+            plan_mixed_layout(profile)
+                .expect("mixed plan")
+                .expect("mixed layout")
+        };
+        // Replacing the modern-owned top-level file with unexplained bytes
+        // changes the live decision and must refuse at publication recheck.
+        fs::remove_file(&modern_top).unwrap();
+        fs::write(&modern_top, b"changed bytes").unwrap();
+        assert!(
+            revalidate_mixed_layout(profile, &mixed)
+                .unwrap_err()
+                .contains("changed")
+        );
+    }
+
     #[test]
     fn basic_prunes_every_local_unit_and_never_names_a_registry_unit() {
         let temp = tempfile::TempDir::new().unwrap();
@@ -945,14 +1472,33 @@ mod tests {
         fs::create_dir_all(donor.join("regpkg")).unwrap();
         fs::create_dir_all(&destination).unwrap();
         let target = donor.join("target");
-        fs::create_dir_all(target.join("debug/build/localpkg/aaaaaaaaaaaaaaaa")).unwrap();
-        fs::create_dir_all(target.join("debug/build/regpkg/bbbbbbbbbbbbbbbb")).unwrap();
-        fs::create_dir_all(target.join("debug/build/localpkg-cccccccccccccccc/out")).unwrap();
+        for (package, hash, class) in [
+            ("localpkg", "aaaaaaaaaaaaaaaa", "lib-localpkg"),
+            ("regpkg", "bbbbbbbbbbbbbbbb", "lib-regpkg"),
+        ] {
+            let unit = target.join("debug/build").join(package).join(hash);
+            fs::create_dir_all(unit.join("fingerprint")).unwrap();
+            fs::create_dir_all(unit.join("out")).unwrap();
+            fs::write(
+                unit.join("fingerprint").join(format!("{class}.json")),
+                br#"{"rustc":1,"features":"[]","target":1,"profile":1,"path":1,"deps":[]}"#,
+            )
+            .unwrap();
+            fs::write(unit.join("out").join(format!("{package}.rlib")), b"rlib").unwrap();
+        }
+        let legacy_script = target.join("debug/build/localpkg-cccccccccccccccc");
+        fs::create_dir_all(legacy_script.join("out")).unwrap();
+        fs::write(legacy_script.join("output"), b"legacy output").unwrap();
+        fs::write(legacy_script.join("root-output"), b"legacy root").unwrap();
         fs::create_dir_all(target.join("debug/.fingerprint/localpkg-aaaaaaaaaaaaaaaa")).unwrap();
         fs::create_dir_all(target.join("debug/deps")).unwrap();
         fs::create_dir_all(target.join("debug/incremental/localpkg-abc123/session")).unwrap();
-        fs::write(target.join("debug/libmy app.rlib"), b"rlib").unwrap();
         let alias_target = target.join("debug/libmy app.rlib");
+        fs::hard_link(
+            target.join("debug/build/localpkg/aaaaaaaaaaaaaaaa/out/localpkg.rlib"),
+            &alias_target,
+        )
+        .unwrap();
         let alias = format!(
             "{}: {}\n",
             alias_target.display().to_string().replace(' ', "\\ "),
@@ -1030,6 +1576,34 @@ mod tests {
                 .any(|path| path.starts_with("debug/build/regpkg")),
             "registry units must never be pruned"
         );
+        let expected = outcome
+            .plan
+            .expected_retained()
+            .expect("mixed plans bind the retained path set");
+        for omitted in [
+            "debug/.fingerprint",
+            "debug/deps",
+            "debug/build/localpkg/aaaaaaaaaaaaaaaa",
+            "debug/build/localpkg-cccccccccccccccc",
+            "debug/incremental/localpkg-abc123",
+            "debug/libmy app.rlib",
+            "debug/libmy app.d",
+        ] {
+            assert!(
+                !expected.contains(Path::new(omitted)),
+                "legacy/pruned path {omitted} must not be retained"
+            );
+        }
+        for kept in [
+            "CACHEDIR.TAG",
+            "debug/build/regpkg/bbbbbbbbbbbbbbbb/fingerprint",
+            "debug/build/regpkg/bbbbbbbbbbbbbbbb/out/regpkg.rlib",
+        ] {
+            assert!(
+                expected.contains(Path::new(kept)),
+                "modern control/registry path {kept} must be retained"
+            );
+        }
         assert_eq!(outcome.tag.relative, CACHEDIR_TAG);
     }
 

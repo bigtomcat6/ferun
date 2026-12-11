@@ -66,9 +66,12 @@ ferun dedupe TARGET ... --apply [--audit FILE] [--json] [--config FILE]
   pruned. Without the flag (and with the legacy `--no-local-reuse` spelling)
   every local unit is dropped. A donor that genuinely contains modern whole
   units built by the supported Cargo plus legacy-only `deps`/`.fingerprint`
-  trees or `build/<package>-<hash>` directories from an older Cargo is accepted;
-  the recognized legacy-only content is never seeded. A pure old-toolchain
-  layout is still refused. Registry and git units are preserved verbatim. A
+  trees or `build/<package>-<hash>` directories from an older Cargo is accepted
+  only when positive modern fingerprint evidence exists and every retained or
+  omitted top-level output is proven against a modern unit output or a legacy
+  `deps` artifact. Unrecognized build/top-level material refuses the seed; the
+  recognized legacy content is never seeded. A pure old-toolchain layout is
+  still refused. Registry and git units are preserved verbatim. A
   seed always writes one JSON object to stdout
   (including a structured refusal), creates no target when nothing publishable
   exists, and never claims Cargo freshness; the recipient Cargo invocation is

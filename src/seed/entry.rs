@@ -318,6 +318,7 @@ struct SeedFinalContext<'a> {
 struct FinalPublicationCheck<'a> {
     context: &'a SeedFinalContext<'a>,
     expected_member_selection: Option<Value>,
+    expected_mixed_layout: Option<whole_target::MixedLayoutPlan>,
 }
 
 impl PublicationCheck for FinalPublicationCheck<'_> {
@@ -329,6 +330,7 @@ impl PublicationCheck for FinalPublicationCheck<'_> {
         enforce_final_binding(
             self.context,
             self.expected_member_selection.as_ref(),
+            self.expected_mixed_layout.as_ref(),
             destination_parent,
             staging_root,
         )
@@ -1557,6 +1559,7 @@ fn revalidate_compiler_stamps(probe_inputs: &ProbeInputs) -> Result<(), String> 
 fn enforce_final_binding(
     context: &SeedFinalContext<'_>,
     expected_member_selection: Option<&Value>,
+    expected_mixed_layout: Option<&whole_target::MixedLayoutPlan>,
     destination_parent: &CheckedParent,
     staging_root: &CheckedParent,
 ) -> Result<(), String> {
@@ -1639,6 +1642,11 @@ fn enforce_final_binding(
     }
 
     revalidate_probe_inputs(context)?;
+    if let Some(expected) = expected_mixed_layout {
+        let profile_root = context.metadata.target_directory.join("debug");
+        whole_target::revalidate_mixed_layout(&profile_root, expected)
+            .map_err(|error| format!("mixed profile layout changed before publication: {error}"))?;
+    }
     // Final identity check closes the path-read window used by the Git and
     // graph checks above.
     let current_identity = super::staging::directory_identity_of(context.destination)
@@ -1927,6 +1935,7 @@ fn seed_basic(
     let check = FinalPublicationCheck {
         context: final_context,
         expected_member_selection: None,
+        expected_mixed_layout: outcome.mixed_layout.clone(),
     };
     let published = publish_whole_target(&outcome, &RefuseFutureMtimes, &check)?;
     Ok(whole_target_report(&outcome, published, schema))
@@ -2166,6 +2175,7 @@ fn seed_members(
     let check = FinalPublicationCheck {
         context: final_context,
         expected_member_selection: expected_member_report,
+        expected_mixed_layout: outcome.mixed_layout.clone(),
     };
     let published = publish_whole_target(&outcome, timestamps, &check)?;
     let mut report = whole_target_report(&outcome, published, schema);

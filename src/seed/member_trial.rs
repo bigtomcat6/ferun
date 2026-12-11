@@ -17,11 +17,16 @@
 //!
 //! A donor may additionally contain genuine legacy content left by an older
 //! Cargo in the same target. Coexistence is accepted only when at least one
-//! validated modern whole unit is present and the only ignored leftovers are
-//! the specifically recognized legacy root `deps`/`.fingerprint` trees and
-//! `build/<package>-<hash>` build-script directories. A pure old-toolchain
-//! layout is still refused. Profile-level `incremental/` exists in both layouts
-//! (Cargo 1.100.1 still writes it) and therefore is never legacy evidence.
+//! positively evidenced modern whole unit is present (real fingerprint JSON and
+//! output/run state, not merely a hash-shaped directory), no unrecognized build
+//! entry exists, and the only ignored leftovers are specifically recognized:
+//! the legacy root `deps`/`.fingerprint` trees, unambiguous
+//! `build/<package>-<hash>` build-script directories, and top-level outputs
+//! proven to match either a modern unit's own output or a legacy `deps`
+//! artifact. Unexplained top-level material is never guessed legacy and
+//! refuses the seed. A pure old-toolchain layout is still refused.
+//! Profile-level `incremental/` exists in both layouts (Cargo 1.100.1 still
+//! writes it) and therefore is never legacy evidence.
 //!
 //! A unit is the complete `build/<package>/<hash>` directory plus the uplifted
 //! rlib that Cargo checked and that is not itself a unit directory. Only two
@@ -210,8 +215,8 @@
 
 use super::native_unix::{CheckedParent, NativeUnixBackend};
 use super::staging::{
-    ApprovedArtifact, IdentityError, SeedPlan, StageError, StagedArtifact, Tick, TimestampSeam,
-    identity_of, stage_seed,
+    ApprovedArtifact, DirIdentity, FileIdentity, IdentityError, SeedPlan, StageError,
+    StagedArtifact, Tick, TimestampSeam, directory_identity_of, identity_of, stage_seed,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2610,25 +2615,48 @@ fn time_from_ns(nanos: i128) -> Option<SystemTime> {
     UNIX_EPOCH.checked_add(Duration::from_nanos(nanos))
 }
 
+/// Recognized profile layout family.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ProfileKind {
+    /// No recognized legacy-only root/build-script content was observed.
+    #[default]
+    Modern,
+    /// Recognized legacy content and at least one positively evidenced modern
+    /// whole unit coexist in one profile.
+    Mixed,
+}
+
+/// Identity attached to one recognized layout entry for clone/publication
+/// binding. Evidence is compared, never followed through a symlink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LayoutIdentity {
+    File(FileIdentity),
+    Directory(DirIdentity),
+}
+
 /// Recognized profile layout facts used to admit genuine old/new coexistence.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ProfileLayout {
-    /// Number of modern `build/<package>/<hash>` units observed.
-    pub(crate) modern_units: usize,
-    /// Profile-root-relative legacy-only content that must never be seeded.
+    pub(crate) kind: ProfileKind,
+    /// Modern `build/<package>/<hash>` units with positive fingerprint
+    /// evidence. An empty hash-shaped directory is not evidence.
+    pub(crate) modern_unit_paths: Vec<PathBuf>,
+    /// Profile-root-relative recognized legacy-only directories that must
+    /// never be seeded.
     ///
     /// `incremental/` is deliberately absent: Cargo 1.100.1 still writes the
     /// profile-level incremental cache, so it is shared state with its own
     /// existing planning rules rather than legacy evidence.
     pub(crate) legacy: Vec<PathBuf>,
+    /// Unrecognized layout entries. A mixed profile refuses any of these rather
+    /// than guessing whether they are old or new.
+    pub(crate) unknown: Vec<PathBuf>,
+    /// Identities for every recognized entry used by the mixed-decision
+    /// snapshot. Rechecked against the live donor immediately before publish.
+    pub(crate) evidence: BTreeMap<PathBuf, LayoutIdentity>,
 }
 
-/// Classify a profile as modern, legacy-only, or genuine coexistence.
-///
-/// Only specifically recognized legacy-only content is reported: the legacy
-/// root `deps`/`.fingerprint` trees and `build/<package>-<hash>` build-script
-/// directories. An unknown entry is not guessed to be legacy and stays subject
-/// to the existing fail-closed scan.
+/// Inspect the profile without applying mixed-admission policy.
 pub(crate) fn inspect_profile_layout(profile_root: &Path) -> Result<ProfileLayout, PlanError> {
     let mut layout = ProfileLayout::default();
     for legacy in ["deps", ".fingerprint"] {
@@ -2640,7 +2668,12 @@ pub(crate) fn inspect_profile_layout(profile_root: &Path) -> Result<ProfileLayou
                     format!("legacy marker {} is not a real directory", path.display()),
                 ));
             }
-            Ok(_) => layout.legacy.push(PathBuf::from(legacy)),
+            Ok(_) => {
+                layout
+                    .evidence
+                    .insert(PathBuf::from(legacy), layout_identity(&path)?);
+                layout.legacy.push(PathBuf::from(legacy));
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(PlanError::new(
@@ -2660,7 +2693,18 @@ pub(crate) fn inspect_profile_layout(profile_root: &Path) -> Result<ProfileLayou
                     format!("build path {} is not a real directory", build.display()),
                 ));
             }
+            layout
+                .evidence
+                .insert(PathBuf::from("build"), layout_identity(&build)?);
             for package in read_dir_sorted(&build)? {
+                let Some(package_file_name) = package.file_name() else {
+                    continue;
+                };
+                let relative = PathBuf::from("build").join(package_file_name);
+                let Some(package_name) = package_file_name.to_str() else {
+                    layout.unknown.push(relative);
+                    continue;
+                };
                 let metadata = fs::symlink_metadata(&package).map_err(|error| {
                     PlanError::new(
                         "io",
@@ -2668,40 +2712,51 @@ pub(crate) fn inspect_profile_layout(profile_root: &Path) -> Result<ProfileLayou
                     )
                 })?;
                 if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    layout.unknown.push(relative);
                     continue;
                 }
+                layout
+                    .evidence
+                    .insert(relative.clone(), layout_identity(&package)?);
+
+                if legacy_build_script_shape(package_name)
+                    && has_strong_legacy_build_markers(&package)?
+                    && !has_unit_hash_child(&package)?
+                {
+                    layout.legacy.push(relative);
+                    continue;
+                }
+
                 let mut has_modern_unit = false;
-                let mut has_legacy_marker = false;
                 for unit in read_dir_sorted(&package)? {
+                    let Some(unit_file_name) = unit.file_name() else {
+                        continue;
+                    };
+                    let relative_unit = relative.join(unit_file_name);
+                    let Some(unit_name) = unit_file_name.to_str() else {
+                        layout.unknown.push(relative_unit);
+                        continue;
+                    };
                     let metadata = fs::symlink_metadata(&unit).map_err(|error| {
                         PlanError::new("io", format!("cannot inspect {}: {error}", unit.display()))
                     })?;
-                    let Some(name) = unit.file_name().and_then(|name| name.to_str()) else {
+                    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                        layout.unknown.push(relative_unit);
                         continue;
-                    };
-                    if !metadata.file_type().is_symlink() && metadata.is_dir() && is_unit_hash(name)
-                    {
-                        has_modern_unit = true;
-                        layout.modern_units += 1;
                     }
-                    if !metadata.file_type().is_symlink()
-                        && ((metadata.is_dir() && name == "out")
-                            || (metadata.is_file()
-                                && matches!(
-                                    name,
-                                    "build-script-build" | "output" | "stderr" | "root-output"
-                                )))
-                    {
-                        has_legacy_marker = true;
+                    if is_unit_hash(unit_name) && is_positive_modern_unit(&unit)? {
+                        has_modern_unit = true;
+                        layout
+                            .evidence
+                            .insert(relative_unit.clone(), layout_identity(&unit)?);
+                        layout.modern_unit_paths.push(relative_unit);
+                    } else {
+                        layout.unknown.push(relative_unit);
                     }
                 }
                 if !has_modern_unit {
-                    let Some(name) = package.file_name().and_then(|name| name.to_str()) else {
-                        continue;
-                    };
-                    if has_legacy_marker && legacy_build_script_shape(name) {
-                        layout.legacy.push(PathBuf::from("build").join(name));
-                    }
+                    // An empty or unusable package directory is not modern proof.
+                    layout.unknown.push(relative);
                 }
             }
         }
@@ -2716,19 +2771,27 @@ pub(crate) fn inspect_profile_layout(profile_root: &Path) -> Result<ProfileLayou
             ));
         }
     }
+    layout.modern_unit_paths.sort();
+    layout.legacy.sort();
+    layout.unknown.sort();
     Ok(layout)
 }
 
-/// Accept a mixed profile only when it also contains at least one modern whole
-/// unit. A pure old-toolchain profile and a profile with legacy leftovers but
-/// no modern units remain refused exactly as before.
+/// Accept a mixed profile only when it also contains at least one positively
+/// evidenced modern whole unit and no unrecognized build entries. A pure
+/// old-toolchain profile remains refused exactly as before.
 pub(crate) fn classify_profile_layout(profile_root: &Path) -> Result<ProfileLayout, PlanError> {
-    let layout = inspect_profile_layout(profile_root)?;
-    if layout.modern_units == 0 && !layout.legacy.is_empty() {
+    let mut layout = inspect_profile_layout(profile_root)?;
+    if layout.legacy.is_empty() {
+        layout.kind = ProfileKind::Modern;
+        return Ok(layout);
+    }
+    if layout.modern_unit_paths.is_empty() {
         return Err(PlanError::new(
             "layout",
             format!(
-                "profile {} contains legacy {}; only Cargo {} modern whole units are accepted",
+                "profile {} contains legacy {} but no positively evidenced modern whole unit; only \
+                 Cargo {} modern whole units are accepted",
                 profile_root.display(),
                 layout
                     .legacy
@@ -2740,11 +2803,172 @@ pub(crate) fn classify_profile_layout(profile_root: &Path) -> Result<ProfileLayo
             ),
         ));
     }
+    if !layout.unknown.is_empty() {
+        return Err(PlanError::new(
+            "layout",
+            format!(
+                "profile {} contains recognized legacy content and modern units but also \
+                 unrecognized build entries ({}); refusing a mixed layout that is not unambiguous",
+                profile_root.display(),
+                layout
+                    .unknown
+                    .iter()
+                    .map(|path| path.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ));
+    }
+    layout.kind = ProfileKind::Mixed;
     Ok(layout)
 }
 
 pub(crate) fn reject_legacy_layout(profile_root: &Path) -> Result<(), PlanError> {
     classify_profile_layout(profile_root).map(|_| ())
+}
+
+pub(crate) fn layout_identity(path: &Path) -> Result<LayoutIdentity, PlanError> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        PlanError::new(
+            "io",
+            format!("cannot inspect layout entry {}: {error}", path.display()),
+        )
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(PlanError::new(
+            "layout",
+            format!("layout entry {} is a symlink", path.display()),
+        ));
+    }
+    if metadata.is_dir() {
+        directory_identity_of(path)
+            .map(LayoutIdentity::Directory)
+            .map_err(|error| {
+                PlanError::new(
+                    "layout",
+                    format!(
+                        "cannot identify layout directory {}: {error}",
+                        path.display()
+                    ),
+                )
+            })
+    } else if metadata.is_file() {
+        identity_of(path)
+            .map(LayoutIdentity::File)
+            .map_err(|error| {
+                PlanError::new(
+                    "layout",
+                    format!("cannot identify layout file {}: {error}", path.display()),
+                )
+            })
+    } else {
+        Err(PlanError::new(
+            "layout",
+            format!("layout entry {} is not a file or directory", path.display()),
+        ))
+    }
+}
+
+fn has_unit_hash_child(directory: &Path) -> Result<bool, PlanError> {
+    for entry in read_dir_sorted(directory)? {
+        let metadata = fs::symlink_metadata(&entry).map_err(|error| {
+            PlanError::new("io", format!("cannot inspect {}: {error}", entry.display()))
+        })?;
+        if !metadata.file_type().is_symlink()
+            && metadata.is_dir()
+            && entry
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_unit_hash)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Recognize only actual legacy build-script directory shapes.
+///
+/// A bare `out/` is not enough: modern package names are arbitrary, so that
+/// alone could misclassify a modern package directory. A compile directory must
+/// carry the direct `build-script-build` executable; a run directory must carry
+/// Cargo's `output`/`root-output` pair with an `out` directory.
+fn has_strong_legacy_build_markers(directory: &Path) -> Result<bool, PlanError> {
+    let mut compile = false;
+    let mut output = false;
+    let mut root_output = false;
+    let mut out = false;
+    for entry in read_dir_sorted(directory)? {
+        let Some(name) = entry.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let metadata = fs::symlink_metadata(&entry).map_err(|error| {
+            PlanError::new("io", format!("cannot inspect {}: {error}", entry.display()))
+        })?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        match (name, metadata.is_dir(), metadata.is_file()) {
+            ("build-script-build", _, true) => compile = true,
+            ("output", _, true) => output = true,
+            ("root-output", _, true) => root_output = true,
+            ("out", true, _) => out = true,
+            _ => {}
+        }
+    }
+    Ok(compile || (output && root_output && out))
+}
+
+/// Positive modern evidence: a real fingerprint directory with at least one
+/// parseable JSON object and a real output/run directory. A bare hash-shaped
+/// directory is never admitted as modern proof.
+fn is_positive_modern_unit(unit: &Path) -> Result<bool, PlanError> {
+    let fingerprint = unit.join("fingerprint");
+    let metadata = match fs::symlink_metadata(&fingerprint) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(PlanError::new(
+                "io",
+                format!("cannot inspect {}: {error}", fingerprint.display()),
+            ));
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Ok(false);
+    }
+    let mut has_json = false;
+    for entry in read_dir_sorted(&fingerprint)? {
+        let Some(name) = entry.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".json") {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&entry).map_err(|error| {
+            PlanError::new("io", format!("cannot inspect {}: {error}", entry.display()))
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            continue;
+        }
+        let bytes = read_limited(&entry, MAX_FINGERPRINT_JSON_BYTES)?;
+        if let Ok(serde_json::Value::Object(_)) =
+            serde_json::from_slice::<serde_json::Value>(&bytes)
+        {
+            has_json = true;
+            break;
+        }
+    }
+    if !has_json {
+        return Ok(false);
+    }
+    let has_output = ["out", "run"].iter().any(|name| {
+        let path = unit.join(name);
+        fs::symlink_metadata(path)
+            .map(|metadata| !metadata.file_type().is_symlink() && metadata.is_dir())
+            .unwrap_or(false)
+    });
+    Ok(has_output)
 }
 
 /// Whether a top-level `build/` entry has the exact legacy build-script shape
@@ -3265,11 +3489,9 @@ fn scan_units(context: &ScanContext<'_>) -> Result<Vec<UnitDraft>, PlanError> {
                 .to_owned();
             if !is_unit_hash(&hash) {
                 // A legacy `build/<name>-<hash>` directory means the profile is
-                // not the pure modern shape this trial accepts.
-                if hash
-                    .rsplit_once('-')
-                    .is_some_and(|(_, suffix)| is_unit_hash(suffix))
-                {
+                // not the pure modern shape this trial accepts. Recognition is
+                // shared with the profile classifier so both paths agree.
+                if legacy_build_script_shape(&hash) {
                     return Err(PlanError::new(
                         "layout",
                         format!(
@@ -5224,7 +5446,7 @@ fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, PlanError> {
     Ok(bytes)
 }
 
-fn same_file_bytes(left: &Path, right: &Path) -> io::Result<bool> {
+pub(crate) fn same_file_bytes(left: &Path, right: &Path) -> io::Result<bool> {
     let left_meta = fs::symlink_metadata(left)?;
     let right_meta = fs::symlink_metadata(right)?;
     if left_meta.file_type().is_symlink()
@@ -7024,6 +7246,32 @@ crate/src/lib.rs:
         );
     }
 
+    fn write_positive_modern_unit(profile: &Path, package: &str, hash: &str) {
+        let unit = profile.join("build").join(package).join(hash);
+        fs::create_dir_all(unit.join("fingerprint")).unwrap();
+        fs::create_dir_all(unit.join("out")).unwrap();
+        fs::write(
+            unit.join("fingerprint").join(format!("lib-{package}.json")),
+            serde_json::json!({
+                "rustc": 1,
+                "features": "[]",
+                "target": 1,
+                "profile": 1,
+                "path": 1,
+                "deps": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn write_legacy_run_dir(profile: &Path, package: &str, hash: &str) {
+        let unit = profile.join("build").join(format!("{package}-{hash}"));
+        fs::create_dir_all(unit.join("out")).unwrap();
+        fs::write(unit.join("output"), b"fixture output").unwrap();
+        fs::write(unit.join("root-output"), b"fixture root output").unwrap();
+    }
+
     #[test]
     fn invalid_or_legacy_layout_is_rejected_before_planning() {
         let dir = TempDir::new().unwrap();
@@ -7037,7 +7285,7 @@ crate/src/lib.rs:
     fn pure_legacy_build_script_layout_is_rejected() {
         let dir = TempDir::new().unwrap();
         let profile = dir.path();
-        fs::create_dir_all(profile.join("build/app-0123456789abcdef/out")).unwrap();
+        write_legacy_run_dir(profile, "app", "0123456789abcdef");
         let error = classify_profile_layout(profile).unwrap_err();
         assert_eq!(error.kind(), "layout");
         assert!(
@@ -7052,13 +7300,13 @@ crate/src/lib.rs:
         let profile = dir.path();
         fs::create_dir_all(profile.join("deps")).unwrap();
         fs::create_dir_all(profile.join(".fingerprint")).unwrap();
-        fs::create_dir_all(profile.join("build/app/0123456789abcdef")).unwrap();
-        fs::create_dir_all(profile.join("build/app-fedcba9876543210/out")).unwrap();
-        fs::create_dir_all(profile.join("build/app-bbbbbbbbbbbbbbbb/unknown")).unwrap();
+        write_positive_modern_unit(profile, "app", "0123456789abcdef");
+        write_legacy_run_dir(profile, "app", "fedcba9876543210");
         fs::create_dir_all(profile.join("incremental/app-abc123")).unwrap();
 
-        let layout = inspect_profile_layout(profile).unwrap();
-        assert_eq!(layout.modern_units, 1);
+        let layout = classify_profile_layout(profile).unwrap();
+        assert_eq!(layout.kind, ProfileKind::Mixed);
+        assert_eq!(layout.modern_unit_paths.len(), 1);
         assert_eq!(layout.legacy.len(), 3, "{layout:?}");
         for legacy in ["deps", ".fingerprint", "build/app-fedcba9876543210"] {
             assert!(
@@ -7066,12 +7314,6 @@ crate/src/lib.rs:
                 "missing recognized legacy {legacy}: {layout:?}"
             );
         }
-        assert!(
-            !layout
-                .legacy
-                .contains(&PathBuf::from("build/app-bbbbbbbbbbbbbbbb")),
-            "an unmarked hash-shaped build entry must not be guessed legacy: {layout:?}"
-        );
         assert!(
             !layout
                 .legacy
@@ -7083,13 +7325,46 @@ crate/src/lib.rs:
     }
 
     #[test]
+    fn mixed_profile_rejects_unmarked_and_out_only_hash_shapes() {
+        for child in ["unknown", "out"] {
+            let dir = TempDir::new().unwrap();
+            let profile = dir.path();
+            fs::create_dir_all(profile.join("deps")).unwrap();
+            fs::create_dir_all(profile.join(".fingerprint")).unwrap();
+            write_positive_modern_unit(profile, "app", "0123456789abcdef");
+            fs::create_dir_all(profile.join("build/app-bbbbbbbbbbbbbbbb").join(child)).unwrap();
+            let error = classify_profile_layout(profile).unwrap_err();
+            assert_eq!(error.kind(), "layout");
+            assert!(
+                error.to_string().contains("build/app-bbbbbbbbbbbbbbbb"),
+                "{child}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_hash_shaped_directory_is_not_modern_evidence() {
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path();
+        fs::create_dir_all(profile.join("deps")).unwrap();
+        fs::create_dir_all(profile.join("build/app/0123456789abcdef")).unwrap();
+        let error = classify_profile_layout(profile).unwrap_err();
+        assert_eq!(error.kind(), "layout");
+        assert!(
+            error.to_string().contains("no positively evidenced modern"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn modern_incremental_profile_is_not_classified_legacy() {
         let dir = TempDir::new().unwrap();
         let profile = dir.path();
-        fs::create_dir_all(profile.join("build/app/0123456789abcdef")).unwrap();
+        write_positive_modern_unit(profile, "app", "0123456789abcdef");
         fs::create_dir_all(profile.join("incremental/app-abc123")).unwrap();
         let layout = classify_profile_layout(profile).unwrap();
-        assert_eq!(layout.modern_units, 1);
+        assert_eq!(layout.kind, ProfileKind::Modern);
+        assert_eq!(layout.modern_unit_paths.len(), 1);
         assert!(layout.legacy.is_empty(), "{layout:?}");
     }
 

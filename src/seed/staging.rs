@@ -802,6 +802,9 @@ pub struct WholeTargetPlan {
     prune: Vec<PruneEntry>,
     timestamp_files: Vec<PathBuf>,
     cachedir_tag: FileIdentity,
+    /// Exact donor-minus-prune path set for a mixed-layout clone. A newer or
+    /// unexplained entry makes publication fail closed.
+    expected_retained: Option<BTreeSet<PathBuf>>,
 }
 
 impl WholeTargetPlan {
@@ -989,7 +992,21 @@ impl WholeTargetPlan {
             prune,
             timestamp_files,
             cachedir_tag,
+            expected_retained: None,
         })
+    }
+
+    /// Bind the mixed-layout clone to the exact retained path set captured at
+    /// planning time. Pure-modern plans leave this absent.
+    #[must_use]
+    pub fn with_expected_retained(mut self, expected: BTreeSet<PathBuf>) -> Self {
+        self.expected_retained = Some(expected);
+        self
+    }
+
+    #[must_use]
+    pub fn expected_retained(&self) -> Option<&BTreeSet<PathBuf>> {
+        self.expected_retained.as_ref()
     }
 
     #[must_use]
@@ -2040,6 +2057,9 @@ fn stage_whole_target_inner(
         &prune_dirs,
         &prune_files,
     )?;
+    if let Some(expected) = plan.expected_retained() {
+        verify_whole_retained_paths(&clone_root, expected)?;
+    }
 
     let tick = assign_whole_tree_timestamps(plan, &clone_path, timestamps)?;
 
@@ -2233,6 +2253,56 @@ fn is_whole_pruned(
             .filter(|parent| !parent.as_os_str().is_empty());
     }
     false
+}
+
+/// Verify the post-prune clone contains exactly the retained path set captured
+/// before the clone. Any added or missing entry is unexplained residual state.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn verify_whole_retained_paths(
+    root: &CheckedParent,
+    expected: &BTreeSet<PathBuf>,
+) -> Result<(), StageError> {
+    let mut actual = BTreeSet::new();
+    collect_whole_retained_paths(root, Path::new(""), &mut actual)?;
+    if let Some(extra) = actual.difference(expected).next() {
+        return Err(refused(&root.path().join(extra), Refusal::UnexpectedEntry));
+    }
+    if let Some(missing) = expected.difference(&actual).next() {
+        return Err(refused(
+            &root.path().join(missing),
+            Refusal::UnexpectedEntry,
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn collect_whole_retained_paths(
+    parent: &CheckedParent,
+    relative: &Path,
+    actual: &mut BTreeSet<PathBuf>,
+) -> Result<(), StageError> {
+    for name in parent
+        .list_names()
+        .map_err(|source| staging_io("read retained tree", parent.path(), source))?
+    {
+        let child = relative.join(&name);
+        actual.insert(child.clone());
+        let snapshot = parent.child_snapshot(&name).map_err(|source| {
+            staging_io("inspect retained entry", &parent.path().join(&name), source)
+        })?;
+        if snapshot.kind == ChildKind::Directory {
+            let child_parent = parent.open_child(&name, None).map_err(|source| {
+                staging_io(
+                    "open retained directory",
+                    &parent.path().join(&name),
+                    source,
+                )
+            })?;
+            collect_whole_retained_paths(&child_parent, &child, actual)?;
+        }
+    }
+    Ok(())
 }
 
 /// Compare every retained donor entry with the cloned entry.
@@ -4517,6 +4587,45 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn whole_target_expected_retained_set_is_exact() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root_path = temp.path().join("clone");
+        fs::create_dir_all(root_path.join("d")).unwrap();
+        fs::write(root_path.join("a"), b"a").unwrap();
+        fs::write(root_path.join("d/f"), b"f").unwrap();
+        let root = CheckedParent::open(
+            &root_path,
+            directory_identity_of(&root_path).unwrap(),
+            "test tree",
+        )
+        .unwrap();
+        let expected =
+            BTreeSet::from([PathBuf::from("a"), PathBuf::from("d"), PathBuf::from("d/f")]);
+        verify_whole_retained_paths(&root, &expected).unwrap();
+
+        fs::write(root_path.join("extra"), b"extra").unwrap();
+        assert!(matches!(
+            verify_whole_retained_paths(&root, &expected),
+            Err(StageError::Refused {
+                reason: Refusal::UnexpectedEntry,
+                ..
+            })
+        ));
+        fs::remove_file(root_path.join("extra")).unwrap();
+
+        let mut missing = expected.clone();
+        missing.insert(PathBuf::from("missing"));
+        assert!(matches!(
+            verify_whole_retained_paths(&root, &missing),
+            Err(StageError::Refused {
+                reason: Refusal::UnexpectedEntry,
+                ..
+            })
+        ));
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
