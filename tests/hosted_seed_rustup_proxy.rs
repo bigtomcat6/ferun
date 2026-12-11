@@ -210,10 +210,15 @@ fn installed_rustup_proxy_selects_the_worktree_pin_and_refuses_the_old_pin() {
     assert_pinned_cargo(&modern, MODERN_VERSION);
     assert_pinned_cargo(&old, OLD_VERSION);
     let ferun = hosted_binary();
+    // G1 requires a genuine installed proxy. Provision the official installer
+    // into this case's disposable CARGO_HOME before discovery so the evidence
+    // is a real `$CARGO_HOME/bin/cargo` <-> `rustup` object, never a relaxed
+    // same-binary shortcut and never a dependency on the runner image.
+    let install_root = provision_official_rustup(&volume, &modern, &old);
 
     let mut root_dir = tempfile::Builder::new()
         .prefix("ferun-hosted-seed-rustup-")
-        .tempdir_in(&volume)
+        .tempdir_in(&install_root)
         .unwrap_or_else(|error| {
             panic!(
                 "create disposable fixture under {}: {error}",
@@ -228,7 +233,7 @@ fn installed_rustup_proxy_selects_the_worktree_pin_and_refuses_the_old_pin() {
         );
     }
     let root = fs::canonicalize(root_dir.path()).expect("canonicalize fixture root");
-    let installed = InstalledRustup::discover();
+    let installed = InstalledRustup::discover(&install_root);
     let shape = installed.prove_proxy_shape();
     eprintln!(
         "hosted_seed_rustup: real installed proxy {} is a {shape}",
@@ -268,15 +273,128 @@ struct InstalledRustup {
     cargo: PathBuf,
 }
 
+/// Install the official rustup distribution into a fresh, disposable
+/// `$CARGO_HOME` under the fixture volume, then bless its real `cargo` proxy
+/// by running `rustup default` against the already-installed toolchains.
+///
+/// Only the official installer is downloaded (no package manager, no user
+/// Cargo home, no global settings), and everything lives under the caller's
+/// fixture volume so the case remains disposable. The `cargo` and `rustup`
+/// entries in `$CARGO_HOME/bin` are created by the official installer itself;
+/// this function never fabricates a symlink to prove the shape.
+fn provision_official_rustup(volume: &Path, modern: &Path, old: &Path) -> PathBuf {
+    let install_root = volume.join(format!("ferun-rustup-install-{}", std::process::id()));
+    if install_root.exists() {
+        fs::remove_dir_all(&install_root).unwrap_or_else(|error| {
+            panic!(
+                "clear previous rustup install {}: {error}",
+                install_root.display()
+            )
+        });
+    }
+    fs::create_dir_all(&install_root)
+        .unwrap_or_else(|error| panic!("create {}: {error}", install_root.display()));
+    let script = install_root.join("rustup-init.sh");
+    let installer = common::command("/usr/bin/curl")
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--retry",
+            "3",
+            "https://sh.rustup.rs",
+            "--output",
+        ])
+        .arg(&script)
+        .status()
+        .unwrap_or_else(|error| panic!("download official rustup installer: {error}"));
+    assert!(
+        installer.success(),
+        "download official rustup installer failed"
+    );
+    let status = common::command("/bin/sh")
+        .arg(&script)
+        .args(["-y", "--profile", "minimal", "--no-modify-path"])
+        .env("CARGO_HOME", &install_root)
+        .env("RUSTUP_HOME", install_root.join("rustup"))
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .status()
+        .unwrap_or_else(|error| panic!("run official rustup installer: {error}"));
+    assert!(status.success(), "official rustup installer failed");
+    let rustup = install_root.join("bin/rustup");
+    let cargo = install_root.join("bin/cargo");
+    assert!(
+        rustup.is_file(),
+        "official installer did not create {}",
+        rustup.display()
+    );
+    assert!(
+        real_cargo_proxy(&rustup).is_some(),
+        "official installer created no cargo proxy next to {}",
+        rustup.display()
+    );
+    // Bless the real proxy with the already-provisioned toolchains so later
+    // seed phases can resolve pins without downloading more.
+    let toolchains = install_root.join("rustup/toolchains");
+    for source in [modern, old] {
+        let name = source
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .unwrap_or_else(|| panic!("toolchain name for {}", source.display()));
+        let destination = toolchains.join(name);
+        if !destination.exists() {
+            copy_toolchain(source, &destination);
+        }
+    }
+    let modern_name = modern
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .expect("modern toolchain name");
+    let old_name = old
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .expect("old toolchain name");
+    for name in [modern_name, old_name] {
+        let status = common::command(&rustup)
+            .args(["toolchain", "link", name, "--force"])
+            .arg(toolchains.join(name))
+            .env("CARGO_HOME", &install_root)
+            .env("RUSTUP_HOME", install_root.join("rustup"))
+            .status()
+            .unwrap_or_else(|error| panic!("link toolchain {name}: {error}"));
+        assert!(status.success(), "rustup toolchain link {name} failed");
+    }
+    // Prove the blessed proxy resolves each pinned toolchain.
+    for (name, expected) in [(modern_name, MODERN_VERSION), (old_name, OLD_VERSION)] {
+        let output = common::command(&cargo)
+            .args(["+", name, "--version"])
+            .env("CARGO_HOME", &install_root)
+            .env("RUSTUP_HOME", install_root.join("rustup"))
+            .output()
+            .unwrap_or_else(|error| panic!("run {cargo:?} +{name} --version: {error}"));
+        assert!(
+            output.status.success(),
+            "provisioned proxy failed for +{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.starts_with(&format!("cargo {expected} ")),
+            "provisioned proxy +{name} reports {text:?}"
+        );
+    }
+    // The fixture resolves its installed proxy from these variables.
+    install_root
+}
+
 impl InstalledRustup {
     fn prove_proxy_shape(&self) -> &'static str {
-        if self.cargo == self.rustup {
-            // Some runner distributions install rustup without a same-inode
-            // `cargo` proxy beside it. The fixture still exercises the real
-            // rustup binary and creates its own symlink/hardlink proxies, so
-            // report the shape honestly instead of failing the hosted run.
-            return "rustup-only";
-        }
         let metadata = fs::symlink_metadata(&self.cargo)
             .unwrap_or_else(|error| panic!("stat {}: {error}", self.cargo.display()));
         let rustup_metadata = fs::metadata(&self.rustup)
@@ -300,13 +418,23 @@ impl InstalledRustup {
         }
     }
 
-    fn discover() -> Self {
-        let rustup = locate_rustup();
-        let cargo = real_cargo_proxy(&rustup).unwrap_or_else(|| rustup.clone());
+    fn discover(preferred_cargo_home: &Path) -> Self {
+        let rustup = locate_rustup(preferred_cargo_home);
+        // G1 requires a genuinely installed `$CARGO_HOME/bin/cargo` proxy that
+        // is the same object as `rustup` (symlink or hard link). There is no
+        // relaxed rustup-only fallback: a runner that lacks the proxy must
+        // provision a genuine official rustup installation into the
+        // disposable fixture's own CARGO_HOME (see provision_into).
+        let cargo = real_cargo_proxy(&rustup).unwrap_or_else(|| {
+            panic!(
+                "the hosted runner must expose the actual installed $CARGO_HOME/bin/cargo \
+                 rustup proxy for the end-to-end install case; run the disposable \
+                 provisioning step and point CARGO_HOME/bin at it"
+            )
+        });
         eprintln!(
-            "hosted_seed_rustup: using the runner's installed rustup {} (cargo proxy {})",
-            rustup.display(),
-            if cargo == rustup { "absent" } else { "present" }
+            "hosted_seed_rustup: using the runner's installed proxy {}",
+            cargo.display()
         );
         InstalledRustup { rustup, cargo }
     }
@@ -534,22 +662,29 @@ struct Isolated {
     rustup_home: PathBuf,
 }
 
-fn locate_rustup() -> PathBuf {
-    let mut candidates = Vec::new();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+fn locate_rustup(preferred_cargo_home: &Path) -> PathBuf {
+    // Prefer the explicitly provisioned CARGO_HOME (the disposable official
+    // installation) before HOME or PATH, so the proven proxy is the one this
+    // fixture provisioned rather than an unrelated runner binary.
+    let mut ordered = vec![preferred_cargo_home.join("bin/rustup")];
     if let Some(cargo_home) = std::env::var_os("CARGO_HOME").map(PathBuf::from) {
-        candidates.push(cargo_home.join("bin/rustup"));
+        ordered.push(cargo_home.join("bin/rustup"));
     }
-    if let Some(home) = &home {
-        candidates.push(home.join(".cargo/bin/rustup"));
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        ordered.push(home.join(".cargo/bin/rustup"));
     }
     if let Some(path) = std::env::var_os("PATH") {
         for directory in std::env::split_paths(&path) {
-            candidates.push(directory.join("rustup"));
+            ordered.push(directory.join("rustup"));
         }
     }
-    candidates.sort();
-    candidates.dedup();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut candidates = Vec::new();
+    for candidate in ordered {
+        if seen.insert(candidate.clone()) {
+            candidates.push(candidate);
+        }
+    }
     // Prefer a directory that already carries the installed cargo proxy.
     for candidate in &candidates {
         if candidate.file_name() == Some(OsStr::new("rustup"))

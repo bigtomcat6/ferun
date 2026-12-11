@@ -145,6 +145,18 @@ printf '%s\n' '== cargo clippy --all-targets -- -D warnings'
 printf '%s\n' '== cargo test --locked --no-fail-fast'
 "$harness_cargo" test --locked --no-fail-fast
 
+# Prove the modern build-space fixture measured the exact explicit producer,
+# not the ambient runner. The test prints the identity; a missing or different
+# line is a hard failure, so a beta lane cannot silently fall back to 1.100.1.
+printf '%s\n' '== assert modern build-space fixture used the explicit producer'
+identity_log="$RUNNER_TEMP/modern-build-space-identity.txt"
+"$harness_cargo" test --locked --test build_space_manager \
+  macos_modern_complete_lock_profile_keeps_debug_info_and_refuses_mutation \
+  -- --nocapture 2>&1 | tee "$identity_log"
+grep -F "modern complete-lock fixture Cargo: $cargo (" "$identity_log"
+grep -F "explicit=true" "$identity_log"
+grep -F "MODERN_CARGO_IDENTITY=cargo $expected " "$identity_log"
+
 printf '%s\n' '== explicit hosted seed fixture'
 "$harness_cargo" test --locked --test hosted_seed_env -- --ignored --nocapture
 

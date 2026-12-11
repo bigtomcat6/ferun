@@ -707,22 +707,7 @@ fn cargo_program_from_env() -> PathBuf {
 /// the real protocol on disk after the build, so a version that lands on a
 /// different boundary fails loudly instead of silently changing coverage.
 pub fn installed_cargo(kind: CargoLockEra) -> Result<Option<PathBuf>, String> {
-    if let Some(path) = env::var_os(kind.override_variable()) {
-        let path = PathBuf::from(path);
-        if !path.is_file() {
-            return Err(format!(
-                "{}={} is not a Cargo binary",
-                kind.override_variable(),
-                path.display()
-            ));
-        }
-        // A modern whole-unit fixture is only valid when the binary is in the
-        // product's exact stable supported list. The explicit variable is not a
-        // version bypass: beta/unknown binaries are refused here exactly as the
-        // product refuses them.
-        if kind.is_modern_complete() {
-            validate_modern_cargo(&path)?;
-        }
+    if let Some(path) = explicit_cargo(kind)? {
         return Ok(Some(path));
     }
     let home = env::var_os("RUSTUP_HOME")
@@ -760,6 +745,116 @@ pub fn installed_cargo(kind: CargoLockEra) -> Result<Option<PathBuf>, String> {
     }
     candidates.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
     Ok(candidates.into_iter().next().map(|(_, path)| path))
+}
+
+/// The explicit fixture binary named by the era's override variable, if set.
+///
+/// The explicit variable always wins over the ambient runner, so a hosted lane
+/// that pins the exact producer cannot silently measure a different installed
+/// Cargo. It is not a version bypass: a modern whole-unit fixture must still
+/// be in the product's exact stable supported list, and the observed identity
+/// is reported by [`select_cargo`].
+pub fn explicit_cargo(kind: CargoLockEra) -> Result<Option<PathBuf>, String> {
+    let Some(path) = env::var_os(kind.override_variable()) else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(path);
+    if !path.is_file() {
+        return Err(format!(
+            "{}={} is not a Cargo binary",
+            kind.override_variable(),
+            path.display()
+        ));
+    }
+    if kind.is_modern_complete() {
+        validate_modern_cargo(&path)?;
+    } else if let Some((major, minor, _)) = cargo_version_text(&cargo_text(&path)?)
+        && !kind.accepts(major, minor)
+    {
+        return Err(format!(
+            "{}={} does not produce {} lock evidence; observed {}",
+            kind.override_variable(),
+            path.display(),
+            kind.description(),
+            cargo_text(&path)?.trim()
+        ));
+    }
+    Ok(Some(path))
+}
+
+/// The validated selected Cargo and its exact `cargo --version` identity line.
+#[derive(Debug, Clone)]
+pub struct SelectedCargo {
+    pub path: PathBuf,
+    pub identity: String,
+    /// `true` when the explicit override variable selected this binary.
+    pub explicit: bool,
+}
+
+impl SelectedCargo {
+    /// The exact identity token (`1.100.1`, `1.101.0`, ...).
+    pub fn token(&self) -> Option<&str> {
+        modern_cargo_token(&self.identity)
+    }
+}
+
+/// Select the producer for one era and return its exact observed identity.
+///
+/// Order: the explicit override variable first (always honored and validated),
+/// then the runner's own Cargo, then the newest installed toolchain. Callers
+/// assert the returned identity so a hosted lane proves it measured the exact
+/// producer it pinned.
+pub fn select_cargo_checked(kind: CargoLockEra) -> Result<SelectedCargo, String> {
+    if let Some(path) = explicit_cargo(kind)? {
+        let identity = cargo_text(&path)?;
+        return Ok(SelectedCargo {
+            path,
+            identity,
+            explicit: true,
+        });
+    }
+    let runner = cargo_program_from_env();
+    if let Ok(identity) = cargo_text(&runner) {
+        if kind.is_modern_complete() {
+            if modern_cargo_token(&identity)
+                .is_some_and(ferun::cargo_version::is_supported_cargo_version)
+            {
+                return Ok(SelectedCargo {
+                    path: runner,
+                    identity,
+                    explicit: false,
+                });
+            }
+        } else if let Some((major, minor, _)) = cargo_version_text(&identity)
+            && kind.accepts(major, minor)
+        {
+            return Ok(SelectedCargo {
+                path: runner,
+                identity,
+                explicit: false,
+            });
+        }
+    }
+    if let Some(path) = installed_cargo(kind)? {
+        let identity = cargo_text(&path)?;
+        return Ok(SelectedCargo {
+            path,
+            identity,
+            explicit: false,
+        });
+    }
+    Err(format!(
+        "no Cargo producing {} lock evidence is available: the runner uses {} and no matching \
+         rustup toolchain was found. Point {} at a real Cargo binary to run this fixture.",
+        kind.description(),
+        runner.display(),
+        kind.override_variable()
+    ))
+}
+
+fn cargo_text(cargo: &Path) -> Result<String, String> {
+    let output = runner_output(cargo)?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// The exact `cargo --version` identity token from real Cargo stdout.
@@ -890,31 +985,7 @@ impl CargoLockEra {
 /// The runner's own Cargo when it satisfies the requested era, else the
 /// newest installed Cargo that does.
 pub fn select_cargo(kind: CargoLockEra) -> Result<PathBuf, String> {
-    let runner = cargo_program_from_env();
-    if let Ok(output) = runner_output(&runner) {
-        let text = String::from_utf8_lossy(&output.stdout);
-        if kind.is_modern_complete() {
-            if modern_cargo_token(&text)
-                .is_some_and(ferun::cargo_version::is_supported_cargo_version)
-            {
-                return Ok(runner);
-            }
-        } else if let Some((major, minor, _)) = cargo_version_text(&text)
-            && kind.accepts(major, minor)
-        {
-            return Ok(runner);
-        }
-    }
-    if let Some(path) = installed_cargo(kind)? {
-        return Ok(path);
-    }
-    Err(format!(
-        "no Cargo producing {} lock evidence is available: the runner uses {} and no matching \
-         rustup toolchain was found. Point {} at a real Cargo binary to run this fixture.",
-        kind.description(),
-        runner.display(),
-        kind.override_variable()
-    ))
+    select_cargo_checked(kind).map(|selected| selected.path)
 }
 
 fn runner_output(cargo: &Path) -> Result<Output, String> {

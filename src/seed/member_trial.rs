@@ -3824,6 +3824,11 @@ fn scan_unit(
     raw_sources.sort();
     raw_sources.dedup();
     raw_sources = canonicalize_source_set(raw_sources, REASON_STALE_SOURCE, &mut unit.failure);
+    // A raw `.d` prerequisite may be an absolute donor source path, generated
+    // output, or a proxy/alias spelling. Only the Cargo-observed inputs below
+    // decide admission: the encoded dep-info and the package inventory. Raw
+    // `.d` is a diagnostic record here, so it is intentionally not a second
+    // admission gate.
     let mut raw_targets = Vec::new();
     for target in &raw_union.targets {
         let resolved = if target.is_absolute() {
@@ -3902,20 +3907,37 @@ fn scan_unit(
             // Cargo keeps an absolute path verbatim in its encoded dep-info.
             // After relocation Cargo will stat that donor object, not the
             // recipient copy, so a later recipient edit could stay Fresh
-            // forever. Any absolute in-worktree path is such a donor path, even
-            // when it also names a generated file under the target; the unit is
-            // omitted rather than claiming freshness Cargo cannot invalidate.
-            // Absolute shared paths outside the worktree (registry/git sources)
-            // are immutable terminals and stay admissible.
-            let donor_absolute = path.is_absolute() && path.starts_with(context.donor_worktree);
-            if donor_absolute {
+            // forever. The exclusion is checked twice and fails closed:
+            //
+            // * the original spelling, for a plainly absolute donor path; and
+            // * the resolved canonical object, so an alias or symlink spelling
+            //   (`/var` -> `/private/var`, a scratch alias, or a bound path)
+            //   that names a donor file is still refused.
+            //
+            // A relative entry that resolves to a donor file is also refused:
+            // that is the same non-portable evidence in a different coordinate
+            // space. Absolute shared paths outside the worktree (registry/git
+            // sources) are immutable terminals and stay admissible.
+            let spelled_donor = path.is_absolute() && path.starts_with(context.donor_worktree);
+            // Only an absolute entry can be a donor-bound alias. A relative
+            // package/workspace path is normally resolved to an absolute
+            // in-worktree object and must stay admissible.
+            let resolved_donor = path.is_absolute()
+                && resolved
+                    .as_ref()
+                    .is_ok_and(|resolved| resolved.starts_with(context.donor_worktree));
+            let donor_path = match &resolved {
+                Ok(resolved) => resolved.clone(),
+                Err(_) => path.clone(),
+            };
+            if spelled_donor || resolved_donor {
                 unit.failure.get_or_insert_with(|| {
                     (
                         REASON_UNVERIFIED,
                         format!(
                             "encoded dep-info keeps absolute donor path {}; Cargo would compare \
                              the donor object after relocation instead of the recipient copy",
-                            path.display()
+                            donor_path.display()
                         ),
                     )
                 });
@@ -3940,6 +3962,10 @@ fn scan_unit(
     internal_sources.dedup();
     internal_sources =
         canonicalize_source_set(internal_sources, REASON_STALE_SOURCE, &mut unit.failure);
+    // The per-entry check above already rejects an absolute/alias spelling
+    // whose resolved object lives under the donor. Do not reject relative
+    // entries merely because their canonical in-worktree object is absolute:
+    // that is the normal package/workspace-relative source set.
     if encoded.is_some() && internal_sources != raw_sources {
         unit.failure.get_or_insert_with(|| {
             (
@@ -7392,6 +7418,12 @@ crate/src/lib.rs:
                     "--target-dir",
                 ])
                 .arg(recipient.join("target"))
+                // Keep the caller's toolchain selection (for example a pinned
+                // direct Cargo with its RUSTC/RUSTDOC siblings) while isolating
+                // HOME and CARGO_HOME so no developer Cargo config or wrapper
+                // leak in. The fixture's `command` already scrubs build
+                // overrides; HOME/CARGO_HOME are re-pinned here.
+                .env("HOME", build_home)
                 .env("CARGO_HOME", build_home)
                 .env("CARGO_CACHE_RUSTC_INFO", "0")
                 .env("CARGO_NET_OFFLINE", "true")
@@ -7635,6 +7667,18 @@ crate/src/lib.rs:
                 }
             }
             Ok(())
+        }
+
+        /// Return the macOS `/var` alias spelling of a canonical
+        /// `/private/var/...` path, when the host really has that alias.
+        fn alternate_absolute_spelling(path: &Path) -> Option<PathBuf> {
+            let alias = Path::new("/var");
+            let real = fs::canonicalize(alias).ok()?;
+            if real == alias {
+                return None;
+            }
+            let relative = path.strip_prefix(&real).ok()?;
+            Some(alias.join(relative))
         }
 
         /// Rewrite the absolute donor-target prefix in every raw rustc `.d`
@@ -8198,6 +8242,13 @@ crate/src/lib.rs:
             let rewrite_recipient = temp.path().join("rewrite-recipient");
             copy_tree(&donor, &rewrite_donor).unwrap();
             copy_without_target(&donor, &rewrite_recipient).unwrap();
+            // Capture the live donor spellings before the main sequence removes
+            // it; the synthetic control below is deliberately built from that
+            // captured evidence and must not need the donor afterwards.
+            let source_root = format!("{}/", fs::canonicalize(&donor).unwrap().display());
+            let source_root_lexical = format!("{}/", donor.display());
+            let rewrite_root = fs::canonicalize(&rewrite_donor).unwrap();
+            let rewrite_prefix = format!("{}/", rewrite_root.display());
 
             // Real Cargo behavior for the actual admitted line. Both supported
             // lines run this same sequence:
@@ -8274,17 +8325,29 @@ crate/src/lib.rs:
                 "a donor README edit must not change recipient content"
             );
 
-            fs::remove_file(donor.join("README.md")).unwrap();
+            // Every value the final build could need from the donor was
+            // captured above (plan, inventory, original README, app unit id).
+            // Remove the ENTIRE donor worktree, not just its README: the
+            // recipient must have no dependency on any surviving donor path,
+            // and a recipient build that only works while the donor exists
+            // would be invalid.
+            fs::remove_dir_all(&donor).unwrap_or_else(|error| {
+                panic!("remove the entire donor {}: {error}", donor.display())
+            });
+            assert!(
+                fs::symlink_metadata(&donor).is_err(),
+                "the donor must be gone before the final recipient build"
+            );
             let donor_missing = build_recipient(&cargo, &build_home, &recipient);
             assert_eq!(
                 lib_fresh(&donor_missing, "app"),
                 Some(true),
-                "donor README disappearance must leave the recipient app Fresh: {donor_missing:?}"
+                "donor disappearance must leave the recipient app Fresh: {donor_missing:?}"
             );
             assert_eq!(
                 run_recipient_app(&recipient),
                 "recipient readme\n",
-                "donor README disappearance must leave the recipient build valid"
+                "donor disappearance must leave the recipient build valid"
             );
 
             // The product retains the absolute donor-path rejection itself,
@@ -8292,7 +8355,9 @@ crate/src/lib.rs:
             // copied app unit's encoded dep-info is rewritten so its absolute
             // README path names the new donor root; the planner must omit it as
             // `unverified`, never admit evidence Cargo cannot invalidate after
-            // relocation.
+            // relocation. The rewrite records the donor's ORIGINAL spelling
+            // before it is removed, so the copy's absolute path is still a
+            // donor-relative absolute path.
             let rewrite_metadata = self::metadata(&cargo, &rewrite_donor);
             let rewrite_environment: Vec<(OsString, OsString)> = std::env::vars_os().collect();
             let rewrite_scratch = TempDir::new().unwrap();
@@ -8318,27 +8383,48 @@ crate/src/lib.rs:
             let original = fs::read(&marker).expect("the encoded dep-info is readable");
             let mut synthetic =
                 decode_encoded_dep_info(&original).expect("the encoded dep-info decodes");
-            let source_root = format!("{}/", fs::canonicalize(&donor).unwrap().display());
-            let rewrite_root = fs::canonicalize(&rewrite_donor).unwrap();
-            let rewrite_prefix = format!("{}/", rewrite_root.display());
+            let mut absolute_donor = 0;
+            let mut alias_used = false;
             for (path_type, path) in &mut synthetic.files {
                 let text = path.to_string_lossy();
-                let rewritten = text.replace(&source_root, &rewrite_prefix);
+                let mut rewritten = text.into_owned();
+                for prefix in [&source_root, &source_root_lexical] {
+                    rewritten = rewritten.replace(prefix, &rewrite_prefix);
+                }
                 *path = PathBuf::from(rewritten);
                 // 1.100.1 already keeps an absolute in-worktree README path;
                 // a newer line spells the same alias package-relative. Both
-                // are valid producers, so promote the README input to the
-                // absolute spelling this targeted rejection must refuse.
+                // are valid producers, so promote the README input to an
+                // absolute donor-bound spelling. This control must be refused
+                // after resolution/alias mapping, not only when Cargo itself
+                // happened to spell it absolute.
                 if *path_type != 0 && !path.is_absolute() && path.ends_with("README.md") {
                     *path = rewrite_root.join("README.md");
                 }
+                if *path_type != 0 && path.is_absolute() {
+                    // On macOS, /var is the real alias for /private/var. Prefer
+                    // that spelling for the canonical control so the test proves
+                    // the check is on the resolved object, not the string.
+                    if let Some(aliased) = alternate_absolute_spelling(path) {
+                        *path = aliased;
+                        alias_used = true;
+                    }
+                    absolute_donor += 1;
+                }
             }
             assert!(
-                synthetic.files.iter().any(|(path_type, path)| {
-                    *path_type != 0 && path.is_absolute() && path.starts_with(&rewrite_root)
-                }),
-                "the copied fixture must provide an absolute input in its new root: {synthetic:?}"
+                absolute_donor > 0,
+                "the copied fixture must provide an absolute donor-bound input: {synthetic:?}"
             );
+            if alias_used {
+                assert!(
+                    synthetic
+                        .files
+                        .iter()
+                        .all(|(_, path)| { !path.starts_with(&rewrite_root) }),
+                    "at least one absolute control must spell the donor through the alias: {synthetic:?}"
+                );
+            }
             let encoded_files = synthetic
                 .files
                 .iter()
