@@ -214,7 +214,7 @@ fn installed_rustup_proxy_selects_the_worktree_pin_and_refuses_the_old_pin() {
     // into this case's disposable CARGO_HOME before discovery so the evidence
     // is a real `$CARGO_HOME/bin/cargo` <-> `rustup` object, never a relaxed
     // same-binary shortcut and never a dependency on the runner image.
-    let install_root = provision_official_rustup(&volume, &modern, &old);
+    let install_root = provision_official_rustup(&volume);
 
     let mut root_dir = tempfile::Builder::new()
         .prefix("ferun-hosted-seed-rustup-")
@@ -282,7 +282,7 @@ struct InstalledRustup {
 /// fixture volume so the case remains disposable. The `cargo` and `rustup`
 /// entries in `$CARGO_HOME/bin` are created by the official installer itself;
 /// this function never fabricates a symlink to prove the shape.
-fn provision_official_rustup(volume: &Path, modern: &Path, old: &Path) -> PathBuf {
+fn provision_official_rustup(volume: &Path) -> PathBuf {
     let install_root = volume.join(format!("ferun-rustup-install-{}", std::process::id()));
     if install_root.exists() {
         fs::remove_dir_all(&install_root).unwrap_or_else(|error| {
@@ -346,16 +346,28 @@ fn provision_official_rustup(volume: &Path, modern: &Path, old: &Path) -> PathBu
     let toolchains = install_root.join("rustup/toolchains");
     fs::create_dir_all(&toolchains)
         .unwrap_or_else(|error| panic!("create {}: {error}", toolchains.display()));
-    for (expected, source) in [(MODERN_VERSION, modern), (OLD_VERSION, old)] {
-        let name = source
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::file_name)
-            .unwrap_or_else(|| panic!("toolchain name for {}", source.display()));
-        let destination = toolchains.join(name);
-        if !destination.exists() {
-            copy_toolchain(source, &destination);
-        }
+    for expected in [MODERN_VERSION, OLD_VERSION] {
+        // Use the official installer's own download path in the disposable
+        // RUSTUP_HOME. The runner's preinstalled toolchains are not copied:
+        // rustup's component metadata must be installed by rustup itself.
+        let status = common::command(&rustup)
+            .args([
+                "toolchain",
+                "install",
+                expected,
+                "--profile",
+                "minimal",
+                "--no-self-update",
+            ])
+            .env("CARGO_HOME", &install_root)
+            .env("RUSTUP_HOME", install_root.join("rustup"))
+            .env("RUSTUP_AUTO_INSTALL", "0")
+            .status()
+            .unwrap_or_else(|error| panic!("install toolchain {expected}: {error}"));
+        assert!(
+            status.success(),
+            "provisioned rustup could not install {expected}"
+        );
         let resolved = common::command(&rustup)
             .args(["which", "--toolchain", expected, "cargo"])
             .env("CARGO_HOME", &install_root)
@@ -369,10 +381,9 @@ fn provision_official_rustup(volume: &Path, modern: &Path, old: &Path) -> PathBu
         );
         let resolved = PathBuf::from(String::from_utf8_lossy(&resolved.stdout).trim());
         assert!(
-            resolved.is_file() && resolved.starts_with(&toolchains),
-            "provisioned rustup resolved {expected} to {:?}, outside {}",
-            resolved,
-            toolchains.display()
+            resolved.is_file() && resolved.starts_with(install_root.join("rustup/toolchains")),
+            "provisioned rustup resolved {expected} to {:?}",
+            resolved
         );
         let output = common::command(&cargo)
             .args(["+", expected, "--version"])
