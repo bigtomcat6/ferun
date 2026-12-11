@@ -376,10 +376,10 @@ jobs:
       - name: Provision APFS fixture
         shell: bash
         run: bash .github/scripts/macos-fixture.sh provision
-      - name: Test rustup proxy trust and selection with archived rustup binaries
+      - name: Test rustup proxy trust, selection, and installed-hook reuse
         shell: bash
         run: |
-          fixture="$(mktemp -d "$RUNNER_TEMP/ferun-rustup.XXXXXXXX")"
+          fixture="$(mktemp -d "${FERUN_FIXTURE_ROOT:?missing APFS fixture}/ferun-rustup.XXXXXXXX")"
           trap 'rm -rf "$fixture"' EXIT
           for binding in \
             '1.28.2:9c331076f62b4d0edeae63d9d1c9442d5fe39b37b05025ec8d41c5ed35486496' \
@@ -387,7 +387,8 @@ jobs:
           do
             version="${binding%%:*}"
             file="$fixture/rustup-$version"
-            curl --fail --silent --show-error --location --retry 3 \
+            curl --disable --fail --silent --show-error --location --retry 3 \
+              --proto '=https' --proto-redir '=https' \
               "https://static.rust-lang.org/rustup/archive/$version/x86_64-apple-darwin/rustup-init" \
               --output "$file"
             printf '%s  %s\n' "${binding#*:}" "$file" | shasum -a 256 -c -
@@ -396,6 +397,18 @@ jobs:
           FERUN_FIXTURE_RUSTUP_129="$fixture/rustup-1.29.0" \
           FERUN_REQUIRE_ARCHIVED_RUSTUP=1 \
             cargo test --locked --lib seed::rustup_proxy -- --nocapture
+
+          # The Homebrew image need not ship a trusted Cargo proxy. Install
+          # only the already verified 1.29.0 proxies, never a toolchain or a
+          # change to the runner's default, shell profiles, or Cargo home.
+          cp "$fixture/rustup-1.29.0" "$fixture/rustup-init"
+          chmod 700 "$fixture/rustup-init"
+          mkdir "$fixture/home" "$fixture/cargo-home" "$fixture/rustup-home" "$fixture/tmp"
+          env -i PATH=/usr/bin:/bin TMPDIR="$fixture/tmp" \
+            HOME="$fixture/home" CARGO_HOME="$fixture/cargo-home" RUSTUP_HOME="$fixture/rustup-home" \
+            "$fixture/rustup-init" -y --profile minimal --default-toolchain none --no-modify-path
+          FERUN_FIXTURE_RUSTUP_CARGO_HOME="$fixture/cargo-home" \
+            cargo test --locked --test hosted_seed_rustup_proxy -- --ignored --nocapture
       - name: Lint with clippy
         shell: bash
         run: cargo clippy --all-targets -- -D warnings
