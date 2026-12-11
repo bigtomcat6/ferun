@@ -13293,6 +13293,11 @@ mod tests {
                 .without("CARGO_CACHE_RUSTC_INFO")
                 .without("CARGO_BUILD_RUSTC")
                 .with("RUSTC", cargo.with_file_name("rustc"));
+            // Cargo injects a loader search path into its test processes. It
+            // is not part of the trusted standalone fixture producer.
+            env = env
+                .without("DYLD_FALLBACK_LIBRARY_PATH")
+                .without("LD_LIBRARY_PATH");
             if disable_cache {
                 env = env.with("CARGO_CACHE_RUSTC_INFO", "0");
             }

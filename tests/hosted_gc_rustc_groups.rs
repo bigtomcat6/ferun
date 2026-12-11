@@ -505,6 +505,7 @@ fn run_cargo(
     let mut command = common::command(cargo);
     command
         .current_dir(workspace)
+        .env_remove("DYLD_FALLBACK_LIBRARY_PATH")
         .env("CARGO_HOME", cargo_home)
         .env("CARGO_INCREMENTAL", "0")
         .env("CARGO_NET_OFFLINE", "true")
@@ -533,6 +534,7 @@ fn run_ferun(
 ) -> Output {
     // Carry the same explicit compiler and no-cache selection as the producer.
     common::command(ferun)
+        .env_remove("DYLD_FALLBACK_LIBRARY_PATH")
         .env("CARGO_HOME", cargo_home)
         .env("RUSTC", sibling_tool(cargo, "rustc"))
         .env("CARGO_CACHE_RUSTC_INFO", "0")
