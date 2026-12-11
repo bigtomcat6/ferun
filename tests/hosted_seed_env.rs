@@ -104,8 +104,6 @@ const ORDINARY_ENV_RECIPIENT: &str = "recipient-value";
 const PROC_MACRO_INPUT: &str = "donor-expansion\n";
 const PROC_MACRO_INPUT_RECIPIENT: &str = "recipient-expansion\n";
 
-const CARGO_VERSION: &str = "1.100.1";
-
 /// Mount points that are never acceptable even though they are APFS mount
 /// points: the root volume and the host data/system volumes would not be a
 /// disposable fixture owned by the caller.
@@ -618,6 +616,9 @@ impl HostedFixture {
             home.display()
         );
         assert_acl_text(&home, "group:everyone deny delete");
+        // The direct-exec wrapper must be selected from `$HOME/.cargo`, not a
+        // runner-global CARGO_HOME. The fixture's own disposable cargo-home
+        // cannot hold this HOME-bound config, so pin the protected home.
         self.cargo_home = cargo_home;
         wrapper
     }
@@ -631,8 +632,16 @@ impl HostedFixture {
         if let Some(home) = &self.home {
             command.env("HOME", home);
         }
+        if self.home.is_none() {
+            // Before the wrapper case installs its dedicated HOME, keep every
+            // fixture command in its own disposable Cargo home instead of the
+            // runner's global one. The wrapper case then deliberately switches
+            // to `$HOME/.cargo` so its user config is the only config in scope.
+            command.env("CARGO_HOME", self.root().join("cargo-home"));
+        } else {
+            command.env("CARGO_HOME", &self.cargo_home);
+        }
         command
-            .env("CARGO_HOME", &self.cargo_home)
             .env("CARGO_INCREMENTAL", "0")
             // The donor build and every hosted Ferun seed invocation share
             // this exact observed environment. Cargo metadata otherwise
@@ -654,23 +663,9 @@ impl HostedFixture {
     }
 
     fn assert_cargo_100_1(&self) {
-        let output = self
-            .command(&self.cargo)
-            .arg("--version")
-            .output()
-            .unwrap_or_else(|error| panic!("run {} --version: {error}", self.cargo.display()));
-        assert_success(&output, "FERUN_TEST_CARGO --version");
-        let text = String::from_utf8_lossy(&output.stdout);
-        let version = text.split_whitespace().nth(1).unwrap_or_default();
-        assert_eq!(
-            version,
-            CARGO_VERSION,
-            "{CARGO_ENV} must be a real Cargo {CARGO_VERSION} binary; got {:?}",
-            text.trim()
-        );
+        let observed = common::supported_cargo_identity(&self.cargo);
         eprintln!(
-            "hosted_seed_env: cargo {} at {}",
-            text.trim(),
+            "hosted_seed_env: supported cargo {observed} at {}",
             self.cargo.display()
         );
     }
