@@ -54,8 +54,10 @@ pub const EVIDENCE_SUFFIX: &str = ".maintenance.jsonl";
 /// Compact default-mode summary schema. The complete report remains
 /// `ferun.maintenance/v1` in its private report file (or on stdout with
 /// `--json`).
+#[cfg(target_os = "macos")]
 pub const SUMMARY_SCHEMA: &str = "ferun.maintenance.summary/v1";
 /// Combined default-mode stdout/stderr budget. One summary line is emitted.
+#[cfg(target_os = "macos")]
 pub const MAX_SUMMARY_BYTES: usize = 1024;
 
 /// Machine-readable maintenance result.
@@ -309,6 +311,7 @@ impl MaintenanceError {
     ///
     /// Child stdout/stderr are deliberately excluded from every arm. The
     /// explicit `--json` path keeps its complete diagnostics on stderr.
+    #[cfg(target_os = "macos")]
     fn summary_message(&self) -> String {
         match self {
             Self::Inputs(error) => error.to_string(),
@@ -406,6 +409,7 @@ fn finish_report(report: MaintenanceReport) -> Result<MaintenanceReport, Mainten
 }
 
 /// Complete report published to the private report directory.
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone)]
 pub struct PublishedMaintenance {
     pub report: MaintenanceReport,
@@ -428,6 +432,7 @@ pub fn run_with_report(
 
 /// One compact JSON summary line for a complete run. The caller prints it once
 /// and chooses the exit status from [`MaintenanceReport::has_refusals`].
+#[cfg(target_os = "macos")]
 #[must_use]
 pub fn summary_line(published: &PublishedMaintenance) -> String {
     let mut executed = 0_usize;
@@ -464,6 +469,7 @@ pub fn summary_line(published: &PublishedMaintenance) -> String {
 }
 
 /// One compact JSON failure line. It never contains child diagnostics.
+#[cfg(target_os = "macos")]
 #[must_use]
 pub fn failure_summary_line(error: &MaintenanceError) -> String {
     let message = truncate_chars(&error.summary_message(), 512);
@@ -475,6 +481,7 @@ pub fn failure_summary_line(error: &MaintenanceError) -> String {
     fit_summary(summary, "failed", None)
 }
 
+#[cfg(target_os = "macos")]
 fn fit_summary(
     summary: serde_json::Value,
     status: &str,
@@ -509,6 +516,7 @@ fn fit_summary(
     .to_string()
 }
 
+#[cfg(target_os = "macos")]
 fn truncate_chars(value: &str, max: usize) -> String {
     if value.chars().count() <= max {
         return value.to_owned();
@@ -1662,7 +1670,7 @@ exit 7"#,
         assert!(text.contains("not-json"), "{text}");
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn default_summary_lines_fit_budget_without_child_diagnostics() {
         let long = PathBuf::from("/")
@@ -1746,7 +1754,7 @@ exit 7"#,
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn default_summary_ok_status_reflects_executed_completion() {
         let report = MaintenanceReport {
@@ -1762,7 +1770,6 @@ exit 7"#,
         assert_eq!(value["targets"], 0);
     }
 
-    #[cfg(unix)]
     #[test]
     fn invalid_inputs_refuse_before_resolving_or_running_a_child() {
         let fixture = fixture();

@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 /// inode/link/size identity, nanosecond mtime and ctime, directory entries, and
 /// raw link endpoints). It is deliberately not called `blake3`: the unchanged
 /// name must identify that regular-file payload bytes are not part of it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub const ALGORITHM: &str = "blake3-anchored-metadata-v1";
 
 /// Maximum aggregate stored in the benchmark-only payload counter.

@@ -430,6 +430,7 @@ fn is_report_name(name: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     fn fixture() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
@@ -437,6 +438,7 @@ mod tests {
         (dir, state)
     }
 
+    #[cfg(target_os = "macos")]
     fn report_names(dir_path: &Path) -> Vec<PathBuf> {
         let mut names = fs::read_dir(dir_path)
             .unwrap()
@@ -451,6 +453,7 @@ mod tests {
         names
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn publication_is_private_atomic_and_keeps_the_newest_24_report_files() {
         let (_dir, state) = fixture();
@@ -505,6 +508,7 @@ mod tests {
         assert_eq!(report_metadata.mode() & 0o077, 0);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn concurrent_publication_and_retention_never_exceed_the_bound() {
         let (_dir, state) = fixture();
@@ -529,6 +533,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_symlinked_or_public_report_directory_is_refused() {
         let (_dir, state) = fixture();

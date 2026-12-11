@@ -12,6 +12,9 @@ concurrency:
   group: hosted-maintenance-test-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CANDIDATE_SHA: c12e09fa42badddc17f6efa80f320edd9181ead0
+
 jobs:
   hosted-maintenance:
     name: hosted-maintenance
@@ -31,11 +34,14 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ env.CANDIDATE_SHA }}
 
       - name: Install measured Rust 1.100.1
         shell: bash
         run: |
           set -euo pipefail
+          echo "candidate=$(git rev-parse HEAD)"
           rustup toolchain install 1.100.1 --profile minimal --no-self-update
           cargo_bin="$(rustup which --toolchain 1.100.1 cargo)"
           rustc_bin="$(rustup which --toolchain 1.100.1 rustc)"
@@ -70,7 +76,7 @@ jobs:
           cat "$log"
           test "$rc" -eq 0
           test "$(grep -c 'test result: ok.' "$log")" -ge 1
-          test "$(grep -c '\.\.\. ok' "$log")" -ge 1
+          test "$(grep -c '\.\.\. ok' "$log")" -ge 2
 
       - name: Upload hosted maintenance log
         if: always()
