@@ -313,6 +313,7 @@ struct SeedFinalContext<'a> {
     scratch: &'a PackageInventoryScratch,
     rustup_scratch: &'a RustupResolutionScratch,
     metadata: &'a member_trial::CargoMetadata,
+    donor_layout: &'a whole_target::DonorLayout,
 }
 
 struct FinalPublicationCheck<'a> {
@@ -1639,6 +1640,9 @@ fn enforce_final_binding(
     }
 
     revalidate_probe_inputs(context)?;
+    context
+        .donor_layout
+        .revalidate(&context.metadata.target_directory)?;
     // Final identity check closes the path-read window used by the Git and
     // graph checks above.
     let current_identity = super::staging::directory_identity_of(context.destination)
@@ -1821,6 +1825,7 @@ fn run_seed_engine(request: SeedRunRequest<'_>) -> Result<SeedTrialReport, Trial
     verify_compatible_build_inputs(&donor, &destination, &probe_inputs.user_config)?;
 
     let scratch = PackageInventoryScratch::create(&scratch_parent)?;
+    let donor_layout = whole_target::inspect_target(&donor_target)?;
     let final_context = SeedFinalContext {
         donor: &donor,
         destination: &destination,
@@ -1832,6 +1837,7 @@ fn run_seed_engine(request: SeedRunRequest<'_>) -> Result<SeedTrialReport, Trial
         scratch: &scratch,
         rustup_scratch: &rustup_scratch,
         metadata: &metadata,
+        donor_layout: &donor_layout,
     };
 
     let mut report = if request.local_reuse {
@@ -2111,7 +2117,7 @@ impl Drop for PackageInventoryScratch {
     }
 }
 
-/// Plan the members arm: whole-target clone, drop rejected local units only.
+/// Clone a pure-modern donor or stage just the admitted local files of a mixed donor.
 #[allow(clippy::too_many_arguments)]
 fn seed_members(
     donor: &Path,
@@ -2138,6 +2144,17 @@ fn seed_members(
         .iter()
         .filter(|unit| unit.origin != member_trial::PackageOrigin::LocalPath)
         .count();
+    let mixed = final_context.donor_layout.kind == member_trial::ProfileKind::Mixed;
+    if mixed {
+        let origins = member_trial::package_origins(metadata);
+        if member_plan.units.iter().any(|unit| {
+            origins.get(&unit.package) != Some(&Some(member_trial::PackageOrigin::LocalPath))
+        }) {
+            return Err(TrialError::Refused(
+                "mixed donors support only modern units of proven local path packages".to_owned(),
+            ));
+        }
+    }
     if let Some(report) = member_seed_refusal(
         donor,
         destination,
@@ -2146,6 +2163,35 @@ fn seed_members(
         external_units,
         schema,
     ) {
+        return Ok(report);
+    }
+    let check = FinalPublicationCheck {
+        context: final_context,
+        expected_member_selection: Some(member_selection_evidence(&member_plan.report())),
+    };
+    if mixed {
+        let plan = member_plan
+            .plan
+            .as_ref()
+            .expect("publishable local member plan");
+        revalidate_scope(final_context, donor_target)?;
+        let published = super::staging::stage_seed_with_check(
+            plan,
+            &NativeUnixBackend::new(),
+            &member_plan.timestamps,
+            &check,
+        )
+        .map_err(TrialError::Stage)?;
+        let mut report =
+            member_seed_summary(donor, destination, donor_target, &member_plan, 0, schema);
+        report.complete = true;
+        report.published_target = Some(published.target.clone());
+        report.fingerprint_transferred = true;
+        report.loadable_artifact_transferred = true;
+        report.member = Some(MemberSeedEvidence {
+            published_target: published.target,
+            report: member_plan.report(),
+        });
         return Ok(report);
     }
     let outcome = whole_target::plan_members(
@@ -2162,11 +2208,6 @@ fn seed_members(
         } else {
             &member_plan.timestamps
         };
-    let expected_member_report = Some(member_selection_evidence(&member_plan.report()));
-    let check = FinalPublicationCheck {
-        context: final_context,
-        expected_member_selection: expected_member_report,
-    };
     let published = publish_whole_target(&outcome, timestamps, &check)?;
     let mut report = whole_target_report(&outcome, published, schema);
     report.member = Some(MemberSeedEvidence {
@@ -2246,10 +2287,14 @@ fn verify_revalidated_binding(
 fn publish_whole_target(
     outcome: &WholeTargetPlanOut,
     timestamps: &dyn super::staging::TimestampSeam,
-    check: &dyn PublicationCheck,
+    check: &FinalPublicationCheck<'_>,
 ) -> Result<Published, TrialError> {
+    let plan = outcome
+        .plan
+        .clone()
+        .bind_tree(&check.context.donor_layout.tree);
     let published = super::staging::stage_whole_target_with_check(
-        &outcome.plan,
+        &plan,
         &NativeUnixBackend::new(),
         timestamps,
         check,
@@ -2332,11 +2377,32 @@ fn member_seed_refusal(
     } else {
         return None;
     };
-    Some(SeedTrialReport {
+    let mut report = member_seed_summary(
+        donor,
+        destination,
+        donor_target,
+        member_plan,
+        external_units,
+        schema,
+    );
+    report.status = Some("refused");
+    report.reason = Some(reason);
+    Some(report)
+}
+
+fn member_seed_summary(
+    donor: &Path,
+    destination: &Path,
+    donor_target: &Path,
+    member_plan: &member_trial::MemberPlan,
+    external_units: usize,
+    schema: &'static str,
+) -> SeedTrialReport {
+    SeedTrialReport {
         schema,
         complete: false,
-        status: Some("refused"),
-        reason: Some(reason),
+        status: None,
+        reason: None,
         mode: "members",
         destination_worktree: destination.to_path_buf(),
         donor_worktree: donor.to_path_buf(),
@@ -2366,7 +2432,7 @@ fn member_seed_refusal(
         whole_target_clone: false,
         preserved_cachedir_tag: None,
         member: None,
-    })
+    }
 }
 
 /// Run the full `cargo metadata` variant with the same pins as scope metadata.

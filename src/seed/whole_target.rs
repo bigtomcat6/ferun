@@ -1,6 +1,6 @@
 //! Whole-target whole-directory clone seed semantics.
 //!
-//! The hosted trial clones the donor's entire `target` with one native APFS
+//! The hosted trial clones a modern donor's `target` with one native APFS
 //! directory clone, then prunes only proven local path-package units and their
 //! uplift aliases/incremental side state. Registry and git units are never
 //! named in the plan, so they are preserved verbatim: bytes, extended
@@ -554,86 +554,68 @@ fn validate_metadata(
             ),
         ));
     }
-    member_trial::reject_legacy_layout(&donor_target.join("debug"))?;
-    reject_populated_unsupported_profiles(&donor_target)?;
+    if inspect_target(&donor_target)?.kind == member_trial::ProfileKind::Mixed {
+        return Err(member_trial::PlanError::new(
+            "layout",
+            "mixed donors cannot use the whole-target clone",
+        ));
+    }
     Ok(donor_target)
 }
 
-/// Refuse a donor target that contains populated profile state outside the
-/// single supported `debug` profile. Cloning such a profile would silently
-/// leave local units/aliases that this trial cannot safely prune.
-fn reject_populated_unsupported_profiles(
-    donor_target: &Path,
-) -> Result<(), member_trial::PlanError> {
+/// Bind unpruned and pruned paths, not just debug's positive layout markers.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct DonorLayout {
+    pub(super) kind: member_trial::ProfileKind,
+    identity: staging::DirIdentity,
+    pub(super) tree: staging::TreeSnapshot,
+}
+
+impl DonorLayout {
+    pub(super) fn revalidate(&self, target: &Path) -> Result<(), String> {
+        let actual = inspect_target(target)
+            .map_err(|err| format!("donor target changed before publication: {err}"))?;
+        if actual != *self {
+            return Err("donor target snapshot changed before publication".to_owned());
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn inspect_target(donor_target: &Path) -> Result<DonorLayout, member_trial::PlanError> {
     let identity = staging::directory_identity_of(donor_target)
         .map_err(|error| member_trial::PlanError::new("path", error.to_string()))?;
     let root = CheckedParent::open_path(donor_target, identity)
         .map_err(|error| io_error(donor_target, error))?;
-    for name in root
-        .list_names()
-        .map_err(|error| io_error(donor_target, error))?
-    {
-        if name != "debug" {
-            check_unsupported_profile(&root, &name, true)?;
+    let tree = staging::snapshot_tree(&root)
+        .map_err(|error| member_trial::PlanError::new("layout", error.to_string()))?;
+    for (relative, snapshot) in &tree {
+        if relative.starts_with("debug") {
+            if relative != Path::new("debug") || snapshot.kind == ChildKind::Directory {
+                continue;
+            }
+        } else if matches!(
+            (relative.to_str(), snapshot.kind),
+            (Some("tmp"), ChildKind::Directory)
+                | (Some(CACHEDIR_TAG | ".rustc_info.json"), ChildKind::File)
+        ) {
+            // Cargo creates an empty target/tmp for integration test scratch.
+            continue;
         }
-    }
-    Ok(())
-}
-
-fn check_unsupported_profile(
-    parent: &CheckedParent,
-    name: &OsStr,
-    check_nested: bool,
-) -> Result<(), member_trial::PlanError> {
-    let path = parent.path().join(name);
-    let snapshot = parent
-        .child_snapshot(name)
-        .map_err(|error| io_error(&path, error))?;
-    if snapshot.kind != ChildKind::Directory {
-        return Ok(());
-    }
-    let directory = parent
-        .open_child(
-            name,
-            Some(staging::DirIdentity {
-                volume: snapshot.volume,
-                file_id: snapshot.file_id,
-            }),
-        )
-        .map_err(|error| io_error(&path, error))?;
-    let names = directory
-        .list_names()
-        .map_err(|error| io_error(&path, error))?;
-    let has_marker = names.iter().any(|entry| {
-        matches!(
-            entry.to_str(),
-            Some(
-                "build"
-                    | "incremental"
-                    | ".fingerprint"
-                    | "deps"
-                    | ".cargo-lock"
-                    | ".cargo-build-lock"
-                    | ".cargo-artifact-lock"
-            )
-        )
-    });
-    if has_marker || (!names.is_empty() && (name == "debug" || name == "release")) {
         return Err(member_trial::PlanError::new(
             "layout",
             format!(
-                "donor target contains populated unsupported profile {}; only the root debug profile is in scope",
-                path.display()
+                "unexpected donor target entry {}; only debug and Cargo root control files are supported",
+                donor_target.join(relative).display()
             ),
         ));
     }
-    // Cargo also writes target/<triple>/<profile>; never scan beneath that level.
-    if check_nested {
-        for name in names {
-            check_unsupported_profile(&directory, &name, false)?;
-        }
-    }
-    Ok(())
+    let kind = member_trial::classify_profile_layout(&donor_target.join("debug"))?.kind;
+    Ok(DonorLayout {
+        kind,
+        identity,
+        tree,
+    })
 }
 
 fn validate_recipient(recipient_worktree: &Path) -> Result<PathBuf, member_trial::PlanError> {
@@ -1035,20 +1017,37 @@ mod tests {
             let artifact = target.join(profile).join(entry);
             fs::create_dir_all(artifact.parent().unwrap()).unwrap();
             fs::write(artifact, b"local unit").unwrap();
-            let error = reject_populated_unsupported_profiles(&target).unwrap_err();
+            let error = inspect_target(&target).unwrap_err();
             assert_eq!(error.kind(), "layout", "{error}");
-            assert!(error.to_string().contains(profile), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains(profile.split('/').next().unwrap()),
+                "{error}"
+            );
         }
     }
 
     #[test]
-    fn unsupported_profile_guard_skips_root_debug_and_directory_symlinks() {
+    fn whole_target_binding_refuses_late_legacy_or_unsupported_root_entries() {
         let temp = tempfile::TempDir::new().unwrap();
         let target = temp.path().join("target");
         fs::create_dir_all(target.join("debug/build/opaque/deps")).unwrap();
-        fs::create_dir_all(target.join("aarch64-apple-darwin/release")).unwrap();
-        fs::create_dir_all(temp.path().join("outside/debug/build")).unwrap();
-        std::os::unix::fs::symlink(temp.path().join("outside"), target.join("linked")).unwrap();
-        reject_populated_unsupported_profiles(&target).unwrap();
+        for unexpected in ["debug/deps", "custom", "aarch64-apple-darwin/release"] {
+            let plan = inspect_target(&target).unwrap();
+            plan.revalidate(&target).unwrap();
+            fs::create_dir_all(target.join(unexpected)).unwrap();
+            assert!(plan.revalidate(&target).unwrap_err().contains("changed"));
+            fs::remove_dir_all(
+                target.join(
+                    unexpected
+                        .split('/')
+                        .next()
+                        .filter(|&part| part != "debug")
+                        .unwrap_or(unexpected),
+                ),
+            )
+            .unwrap();
+        }
     }
 }
