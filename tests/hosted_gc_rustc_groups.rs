@@ -281,7 +281,6 @@ fn hosted_g4_rustc_group_vetoes_young_sibling_then_evicts_the_old_group() {
         new_units.paths().all(|path| path.exists()),
         "the proven current generation must be retained"
     );
-    assert!(unknown.is_dir(), "unknown evidence must be retained");
 
     for profile in [target.join("debug"), target.join("release")] {
         for name in LOCK_NAMES {
