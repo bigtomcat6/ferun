@@ -443,6 +443,7 @@ pub fn run_with_report(
     run_with_report_for(&inputs, inputs_path, home, &executable)
 }
 
+#[cfg(target_os = "macos")]
 fn run_with_report_for(
     inputs: &MaintenanceInputs,
     inputs_path: &Path,
@@ -1515,8 +1516,10 @@ fn expected_command(command: &'static str) -> Command {
 mod tests {
     use super::*;
     use std::fs;
+    #[cfg(target_os = "macos")]
+    use std::os::unix::fs::MetadataExt;
     #[cfg(unix)]
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
 
     struct Fixture {
         _dir: tempfile::TempDir,

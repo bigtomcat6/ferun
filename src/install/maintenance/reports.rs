@@ -502,10 +502,7 @@ fn publish_report_at(
     }
     let published = PublishedReport {
         path,
-        dir: store
-            .dir
-            .try_clone()
-            .map_err(|error| failure(format!("cannot retain the report directory: {error}")))?,
+        dir: store.dir,
         report,
         identity,
     };
@@ -1041,19 +1038,27 @@ fn lock_dir(dir: &File) -> Result<(), MaintenanceError> {
     // Serialize publication on the verified report directory itself; no
     // separate lock file can be replaced or raced into a different inode. The
     // lock is nonblocking: a concurrent scheduled run fails closed instead of
-    // waiting past its maintenance window.
-    if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::EWOULDBLOCK)
-            || error.raw_os_error() == Some(libc::EAGAIN)
-        {
-            return Err(failure("maintenance report publication is busy"));
+    // waiting past its maintenance window. A bounded retry absorbs a duplicate
+    // file description inherited by a just-forked child before its exec closes
+    // O_CLOEXEC descriptors; a real concurrent holder still fails quickly.
+    const ATTEMPTS: usize = 100;
+    for attempt in 0..ATTEMPTS {
+        if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(());
         }
-        return Err(failure(format!(
-            "cannot lock the maintenance report directory: {error}"
-        )));
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EWOULDBLOCK)
+            && error.raw_os_error() != Some(libc::EAGAIN)
+        {
+            return Err(failure(format!(
+                "cannot lock the maintenance report directory: {error}"
+            )));
+        }
+        if attempt + 1 < ATTEMPTS {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
-    Ok(())
+    Err(failure("maintenance report publication is busy"))
 }
 
 fn local_hour(now: SystemTime) -> Result<u8, MaintenanceError> {
@@ -1418,10 +1423,7 @@ mod tests {
         publish_at(&home, 18).unwrap();
         let dir = reports_dir(&home);
         let held = open_dir_path(&dir).unwrap();
-        assert_eq!(
-            unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0
-        );
+        lock_dir(&held).unwrap();
         let error = publish_at(&home, 18).unwrap_err().to_string();
         assert!(error.contains("busy"), "{error}");
         assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_UN) }, 0);
