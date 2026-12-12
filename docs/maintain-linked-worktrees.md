@@ -1,16 +1,20 @@
-# Registered linked-worktree discovery
+# Registered linked-worktree maintenance
 
-`ferun maintain --inputs FILE` already validates the explicit targets. When one
-of those worktrees is a real Git repository, maintenance now also discovers the
-linked worktrees registered in its common Git directory. Discovery does not
-authorize writes. A valid built target is reported as
-`refused` with reason `mutation-binding-unavailable`; it creates no audit or
-evidence sidecar. Explicit targets still run normally. The exit status is
-non-zero when any discovery is refused.
+`ferun maintain --inputs FILE` validates the explicit targets. When one of
+those worktrees is a real Git repository, maintenance also discovers the linked
+worktrees registered in its common Git directory. A discovery is not a second
+kind of writer: it forms the same in-memory maintenance entry as an explicit
+target (worktree, `<worktree>/target`, the exact configured Cargo spelling, and
+a derived audit path) and then runs the identical proof, G4, ordinary GC,
+dedupe, held-lock, outcome, and exit-code flow.
 
-Automatic maintenance is blocked until G4, ordinary GC, and dedupe can bind
-their acquired locks and actual mutation handles to the discovered target
-identity. Snapshot checks alone cannot establish that binding.
+Each admitted entry is rechecked once immediately before that handoff through
+anchored descriptors: the target `(device, inode)` identity and the complete
+registered binding/trust set. A target or worktree that disappeared, or a
+target identity that changed, is an individual skip. Unsafe paths, changed Git
+records, and changed bindings are typed refusals, not skips. There is no second
+guard after the handoff; traversal after it has the same pre-existing
+path-replacement surface as an explicitly configured target.
 
 Discovery is strict and fail-closed:
 

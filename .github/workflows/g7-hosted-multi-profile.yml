@@ -1,0 +1,42 @@
+name: g7-hosted-multi-profile
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/g7-hosted-multi-profile.yml
+      - src/gc.rs
+      - src/inventory.rs
+      - src/lock.rs
+      - src/install/maintenance.rs
+      - tests/hosted_gc_multi_profile.rs
+
+permissions:
+  contents: read
+
+jobs:
+  g7-hosted-macos:
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify exact SHA on APFS with real 1.100.1 debug and release
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+          GITHUB_ACTIONS: "true"
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          printf 'probe checkout: %s\n' "$EXPECTED_SHA"
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          export FERUN_FIXTURE_MODERN_CARGO="$(rustup which --toolchain 1.100.1 cargo)"
+          scratch="$(mktemp -d "$RUNNER_TEMP/ferun-g7.XXXXXXXX")"
+          trap 'rm -rf "$scratch"' EXIT
+          mkdir "$scratch/tmp"
+          export TMPDIR="$scratch/tmp"
+          unset RUSTC CARGO_CACHE_RUSTC_INFO
+          cargo test --locked --test hosted_gc_multi_profile -- --ignored --nocapture

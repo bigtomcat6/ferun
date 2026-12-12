@@ -37,11 +37,11 @@ jobs:
           cargo_bin="$(rustup which --toolchain 1.100.1 cargo)"
           "$cargo_bin" --version
           printf 'FERUN_TEST_CARGO=%s\n' "$cargo_bin" >>"$GITHUB_ENV"
-      - name: Run linked-worktree discovery regression
+      - name: Run linked-worktree maintenance regression
         env:
           GITHUB_ACTIONS: "true"
         run: |
           set -euo pipefail
           FERUN_TEST_CARGO="$FERUN_TEST_CARGO" cargo test --locked --test hosted_maintenance \
-            linked_worktree_discovery_refuses_ten_unbound_built_targets_without_writes \
+            linked_worktree_discovery_maintains_ten_built_targets_through_launchd_argv \
             -- --ignored --nocapture

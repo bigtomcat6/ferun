@@ -340,8 +340,7 @@ impl EnvironmentSnapshot {
         Ok(Self { vars })
     }
 
-    /// Replace one key in a test/integration snapshot.
-    #[cfg(test)]
+    /// Replace one key in a command's effective environment snapshot.
     #[must_use]
     pub(crate) fn with(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
         self.vars.insert(key.into(), value.into());
@@ -448,6 +447,21 @@ impl CargoInvocation {
             cwd.into(),
             Vec::new(),
             EnvironmentSnapshot::observe(),
+            true,
+        )
+    }
+
+    /// Replay the environment that the historical maintenance GC child sees.
+    /// The marker is not a Cargo routing key; ambient routing is still rechecked.
+    pub(crate) fn observe_maintenance_child(
+        program: PathBuf,
+        cwd: PathBuf,
+    ) -> Result<Self, ScopeError> {
+        Self::build(
+            program,
+            cwd,
+            Vec::new(),
+            EnvironmentSnapshot::observe().with(crate::gc::ORDINARY_MAINTENANCE_GC, "1"),
             true,
         )
     }

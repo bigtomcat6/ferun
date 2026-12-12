@@ -4,7 +4,9 @@
 //! Cargo binaries. For each explicit worktree that is a real Git worktree, this
 //! module additionally discovers the *registered* linked worktrees of the same
 //! repository and classifies their local `<worktree>/target` directories. It
-//! never runs Git or delegates a discovered target to an unbound writer.
+//! never runs Git. A valid discovery forms the same in-memory maintenance entry
+//! as an explicit target; the entry's target identity and registered binding are
+//! rechecked once immediately before that entry enters the ordinary flow.
 //!
 //! Git metadata is read through anchored, bounded, no-follow descriptors:
 //!
@@ -31,9 +33,9 @@
 //! parallel policy: configured paths must already satisfy the inputs trust
 //! walk; the discovered target must be exactly `<worktree>/target`, pass the
 //! ordinary strict apply-root resolver (`CACHEDIR.TAG`, no symlink spelling),
-//! be a trusted directory. Even a valid discovery is refused before any write:
-//! a correct snapshot does not bind the writer's separately opened locks and
-//! mutation handles to the admitted target.
+//! be a trusted directory. The same proof, G4, ordinary GC, dedupe, held-lock,
+//! outcome, and exit code paths then run for the discovered entry as for an
+//! explicit one, with no additional post-handoff guard.
 
 use super::{DiscoveryReason, DiscoveryReport, DiscoveryStatus};
 use crate::install::MaintenanceInputs;
@@ -152,6 +154,7 @@ impl PlannedDiscovery {
             .filter(|entry| entry.visible)
             .map(|entry| {
                 let (status, reason, detail) = match &entry.status {
+                    EntryStatus::Maintained => (DiscoveryStatus::Maintained, None, None),
                     EntryStatus::Pending => (
                         DiscoveryStatus::Refused,
                         Some(DiscoveryReason::NotProcessed),
@@ -180,22 +183,50 @@ impl PlannedDiscovery {
             .collect()
     }
 
-    pub(super) fn refuse_unbound_candidates(&mut self) {
-        #[cfg(unix)]
-        for candidate in &self.candidates {
-            self.entries[candidate.entry].status = match candidate.recheck() {
-                Recheck::Valid => EntryStatus::Refused(
-                    DiscoveryReason::MutationBindingUnavailable,
-                    format!(
-                        "{} was not passed to maintenance: writers do not bind the acquired locks \
-                         and writes to the discovered target identity",
-                        candidate.target.target.display()
-                    ),
-                ),
-                Recheck::Skip { reason, detail } => EntryStatus::Skipped(reason, detail),
-                Recheck::Refuse { reason, detail } => EntryStatus::Refused(reason, detail),
-            };
-        }
+    /// Number of admitted discoveries, in deterministic discovery order.
+    #[cfg(unix)]
+    pub(super) fn candidate_count(&self) -> usize {
+        self.candidates.len()
+    }
+
+    /// The exact in-memory maintenance entry formed from the discovered
+    /// worktree, target, configured Cargo spelling, and derived audit.
+    #[cfg(unix)]
+    pub(super) fn candidate_target(&self, index: usize) -> &MaintenanceTarget {
+        &self.candidates[index].target
+    }
+
+    /// One immediate recheck of the target identity and the complete
+    /// registered binding. The caller must not add another guard after this
+    /// point; the target enters the same explicit-target flow.
+    #[cfg(unix)]
+    pub(super) fn candidate_recheck(&self, index: usize) -> Recheck {
+        self.candidates[index].recheck()
+    }
+
+    #[cfg(unix)]
+    pub(super) fn mark_candidate_maintained(&mut self, index: usize) {
+        self.entries[self.candidates[index].entry].status = EntryStatus::Maintained;
+    }
+
+    #[cfg(unix)]
+    pub(super) fn mark_candidate_skipped(
+        &mut self,
+        index: usize,
+        reason: DiscoveryReason,
+        detail: String,
+    ) {
+        self.entries[self.candidates[index].entry].status = EntryStatus::Skipped(reason, detail);
+    }
+
+    #[cfg(unix)]
+    pub(super) fn mark_candidate_refused(
+        &mut self,
+        index: usize,
+        reason: DiscoveryReason,
+        detail: String,
+    ) {
+        self.entries[self.candidates[index].entry].status = EntryStatus::Refused(reason, detail);
     }
 
     #[cfg(unix)]
@@ -220,6 +251,7 @@ struct Entry {
 
 #[cfg_attr(not(unix), allow(dead_code))]
 enum EntryStatus {
+    Maintained,
     Pending,
     Skipped(DiscoveryReason, String),
     Refused(DiscoveryReason, String),
@@ -1616,9 +1648,15 @@ fn recheck_binding(binding: &Binding) -> Result<(), Failure> {
     };
     let target_ident = check_directory(&binding.target, &fstat_fd(target.as_raw_fd())?)?;
     if target_ident != binding.target_ident {
+        // A different trusted target identity is stale admission, not a trust
+        // violation: skip this entry rather than write through the old entry.
+        // An unsafe replacement (owner/mode/ACL) already refused above.
         return Err(Failure::new(
-            DiscoveryReason::LiveBindingMismatch,
-            format!("target {} was replaced", binding.target.display()),
+            DiscoveryReason::Disappeared,
+            format!(
+                "target {} changed after admission; skipping this entry",
+                binding.target.display()
+            ),
         ));
     }
     Ok(())
@@ -2503,14 +2541,14 @@ mod tests {
         let repo = FakeRepo::new(&root);
         let built = repo.add(&root, "built", true);
         let (inputs, inputs_path) = repo.inputs(&root);
-        let mut planned = plan(&inputs, &inputs_path);
-        assert_eq!(planned.candidates().count(), 1);
+        let planned = plan(&inputs, &inputs_path);
+        assert_eq!(planned.candidate_count(), 1);
         let audit = {
             let candidate = planned.candidates().next().unwrap();
             assert_eq!(candidate.target.worktree, built.worktree);
             assert_eq!(candidate.target.target, built.worktree.join("target"));
             assert_eq!(candidate.target.cargo, repo.cargo);
-            match candidate.recheck() {
+            match planned.candidate_recheck(0) {
                 Recheck::Valid => {}
                 other => panic!(
                     "fresh binding must recheck: {:?}",
@@ -2519,7 +2557,6 @@ mod tests {
             }
             candidate.target.audit.clone()
         };
-        planned.refuse_unbound_candidates();
         assert!(audit.starts_with(root.join("")));
         assert_eq!(
             audit.file_name().unwrap().to_string_lossy(),
@@ -2529,11 +2566,6 @@ mod tests {
                     .to_hex()
                     .as_str()[..AUDIT_DIGEST_HEX]
             )
-        );
-        let first = entry_for(&planned, &built.worktree).clone();
-        assert_eq!(
-            first.reason,
-            Some(DiscoveryReason::MutationBindingUnavailable)
         );
         let second = plan(&inputs, &inputs_path);
         assert_eq!(
@@ -2561,16 +2593,18 @@ mod tests {
 
         let (inputs, inputs_path) = repo.inputs(&root);
         let mut planned = plan(&inputs, &inputs_path);
-        assert_eq!(planned.candidates().count(), 1);
+        assert_eq!(planned.candidate_count(), 1);
         assert_eq!(
             planned.candidates().next().unwrap().target.worktree,
             built.worktree
         );
-        planned.refuse_unbound_candidates();
+        assert!(matches!(planned.candidate_recheck(0), Recheck::Valid));
+        planned.mark_candidate_maintained(0);
         assert_eq!(
-            entry_for(&planned, &built.worktree).reason,
-            Some(DiscoveryReason::MutationBindingUnavailable)
+            entry_for(&planned, &built.worktree).status,
+            DiscoveryStatus::Maintained
         );
+        assert_eq!(entry_for(&planned, &built.worktree).reason, None);
         assert_eq!(
             entry_for(&planned, &locked.worktree).reason,
             Some(DiscoveryReason::Locked)
@@ -2698,6 +2732,7 @@ mod tests {
         let repo = FakeRepo::new(&root);
         let gone = repo.add(&root, "gone", true);
         let changed = repo.add(&root, "changed", true);
+        let replaced_target = repo.add(&root, "replaced-target", true);
         let (inputs, inputs_path) = repo.inputs(&root);
         let planned = plan(&inputs, &inputs_path);
         let gone_candidate = planned
@@ -2727,6 +2762,33 @@ mod tests {
                 ..
             } => {}
             _ => panic!("a changed worktree pointer must be a refused binding mismatch"),
+        }
+        let target_candidate = planned
+            .candidates()
+            .find(|candidate| candidate.target.worktree == replaced_target.worktree)
+            .unwrap();
+        fs::rename(
+            replaced_target.worktree.join("target"),
+            replaced_target.worktree.join("old-target"),
+        )
+        .unwrap();
+        let target = replaced_target.worktree.join("target");
+        fs::create_dir(&target).unwrap();
+        set_mode(&target, 0o755);
+        fs::write(
+            target.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        match target_candidate.recheck() {
+            Recheck::Skip {
+                reason: DiscoveryReason::Disappeared,
+                detail,
+            } => assert!(
+                detail.contains("changed after admission"),
+                "unexpected detail: {detail}"
+            ),
+            _ => panic!("a replaced target identity must be a per-target skip"),
         }
     }
 
@@ -3153,40 +3215,45 @@ mod tests {
         let built = repo.add(&root, "built", true);
         let (inputs, inputs_path) = repo.inputs(&root);
         let mut planned = plan(&inputs, &inputs_path);
-        assert_eq!(planned.candidates().count(), 1);
+        assert_eq!(planned.candidate_count(), 1);
         fs::remove_dir_all(&built.worktree).unwrap();
-        planned.refuse_unbound_candidates();
+        match planned.candidate_recheck(0) {
+            Recheck::Skip {
+                reason: DiscoveryReason::Disappeared,
+                detail,
+            } => planned.mark_candidate_skipped(0, DiscoveryReason::Disappeared, detail),
+            other => panic!(
+                "a worktree removed before handoff must skip: {:?}",
+                matches!(other, Recheck::Valid)
+            ),
+        }
         let entry = entry_for(&planned, &built.worktree);
         assert_eq!(entry.status, DiscoveryStatus::Skipped);
         assert_eq!(entry.reason, Some(DiscoveryReason::Disappeared));
     }
 
     #[test]
-    fn discovered_candidate_without_a_bound_writer_is_refused_before_any_write() {
+    fn admitted_candidate_rechecks_and_becomes_the_same_maintenance_entry() {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         let repo = FakeRepo::new(&root);
         let built = repo.add(&root, "built", true);
-        let (mut inputs, inputs_path) = repo.inputs(&root);
+        let (inputs, inputs_path) = repo.inputs(&root);
         let mut planned = plan(&inputs, &inputs_path);
-        let audit = planned.candidates().next().unwrap().target.audit.clone();
-        // Exercise only the discovered path; the hosted test covers explicit
-        // maintenance alongside refused discoveries with the real executable.
-        inputs.targets.clear();
-        let report =
-            super::super::run_executable(&inputs, &mut planned, Path::new("/usr/bin/false"))
-                .expect("candidate must be refused, not passed to the ordinary writer");
-        assert!(report.targets.is_empty());
-        assert!(report.has_refusals());
+        assert_eq!(planned.candidate_count(), 1);
+        let target = planned.candidate_target(0).clone();
+        assert_eq!(target.worktree, built.worktree);
+        assert_eq!(target.target, built.worktree.join("target"));
+        assert_eq!(target.cargo, repo.cargo);
+        assert!(matches!(planned.candidate_recheck(0), Recheck::Valid));
+        planned.mark_candidate_maintained(0);
         let entry = entry_for(&planned, &built.worktree);
-        assert_eq!(entry.status, DiscoveryStatus::Refused);
-        assert_eq!(
-            entry.reason,
-            Some(DiscoveryReason::MutationBindingUnavailable)
-        );
-        assert!(!audit.exists());
+        assert_eq!(entry.status, DiscoveryStatus::Maintained);
+        assert_eq!(entry.reason, None);
+        assert_eq!(entry.audit.as_deref(), Some(target.audit.as_path()));
+        assert!(!target.audit.exists());
         assert!(
-            !super::super::maintenance_evidence_path(&audit)
+            !super::super::maintenance_evidence_path(&target.audit)
                 .unwrap()
                 .exists()
         );
@@ -3291,12 +3358,11 @@ mod tests {
             }
             candidate.target.worktree.clone()
         };
-        planned.refuse_unbound_candidates();
+        assert!(matches!(planned.candidate_recheck(0), Recheck::Valid));
+        planned.mark_candidate_maintained(0);
         let report = entry_for(&planned, &worktree);
-        assert_eq!(
-            report.reason,
-            Some(DiscoveryReason::MutationBindingUnavailable)
-        );
+        assert_eq!(report.status, DiscoveryStatus::Maintained);
+        assert_eq!(report.reason, None);
         assert!(report.audit.is_some());
     }
 }

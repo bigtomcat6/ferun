@@ -31,10 +31,21 @@ Each completed member has its own `evict-unit` audit row and estimated reclaim;
 partial completion is not rolled back. Maintenance snapshots before G4,
 compares the tree after G4 with the exact recorded removals and quarantine-base
 effects, and establishes the ordinary baseline before ordinary child trust or
-execution. Unexplained changes (including interrupted quarantine debris) abort
-the handoff rather than widening the proof. G4 reports separately from the
-ordinary GC and dedupe outcomes, which keep their existing exit and refusal
-semantics.
+execution. The same all-profile lock binding G4 acquired is handed to ordinary
+GC for its observed Cargo scope proof and mutation; it is never released or
+reacquired between the phases, so a busy, incomplete, or replaced sibling
+cannot appear after G4 has written. A per-profile identity or invalidation
+failure in the handoff refuses the whole target before planning. Unexplained
+changes (including interrupted quarantine debris) abort the handoff rather than
+widening the proof. G4 reports separately from the ordinary GC and dedupe
+outcomes, which keep their existing exit and refusal semantics.
+
+Only ordinary GC excludes positively recognized nested IDE and target-triple
+boundaries from its census and age calculation. G4 and dedupe retain their
+original censuses. Sharing the native lock binding does not authorize G4 to
+evict groups from a target its unfiltered census would withhold. A bound
+sibling identity, lock, or split-marker change observed during G4 preflight
+refuses the target before audit and cannot be retried at handoff.
 
 The separate `g4-hosted-probe` workflow checks out the exact PR head and runs
 `cargo test --locked --test hosted_gc_rustc_groups -- --ignored --nocapture` on

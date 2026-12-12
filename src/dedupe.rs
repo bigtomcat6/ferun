@@ -1413,6 +1413,46 @@ mod tests {
     }
 
     #[test]
+    fn dedupe_does_not_admit_legacy_candidates_beside_nested_ide_target() {
+        let (_dir, target) = fixture("nested-ide");
+        let config = Config {
+            min_file_size: 1,
+            ..Config::default()
+        };
+        let resolved = ResolvedRoots {
+            targets: vec![target.clone()],
+            unresolved: Vec::new(),
+        };
+        for name in [
+            "libprobe-aaaaaaaaaaaaaaaa.rlib",
+            "libprobe-bbbbbbbbbbbbbbbb.rlib",
+        ] {
+            fs::write(target.join("debug/deps").join(name), vec![7; 32 * 1024]).unwrap();
+        }
+        let preview = run(&resolved, &config, false, None);
+        assert!(
+            preview
+                .layouts
+                .iter()
+                .any(|layout| layout.path == target.join("debug")),
+            "{preview:#?}"
+        );
+        let nested = target.join("flycheck");
+        fs::create_dir_all(nested.join("debug")).unwrap();
+        fs::write(nested.join("CACHEDIR.TAG"), TAG).unwrap();
+        fs::write(nested.join("debug/.cargo-lock"), b"").unwrap();
+        let report = run(&resolved, &config, false, None);
+        assert!(
+            report
+                .layouts
+                .iter()
+                .all(|layout| layout.path != target.join("debug")),
+            "{report:#?}"
+        );
+        assert_eq!(report.totals.planned.items, 0, "{report:#?}");
+    }
+
+    #[test]
     fn legacy_artifact_layout_with_complete_lock_set_is_report_only() {
         // Cargo 1.98/1.99 writes all three lock files while keeping the legacy
         // deps/.fingerprint artifact tree. Cargo 1.99 can also retain all

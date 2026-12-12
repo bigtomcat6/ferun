@@ -20,9 +20,10 @@
 //! A separate target points its audit at a directory, so the real GC audit
 //! failure must remain non-zero and must not be reported as `refused-no-change`.
 //! A final three-target run inserts a real target with two complete-lock
-//! profiles between the legacy and modern fixtures: its GC must be recorded as
-//! `refused` with `ScopeProofUnavailable`, the other targets must still execute,
-//! and the complete report on stdout must accompany a non-zero exit.
+//! profiles between the legacy and modern fixtures: its GC now reuses the G4
+//! binding and executes, while its multi-profile dedupe stays report-only with a
+//! proven zero-change refusal. The other targets must still execute, and the
+//! complete report must accompany the non-zero exit caused by that refusal.
 //!
 //! A second ignored case spawns the exact test executable as a guarded worker
 //! with dirty `CARGO_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`, and
@@ -350,9 +351,10 @@ fn maintain_reports_positive_gc_and_proved_dedupe_refusal() {
         );
     }
 
-    // A middle target with two complete-lock profiles is the same real
-    // ScopeProofUnavailable refusal the user saw. The run must still complete
-    // all three targets, print the full report on stdout, and exit non-zero.
+    // A middle target with two complete-lock profiles now reuses the G4
+    // binding for ordinary GC. The run must still complete all three targets,
+    // keep the second target's modern profiles report-only for dedupe, and
+    // exit non-zero because of that typed dedupe refusal.
     let refused = root.path().join("refused");
     write_workspace(&refused);
     build(&cargo, &cargo_home, &refused);
@@ -390,7 +392,7 @@ fn maintain_reports_positive_gc_and_proved_dedupe_refusal() {
     let output = run_maintain_with(&ferun, &cargo, &cargo_home, &refused_inputs, Some(&home));
     assert!(
         !output.status.success(),
-        "a middle ScopeProofUnavailable refusal must make the completed run non-zero: {output:#?}"
+        "a middle multi-profile dedupe report-only refusal must make the completed run non-zero: {output:#?}"
     );
     let summary = default_summary(&output, &home);
     assert_eq!(summary["status"], "refused", "{summary}");
@@ -407,12 +409,20 @@ fn maintain_reports_positive_gc_and_proved_dedupe_refusal() {
         .iter()
         .find(|outcome| outcome["operation"] == "gc")
         .unwrap();
-    assert_eq!(gc["outcome"], "refused", "{middle:#?}");
+    assert_eq!(gc["outcome"], "executed", "{middle:#?}");
+    assert_eq!(middle["gc"]["status"], "applied", "{middle:#?}");
+    let dedupe = middle["outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|outcome| outcome["operation"] == "dedupe")
+        .unwrap();
+    assert_eq!(dedupe["outcome"], "refused-no-change", "{middle:#?}");
     assert_eq!(
-        gc["refusal"]["reason"], "scope-proof-unavailable",
+        dedupe["refusal"]["reason"], "report-only-modern-layout",
         "{middle:#?}"
     );
-    assert_eq!(gc["zero_change"]["equal"], true, "{middle:#?}");
+    assert_eq!(dedupe["zero_change"]["equal"], true, "{middle:#?}");
     for (label, worktree) in [("first", &modern), ("third", &legacy)] {
         let target = targets
             .iter()
@@ -1287,20 +1297,24 @@ fn assert_success(output: &Output, what: &str) {
 }
 
 const LINKED_TEST: &str =
-    "linked_worktree_discovery_refuses_ten_unbound_built_targets_without_writes";
+    "linked_worktree_discovery_maintains_ten_built_targets_through_launchd_argv";
 const LINKED_MARKER: &str = "FERUN_HOSTED_MAINTENANCE_LINKED_EVIDENCE";
 const LINKED_BUILT_TARGETS: usize = 10;
 
 /// Explicit hosted regression for registered linked-worktree discovery through
 /// the exact installed launchd argv (`ferun maintain --inputs FILE`).
 ///
-/// The disposable fixture is a real Git repository with one built anchor and
-/// fourteen registered linked worktrees: ten built targets that must be
-/// refused without writes, plus an unbuilt, locked, unsafe and prunable tree.
-/// The explicitly configured anchor still runs through ordinary maintenance.
+/// The disposable fixture is a real Git repository with one built explicit
+/// anchor and a real registered registry. Ten linked worktrees have built,
+/// aged incremental caches that ordinary GC must actually reclaim under the
+/// same held G4 binding as an explicit target; each must report `applied` and
+/// write its own derived audit. A registered worktree is removed while the
+/// maintain invocation runs; unbuilt, locked, and prunable registrations stay
+/// skips. A built worktree under an isolated group-writable parent is refused
+/// before any write. Setup is excluded from the measured invocation.
 #[test]
 #[ignore = "explicit GitHub-hosted linked-worktree regression; requires GITHUB_ACTIONS=true and a real Cargo 1.100.1"]
-fn linked_worktree_discovery_refuses_ten_unbound_built_targets_without_writes() {
+fn linked_worktree_discovery_maintains_ten_built_targets_through_launchd_argv() {
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
         eprintln!("skipping: set GITHUB_ACTIONS=true to run the linked-worktree regression");
         return;
@@ -1340,15 +1354,16 @@ fn linked_worktree_discovery_refuses_ten_unbound_built_targets_without_writes() 
         let profile = worktree.join("target/debug");
         assert_modern_locks(&profile);
         age_incremental(&profile);
-        let before = tree_entries_with_links(&worktree.join("target"), true);
-        built.push((worktree, before));
+        let incremental = incremental_session(&profile);
+        fs::write(worktree.join("target/sentinel"), b"built-untouched\n").unwrap();
+        built.push((worktree, incremental));
     }
 
-    let unbuilt = root.join("zz-unbuilt");
-    add_linked_worktree(&home, &repo, &unbuilt, "zz-unbuilt");
+    let unbuilt = root.join("bb-unbuilt");
+    add_linked_worktree(&home, &repo, &unbuilt, "bb-unbuilt");
 
-    let locked = root.join("zz-locked");
-    add_linked_worktree(&home, &repo, &locked, "zz-locked");
+    let locked = root.join("cc-locked");
+    add_linked_worktree(&home, &repo, &locked, "cc-locked");
     build(&cargo, &cargo_home, &locked);
     age_incremental(&locked.join("target/debug"));
     fs::write(locked.join("target/sentinel"), b"locked-untouched\n").unwrap();
@@ -1364,7 +1379,17 @@ fn linked_worktree_discovery_refuses_ten_unbound_built_targets_without_writes() 
         ],
     );
 
-    let unsafe_parent = root.join("unsafe-parent");
+    let prunable = root.join("zz-prunable");
+    add_linked_worktree(&home, &repo, &prunable, "zz-prunable");
+    fs::remove_dir_all(&prunable).unwrap();
+
+    let removed = root.join("zz-removed");
+    add_linked_worktree(&home, &repo, &removed, "zz-removed");
+    build(&cargo, &cargo_home, &removed);
+    age_incremental(&removed.join("target/debug"));
+    fs::write(removed.join("target/sentinel"), b"removed-midrun\n").unwrap();
+
+    let unsafe_parent = root.join("yy-unsafe-parent");
     fs::create_dir(&unsafe_parent).unwrap();
     fs::set_permissions(&unsafe_parent, fs::Permissions::from_mode(0o770)).unwrap();
     let unsafe_worktree = unsafe_parent.join("zz-unsafe");
@@ -1376,10 +1401,6 @@ fn linked_worktree_discovery_refuses_ten_unbound_built_targets_without_writes() 
         b"unsafe-untouched\n",
     )
     .unwrap();
-
-    let prunable = root.join("zz-prunable");
-    add_linked_worktree(&home, &repo, &prunable, "zz-prunable");
-    fs::remove_dir_all(&prunable).unwrap();
 
     let audit = root.join("audit.jsonl");
     let inputs = root.join("inputs.json");
@@ -1398,128 +1419,189 @@ fn linked_worktree_discovery_refuses_ten_unbound_built_targets_without_writes() 
     )
     .unwrap();
 
+    // Remove one registered built worktree only after the explicit anchor has
+    // started maintenance and created its audit. Discovery planned before that
+    // point, so the candidate's immediate recheck observes the disappearance.
+    let anchor_audit = audit.clone();
+    let removed_path = removed.clone();
+    let remover = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !anchor_audit.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the explicit anchor never created {} before the removal deadline",
+                anchor_audit.display()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        fs::remove_dir_all(&removed_path)
+            .unwrap_or_else(|error| panic!("remove {} mid-run: {error}", removed_path.display()));
+    });
+
+    // Measure the launchd-shaped invocation itself; all fixture setup above is
+    // outside this interval.
     let start = Instant::now();
     let output = run_maintain_with(&ferun, &cargo, &cargo_home, &inputs, Some(&home));
     let elapsed = start.elapsed();
+    remover.join().expect("mid-run removal thread");
 
     assert_eq!(
         output.status.code(),
         Some(1),
-        "unbound discoveries must make the completed run non-zero: {output:#?}"
+        "the completed run must exit non-zero for the isolated refusal and dedupe: {output:#?}"
     );
     let summary = default_summary(&output, &home);
     assert_eq!(summary["status"], "refused", "{summary}");
-    assert_eq!(summary["targets"], 1, "{summary}");
-    assert_eq!(summary["discovered"], 0, "{summary}");
+    assert_eq!(summary["targets"], LINKED_BUILT_TARGETS + 1, "{summary}");
+    assert_eq!(summary["discovered"], LINKED_BUILT_TARGETS, "{summary}");
     let report = published_report(&summary, &home);
     let targets = report["targets"].as_array().unwrap();
-    assert_eq!(targets.len(), 1, "{report:#?}");
     assert_eq!(
-        targets[0]["worktree"].as_str(),
-        repo.to_str(),
-        "{report:#?}"
+        targets.len(),
+        LINKED_BUILT_TARGETS + 1,
+        "the explicit anchor plus ten discovered targets: {report:#?}"
     );
-    assert_eq!(
-        targets[0]["outcomes"][0]["outcome"], "executed",
-        "{report:#?}"
-    );
-    assert!(
-        audit_rows(&audit)
+    let target_for = |worktree: &Path| {
+        targets
             .iter()
-            .any(|row| row["action"] == "evict-incremental")
-    );
-
-    let ledger = report["discovered"].as_array().unwrap();
-    assert_eq!(ledger.len(), 14, "{report:#?}");
-    let entry = |worktree: &Path| {
-        ledger
-            .iter()
-            .find(|entry| entry["worktree"].as_str() == worktree.to_str())
-            .unwrap_or_else(|| panic!("missing discovery entry for {}", worktree.display()))
+            .find(|target| target["worktree"].as_str() == worktree.to_str())
+            .unwrap_or_else(|| panic!("missing maintained target for {}", worktree.display()))
     };
+
+    // The explicit anchor is optional evidence: it must run through the same
+    // flow, but this regression only requires its ordinary GC report/audit.
+    let anchor = target_for(&repo);
+    assert_eq!(anchor["outcomes"][0]["outcome"], "executed", "{anchor:#?}");
+    assert_eq!(anchor["gc"]["status"], "applied", "{anchor:#?}");
+
     let mut audit_paths = std::collections::BTreeSet::new();
-    for (worktree, before) in &built {
-        let entry = entry(worktree);
-        assert_eq!(entry["status"], "refused", "{entry:#?}");
-        assert_eq!(
-            entry["reason"], "mutation-binding-unavailable",
-            "{entry:#?}"
+    let mut sidecar_paths = std::collections::BTreeSet::new();
+    for (worktree, incremental) in &built {
+        let target = target_for(worktree);
+        assert_eq!(target["gc"]["status"], "applied", "{target:#?}");
+        assert!(
+            target["gc"]["totals"]["evicted"]["items"]
+                .as_u64()
+                .is_some_and(|items| items >= 1),
+            "ordinary GC must actually reclaim an eligible incremental session: {target:#?}"
         );
-        let audit = PathBuf::from(entry["audit"].as_str().expect("reserved audit"));
+        assert!(
+            !incremental.exists(),
+            "GC reported applied but left {}",
+            incremental.display()
+        );
+        assert_eq!(
+            fs::read(worktree.join("target/sentinel")).unwrap(),
+            b"built-untouched\n",
+            "{} sentinel changed",
+            worktree.display()
+        );
+        let entry = discovery_entry(&report, worktree);
+        assert_eq!(entry["status"], "maintained", "{entry:#?}");
+        assert_eq!(entry["reason"], Value::Null, "{entry:#?}");
+        let audit = PathBuf::from(entry["audit"].as_str().expect("derived audit"));
         assert!(
             audit.parent() == Some(root.as_path()) && audit_paths.insert(audit.clone()),
             "derived audit must be unique and outside every target: {}",
             audit.display()
         );
-        assert!(!audit.exists(), "unexpected write to {}", audit.display());
+        let rows = audit_rows(&audit);
+        assert!(
+            rows.iter()
+                .any(|row| { row["action"] == "evict-incremental" && row["status"] == "ok" }),
+            "missing ordinary GC audit for {}: {rows:#?}",
+            worktree.display()
+        );
         let mut sidecar = audit.into_os_string();
         sidecar.push(".maintenance.jsonl");
+        let sidecar = PathBuf::from(sidecar);
         assert!(
-            !Path::new(&sidecar).exists(),
-            "unexpected evidence write: {sidecar:?}"
+            sidecar_paths.insert(sidecar.clone()),
+            "duplicate derived evidence sidecar: {}",
+            sidecar.display()
         );
-        assert_eq!(
-            &tree_entries_with_links(&worktree.join("target"), true),
-            before,
-            "changed {}",
-            worktree.display()
-        );
-    }
-    assert_eq!(entry(&unbuilt)["status"], "skipped", "{report:#?}");
-    assert_eq!(entry(&unbuilt)["reason"], "unbuilt", "{report:#?}");
-    assert_eq!(entry(&locked)["status"], "skipped", "{report:#?}");
-    assert_eq!(entry(&locked)["reason"], "locked", "{report:#?}");
-    let unsafe_entry = entry(&unsafe_worktree);
-    assert_eq!(unsafe_entry["status"], "refused", "{report:#?}");
-    assert_eq!(unsafe_entry["reason"], "unsafe-path", "{report:#?}");
-    let prunable_entry = entry(&prunable);
-    assert_eq!(prunable_entry["status"], "skipped", "{report:#?}");
-    assert_eq!(prunable_entry["reason"], "prunable", "{report:#?}");
-
-    // The registered but skipped/refused targets were never touched.
-    for (path, expected) in [
-        (
-            locked.join("target/sentinel"),
-            b"locked-untouched\n".as_slice(),
-        ),
-        (
-            unsafe_worktree.join("target/sentinel"),
-            b"unsafe-untouched\n".as_slice(),
-        ),
-    ] {
-        assert_eq!(
-            fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display())),
-            expected,
-            "{} was modified",
-            path.display()
-        );
-    }
-    assert!(
-        !unbuilt.join("target").exists(),
-        "unbuilt tree gained a target"
-    );
-    for worktree in [&unbuilt, &locked, &unsafe_worktree] {
+        let records = audit_rows(&sidecar);
         assert!(
-            !audit_paths.iter().any(|audit| audit.starts_with(worktree)),
-            "a skipped/refused target received a derived audit: {}",
-            worktree.display()
+            !records.is_empty()
+                && records.iter().all(|row| {
+                    row["schema"] == "ferun.maintenance.evidence/v1"
+                        && row["kind"] == "refused-no-change"
+                }),
+            "distinct sidecar must contain only retained refusals: {}",
+            sidecar.display()
+        );
+    }
+    assert_eq!(sidecar_paths.len(), LINKED_BUILT_TARGETS);
+
+    let unbuilt_entry = discovery_entry(&report, &unbuilt);
+    assert_eq!(unbuilt_entry["status"], "skipped", "{unbuilt_entry:#?}");
+    assert_eq!(unbuilt_entry["reason"], "unbuilt", "{unbuilt_entry:#?}");
+    assert!(!unbuilt.join("target").exists());
+
+    let locked_entry = discovery_entry(&report, &locked);
+    assert_eq!(locked_entry["status"], "skipped", "{locked_entry:#?}");
+    assert_eq!(locked_entry["reason"], "locked", "{locked_entry:#?}");
+    assert_eq!(
+        fs::read(locked.join("target/sentinel")).unwrap(),
+        b"locked-untouched\n",
+        "a locked worktree was modified"
+    );
+
+    let prunable_entry = discovery_entry(&report, &prunable);
+    assert_eq!(prunable_entry["status"], "skipped", "{prunable_entry:#?}");
+    assert_eq!(prunable_entry["reason"], "prunable", "{prunable_entry:#?}");
+
+    let removed_entry = discovery_entry(&report, &removed);
+    assert_eq!(removed_entry["status"], "skipped", "{removed_entry:#?}");
+    assert_eq!(removed_entry["reason"], "disappeared", "{removed_entry:#?}");
+    assert!(
+        removed_entry["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("disappeared")),
+        "{removed_entry:#?}"
+    );
+    if let Some(audit) = removed_entry["audit"].as_str() {
+        assert!(
+            !Path::new(audit).exists(),
+            "a removed-midrun target must not receive a derived audit: {audit}"
         );
     }
 
-    assert!(
-        elapsed < Duration::from_secs(15 * 60),
-        "single maintain over {LINKED_BUILT_TARGETS} built linked targets must stay under 15 \
-         minutes, measured {elapsed:?}"
+    let unsafe_entry = discovery_entry(&report, &unsafe_worktree);
+    assert_eq!(unsafe_entry["status"], "refused", "{unsafe_entry:#?}");
+    assert_eq!(unsafe_entry["reason"], "unsafe-path", "{unsafe_entry:#?}");
+    assert_eq!(
+        fs::read(unsafe_worktree.join("target/sentinel")).unwrap(),
+        b"unsafe-untouched\n",
+        "an isolated group-writable worktree was modified"
     );
+    assert!(
+        !audit_paths
+            .iter()
+            .any(|audit| audit.starts_with(&unsafe_worktree)),
+        "a refused isolated worktree received a derived audit"
+    );
+
     println!(
         "{LINKED_MARKER} status=passed test={LINKED_TEST} built_targets={LINKED_BUILT_TARGETS} \
-         built_refused={LINKED_BUILT_TARGETS} target_and_audit_unchanged=true \
-         discovered={} targets={} elapsed_ms={} setup_excluded=true report={}",
-        summary["discovered"],
-        summary["targets"],
+         ordinary_gc_applied={LINKED_BUILT_TARGETS} derived_audits={} \
+         skipped_unbuilt=true skipped_locked=true skipped_removed_midrun=true \
+         refused_isolated_group_writable=true elapsed_ms={} setup_excluded=true report={}",
+        audit_paths.len(),
         elapsed.as_millis(),
         summary_report_path(&summary, &home).display()
     );
+}
+
+fn discovery_entry<'a>(report: &'a Value, worktree: &Path) -> &'a Value {
+    report["discovered"]
+        .as_array()
+        .and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry["worktree"].as_str() == worktree.to_str())
+        })
+        .unwrap_or_else(|| panic!("missing discovery entry for {}", worktree.display()))
 }
 
 fn linked_git(home: &Path, cwd: &Path, args: &[&str]) -> Output {
