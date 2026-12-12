@@ -3,9 +3,8 @@
 //! The owner-controlled inputs remain the only source of explicit targets and
 //! Cargo binaries. For each explicit worktree that is a real Git worktree, this
 //! module additionally discovers the *registered* linked worktrees of the same
-//! repository and admits their local `<worktree>/target` directories to the
-//! same maintenance operations. It never runs Git and never scans a directory
-//! for a target on its own.
+//! repository and classifies their local `<worktree>/target` directories. It
+//! never runs Git or delegates a discovered target to an unbound writer.
 //!
 //! Git metadata is read through anchored, bounded, no-follow descriptors:
 //!
@@ -25,16 +24,16 @@
 //! admin record directory. A missing worktree or `.git` is the benign
 //! prunable/missing skip Git itself would prune; a *changed* record, a live
 //! identity mismatch, or an unsafe path is a typed refusal. The binding is
-//! re-established immediately before the discovered target is maintained, so a
-//! worktree removed during the run is skipped without failing other targets.
+//! re-established before the final disposition, so a worktree removed during
+//! the run is skipped without failing other targets.
 //!
 //! Admission deliberately reuses the existing controls instead of inventing a
 //! parallel policy: configured paths must already satisfy the inputs trust
 //! walk; the discovered target must be exactly `<worktree>/target`, pass the
 //! ordinary strict apply-root resolver (`CACHEDIR.TAG`, no symlink spelling),
-//! be a trusted directory, and run through the ordinary GC/dedupe children with
-//! their existing Cargo scope, lock, target, and audit checks. Discovered
-//! targets never create a second cache or lock.
+//! be a trusted directory. Even a valid discovery is refused before any write:
+//! a correct snapshot does not bind the writer's separately opened locks and
+//! mutation handles to the admitted target.
 
 use super::{DiscoveryReason, DiscoveryReport, DiscoveryStatus};
 use crate::install::MaintenanceInputs;
@@ -65,11 +64,11 @@ const AUDIT_DIGEST_HEX: usize = 24;
 #[cfg(unix)]
 const MAX_DERIVED_NAME_BYTES: usize = 200;
 
-/// One fully validated discovered target admitted to maintenance.
+/// One discovered target whose binding can be rechecked without writing.
 #[cfg(unix)]
 pub(super) struct Candidate {
     pub(super) target: MaintenanceTarget,
-    pub(super) entry: usize,
+    entry: usize,
     binding: Binding,
 }
 
@@ -94,6 +93,8 @@ pub(super) struct PlannedDiscovery {
     #[cfg(unix)]
     candidates: Vec<Candidate>,
     protected_directories: Vec<PathBuf>,
+    #[cfg(target_os = "macos")]
+    report_directories: Vec<PathBuf>,
     /// Derived audit files that maintenance must never write over.
     protected_audit_files: Vec<PathBuf>,
     /// Derived evidence sidecars reserved for report publication.
@@ -108,6 +109,8 @@ impl PlannedDiscovery {
             #[cfg(unix)]
             candidates: Vec::new(),
             protected_directories: Vec::new(),
+            #[cfg(target_os = "macos")]
+            report_directories: Vec::new(),
             protected_audit_files: Vec::new(),
             protected_files: Vec::new(),
         }
@@ -123,18 +126,13 @@ impl PlannedDiscovery {
         self.candidates.iter()
     }
 
-    #[cfg(unix)]
-    pub(super) fn candidate_count(&self) -> usize {
-        self.candidates.len()
-    }
-
-    #[cfg(unix)]
-    pub(super) fn candidate(&self, index: usize) -> Option<&Candidate> {
-        self.candidates.get(index)
-    }
-
     pub(super) fn protected_directories(&self) -> &[PathBuf] {
         &self.protected_directories
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn report_directories(&self) -> &[PathBuf] {
+        &self.report_directories
     }
 
     pub(super) fn protected_audit_files(&self) -> &[PathBuf] {
@@ -159,7 +157,6 @@ impl PlannedDiscovery {
                         Some(DiscoveryReason::NotProcessed),
                         Some("discovery candidate was not processed".to_owned()),
                     ),
-                    EntryStatus::Maintained => (DiscoveryStatus::Maintained, None, None),
                     EntryStatus::Skipped(reason, detail) => (
                         DiscoveryStatus::Skipped,
                         Some(*reason),
@@ -183,19 +180,22 @@ impl PlannedDiscovery {
             .collect()
     }
 
-    #[cfg(unix)]
-    pub(super) fn mark_maintained(&mut self, entry: usize) {
-        self.entries[entry].status = EntryStatus::Maintained;
-    }
-
-    #[cfg(unix)]
-    pub(super) fn mark_skipped(&mut self, entry: usize, reason: DiscoveryReason, detail: String) {
-        self.entries[entry].status = EntryStatus::Skipped(reason, detail);
-    }
-
-    #[cfg(unix)]
-    pub(super) fn mark_refused(&mut self, entry: usize, reason: DiscoveryReason, detail: String) {
-        self.entries[entry].status = EntryStatus::Refused(reason, detail);
+    pub(super) fn refuse_unbound_candidates(&mut self) {
+        #[cfg(unix)]
+        for candidate in &self.candidates {
+            self.entries[candidate.entry].status = match candidate.recheck() {
+                Recheck::Valid => EntryStatus::Refused(
+                    DiscoveryReason::MutationBindingUnavailable,
+                    format!(
+                        "{} was not passed to maintenance: writers do not bind the acquired locks \
+                         and writes to the discovered target identity",
+                        candidate.target.target.display()
+                    ),
+                ),
+                Recheck::Skip { reason, detail } => EntryStatus::Skipped(reason, detail),
+                Recheck::Refuse { reason, detail } => EntryStatus::Refused(reason, detail),
+            };
+        }
     }
 
     #[cfg(unix)]
@@ -221,7 +221,6 @@ struct Entry {
 #[cfg_attr(not(unix), allow(dead_code))]
 enum EntryStatus {
     Pending,
-    Maintained,
     Skipped(DiscoveryReason, String),
     Refused(DiscoveryReason, String),
 }
@@ -240,7 +239,7 @@ impl Entry {
 }
 
 #[cfg(unix)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct DirIdentity {
     dev: u64,
     ino: u64,
@@ -380,7 +379,7 @@ pub(super) fn plan(inputs: &MaintenanceInputs, inputs_path: &Path) -> PlannedDis
         }
     }
 
-    let mut groups: BTreeMap<PathBuf, Group> = BTreeMap::new();
+    let mut groups: BTreeMap<DirIdentity, Group> = BTreeMap::new();
     for (index, target) in inputs.targets.iter().enumerate() {
         let anchor = match resolve_anchor(target) {
             Ok(Some(anchor)) => anchor,
@@ -390,7 +389,7 @@ pub(super) fn plan(inputs: &MaintenanceInputs, inputs_path: &Path) -> PlannedDis
                 continue;
             }
         };
-        match groups.get_mut(&anchor.common) {
+        match groups.get_mut(&anchor.common_ident) {
             Some(group) => {
                 if group.cargo != target.cargo && group.conflict.is_none() {
                     group.conflict = Some(target.cargo.clone());
@@ -398,7 +397,7 @@ pub(super) fn plan(inputs: &MaintenanceInputs, inputs_path: &Path) -> PlannedDis
             }
             None => {
                 groups.insert(
-                    anchor.common.clone(),
+                    anchor.common_ident,
                     Group {
                         common: anchor.common,
                         common_ident: anchor.common_ident,
@@ -412,7 +411,9 @@ pub(super) fn plan(inputs: &MaintenanceInputs, inputs_path: &Path) -> PlannedDis
     }
 
     let mut drafts = Vec::new();
-    for group in groups.values() {
+    let mut groups = groups.into_values().collect::<Vec<_>>();
+    groups.sort_by(|left, right| left.common.cmp(&right.common));
+    for group in &groups {
         if let Some(second) = &group.conflict {
             planned.push_refusal(
                 Some(group.common.clone()),
@@ -553,16 +554,14 @@ impl PlannedDiscovery {
         }
         report_directories.extend(explicit_worktrees.iter().cloned());
         report_directories.extend(explicit_targets.iter().cloned());
-        for directory in &report_directories {
-            if !self.protected_directories.contains(directory) {
-                self.protected_directories.push(directory.clone());
-            }
-        }
+        report_directories.sort();
+        report_directories.dedup();
+        self.protected_directories.clone_from(&report_directories);
         // Reservations see every discovered tree, including locked,
         // prunable, unbuilt, duplicate, or refused entries that never became a
         // candidate. This prevents an audit of one repository from landing
         // inside another discovered repository.
-        let mut reservation = report_directories.clone();
+        let mut reservation = report_directories;
         for entry in &self.entries {
             if let Some(worktree) = &entry.worktree {
                 reservation.push(worktree.clone());
@@ -573,7 +572,19 @@ impl PlannedDiscovery {
         }
         reservation.sort();
         reservation.dedup();
-        let directory_ids = self.directory_identities(&reservation);
+        // Protect bounded trees even when we never made a draft. A path that
+        // does not pass the inputs trust walk is not itself a trusted report
+        // ancestor; the report writer separately checks its own entire path.
+        let bounded_trees = reservation
+            .iter()
+            .filter(|directory| inputs::trusted_directory_allow_missing(directory).is_ok())
+            .cloned()
+            .collect::<Vec<_>>();
+        let directory_ids = self.directory_identities(&bounded_trees);
+        #[cfg(target_os = "macos")]
+        {
+            self.report_directories = bounded_trees;
+        }
 
         let protected_files = planned_protected_files(inputs, inputs_path);
         let mut accepted: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -588,10 +599,13 @@ impl PlannedDiscovery {
             };
             let mut collision = None;
             for candidate in [&audit, &sidecar] {
-                if directory_ids.iter().any(|(directory, identity)| {
-                    candidate.starts_with(directory)
-                        || path_has_ancestor_identity(candidate, *identity)
-                }) {
+                if reservation
+                    .iter()
+                    .any(|directory| candidate.starts_with(directory))
+                    || directory_ids
+                        .iter()
+                        .any(|id| path_has_ancestor_identity(candidate, *id))
+                {
                     collision = Some(format!(
                         "discovered audit {} is inside a configured worktree or target",
                         candidate.display()
@@ -654,7 +668,7 @@ impl PlannedDiscovery {
     }
 
     #[cfg(unix)]
-    fn directory_identities(&self, directories: &[PathBuf]) -> Vec<(PathBuf, (u64, u64))> {
+    fn directory_identities(&self, directories: &[PathBuf]) -> Vec<(u64, u64)> {
         use std::os::unix::fs::MetadataExt as _;
 
         let mut identities = Vec::new();
@@ -662,11 +676,8 @@ impl PlannedDiscovery {
             let Ok(canonical) = inputs::trusted_directory(directory) else {
                 continue;
             };
-            if canonical != *directory {
-                continue;
-            }
             if let Ok(metadata) = fs::symlink_metadata(&canonical) {
-                identities.push((canonical, (metadata.dev(), metadata.ino())));
+                identities.push((metadata.dev(), metadata.ino()));
             }
         }
         identities
@@ -1102,20 +1113,27 @@ fn aliases(left: &Path, right: &Path) -> bool {
     }
     // Two existing entries are aliases only when they are the exact same
     // inode; on a case-sensitive volume distinct spellings stay distinct.
-    if let (Ok(left_meta), Ok(right_meta)) =
-        (fs::symlink_metadata(left), fs::symlink_metadata(right))
-    {
-        return left_meta.dev() == right_meta.dev() && left_meta.ino() == right_meta.ino();
+    let left_meta = fs::symlink_metadata(left);
+    let right_meta = fs::symlink_metadata(right);
+    match (&left_meta, &right_meta) {
+        (Ok(left), Ok(right)) => return (left.dev(), left.ino()) == (right.dev(), right.ino()),
+        _ if [&left_meta, &right_meta].iter().any(|result| {
+            result
+                .as_ref()
+                .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        }) =>
+        {
+            return true;
+        }
+        _ => {}
     }
-    // At least one entry is missing. The same canonical parent directory
-    // identity plus the basename folding rules decides the reservation.
-    let (Some((left_parent, left_id)), Some((right_parent, right_id))) =
-        (resolved_parent(left), resolved_parent(right))
-    else {
+    // At least one entry is missing. Use the actual parents, not their
+    // spellings, before applying the fail-closed basename folding rules.
+    let (Some(left_id), Some(right_id)) = (parent_identity(left), parent_identity(right)) else {
         // An unresolvable parent is ambiguous for reservation purposes.
         return true;
     };
-    if left_parent != right_parent || left_id != right_id {
+    if left_id != right_id {
         return false;
     }
     let (Some(left_name), Some(right_name)) = (left.file_name(), right.file_name()) else {
@@ -1140,13 +1158,13 @@ fn aliases(left: &Path, right: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn resolved_parent(path: &Path) -> Option<(PathBuf, (u64, u64))> {
+fn parent_identity(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt as _;
 
-    let parent = path.parent()?;
-    let canonical = fs::canonicalize(parent).ok()?;
-    let metadata = fs::metadata(&canonical).ok()?;
-    Some((canonical, (metadata.dev(), metadata.ino())))
+    let metadata = fs::metadata(path.parent()?).ok()?;
+    metadata
+        .is_dir()
+        .then_some((metadata.dev(), metadata.ino()))
 }
 
 #[cfg(unix)]
@@ -1317,22 +1335,30 @@ fn resolve_anchor(target: &MaintenanceTarget) -> Result<Option<Anchor>, Failure>
             ),
         ));
     };
-    let common = open_validated_dir(&common.path)
+    finish_anchor(common)
+}
+
+#[cfg(unix)]
+fn finish_anchor(common: OpenedDir) -> Result<Option<Anchor>, Failure> {
+    let reopened = open_validated_dir(&common.path)
         .map_err(|failure| Failure::new(DiscoveryReason::UnsafeAnchor, failure.detail))?;
+    if reopened.identity != common.identity {
+        return Err(Failure::new(
+            DiscoveryReason::LiveBindingMismatch,
+            format!(
+                "Git common directory {} changed while verifying the anchor",
+                common.path.display()
+            ),
+        ));
+    }
     Ok(Some(Anchor {
-        common: common.path,
-        common_ident: common.identity,
+        common: reopened.path,
+        common_ident: reopened.identity,
     }))
 }
 
 #[cfg(unix)]
 impl Candidate {
-    /// The exact target directory identity admitted during discovery. Proof
-    /// captures and pre-mutation checks must resolve to this inode.
-    pub(super) fn target_identity(&self) -> (u64, u64) {
-        (self.binding.target_ident.dev, self.binding.target_ident.ino)
-    }
-
     /// Re-establish the complete registered binding through fresh anchored
     /// descriptors. A worktree/target that is simply gone is a benign
     /// skip; any changed identity or record is a refusal.
@@ -2471,7 +2497,7 @@ mod tests {
     }
 
     #[test]
-    fn built_worktree_is_admitted_and_reports_a_stable_distinct_audit() {
+    fn built_worktree_reserves_a_stable_distinct_audit() {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         let repo = FakeRepo::new(&root);
@@ -2479,7 +2505,7 @@ mod tests {
         let (inputs, inputs_path) = repo.inputs(&root);
         let mut planned = plan(&inputs, &inputs_path);
         assert_eq!(planned.candidates().count(), 1);
-        let (audit, entry) = {
+        let audit = {
             let candidate = planned.candidates().next().unwrap();
             assert_eq!(candidate.target.worktree, built.worktree);
             assert_eq!(candidate.target.target, built.worktree.join("target"));
@@ -2491,9 +2517,9 @@ mod tests {
                     matches!(other, Recheck::Valid)
                 ),
             }
-            (candidate.target.audit.clone(), candidate.entry)
+            candidate.target.audit.clone()
         };
-        planned.mark_maintained(entry);
+        planned.refuse_unbound_candidates();
         assert!(audit.starts_with(root.join("")));
         assert_eq!(
             audit.file_name().unwrap().to_string_lossy(),
@@ -2505,7 +2531,10 @@ mod tests {
             )
         );
         let first = entry_for(&planned, &built.worktree).clone();
-        assert_eq!(first.status, DiscoveryStatus::Maintained);
+        assert_eq!(
+            first.reason,
+            Some(DiscoveryReason::MutationBindingUnavailable)
+        );
         let second = plan(&inputs, &inputs_path);
         assert_eq!(
             second.candidates().next().unwrap().target.audit,
@@ -2537,11 +2566,10 @@ mod tests {
             planned.candidates().next().unwrap().target.worktree,
             built.worktree
         );
-        let entry = planned.candidates().next().unwrap().entry;
-        planned.mark_maintained(entry);
+        planned.refuse_unbound_candidates();
         assert_eq!(
-            entry_for(&planned, &built.worktree).status,
-            DiscoveryStatus::Maintained
+            entry_for(&planned, &built.worktree).reason,
+            Some(DiscoveryReason::MutationBindingUnavailable)
         );
         assert_eq!(
             entry_for(&planned, &locked.worktree).reason,
@@ -2953,6 +2981,107 @@ mod tests {
         let hardlink = root.join("hardlink.jsonl");
         fs::hard_link(&existing, &hardlink).unwrap();
         assert!(aliases(&existing, &hardlink));
+        let lower = root.join("case-parent");
+        let upper = root.join("CASE-PARENT");
+        fs::create_dir(&lower).unwrap();
+        if upper.is_dir() {
+            assert!(aliases(
+                &lower.join("missing.jsonl"),
+                &upper.join("MISSING.JSONL")
+            ));
+            assert!(aliases(
+                &lower.join("é.jsonl"),
+                &upper.join("otherwise.jsonl")
+            ));
+            assert!(!aliases(&lower.join("one.jsonl"), &upper.join("two.jsonl")));
+        }
+    }
+
+    #[test]
+    fn reopened_anchor_common_must_be_the_held_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let repo = FakeRepo::new(&root);
+        let common = repo.repo.join(".git");
+        let held = open_validated_dir(&common).unwrap();
+        fs::rename(&common, repo.repo.join("old-git")).unwrap();
+        fs::create_dir_all(common.join("worktrees")).unwrap();
+        let result = finish_anchor(held);
+        assert!(matches!(
+            result,
+            Err(Failure {
+                reason: DiscoveryReason::LiveBindingMismatch,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn case_aliased_common_directory_cannot_split_a_cargo_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let repo = FakeRepo::new(&root);
+        let alias = repo.repo.join(".GIT");
+        if !alias.is_dir() {
+            eprintln!("case-sensitive filesystem: no alternate spelling of .git");
+            return;
+        }
+        let linked = repo.add(&root, "linked", true);
+        repo.add(&root, "candidate", true);
+        fs::write(
+            linked.worktree.join(".git"),
+            format!("gitdir: {}\n", alias.join("worktrees/linked").display()),
+        )
+        .unwrap();
+        let (mut inputs, inputs_path) = repo.inputs(&root);
+        let alternate_cargo = root.join("cargo-hardlink");
+        fs::hard_link(&repo.cargo, &alternate_cargo).unwrap();
+        inputs.targets.push(MaintenanceTarget {
+            worktree: linked.worktree.clone(),
+            target: linked.worktree.join("target"),
+            cargo: alternate_cargo,
+            audit: root.join("other-audit.jsonl"),
+        });
+        let planned = plan(&inputs, &inputs_path);
+        assert_eq!(planned.candidates().count(), 0, "{:?}", planned.reports());
+        assert!(
+            planned
+                .reports()
+                .iter()
+                .any(|entry| entry.reason == Some(DiscoveryReason::ConflictingCargo)),
+            "{:?}",
+            planned.reports()
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn report_publication_preflight_protects_locked_and_unbuilt_trees() {
+        use super::super::reports::{ReportProtection, validate_destinations};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let repo = FakeRepo::new(&root);
+        let locked = repo.add(&root, "locked", true);
+        fs::write(locked.admin.join("locked"), b"").unwrap();
+        let unbuilt = repo.add(&root, "unbuilt", false);
+        let (inputs, inputs_path) = repo.inputs(&root);
+        let planned = plan(&inputs, &inputs_path);
+        let protection = ReportProtection {
+            directories: planned.report_directories().to_vec(),
+            files: Vec::new(),
+        };
+        for worktree in [locked.worktree, unbuilt.worktree] {
+            assert!(
+                validate_destinations(&worktree, &protection).is_err(),
+                "report allowed inside {}",
+                worktree.display()
+            );
+            assert!(!worktree.join("Library").exists());
+        }
+        let home = root.join("disjoint-home");
+        fs::create_dir(&home).unwrap();
+        assert!(validate_destinations(&home, &protection).is_ok());
     }
 
     #[test]
@@ -3017,57 +3146,50 @@ mod tests {
     }
 
     #[test]
-    fn proof_capture_refuses_a_replacement_instead_of_rebaselining() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(dir.path()).unwrap();
-        let expected = fs::metadata(&root).unwrap();
-        let expected = {
-            use std::os::unix::fs::MetadataExt as _;
-            (expected.dev(), expected.ino())
-        };
-        let replacement_parent = root.join("replacement-parent");
-        fs::create_dir(&replacement_parent).unwrap();
-        let replacement = replacement_parent.join("target");
-        fs::create_dir(&replacement).unwrap();
-        assert!(
-            super::super::proof::Snapshot::capture_expecting(
-                std::slice::from_ref(&replacement),
-                Some(expected),
-            )
-            .is_err(),
-            "a different inode must not be accepted as the expected proof root"
-        );
-    }
-
-    #[test]
     fn pre_mutation_disappearance_is_an_individual_skip() {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         let repo = FakeRepo::new(&root);
         let built = repo.add(&root, "built", true);
         let (inputs, inputs_path) = repo.inputs(&root);
-        let planned = plan(&inputs, &inputs_path);
-        let candidate = planned.candidates().next().expect("candidate");
+        let mut planned = plan(&inputs, &inputs_path);
+        assert_eq!(planned.candidates().count(), 1);
         fs::remove_dir_all(&built.worktree).unwrap();
-        let expected = super::super::ExpectedTarget::new(candidate);
-        let mut guard = None;
-        let run = super::super::maintain_target(
-            Path::new("/bin/false"),
-            &candidate.target,
-            &[],
-            &mut guard,
-            &mut std::io::sink(),
-            false,
-            Some(&expected),
-        )
-        .expect("pre-mutation skip must not be a maintenance error");
-        match run {
-            super::super::TargetRun::Skipped {
-                reason: DiscoveryReason::Disappeared,
-                ..
-            } => {}
-            _ => panic!("a removed worktree must be a per-target disappeared skip"),
-        }
+        planned.refuse_unbound_candidates();
+        let entry = entry_for(&planned, &built.worktree);
+        assert_eq!(entry.status, DiscoveryStatus::Skipped);
+        assert_eq!(entry.reason, Some(DiscoveryReason::Disappeared));
+    }
+
+    #[test]
+    fn discovered_candidate_without_a_bound_writer_is_refused_before_any_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let repo = FakeRepo::new(&root);
+        let built = repo.add(&root, "built", true);
+        let (mut inputs, inputs_path) = repo.inputs(&root);
+        let mut planned = plan(&inputs, &inputs_path);
+        let audit = planned.candidates().next().unwrap().target.audit.clone();
+        // Exercise only the discovered path; the hosted test covers explicit
+        // maintenance alongside refused discoveries with the real executable.
+        inputs.targets.clear();
+        let report =
+            super::super::run_executable(&inputs, &mut planned, Path::new("/usr/bin/false"))
+                .expect("candidate must be refused, not passed to the ordinary writer");
+        assert!(report.targets.is_empty());
+        assert!(report.has_refusals());
+        let entry = entry_for(&planned, &built.worktree);
+        assert_eq!(entry.status, DiscoveryStatus::Refused);
+        assert_eq!(
+            entry.reason,
+            Some(DiscoveryReason::MutationBindingUnavailable)
+        );
+        assert!(!audit.exists());
+        assert!(
+            !super::super::maintenance_evidence_path(&audit)
+                .unwrap()
+                .exists()
+        );
     }
 
     #[test]
@@ -3157,7 +3279,7 @@ mod tests {
         write_inputs(&inputs_path, &inputs);
         let mut planned = plan(&inputs, &inputs_path);
         assert_eq!(planned.candidates().count(), 1);
-        let (worktree, entry) = {
+        let worktree = {
             let candidate = planned.candidates().next().unwrap();
             assert_eq!(
                 candidate.target.worktree,
@@ -3167,11 +3289,14 @@ mod tests {
                 Recheck::Valid => {}
                 _ => panic!("real Git binding must recheck"),
             }
-            (candidate.target.worktree.clone(), candidate.entry)
+            candidate.target.worktree.clone()
         };
-        planned.mark_maintained(entry);
+        planned.refuse_unbound_candidates();
         let report = entry_for(&planned, &worktree);
-        assert_eq!(report.status, DiscoveryStatus::Maintained);
+        assert_eq!(
+            report.reason,
+            Some(DiscoveryReason::MutationBindingUnavailable)
+        );
         assert!(report.audit.is_some());
     }
 }

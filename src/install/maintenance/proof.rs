@@ -101,23 +101,8 @@ enum Content {
 
 impl Snapshot {
     /// Capture the given existing root without following links.
-    #[cfg_attr(
-        not(all(test, any(target_os = "linux", target_os = "macos"))),
-        allow(dead_code)
-    )]
     pub fn capture(roots: &[PathBuf]) -> Result<Self, String> {
-        capture_impl(roots, None)
-    }
-
-    /// Capture a snapshot that must resolve to the exact expected root inode.
-    /// This binds a discovery candidate's pre-mutation baseline to the identity
-    /// observed before it was admitted instead of accepting a replacement as a
-    /// fresh baseline.
-    pub fn capture_expecting(
-        roots: &[PathBuf],
-        expected: Option<(u64, u64)>,
-    ) -> Result<Self, String> {
-        capture_impl(roots, expected)
+        capture_impl(roots)
     }
 
     /// Compare against a projection of the original tree, not against the
@@ -307,16 +292,12 @@ impl Snapshot {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn capture_impl(roots: &[PathBuf], expected_root: Option<(u64, u64)>) -> Result<Snapshot, String> {
-    capture_with_post_walk(roots, expected_root, || {})
+fn capture_impl(roots: &[PathBuf]) -> Result<Snapshot, String> {
+    capture_with_post_walk(roots, || {})
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn capture_with_post_walk(
-    roots: &[PathBuf],
-    expected_root: Option<(u64, u64)>,
-    post_walk: impl FnOnce(),
-) -> Result<Snapshot, String> {
+fn capture_with_post_walk(roots: &[PathBuf], post_walk: impl FnOnce()) -> Result<Snapshot, String> {
     use std::os::fd::AsRawFd;
 
     if roots.len() != 1 {
@@ -350,14 +331,6 @@ fn capture_with_post_walk(
     if opened != expected_identity {
         return Err(format!(
             "proof root {} changed between inspection and opening",
-            canonical.display()
-        ));
-    }
-    if let Some((dev, ino)) = expected_root
-        && (opened.dev != dev || opened.ino != ino)
-    {
-        return Err(format!(
-            "proof root {} does not match the expected target identity",
             canonical.display()
         ));
     }
@@ -1037,7 +1010,7 @@ unsafe fn errno_location() -> *mut libc::c_int {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn capture_impl(_roots: &[PathBuf], _expected: Option<(u64, u64)>) -> Result<Snapshot, String> {
+fn capture_impl(_roots: &[PathBuf]) -> Result<Snapshot, String> {
     Err(
         "zero-change proof requires anchored Unix directory-handle traversal; refusing to infer \
          equality on this platform"
@@ -1191,7 +1164,7 @@ mod tests {
         std::fs::write(root.join("z-last"), b"later").unwrap();
         let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         let mtime = file.metadata().unwrap().modified().unwrap();
-        let result = capture_with_post_walk(&[root], None, || {
+        let result = capture_with_post_walk(&[root], || {
             use std::io::{Seek, SeekFrom, Write as _};
             file.seek(SeekFrom::Start(0)).unwrap();
             file.write_all(b"BBBB").unwrap();
@@ -1274,7 +1247,7 @@ mod tests {
         std::fs::write(root.join("z-last"), b"later").unwrap();
         let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         let mtime = file.metadata().unwrap().modified().unwrap();
-        let result = capture_with_post_walk(&[root], None, || {
+        let result = capture_with_post_walk(&[root], || {
             use std::io::Write as _;
             file.write_all(b"new").unwrap();
             file.set_times(std::fs::FileTimes::new().set_modified(mtime))

@@ -20,9 +20,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - name: Check out
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA" || exit 1
+          printf 'probe checkout: %s\n' "$EXPECTED_SHA"
           rustc --version
           cargo --version
       - name: Install pinned Cargo 1.100.1
@@ -38,5 +43,5 @@ jobs:
         run: |
           set -euo pipefail
           FERUN_TEST_CARGO="$FERUN_TEST_CARGO" cargo test --locked --test hosted_maintenance \
-            linked_worktree_discovery_maintains_ten_built_targets_and_skips_the_rest \
+            linked_worktree_discovery_refuses_ten_unbound_built_targets_without_writes \
             -- --ignored --nocapture
