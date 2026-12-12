@@ -2455,9 +2455,10 @@ fn member_seed_accepts_mixed_legacy_and_modern_donor_and_seeds_only_modern_units
     let seed = fixture.seed_members(&donor, &destination, &[]);
     assert_eq!(
         seed["whole_target_clone"].as_bool(),
-        Some(false),
-        "mixed donor seed must selectively stage verified files: {seed:#}"
+        Some(true),
+        "a mixed donor must use the same whole-target clone as a pure-modern donor: {seed:#}"
     );
+    assert_eq!(seed["mode"], "members", "{seed:#}");
 
     let recipient_debug = destination.join("target/debug");
     assert!(
@@ -2468,29 +2469,31 @@ fn member_seed_accepts_mixed_legacy_and_modern_donor_and_seeds_only_modern_units
     for old_only in [
         "stray-copy",
         "stray-copy.d",
-        "libapp.rlib",
-        "libapp.d",
         "tool",
         "tool.d",
         "libscripted.rlib",
         "libscripted.d",
-        "libleaf.rlib",
-        "libleaf.d",
     ] {
         assert!(
             !recipient_debug.join(old_only).exists()
                 && !recipient_debug.join(old_only).is_symlink(),
-            "top-level output {old_only} must never be staged from a mixed donor"
+            "unowned or legacy top-level output {old_only} must not survive the clone"
+        );
+    }
+    for admitted_alias in ["libapp.rlib", "libapp.d", "libleaf.rlib", "libleaf.d"] {
+        assert!(
+            recipient_debug.join(admitted_alias).is_file(),
+            "admitted top-level output {admitted_alias} must survive the clone"
         );
     }
     assert!(
         legacy_build_directories(&destination.join("target")).is_empty(),
         "no legacy build-script directory may be seeded"
     );
-    for legacy in [".fingerprint", "deps"] {
+    for legacy in [".fingerprint", "deps", "examples"] {
         assert!(
             !recipient_debug.join(legacy).exists() && !recipient_debug.join(legacy).is_symlink(),
-            "legacy {legacy} must never be seeded; recipient {} exists",
+            "legacy or examples directory {legacy} must never be seeded; recipient {} exists",
             recipient_debug.join(legacy).display()
         );
     }
