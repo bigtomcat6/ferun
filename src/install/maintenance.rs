@@ -29,6 +29,7 @@
 //! A positively classified legacy layout is handed from the lock-first modern
 //! scope to a target-only ordinary GC run. No other refusal falls back.
 
+mod discovery;
 mod proof;
 #[cfg(target_os = "macos")]
 mod reports;
@@ -61,10 +62,82 @@ pub const SUMMARY_SCHEMA: &str = "ferun.maintenance.summary/v1";
 #[cfg(target_os = "macos")]
 pub const MAX_SUMMARY_BYTES: usize = 1024;
 
+/// Status of one discovered linked-worktree entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiscoveryStatus {
+    /// The registered target was admitted and maintained in this run.
+    Maintained,
+    /// A benign condition (locked, prunable, unbuilt, disappeared, duplicate)
+    /// skipped the target without any write to it.
+    Skipped,
+    /// A trust or live-binding failure kept the target untouched. The run
+    /// completes every other target and exits non-zero.
+    Refused,
+}
+
+/// Typed reason for a discovery skip or refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiscoveryReason {
+    /// The admin record carries Git's `locked` marker.
+    Locked,
+    /// The registered worktree (or its `.git`) is missing, as Git would prune.
+    Prunable,
+    /// The worktree exists but has no built local Cargo target.
+    Unbuilt,
+    /// The worktree or target disappeared before it was actually used.
+    Disappeared,
+    /// Another explicit or discovered target already names the same canonical
+    /// target directory.
+    DuplicateTarget,
+    /// A worktree/target parent, owner, mode, or ACL is not trusted.
+    UnsafePath,
+    /// The anchor worktree's Git metadata cannot be trusted.
+    UnsafeAnchor,
+    /// An admin record file is not a private regular owner file.
+    UnsafeGitRecord,
+    /// A Git record is malformed, unstable, or does not bind exactly.
+    InvalidGitRecord,
+    /// A Git record exceeds the read bound.
+    GitRecordTooLarge,
+    /// The registered binding changed after discovery.
+    LiveBindingMismatch,
+    /// A derived audit destination could not be validated as trusted.
+    AuditUnavailable,
+    /// A derived audit would alias another protected file or repository path.
+    AuditCollision,
+    /// The common Git directory exceeded the registry bound.
+    TooManyRecords,
+    /// A discovered candidate never reached execution (internal fallback).
+    NotProcessed,
+}
+
+/// One discovery outcome retained in the complete maintenance report.
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoveryReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit: Option<PathBuf>,
+    pub status: DiscoveryStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<DiscoveryReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 /// Machine-readable maintenance result.
 #[derive(Debug, Clone, Serialize)]
 pub struct MaintenanceReport {
     pub schema: &'static str,
+    /// Registered linked worktrees that were skipped or refused before use.
+    /// Maintained discoveries are also present in `targets` with their full
+    /// embedded GC/dedupe reports; this ledger keeps every distinct outcome.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discovered: Vec<DiscoveryReport>,
     pub targets: Vec<MaintenanceTargetReport>,
 }
 
@@ -77,9 +150,13 @@ impl MaintenanceReport {
     /// process exits non-zero so a scheduled caller can observe the refusal.
     #[must_use]
     pub fn has_refusals(&self) -> bool {
-        self.targets
+        self.discovered
             .iter()
-            .any(|target| target.g4.as_ref().is_some_and(|report| !report.complete))
+            .any(|entry| entry.status == DiscoveryStatus::Refused)
+            || self
+                .targets
+                .iter()
+                .any(|target| target.g4.as_ref().is_some_and(|report| !report.complete))
             || self
                 .targets
                 .iter()
@@ -205,6 +282,8 @@ pub enum MaintenanceError {
     Reports {
         message: String,
     },
+    /// Registered linked-worktree discovery failed closed before any target.
+    Discovery(String),
 }
 
 impl std::fmt::Display for MaintenanceError {
@@ -309,6 +388,7 @@ impl std::fmt::Display for MaintenanceError {
                 write!(f, "cannot serialize maintenance report: {source}")
             }
             Self::Reports { message } => write!(f, "cannot publish maintenance report: {message}"),
+            Self::Discovery(message) => write!(f, "cannot discover linked worktrees: {message}"),
         }
     }
 }
@@ -380,6 +460,7 @@ impl MaintenanceError {
             Self::RefusedTargets => "one or more maintenance targets were refused".to_owned(),
             Self::Report { .. } => "cannot serialize maintenance report".to_owned(),
             Self::Reports { message } => format!("cannot publish maintenance report: {message}"),
+            Self::Discovery(message) => format!("cannot discover linked worktrees: {message}"),
         }
     }
 }
@@ -392,11 +473,14 @@ impl From<InputsError> for MaintenanceError {
     }
 }
 
-/// Load the owner-controlled inputs, validate them, and run every target.
+/// Load the owner-controlled inputs, validate them, and run every explicit
+/// target plus every securely discovered registered linked-worktree target.
 pub fn run(inputs_path: &Path) -> Result<MaintenanceReport, MaintenanceError> {
     let inputs = MaintenanceInputs::load(inputs_path)?;
+    let mut plan = discovery::plan(&inputs, inputs_path)
+        .map_err(|error| MaintenanceError::Discovery(error.to_string()))?;
     let executable = std::env::current_exe().map_err(MaintenanceError::Executable)?;
-    let report = run_executable(&inputs, &executable)?;
+    let report = run_executable(&inputs, &mut plan, &executable)?;
     finish_report(report)
 }
 
@@ -458,11 +542,25 @@ fn run_with_report_for(
     home: Result<&Path, &str>,
     executable: &Path,
 ) -> Result<PublishedMaintenance, MaintenanceError> {
+    let mut plan = discovery::plan(inputs, inputs_path)
+        .map_err(|error| MaintenanceError::Discovery(error.to_string()))?;
     let mut protection = reports::ReportProtection::default();
     for target in &inputs.targets {
         protection.directories.push(target.worktree.clone());
         protection.directories.push(target.target.clone());
         protection.files.push(target.audit.clone());
+        protection
+            .files
+            .push(maintenance_evidence_path(&target.audit)?);
+    }
+    for directory in plan.protected_directories() {
+        protection.directories.push(directory.clone());
+    }
+    for file in plan.protected_audit_files() {
+        protection.files.push(file.clone());
+    }
+    for file in plan.protected_files() {
+        protection.files.push(file.clone());
     }
     protection.files.push(inputs_path.to_path_buf());
 
@@ -475,7 +573,7 @@ fn run_with_report_for(
         .and_then(|home| reports::validate_destinations(home, &protection))
         .err()
         .map(summary_report_failure);
-    let report = run_executable_with(inputs, executable, &mut io::sink(), false)?;
+    let report = run_executable_with(inputs, &mut plan, executable, &mut io::sink(), false)?;
     let publication = if let Ok(home) = home
         && report_failure.is_none()
     {
@@ -560,11 +658,18 @@ pub fn summary_line(published: &PublishedMaintenance) -> String {
     } else {
         "ok"
     };
+    let discovered = published
+        .report
+        .discovered
+        .iter()
+        .filter(|entry| entry.status == DiscoveryStatus::Maintained)
+        .count();
     let summary = match &report {
         PublishedReportState::Path { path, relative } => serde_json::json!({
             "schema": SUMMARY_SCHEMA,
             "status": status,
             "targets": published.report.targets.len(),
+            "discovered": discovered,
             "executed": executed,
             "refused": refused,
             "refused_no_change": refused_no_change,
@@ -575,6 +680,7 @@ pub fn summary_line(published: &PublishedMaintenance) -> String {
             "schema": SUMMARY_SCHEMA,
             "status": status,
             "targets": published.report.targets.len(),
+            "discovered": discovered,
             "executed": executed,
             "refused": refused,
             "refused_no_change": refused_no_change,
@@ -584,9 +690,10 @@ pub fn summary_line(published: &PublishedMaintenance) -> String {
         PublishedReportState::None => serde_json::json!({
             "schema": SUMMARY_SCHEMA,
             "status": status,
+            "discovered": discovered,
         }),
     };
-    fit_summary(summary, status, &report, &published.report)
+    fit_summary(summary, status, &report, &published.report, discovered)
 }
 
 /// One compact JSON failure line. It never contains child diagnostics.
@@ -597,6 +704,7 @@ pub fn failure_summary_line(error: &MaintenanceError) -> String {
     let summary = serde_json::json!({
         "schema": SUMMARY_SCHEMA,
         "status": "failed",
+        "discovered": 0,
         "message": message,
     });
     fit_summary(
@@ -605,8 +713,10 @@ pub fn failure_summary_line(error: &MaintenanceError) -> String {
         &PublishedReportState::None,
         &MaintenanceReport {
             schema: SCHEMA,
+            discovered: Vec::new(),
             targets: Vec::new(),
         },
+        0,
     )
 }
 
@@ -623,6 +733,7 @@ fn fit_summary(
     status: &str,
     report_state: &PublishedReportState<'_>,
     report: &MaintenanceReport,
+    discovered: usize,
 ) -> String {
     let line = summary.to_string();
     // The caller prints exactly one line with `println!`; reserve the newline so
@@ -638,6 +749,7 @@ fn fit_summary(
             "schema": SUMMARY_SCHEMA,
             "status": status,
             "targets": report.targets.len(),
+            "discovered": discovered,
             "report": path.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or(""),
             "report_relative": true,
         });
@@ -651,6 +763,7 @@ fn fit_summary(
         let reduced = serde_json::json!({
             "schema": SUMMARY_SCHEMA,
             "status": status,
+            "discovered": discovered,
             "report": format!("failed:{reason}"),
             "report_relative": false,
         });
@@ -662,6 +775,7 @@ fn fit_summary(
     serde_json::json!({
         "schema": SUMMARY_SCHEMA,
         "status": status,
+        "discovered": discovered,
     })
     .to_string()
 }
@@ -789,10 +903,11 @@ struct OperationResult {
 /// Execute already validated inputs through an explicit Ferun executable.
 fn run_executable(
     inputs: &MaintenanceInputs,
+    plan: &mut discovery::PlannedDiscovery,
     executable: &Path,
 ) -> Result<MaintenanceReport, MaintenanceError> {
     let mut diagnostics = io::stderr();
-    run_executable_with(inputs, executable, &mut diagnostics, true)
+    run_executable_with(inputs, plan, executable, &mut diagnostics, true)
 }
 
 /// Execute with an explicit diagnostic sink. The default macOS summary path
@@ -800,12 +915,13 @@ fn run_executable(
 /// capped line; manual `--json` and non-macOS keep the historical stderr text.
 fn run_executable_with(
     inputs: &MaintenanceInputs,
+    plan: &mut discovery::PlannedDiscovery,
     executable: &Path,
     diagnostics: &mut dyn Write,
     emit_g4_diagnostic: bool,
 ) -> Result<MaintenanceReport, MaintenanceError> {
     let mut executable_guard = None;
-    let protected = inputs
+    let mut protected = inputs
         .targets
         .iter()
         .flat_map(|target| {
@@ -820,122 +936,190 @@ fn run_executable_with(
         })
         .chain(std::iter::once(executable.to_owned()))
         .collect::<Vec<_>>();
-    let mut targets = Vec::with_capacity(inputs.targets.len());
+    for directory in plan.protected_directories() {
+        protected.push(directory.clone());
+    }
+    for file in plan.protected_audit_files() {
+        protected.push(file.clone());
+    }
+    let mut targets = Vec::with_capacity(inputs.targets.len() + discovery_candidate_count(plan));
     for target in &inputs.targets {
-        let root = canonical_target(target)?;
-        let before = capture_proof("g4", target, &root)?;
-        // Resolve the original validated path through the same strict, direct
-        // apply-root gate as ordinary GC, never through workspace discovery.
-        let (g4, ordinary_baseline) =
-            match crate::roots::resolve_for_apply(std::slice::from_ref(&target.target)) {
-                Ok(mut resolved) => {
-                    if resolved.targets.len() != 1
-                        || fs::canonicalize(&resolved.targets[0]).ok().as_ref() != Some(&root)
-                    {
-                        return Err(MaintenanceError::Proof {
-                            command: "g4",
-                            worktree: target.worktree.clone(),
-                            message: "resolved G4 target differs from the pre-G4 snapshot root"
-                                .to_owned(),
-                        });
-                    }
-                    resolved.targets[0] = root.clone();
-                    let options = crate::gc::GcOptions {
-                        apply: true,
-                        audit: Some(target.audit.clone()),
-                    };
-                    let (report, effects) = crate::gc::run_g4_only(
-                        &resolved,
-                        &crate::config::Config::default(),
-                        &options,
-                        &root,
-                        &target.worktree,
-                    )
-                    .map_err(|error| MaintenanceError::Proof {
-                        command: "g4",
-                        worktree: target.worktree.clone(),
-                        message: error.to_string(),
-                    })?;
-                    let after = capture_proof("g4", target, &root).and_then(|after| {
-                        before.verify_g4(&after, &effects).map_err(|message| {
-                            MaintenanceError::Proof {
-                                command: "g4",
-                                worktree: target.worktree.clone(),
-                                message,
-                            }
-                        })?;
-                        Ok(after)
-                    });
-                    (Some(report), after)
-                }
-                // Preserve the ordinary child's refusal/exit contract for inputs
-                // that don't pass the strict target gate; G4 did not write.
-                Err(_) => (None, Ok(before)),
-            };
-        let run_ordinary = || -> Result<_, MaintenanceError> {
-            let ordinary_baseline = ordinary_baseline?;
-            if executable_guard.is_none() {
-                executable_guard = Some(ExecutableGuard::capture(executable)?);
-            }
-            let guard = executable_guard.as_ref().expect("captured executable");
-            guard.recheck()?;
-            let gc = run_operation(
-                executable,
-                "gc",
-                target,
-                &root,
-                &gc_args(target),
-                Some(&gc_target_only_args(target)),
-                Some(ordinary_baseline),
-                &protected,
-                guard,
-            )?;
-            // Rebaseline dedupe on the tree as GC left it. GC may have legitimately
-            // evicted a complete incremental directory, so the original pre-GC
-            // snapshot must never be reused for dedupe's equality proof. This also
-            // holds after GC recorded a refusal: the proven tree is the fresh base.
-            let dedupe = run_operation(
-                executable,
-                "dedupe",
-                target,
-                &root,
-                &dedupe_args(target),
-                None,
-                Some(gc.after.clone()),
-                &protected,
-                guard,
-            )?;
-            guard.recheck()?;
-            Ok((gc, dedupe))
+        targets.push(maintain_target(
+            executable,
+            target,
+            &protected,
+            &mut executable_guard,
+            diagnostics,
+            emit_g4_diagnostic,
+        )?);
+    }
+    #[cfg(unix)]
+    for index in 0..plan.candidate_count() {
+        let (target, entry, recheck) = {
+            let candidate = plan.candidate(index).expect("candidate index");
+            (
+                candidate.target.clone(),
+                candidate.entry,
+                candidate.recheck(),
+            )
         };
-        let (gc, dedupe) = match run_ordinary() {
-            Ok(operations) => operations,
-            Err(error) => {
-                if emit_g4_diagnostic
-                    && let Some(report) = &g4
-                    && (report.totals.planned.items != 0 || !report.complete)
-                    && let Ok(text) = serde_json::to_string(report)
-                {
-                    let _ = writeln!(
-                        diagnostics,
-                        "ferun maintain: G4 outcome before ordinary maintenance aborted: {text}"
-                    );
-                }
-                return Err(error);
+        match recheck {
+            discovery::Recheck::Valid => {
+                let report = maintain_target(
+                    executable,
+                    &target,
+                    &protected,
+                    &mut executable_guard,
+                    diagnostics,
+                    emit_g4_diagnostic,
+                )?;
+                plan.mark_maintained(entry);
+                targets.push(report);
             }
-        };
-        targets.push(MaintenanceTargetReport {
-            worktree: target.worktree.clone(),
-            target: target.target.clone(),
-            g4,
-            gc: gc.value,
-            dedupe: dedupe.value,
-            outcomes: vec![gc.outcome, dedupe.outcome],
-        });
+            discovery::Recheck::Skip { reason, detail } => {
+                plan.mark_skipped(entry, reason, detail);
+            }
+            discovery::Recheck::Refuse { reason, detail } => {
+                plan.mark_refused(entry, reason, detail);
+            }
+        }
     }
     Ok(MaintenanceReport {
         schema: SCHEMA,
+        discovered: plan.reports(),
         targets,
+    })
+}
+
+#[cfg(unix)]
+fn discovery_candidate_count(plan: &discovery::PlannedDiscovery) -> usize {
+    plan.candidate_count()
+}
+
+#[cfg(not(unix))]
+fn discovery_candidate_count(_plan: &discovery::PlannedDiscovery) -> usize {
+    0
+}
+
+/// Run the full G4 plus ordinary GC/dedupe sequence for one validated target.
+#[allow(clippy::too_many_arguments)]
+fn maintain_target(
+    executable: &Path,
+    target: &MaintenanceTarget,
+    protected: &[PathBuf],
+    executable_guard: &mut Option<ExecutableGuard>,
+    diagnostics: &mut dyn Write,
+    emit_g4_diagnostic: bool,
+) -> Result<MaintenanceTargetReport, MaintenanceError> {
+    let root = canonical_target(target)?;
+    let before = capture_proof("g4", target, &root)?;
+    // Resolve the original validated path through the same strict, direct
+    // apply-root gate as ordinary GC, never through workspace discovery.
+    let (g4, ordinary_baseline) =
+        match crate::roots::resolve_for_apply(std::slice::from_ref(&target.target)) {
+            Ok(mut resolved) => {
+                if resolved.targets.len() != 1
+                    || fs::canonicalize(&resolved.targets[0]).ok().as_ref() != Some(&root)
+                {
+                    return Err(MaintenanceError::Proof {
+                        command: "g4",
+                        worktree: target.worktree.clone(),
+                        message: "resolved G4 target differs from the pre-G4 snapshot root"
+                            .to_owned(),
+                    });
+                }
+                resolved.targets[0] = root.clone();
+                let options = crate::gc::GcOptions {
+                    apply: true,
+                    audit: Some(target.audit.clone()),
+                };
+                let (report, effects) = crate::gc::run_g4_only(
+                    &resolved,
+                    &crate::config::Config::default(),
+                    &options,
+                    &root,
+                    &target.worktree,
+                )
+                .map_err(|error| MaintenanceError::Proof {
+                    command: "g4",
+                    worktree: target.worktree.clone(),
+                    message: error.to_string(),
+                })?;
+                let after = capture_proof("g4", target, &root).and_then(|after| {
+                    before.verify_g4(&after, &effects).map_err(|message| {
+                        MaintenanceError::Proof {
+                            command: "g4",
+                            worktree: target.worktree.clone(),
+                            message,
+                        }
+                    })?;
+                    Ok(after)
+                });
+                (Some(report), after)
+            }
+            // Preserve the ordinary child's refusal/exit contract for inputs
+            // that don't pass the strict target gate; G4 did not write.
+            Err(_) => (None, Ok(before)),
+        };
+    let run_ordinary = || -> Result<_, MaintenanceError> {
+        let ordinary_baseline = ordinary_baseline?;
+        if executable_guard.is_none() {
+            *executable_guard = Some(ExecutableGuard::capture(executable)?);
+        }
+        let guard = executable_guard.as_ref().expect("captured executable");
+        guard.recheck()?;
+        let gc = run_operation(
+            executable,
+            "gc",
+            target,
+            &root,
+            &gc_args(target),
+            Some(&gc_target_only_args(target)),
+            Some(ordinary_baseline),
+            protected,
+            guard,
+        )?;
+        // Rebaseline dedupe on the tree as GC left it. GC may have legitimately
+        // evicted a complete incremental directory, so the original pre-GC
+        // snapshot must never be reused for dedupe's equality proof. This also
+        // holds after GC recorded a refusal: the proven tree is the fresh base.
+        let dedupe = run_operation(
+            executable,
+            "dedupe",
+            target,
+            &root,
+            &dedupe_args(target),
+            None,
+            Some(gc.after.clone()),
+            protected,
+            guard,
+        )?;
+        guard.recheck()?;
+        Ok((gc, dedupe))
+    };
+    let (gc, dedupe) = match run_ordinary() {
+        Ok(operations) => operations,
+        Err(error) => {
+            if emit_g4_diagnostic
+                && let Some(report) = &g4
+                && (report.totals.planned.items != 0 || !report.complete)
+                && let Ok(text) = serde_json::to_string(report)
+            {
+                let _ = writeln!(
+                    diagnostics,
+                    "ferun maintain: G4 outcome before ordinary maintenance aborted: {text}"
+                );
+            }
+            return Err(error);
+        }
+    };
+    Ok(MaintenanceTargetReport {
+        worktree: target.worktree.clone(),
+        target: target.target.clone(),
+        g4,
+        gc: gc.value,
+        dedupe: dedupe.value,
+        outcomes: vec![gc.outcome, dedupe.outcome],
     })
 }
 
@@ -1589,6 +1773,14 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn planned_discovery(
+        inputs: &MaintenanceInputs,
+        inputs_path: &Path,
+    ) -> discovery::PlannedDiscovery {
+        discovery::plan(inputs, inputs_path).expect("fixture discovery plan")
+    }
+
+    #[cfg(unix)]
     fn success_report(command: &str, fixture: &Fixture) -> String {
         success_report_for(command, &fixture.target, &fixture.audit)
     }
@@ -1754,7 +1946,12 @@ mod tests {
             ),
         );
         let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
-        let error = run_executable(&inputs, &executable).unwrap_err();
+        let error = run_executable(
+            &inputs,
+            &mut planned_discovery(&inputs, &fixture.inputs_path),
+            &executable,
+        )
+        .unwrap_err();
         assert!(matches!(
             error,
             MaintenanceError::InvalidOutcome {
@@ -1812,7 +2009,12 @@ esac"#,
         );
 
         let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
-        let report = run_executable(&inputs, &executable).unwrap();
+        let report = run_executable(
+            &inputs,
+            &mut planned_discovery(&inputs, &fixture.inputs_path),
+            &executable,
+        )
+        .unwrap();
         assert_eq!(report.schema, SCHEMA);
         assert_eq!(report.targets.len(), 1);
         assert_eq!(report.targets[0].worktree, fixture.repo);
@@ -1873,7 +2075,12 @@ exit 7"#,
         );
 
         let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
-        let error = run_executable(&inputs, &executable).unwrap_err();
+        let error = run_executable(
+            &inputs,
+            &mut planned_discovery(&inputs, &fixture.inputs_path),
+            &executable,
+        )
+        .unwrap_err();
         let text = error.to_string();
         assert!(text.contains("ferun gc failed"), "{text}");
         assert!(text.contains(&fixture.repo.display().to_string()), "{text}");
@@ -1891,7 +2098,12 @@ exit 7"#,
         fake_executable(&executable, "printf '%s\\n' 'not-json'");
 
         let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
-        let error = run_executable(&inputs, &executable).unwrap_err();
+        let error = run_executable(
+            &inputs,
+            &mut planned_discovery(&inputs, &fixture.inputs_path),
+            &executable,
+        )
+        .unwrap_err();
         assert!(matches!(
             error,
             MaintenanceError::InvalidReport { command: "gc", .. }
@@ -1910,6 +2122,7 @@ exit 7"#,
             .join("maintenance-1234567890123456789-0123456789abcdef0123456789abcdef.json");
         let report = MaintenanceReport {
             schema: SCHEMA,
+            discovered: Vec::new(),
             targets: vec![MaintenanceTargetReport {
                 worktree: PathBuf::from("/repo"),
                 target: PathBuf::from("/repo/target"),
@@ -1943,6 +2156,7 @@ exit 7"#,
         assert!(short_line.len() < MAX_SUMMARY_BYTES, "{short_line}");
         let short: Value = serde_json::from_str(&short_line).unwrap();
         assert_eq!(short["refused_no_change"], 1);
+        assert_eq!(short["discovered"], 0);
         assert_eq!(short["report_relative"], false);
 
         let line = summary_line(&PublishedMaintenance {
@@ -1955,6 +2169,7 @@ exit 7"#,
         let value: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(value["schema"], SUMMARY_SCHEMA);
         assert_eq!(value["status"], "refused");
+        assert_eq!(value["discovered"], 0, "{line}");
         assert_eq!(value["report_relative"], true, "{line}");
         // The reduced record keeps the schema, status, and bound.
         assert!(value.get("refused_no_change").is_none(), "{line}");
@@ -1988,6 +2203,7 @@ exit 7"#,
             let value: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(value["schema"], SUMMARY_SCHEMA);
             assert_eq!(value["status"], "failed");
+            assert_eq!(value["discovered"], 0);
         }
 
         // A publication failure is best effort and never turns a successful
@@ -2015,6 +2231,7 @@ exit 7"#,
     fn report_with_refusal() -> MaintenanceReport {
         MaintenanceReport {
             schema: SCHEMA,
+            discovered: Vec::new(),
             targets: vec![MaintenanceTargetReport {
                 worktree: PathBuf::from("/repo"),
                 target: PathBuf::from("/repo/target"),
@@ -2037,6 +2254,7 @@ exit 7"#,
     fn default_summary_ok_status_reflects_executed_completion() {
         let report = MaintenanceReport {
             schema: SCHEMA,
+            discovered: Vec::new(),
             targets: Vec::new(),
         };
         let line = summary_line(&PublishedMaintenance {
@@ -2048,6 +2266,7 @@ exit 7"#,
         let value: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(value["status"], "ok");
         assert_eq!(value["targets"], 0);
+        assert_eq!(value["discovered"], 0);
     }
 
     #[cfg(target_os = "macos")]
@@ -2330,7 +2549,12 @@ esac"#,
         );
 
         let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
-        let report = run_executable(&inputs, &executable).unwrap();
+        let report = run_executable(
+            &inputs,
+            &mut planned_discovery(&inputs, &fixture.inputs_path),
+            &executable,
+        )
+        .unwrap();
         assert_eq!(
             report.targets[0].outcomes[0].outcome,
             OperationStatus::Executed
@@ -2411,7 +2635,12 @@ esac"#,
             )
         };
         fake_executable(&executable, &child(":"));
-        let report = run_executable(&inputs, &executable).unwrap();
+        let report = run_executable(
+            &inputs,
+            &mut planned_discovery(&inputs, &fixture.inputs_path),
+            &executable,
+        )
+        .unwrap();
         assert!(report.has_refusals());
         assert_eq!(
             report.targets[0].g4.as_ref().unwrap().totals.evicted.items,
@@ -2437,7 +2666,13 @@ esac"#,
                 &executable,
                 &child(&format!("rm -f '{}'", artifact.display())),
             );
-            run_executable_with(&inputs, &executable, diagnostics, emit)
+            run_executable_with(
+                &inputs,
+                &mut planned_discovery(&inputs, &fixture.inputs_path),
+                &executable,
+                diagnostics,
+                emit,
+            )
         };
         let mut manual_diagnostics = Vec::new();
         let error = fail_after_g4(&mut manual_diagnostics, true).unwrap_err();
@@ -2504,7 +2739,12 @@ esac"#,
         );
 
         let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
-        let report = run_executable(&inputs, &executable).unwrap();
+        let report = run_executable(
+            &inputs,
+            &mut planned_discovery(&inputs, &fixture.inputs_path),
+            &executable,
+        )
+        .unwrap();
         assert_eq!(
             report.targets[0].outcomes[0].outcome,
             OperationStatus::Executed
@@ -2542,7 +2782,12 @@ esac"#,
         );
 
         let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
-        let report = run_executable(&inputs, &executable).unwrap();
+        let report = run_executable(
+            &inputs,
+            &mut planned_discovery(&inputs, &fixture.inputs_path),
+            &executable,
+        )
+        .unwrap();
         let outcome = &report.targets[0].outcomes[1];
         assert_eq!(outcome.outcome, OperationStatus::RefusedNoChange);
         let refusal = outcome.refusal.as_ref().unwrap();
@@ -2594,7 +2839,12 @@ esac"#,
         );
 
         let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
-        let error = run_executable(&inputs, &executable).unwrap_err();
+        let error = run_executable(
+            &inputs,
+            &mut planned_discovery(&inputs, &fixture.inputs_path),
+            &executable,
+        )
+        .unwrap_err();
         assert!(matches!(error, MaintenanceError::Proof { .. }), "{error}");
         assert!(
             error
@@ -2643,7 +2893,12 @@ esac"#,
         permissions.set_mode(0o555);
         fs::set_permissions(&audit_dir, permissions).unwrap();
 
-        let error = run_executable(&inputs, &executable).unwrap_err();
+        let error = run_executable(
+            &inputs,
+            &mut planned_discovery(&inputs, &fixture.inputs_path),
+            &executable,
+        )
+        .unwrap_err();
 
         let mut permissions = fs::metadata(&audit_dir).unwrap().permissions();
         permissions.set_mode(0o755);
@@ -2678,7 +2933,12 @@ esac"#,
         );
 
         let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
-        let error = run_executable(&inputs, &executable).unwrap_err();
+        let error = run_executable(
+            &inputs,
+            &mut planned_discovery(&inputs, &fixture.inputs_path),
+            &executable,
+        )
+        .unwrap_err();
         assert!(matches!(
             error,
             MaintenanceError::Refused {
@@ -2727,7 +2987,12 @@ exit 1"#,
         );
 
         let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
-        let error = run_executable(&inputs, &executable).unwrap_err();
+        let error = run_executable(
+            &inputs,
+            &mut planned_discovery(&inputs, &fixture.inputs_path),
+            &executable,
+        )
+        .unwrap_err();
         assert!(
             matches!(
                 error,
@@ -2776,7 +3041,12 @@ esac"#,
         );
 
         let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
-        let report = run_executable(&inputs, &executable).unwrap();
+        let report = run_executable(
+            &inputs,
+            &mut planned_discovery(&inputs, &fixture.inputs_path),
+            &executable,
+        )
+        .unwrap();
         assert_eq!(report.targets.len(), 1);
         let gc = &report.targets[0].outcomes[0];
         assert_eq!(gc.outcome, OperationStatus::Refused);
@@ -2844,7 +3114,12 @@ printf '{{"schema":"{}","command":"%s","mode":"apply","status":"applied","comple
         );
 
         let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
-        let report = run_executable(&inputs, &executable).unwrap();
+        let report = run_executable(
+            &inputs,
+            &mut planned_discovery(&inputs, &fixture.inputs_path),
+            &executable,
+        )
+        .unwrap();
         assert_eq!(report.targets.len(), 3);
         for index in [0, 2] {
             assert_eq!(
@@ -2940,7 +3215,12 @@ printf '{{"schema":"{}","command":"%s","mode":"apply","status":"applied","comple
         );
 
         let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
-        let error = run_executable(&inputs, &executable).unwrap_err();
+        let error = run_executable(
+            &inputs,
+            &mut planned_discovery(&inputs, &fixture.inputs_path),
+            &executable,
+        )
+        .unwrap_err();
         assert!(matches!(error, MaintenanceError::Proof { .. }), "{error}");
         assert!(
             error
@@ -2984,7 +3264,12 @@ exit 7"#,
         );
 
         let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
-        let error = run_executable(&inputs, &executable).unwrap_err();
+        let error = run_executable(
+            &inputs,
+            &mut planned_discovery(&inputs, &fixture.inputs_path),
+            &executable,
+        )
+        .unwrap_err();
         assert!(
             matches!(error, MaintenanceError::ExecutableChanged { .. }),
             "{error}"

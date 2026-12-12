@@ -45,7 +45,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 const CARGO_ENV: &str = "FERUN_TEST_CARGO";
 const BINARY_ENV: &str = "FERUN_HOSTED_BINARY";
@@ -1280,4 +1281,412 @@ fn assert_success(output: &Output, what: &str) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+const LINKED_TEST: &str =
+    "linked_worktree_discovery_maintains_ten_built_targets_and_skips_the_rest";
+const LINKED_MARKER: &str = "FERUN_HOSTED_MAINTENANCE_LINKED_EVIDENCE";
+const LINKED_BUILT_TARGETS: usize = 10;
+
+/// Explicit hosted regression for registered linked-worktree discovery through
+/// the exact installed launchd argv (`ferun maintain --inputs FILE`).
+///
+/// The disposable fixture is a real Git repository with one built anchor and
+/// fourteen registered linked worktrees: ten built targets that must be
+/// maintained, one unbuilt tree, one Git-locked tree, one tree below a
+/// group-writable ancestor, and one tree removed while the run is in progress.
+/// Every discovered target has its own stable path-digest audit under the
+/// configured audit directory. The measured section excludes fixture setup and
+/// must stay under fifteen minutes for the single maintain invocation.
+#[test]
+#[ignore = "explicit GitHub-hosted linked-worktree regression; requires GITHUB_ACTIONS=true and a real Cargo 1.100.1"]
+fn linked_worktree_discovery_maintains_ten_built_targets_and_skips_the_rest() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        eprintln!("skipping: set GITHUB_ACTIONS=true to run the linked-worktree regression");
+        return;
+    }
+    let cargo = required_cargo();
+    assert_cargo_version(&cargo);
+    let ferun = hosted_binary();
+    let source_root = hosted_source_root();
+
+    let root_dir = tempfile::tempdir().expect("create linked-worktree fixture");
+    let root = fs::canonicalize(root_dir.path()).expect("canonicalize linked-worktree fixture");
+    assert_disjoint_source(&root, &source_root);
+    let home = private_fixture_home(&root);
+    let cargo_home = root.join("cargo-home");
+    fs::create_dir(&cargo_home).unwrap();
+
+    let repo = root.join("repo");
+    write_workspace(&repo);
+    linked_git(&home, &repo, &["init", "-q", "-b", "main"]);
+    linked_git(&home, &repo, &["add", "Cargo.toml", "src/main.rs"]);
+    linked_git(
+        &home,
+        &repo,
+        &["commit", "-q", "-m", "test(fixture): baseline"],
+    );
+    build(&cargo, &cargo_home, &repo);
+    let anchor_profile = repo.join("target/debug");
+    assert_modern_locks(&anchor_profile);
+    age_incremental(&anchor_profile);
+
+    let mut built = Vec::new();
+    for index in 0..LINKED_BUILT_TARGETS {
+        let name = format!("aa-built-{index:02}");
+        let worktree = root.join(&name);
+        add_linked_worktree(&home, &repo, &worktree, &name);
+        build(&cargo, &cargo_home, &worktree);
+        let profile = worktree.join("target/debug");
+        assert_modern_locks(&profile);
+        age_incremental(&profile);
+        built.push(worktree);
+    }
+
+    let unbuilt = root.join("zz-unbuilt");
+    add_linked_worktree(&home, &repo, &unbuilt, "zz-unbuilt");
+
+    let locked = root.join("zz-locked");
+    add_linked_worktree(&home, &repo, &locked, "zz-locked");
+    build(&cargo, &cargo_home, &locked);
+    age_incremental(&locked.join("target/debug"));
+    fs::write(locked.join("target/sentinel"), b"locked-untouched\n").unwrap();
+    linked_git(
+        &home,
+        &repo,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            "fixture lock",
+            locked.to_str().unwrap(),
+        ],
+    );
+
+    let unsafe_parent = root.join("unsafe-parent");
+    fs::create_dir(&unsafe_parent).unwrap();
+    fs::set_permissions(&unsafe_parent, fs::Permissions::from_mode(0o770)).unwrap();
+    let unsafe_worktree = unsafe_parent.join("zz-unsafe");
+    add_linked_worktree(&home, &repo, &unsafe_worktree, "zz-unsafe");
+    build(&cargo, &cargo_home, &unsafe_worktree);
+    age_incremental(&unsafe_worktree.join("target/debug"));
+    fs::write(
+        unsafe_worktree.join("target/sentinel"),
+        b"unsafe-untouched\n",
+    )
+    .unwrap();
+
+    let disappearing = root.join("zz-disappear");
+    add_linked_worktree(&home, &repo, &disappearing, "zz-disappear");
+    build(&cargo, &cargo_home, &disappearing);
+    age_incremental(&disappearing.join("target/debug"));
+
+    let audit = root.join("audit.jsonl");
+    let inputs = root.join("inputs.json");
+    fs::write(
+        &inputs,
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "ferun.maintenance.inputs/v1",
+            "targets": [{
+                "worktree": repo,
+                "target": repo.join("target"),
+                "cargo": cargo,
+                "audit": audit,
+            }],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // The only measured interval is the single exact launchd argv invocation.
+    // The watcher removes one candidate worktree while earlier candidates run,
+    // proving the pre-use binding recheck skips it without collateral failure.
+    let finished = AtomicBool::new(false);
+    let (output, elapsed, removed) = std::thread::scope(|scope| {
+        let finished = &finished;
+        let root = &root;
+        let disappearing = &disappearing;
+        let watcher = scope.spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let first = loop {
+                if finished.load(Ordering::SeqCst) {
+                    return false; // maintain finished before a discovered audit appeared
+                }
+                if let Some(path) = first_discovered_audit(root) {
+                    break path;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "no discovered target audit appeared within two minutes"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            // Remove only the worktree directory, leaving the registered admin
+            // record in place so the recheck sees Disappeared (not Prunable).
+            fs::remove_dir_all(disappearing).unwrap_or_else(|error| {
+                panic!(
+                    "remove worktree {} after first audit {}: {error}",
+                    disappearing.display(),
+                    first.display()
+                )
+            });
+            true
+        });
+        let start = Instant::now();
+        let output = run_maintain_with(&ferun, &cargo, &cargo_home, &inputs, Some(&home));
+        let elapsed = start.elapsed();
+        finished.store(true, Ordering::SeqCst);
+        let removed = watcher.join().expect("linked-worktree watcher");
+        (output, elapsed, removed)
+    });
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "the unsafe discovered worktree must make the completed run non-zero while every other \
+         target still runs: {output:#?}"
+    );
+    let summary = default_summary(&output, &home);
+    assert_eq!(summary["status"], "refused", "{summary}");
+    assert_eq!(summary["targets"], 11, "{summary}");
+    assert_eq!(
+        summary["discovered"], LINKED_BUILT_TARGETS,
+        "discovered must count the admitted linked targets even in the compact summary: {summary}"
+    );
+    let report = published_report(&summary, &home);
+    assert_eq!(
+        report["targets"].as_array().unwrap().len(),
+        11,
+        "{report:#?}"
+    );
+
+    let ledger = report["discovered"].as_array().unwrap();
+    assert_eq!(ledger.len(), 14, "{report:#?}");
+    let entry = |worktree: &Path| {
+        ledger
+            .iter()
+            .find(|entry| entry["worktree"].as_str() == worktree.to_str())
+            .unwrap_or_else(|| panic!("missing discovery entry for {}", worktree.display()))
+    };
+    for worktree in &built {
+        let entry = entry(worktree);
+        assert_eq!(entry["status"], "maintained", "{entry:#?}");
+        let audit = PathBuf::from(entry["audit"].as_str().expect("discovered audit"));
+        assert!(
+            audit.starts_with(&root),
+            "discovered audit must stay below the validated audit directory: {}",
+            audit.display()
+        );
+        assert!(audit.is_file(), "missing target audit {}", audit.display());
+        let rows = audit_rows(&audit);
+        assert!(!rows.is_empty(), "no audit rows for {}", audit.display());
+        assert!(
+            rows.iter().any(|row| row["action"] == "evict-incremental"),
+            "expected a real GC eviction row in {}: {rows:#?}",
+            audit.display()
+        );
+        assert!(
+            rows.iter().all(|row| row["path"]
+                .as_str()
+                .is_some_and(|path| Path::new(path).starts_with(worktree))),
+            "audit rows must stay inside their own worktree: {rows:#?}"
+        );
+        assert_ne!(
+            audit,
+            audit_with_name(&root, "audit.jsonl"),
+            "derived audits must never reuse the configured audit"
+        );
+    }
+    assert_eq!(entry(&unbuilt)["status"], "skipped", "{report:#?}");
+    assert_eq!(entry(&unbuilt)["reason"], "unbuilt", "{report:#?}");
+    assert_eq!(entry(&locked)["status"], "skipped", "{report:#?}");
+    assert_eq!(entry(&locked)["reason"], "locked", "{report:#?}");
+    let unsafe_entry = entry(&unsafe_worktree);
+    assert_eq!(unsafe_entry["status"], "refused", "{report:#?}");
+    assert_eq!(unsafe_entry["reason"], "unsafe-path", "{report:#?}");
+    let disappearing_entry = entry(&disappearing);
+    assert_eq!(disappearing_entry["status"], "skipped", "{report:#?}");
+    assert_eq!(disappearing_entry["reason"], "disappeared", "{report:#?}");
+    assert!(removed, "the controlled removal watcher did not run");
+
+    // Every built target was maintained exactly once; no canonical target is
+    // duplicated by explicit and discovered spellings.
+    let targets = report["targets"].as_array().unwrap();
+    assert_eq!(
+        targets
+            .iter()
+            .filter(|target| target["worktree"].as_str() == repo.to_str())
+            .count(),
+        1,
+        "{report:#?}"
+    );
+    for worktree in &built {
+        let target = targets
+            .iter()
+            .find(|target| target["worktree"].as_str() == worktree.to_str())
+            .unwrap_or_else(|| panic!("missing maintained target {}", worktree.display()));
+        assert_eq!(target["gc"]["status"], "applied", "{target:#?}");
+        assert_eq!(target["outcomes"][0]["outcome"], "executed", "{target:#?}");
+        let audit_path = target["gc"]["audit_path"]
+            .as_str()
+            .expect("maintained target audit");
+        assert_eq!(
+            Path::new(audit_path),
+            Path::new(entry(worktree)["audit"].as_str().unwrap()),
+            "{target:#?}"
+        );
+        let rows = audit_rows(Path::new(audit_path));
+        assert!(
+            rows.iter().all(|row| row["path"]
+                .as_str()
+                .is_some_and(|path| Path::new(path).starts_with(worktree))),
+            "{rows:#?}"
+        );
+    }
+
+    // Every discovered target audit is distinct, and any benign dedupe
+    // refusal sidecar is a stable `<audit>.maintenance.jsonl` sibling.
+    let mut audit_paths = std::collections::BTreeSet::new();
+    let mut sidecars = std::collections::BTreeSet::new();
+    for worktree in &built {
+        let audit = PathBuf::from(entry(worktree)["audit"].as_str().unwrap());
+        assert!(
+            audit_paths.insert(audit.clone()),
+            "duplicate audit {}",
+            audit.display()
+        );
+        let target = targets
+            .iter()
+            .find(|target| target["worktree"].as_str() == worktree.to_str())
+            .unwrap();
+        let dedupe = &target["outcomes"][1];
+        if dedupe["outcome"] == "refused-no-change" {
+            let evidence = PathBuf::from(dedupe["evidence_path"].as_str().unwrap());
+            let expected = PathBuf::from(format!("{}.maintenance.jsonl", audit.display()));
+            assert_eq!(evidence, expected, "{dedupe:#?}");
+            assert!(
+                evidence.is_file(),
+                "missing evidence {}",
+                evidence.display()
+            );
+            assert!(sidecars.insert(evidence.clone()), "duplicate evidence");
+            let rows = audit_rows(&evidence);
+            assert!(!rows.is_empty(), "empty evidence {}", evidence.display());
+            assert_eq!(rows[0]["kind"], "refused-no-change", "{rows:#?}");
+        }
+    }
+    assert!(
+        !sidecars.is_empty(),
+        "the modern dedupe refusal must publish at least one separate evidence sidecar: {report:#?}"
+    );
+
+    // The registered but skipped/refused targets were never touched.
+    for (path, expected) in [
+        (
+            locked.join("target/sentinel"),
+            b"locked-untouched\n".as_slice(),
+        ),
+        (
+            unsafe_worktree.join("target/sentinel"),
+            b"unsafe-untouched\n".as_slice(),
+        ),
+    ] {
+        assert_eq!(
+            fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display())),
+            expected,
+            "{} was modified",
+            path.display()
+        );
+    }
+    assert!(
+        !unbuilt.join("target").exists(),
+        "unbuilt tree gained a target"
+    );
+    for worktree in [&unbuilt, &locked, &unsafe_worktree] {
+        assert!(
+            !audit_paths.iter().any(|audit| audit.starts_with(worktree)),
+            "a skipped/refused target received a derived audit: {}",
+            worktree.display()
+        );
+    }
+
+    assert!(
+        elapsed < Duration::from_secs(15 * 60),
+        "single maintain over {LINKED_BUILT_TARGETS} built linked targets must stay under 15 \
+         minutes, measured {elapsed:?}"
+    );
+    println!(
+        "{LINKED_MARKER} status=passed test={LINKED_TEST} built_targets={LINKED_BUILT_TARGETS} \
+         discovered={} targets={} elapsed_ms={} setup_excluded=true report={}",
+        summary["discovered"],
+        summary["targets"],
+        elapsed.as_millis(),
+        summary_report_path(&summary, &home).display()
+    );
+}
+
+fn linked_git(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+    let mut command = common::command("/usr/bin/git");
+    command
+        .env_clear()
+        .current_dir(cwd)
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .env("HOME", home)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TEMPLATE_DIR", "")
+        .env("GIT_AUTHOR_NAME", "Ferun Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Ferun Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(args);
+    let output = command
+        .output()
+        .unwrap_or_else(|error| panic!("run git {args:?}: {error}"));
+    assert!(
+        output.status.success(),
+        "git {args:?} failed with {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn add_linked_worktree(home: &Path, repo: &Path, worktree: &Path, branch: &str) {
+    linked_git(
+        home,
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            branch,
+            worktree.to_str().expect("fixture worktree path"),
+            "main",
+        ],
+    );
+}
+
+fn first_discovered_audit(root: &Path) -> Option<PathBuf> {
+    fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| {
+                    name.starts_with("audit.discovered-")
+                        && name.ends_with(".jsonl")
+                        && !name.ends_with(".maintenance.jsonl")
+                })
+        })
+}
+
+fn audit_with_name(root: &Path, name: &str) -> PathBuf {
+    root.join(name)
 }

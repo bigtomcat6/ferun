@@ -1,0 +1,42 @@
+name: maintain-linked-worktrees
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/maintain-linked-worktrees.yml
+      - src/install/maintenance.rs
+      - src/install/maintenance/discovery.rs
+      - tests/hosted_maintenance.rs
+
+permissions:
+  contents: read
+
+jobs:
+  linked-worktree-discovery-macos:
+    name: linked-worktree-discovery-macos
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out
+        run: |
+          rustc --version
+          cargo --version
+      - name: Install pinned Cargo 1.100.1
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo_bin="$(rustup which --toolchain 1.100.1 cargo)"
+          "$cargo_bin" --version
+          printf 'FERUN_TEST_CARGO=%s\n' "$cargo_bin" >>"$GITHUB_ENV"
+      - name: Run linked-worktree discovery regression
+        env:
+          GITHUB_ACTIONS: "true"
+        run: |
+          set -euo pipefail
+          FERUN_TEST_CARGO="$FERUN_TEST_CARGO" cargo test --locked --test hosted_maintenance \
+            linked_worktree_discovery_maintains_ten_built_targets_and_skips_the_rest \
+            -- --ignored --nocapture
