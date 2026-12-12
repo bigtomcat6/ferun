@@ -97,6 +97,7 @@ pub(super) struct PlannedDiscovery {
     #[cfg(target_os = "macos")]
     report_directories: Vec<PathBuf>,
     /// Derived audit files that maintenance must never write over.
+    #[cfg_attr(not(unix), allow(dead_code))]
     protected_audit_files: Vec<PathBuf>,
     /// Derived evidence sidecars reserved for report publication.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -131,6 +132,7 @@ impl PlannedDiscovery {
         &self.report_directories
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) fn protected_audit_files(&self) -> &[PathBuf] {
         &self.protected_audit_files
     }
