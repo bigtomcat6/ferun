@@ -37,8 +37,11 @@
 //! targets never create a second cache or lock.
 
 use super::{DiscoveryReason, DiscoveryReport, DiscoveryStatus};
+use crate::install::MaintenanceInputs;
+#[cfg(unix)]
+use crate::install::MaintenanceTarget;
+#[cfg(unix)]
 use crate::install::inputs;
-use crate::install::{MaintenanceInputs, MaintenanceTarget};
 #[cfg(unix)]
 #[cfg(unix)]
 use std::collections::{BTreeMap, BTreeSet};
@@ -138,6 +141,7 @@ pub(super) struct PlannedDiscovery {
     /// Derived audit files that maintenance must never write over.
     protected_audit_files: Vec<PathBuf>,
     /// Derived evidence sidecars reserved for report publication.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     protected_files: Vec<PathBuf>,
 }
 
@@ -183,6 +187,7 @@ impl PlannedDiscovery {
         &self.protected_audit_files
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) fn protected_files(&self) -> &[PathBuf] {
         &self.protected_files
     }
@@ -258,6 +263,7 @@ struct Entry {
     visible: bool,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 enum EntryStatus {
     Pending,
     Maintained,
@@ -266,6 +272,7 @@ enum EntryStatus {
 }
 
 impl Entry {
+    #[cfg(unix)]
     fn new() -> Self {
         Self {
             worktree: None,
@@ -321,11 +328,13 @@ struct Binding {
 }
 
 #[derive(Debug)]
+#[cfg(unix)]
 struct Failure {
     reason: DiscoveryReason,
     detail: String,
 }
 
+#[cfg(unix)]
 impl Failure {
     fn new(reason: DiscoveryReason, detail: impl Into<String>) -> Self {
         Self {
@@ -370,6 +379,7 @@ enum AdminScan {
     Skipped(DiscoveryReason, String),
 }
 
+#[cfg(unix)]
 fn benign_skip(reason: DiscoveryReason) -> bool {
     matches!(
         reason,
@@ -1029,7 +1039,7 @@ fn check_metadata_directory(path: &Path, metadata: &fs::Metadata) -> Result<DirI
     }
     let uid = unsafe { libc::geteuid() };
     let mode = metadata.mode();
-    let sticky = metadata.uid() == 0 && mode & u32::from(libc::S_ISVTX) != 0;
+    let sticky = metadata.uid() == 0 && mode & S_ISVTX_BIT != 0;
     if (metadata.uid() != uid && metadata.uid() != 0) || (mode & 0o022 != 0 && !sticky) {
         return Err(Failure::new(
             DiscoveryReason::UnsafePath,
@@ -1108,6 +1118,7 @@ fn derive_audits(anchor_audit: &Path, target: &Path) -> Result<(PathBuf, PathBuf
     Ok((audit, sidecar))
 }
 
+#[cfg(unix)]
 fn planned_protected_files(inputs: &MaintenanceInputs, inputs_path: &Path) -> Vec<PathBuf> {
     let mut files = vec![canonical_or_self(inputs_path)];
     for target in &inputs.targets {
@@ -1121,6 +1132,7 @@ fn planned_protected_files(inputs: &MaintenanceInputs, inputs_path: &Path) -> Ve
     files
 }
 
+#[cfg(unix)]
 fn canonical_or_self(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -1147,6 +1159,7 @@ fn aliases(left: &Path, right: &Path) -> bool {
     }
 }
 
+#[cfg(unix)]
 fn canonical_cargo(cargo: &Path) -> PathBuf {
     fs::canonicalize(cargo).unwrap_or_else(|_| cargo.to_path_buf())
 }
@@ -1707,7 +1720,7 @@ fn record_present(dir: &fs::File, name: &std::ffi::OsStr, path: &Path) -> Result
 
 #[cfg(unix)]
 fn check_record_file(path: &Path, identity: &FileIdentity) -> Result<(), Failure> {
-    if (identity.mode & u32::from(libc::S_IFMT)) != u32::from(libc::S_IFREG)
+    if (identity.mode & S_IFMT_BITS) != S_IFREG_BITS
         || identity.nlink != 1
         || identity.uid != unsafe { libc::geteuid() }
         || identity.mode & 0o022 != 0
@@ -1728,6 +1741,7 @@ fn check_record_file(path: &Path, identity: &FileIdentity) -> Result<(), Failure
     })
 }
 
+#[cfg(unix)]
 fn single_record_line<'a>(bytes: &'a [u8], role: &str) -> Result<&'a str, Failure> {
     let text = std::str::from_utf8(bytes).map_err(|_| {
         Failure::new(
@@ -1751,6 +1765,7 @@ fn single_record_line<'a>(bytes: &'a [u8], role: &str) -> Result<&'a str, Failur
 }
 
 /// Strict `gitdir: <absolute normalized UTF-8 path>\n` worktree pointer.
+#[cfg(unix)]
 fn parse_gitdir_record(bytes: &[u8], role: &str) -> Result<PathBuf, Failure> {
     let line = single_record_line(bytes, role)?;
     let raw = line.strip_prefix("gitdir: ").ok_or_else(|| {
@@ -1766,6 +1781,7 @@ fn parse_gitdir_record(bytes: &[u8], role: &str) -> Result<PathBuf, Failure> {
 /// Git stores the registered worktree pointer in the admin directory as a
 /// plain path (the `gitdir:` prefix appears only in the worktree's `.git`
 /// pointer file).
+#[cfg(unix)]
 fn parse_admin_gitdir_record(bytes: &[u8], role: &str) -> Result<PathBuf, Failure> {
     let line = single_record_line(bytes, role)?;
     validated_absolute(line, role)
@@ -1823,6 +1839,7 @@ fn resolve_common_record(bytes: &[u8], base: &Path, role: &str) -> Result<PathBu
     Ok(canonical)
 }
 
+#[cfg(unix)]
 fn lexical_normalize(path: &Path) -> Option<PathBuf> {
     use std::path::Component;
 
@@ -1846,6 +1863,7 @@ fn lexical_normalize(path: &Path) -> Option<PathBuf> {
     Some(normalized)
 }
 
+#[cfg(unix)]
 fn validated_absolute(raw: &str, role: &str) -> Result<PathBuf, Failure> {
     use std::path::Component;
 
@@ -1872,6 +1890,7 @@ fn validated_absolute(raw: &str, role: &str) -> Result<PathBuf, Failure> {
     Ok(path.to_path_buf())
 }
 
+#[cfg(unix)]
 fn valid_component(name: &std::ffi::OsStr) -> bool {
     use std::os::unix::ffi::OsStrExt as _;
 
@@ -2006,6 +2025,23 @@ fn fstatat(dir: std::os::fd::RawFd, name: &std::ffi::OsStr) -> Result<libc::stat
     Ok(unsafe { stat.assume_init() })
 }
 
+#[cfg(all(unix, target_os = "macos"))]
+const S_IFMT_BITS: u32 = libc::S_IFMT as u32;
+#[cfg(all(unix, target_os = "macos"))]
+const S_IFREG_BITS: u32 = libc::S_IFREG as u32;
+#[cfg(all(unix, target_os = "macos"))]
+const S_IFDIR_BITS: u32 = libc::S_IFDIR as u32;
+#[cfg(all(unix, target_os = "macos"))]
+const S_ISVTX_BIT: u32 = libc::S_ISVTX as u32;
+#[cfg(all(unix, not(target_os = "macos")))]
+const S_IFMT_BITS: u32 = libc::S_IFMT;
+#[cfg(all(unix, not(target_os = "macos")))]
+const S_IFREG_BITS: u32 = libc::S_IFREG;
+#[cfg(all(unix, not(target_os = "macos")))]
+const S_IFDIR_BITS: u32 = libc::S_IFDIR;
+#[cfg(all(unix, not(target_os = "macos")))]
+const S_ISVTX_BIT: u32 = libc::S_ISVTX;
+
 #[cfg(unix)]
 fn stat_identity(stat: &libc::stat) -> FileIdentity {
     FileIdentity {
@@ -2068,7 +2104,7 @@ fn stat_size(stat: &libc::stat) -> u64 {
 
 #[cfg(unix)]
 fn stat_is_dir(stat: &libc::stat) -> bool {
-    (stat_mode(stat) & u32::from(libc::S_IFMT)) == u32::from(libc::S_IFDIR)
+    (stat_mode(stat) & S_IFMT_BITS) == S_IFDIR_BITS
 }
 
 #[cfg(unix)]
@@ -2081,7 +2117,7 @@ fn check_directory(path: &Path, stat: &libc::stat) -> Result<DirIdentity, Failur
     }
     let uid = unsafe { libc::geteuid() };
     let mode = stat_mode(stat);
-    let sticky = stat_uid(stat) == 0 && mode & u32::from(libc::S_ISVTX) != 0;
+    let sticky = stat_uid(stat) == 0 && mode & S_ISVTX_BIT != 0;
     if (stat_uid(stat) != uid && stat_uid(stat) != 0) || (mode & 0o022 != 0 && !sticky) {
         return Err(Failure::new(
             DiscoveryReason::UnsafePath,
