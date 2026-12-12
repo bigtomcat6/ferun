@@ -512,7 +512,7 @@ fn maintenance_g4(ferun: &Path, cargo: &Path, inputs: &Path, cargo_home: &Path) 
         .arg(inputs)
         .output()
         .unwrap_or_else(|error| panic!("run {} maintain: {error}", ferun.display()));
-    let report = parse_report(&output);
+    let report = parse_report(&output, &cargo_home.with_file_name("home"));
     assert_eq!(report["schema"], "ferun.maintenance/v1", "{report:#?}");
     let row = &report["targets"][0];
     // Ordinary scoped GC is now the pre-G4 single-top-level-profile path:
@@ -544,14 +544,76 @@ fn maintenance_g4(ferun: &Path, cargo: &Path, inputs: &Path, cargo_home: &Path) 
     row["g4"].clone()
 }
 
-fn parse_report(output: &Output) -> Value {
+fn parse_report(output: &Output, home: &Path) -> Value {
     let text = String::from_utf8_lossy(&output.stdout);
-    serde_json::from_str(&text).unwrap_or_else(|error| {
+    let mut document: Value = serde_json::from_str(&text).unwrap_or_else(|error| {
         panic!(
-            "parse ferun gc JSON: {error}\nstdout:\n{text}\nstderr:\n{}",
+            "parse ferun maintain JSON: {error}\nstdout:\n{text}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stderr)
         )
-    })
+    });
+    if document["schema"] == "ferun.maintenance.summary/v1" {
+        assert!(
+            output.stderr.is_empty(),
+            "default maintain summary must not use stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stdout.len() <= 1024,
+            "default maintain summary exceeds its budget: {}",
+            output.stdout.len()
+        );
+        assert_eq!(
+            text.lines().count(),
+            1,
+            "default maintain must emit exactly one summary line: {text:?}"
+        );
+        assert!(
+            matches!(document["status"].as_str(), Some("ok" | "refused")),
+            "default maintain summary rejected the operation: {document:#?}"
+        );
+        let report = document["report"]
+            .as_str()
+            .unwrap_or_else(|| panic!("summary has no report path: {document:#?}"));
+        assert!(
+            !report.starts_with("failed:"),
+            "default maintain could not publish its private report: {document:#?}"
+        );
+        let report_path = if document["report_relative"].as_bool() == Some(true) {
+            assert_eq!(
+                Path::new(report).file_name().and_then(OsStr::to_str),
+                Some(report),
+                "relative report name must be a basename"
+            );
+            home.join("Library/Application Support/ferun/maintenance-reports")
+                .join(report)
+        } else {
+            assert!(
+                Path::new(report).is_absolute(),
+                "absolute summary report path required: {report:?}"
+            );
+            PathBuf::from(report)
+        };
+        assert!(
+            report_path.starts_with(home),
+            "private maintenance report {} must live below {}",
+            report_path.display(),
+            home.display()
+        );
+        let bytes = fs::read(&report_path).unwrap_or_else(|error| {
+            panic!(
+                "read private maintenance report {}: {error}",
+                report_path.display()
+            )
+        });
+        document = serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+            panic!(
+                "parse private maintenance report {}: {error}",
+                report_path.display()
+            )
+        });
+    }
+    document
 }
 
 fn assert_success(output: &Output, role: &str) {
