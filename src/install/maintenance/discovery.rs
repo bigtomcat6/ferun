@@ -43,10 +43,10 @@ use crate::install::MaintenanceTarget;
 #[cfg(unix)]
 use crate::install::inputs;
 #[cfg(unix)]
-#[cfg(unix)]
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(unix)]
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -72,6 +72,7 @@ const MAX_ANCHOR_RECORD_BYTES: u64 = MAX_GIT_RECORD_BYTES;
 /// repository aborts the run before any target is maintained; every
 /// per-worktree trust or skip condition stays a typed report entry.
 #[derive(Debug)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub enum DiscoveryError {
     /// Two explicit targets name the same repository with different Cargo
     /// binaries, so a discovered worktree has no unambiguous producer.
