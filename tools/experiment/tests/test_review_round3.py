@@ -27,6 +27,7 @@ from experiment.arms import (
 from experiment.audit import (
     PARTIAL_DEDUPE_ERROR,
     PARTIAL_DEDUPE_REASON,
+    PARTIAL_DEDUPE_SOURCE_REASON,
     validate_audit,
 )
 
@@ -352,6 +353,79 @@ class PartialDedupeClassificationTests(unittest.TestCase):
             self.assertEqual(verdict["expected_partial"]["skipped_items"], 1)
             self.assertEqual(verdict["expected_partial"]["skipped_reason"], PARTIAL_DEDUPE_REASON)
             self.assertEqual(verdict["bytes"], report["totals"]["evicted"]["bytes"])
+
+    def test_destination_identity_skip_is_expected_and_records_its_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            invocation, records, _, skipped = _partial_fixture(root)
+            self.assertEqual(skipped["reason"], PARTIAL_DEDUPE_REASON)
+            verdict = validate_audit(records, invocation, concurrent_partial=CONCURRENT_PARTIAL)
+            self.assertTrue(verdict["ok"], verdict["uncertain"])
+            self.assertEqual(verdict["outcome"], "expected_partial")
+            self.assertEqual(
+                verdict["expected_partial"]["skipped_reason"],
+                PARTIAL_DEDUPE_REASON,
+            )
+
+    def test_source_identity_skip_is_expected_and_records_its_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            invocation, records, _, skipped = _partial_fixture(root)
+            skipped["reason"] = PARTIAL_DEDUPE_SOURCE_REASON
+            verdict = validate_audit(records, invocation, concurrent_partial=CONCURRENT_PARTIAL)
+            self.assertTrue(verdict["ok"], verdict["uncertain"])
+            self.assertEqual(verdict["outcome"], "expected_partial")
+            self.assertEqual(
+                verdict["expected_partial"]["skipped_reason"],
+                PARTIAL_DEDUPE_SOURCE_REASON,
+            )
+
+    def test_mixed_identity_skips_are_expected_and_record_both_reasons(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            invocation, records, report, _ = _partial_fixture(root)
+            extra_source = root / "src4"
+            extra_dest = root / "dst4"
+            extra_source.write_bytes(b"skip")
+            extra_dest.write_bytes(b"skip")
+            extra = {
+                "action": "dedupe-clone",
+                "status": "skipped",
+                "path": str(extra_dest),
+                "source": str(extra_source),
+                "bytes": 4,
+                "reason": PARTIAL_DEDUPE_SOURCE_REASON,
+            }
+            report["items"].append(extra)
+            report["totals"]["planned"]["items"] += 1
+            report["totals"]["planned"]["bytes"] += extra["bytes"]
+            report["totals"]["skipped"]["items"] += 1
+            report["totals"]["skipped"]["bytes"] += extra["bytes"]
+            verdict = validate_audit(records, invocation, concurrent_partial=CONCURRENT_PARTIAL)
+            self.assertTrue(verdict["ok"], verdict["uncertain"])
+            self.assertEqual(verdict["outcome"], "expected_partial")
+            self.assertEqual(verdict["expected_partial"]["skipped_items"], 2)
+            self.assertEqual(
+                verdict["expected_partial"]["skipped_reason"],
+                sorted([PARTIAL_DEDUPE_REASON, PARTIAL_DEDUPE_SOURCE_REASON]),
+            )
+
+    def test_third_skip_reason_stays_uncertain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            invocation, records, _, skipped = _partial_fixture(root)
+            skipped["reason"] = "source content changed before clone"
+            verdict = validate_audit(records, invocation, concurrent_partial=CONCURRENT_PARTIAL)
+            self.assertFalse(verdict["ok"], verdict)
+            self.assertFalse(verdict["expected"], verdict)
+            self.assertIsNone(verdict["expected_partial"])
+            self.assertTrue(
+                any(
+                    "recognized source or destination" in item.get("reason", "")
+                    for item in verdict["uncertain"]
+                ),
+                verdict["uncertain"],
+            )
 
     def test_unknown_skip_reason_extra_error_or_unowned_audit_is_uncertain(self):
         with tempfile.TemporaryDirectory() as tmp:

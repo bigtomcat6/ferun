@@ -52,7 +52,16 @@ ACCEPTED_PREVIEW_STATUS = {"dry-run", "ok"}
 CARGO_LOCK_BUSY_RE = re.compile(
     r"^preflight lock failure: Cargo lock is busy: (/.+)$"
 )
-PARTIAL_DEDUPE_REASON = "destination identity changed before clone"
+# The only two pre-effect revalidation failures that may skip a planned clone:
+# exact product text, never a prefix or a substring match.
+PARTIAL_DEDUPE_DESTINATION_REASON = "destination identity changed before clone"
+PARTIAL_DEDUPE_SOURCE_REASON = "source identity changed before clone"
+PARTIAL_DEDUPE_REASONS = (
+    PARTIAL_DEDUPE_DESTINATION_REASON,
+    PARTIAL_DEDUPE_SOURCE_REASON,
+)
+# Backwards-compatible name for the originally recognized destination reason.
+PARTIAL_DEDUPE_REASON = PARTIAL_DEDUPE_DESTINATION_REASON
 PARTIAL_DEDUPE_ERROR = "one or more planned clones did not complete"
 INVENTORY_ITEM_STATUSES = {"report-only"}
 # ferun_cli marks every intentionally non-complete report with these exact
@@ -410,9 +419,9 @@ def _classify_expected_outcome(
         )
         return result
 
-    # Genuine partial dedupe: only the observed destination-identity reason is
-    # accepted, and every executed report intent must own exactly one audit
-    # record with identical action/path/source/bytes.
+    # Genuine partial dedupe: only the observed source- or destination-identity
+    # reasons are accepted, and every executed report intent must own exactly
+    # one audit record with identical action/path/source/bytes.
     if command != "dedupe":
         result["reasons"].append("only dedupe may report an expected partial clone outcome")
         return result
@@ -427,6 +436,7 @@ def _classify_expected_outcome(
     evicted_rows = 0
     evicted_bytes = 0
     skipped_bytes = 0
+    skipped_reasons: List[str] = []
     for item in operations:
         item_status = str(item.get("status") or "")
         statuses.append(item_status)
@@ -445,8 +455,13 @@ def _classify_expected_outcome(
         if item_status == "skipped":
             skipped_rows += 1
             skipped_bytes += item_bytes
-            if item.get("reason") != PARTIAL_DEDUPE_REASON:
-                result["reasons"].append("partial report skip reason is not the recognized destination identity change")
+            item_reason = item.get("reason")
+            if item_reason not in PARTIAL_DEDUPE_REASONS:
+                result["reasons"].append(
+                    "partial report skip reason is not a recognized source or destination identity change"
+                )
+            else:
+                skipped_reasons.append(item_reason)
         elif item_status == "evicted":
             evicted_rows += 1
             evicted_bytes += item_bytes
@@ -457,7 +472,7 @@ def _classify_expected_outcome(
     if evicted_rows < 1:
         result["reasons"].append("partial report has no actually executed dedupe-clone item")
     if skipped_rows < 1:
-        result["reasons"].append("partial report has no skipped destination-identity item")
+        result["reasons"].append("partial report has no skipped identity-change item")
     if planned[0] != evicted[0] + skipped[0]:
         result["reasons"].append("partial report planned counter is not evicted plus skipped")
     if planned[1] != evicted[1] + skipped[1]:
@@ -506,6 +521,9 @@ def _classify_expected_outcome(
         result["reasons"].append("partial report audit bytes do not match evicted byte counter")
     if result["reasons"]:
         return result
+    # Keep the single-reason shape stable; a mixed partial records every
+    # distinct observed reason in sorted order.
+    observed_skip_reasons = sorted(set(skipped_reasons))
     result.update(
         {
             "outcome": "expected_partial",
@@ -513,7 +531,11 @@ def _classify_expected_outcome(
                 "planned_items": planned[0],
                 "evicted_items": evicted_rows,
                 "skipped_items": skipped_rows,
-                "skipped_reason": PARTIAL_DEDUPE_REASON,
+                "skipped_reason": (
+                    observed_skip_reasons[0]
+                    if len(observed_skip_reasons) == 1
+                    else observed_skip_reasons
+                ),
                 "audit_records": len(ok_records),
                 "audit_bytes": audit_bytes,
                 "inventory_items": len(inventory),
@@ -621,7 +643,8 @@ def validate_audit(
     ``require_clone`` is set, at least one attributed successful
     ``dedupe-clone`` record must be present (the dedupe-only control).
     ``concurrent_partial`` must carry verified overlapping-maintenance
-    evidence before a destination-identity partial dedupe is accepted.
+    evidence before a source- or destination-identity partial dedupe is
+    accepted.
     """
     command = invocation.get("command")
     start = invocation.get("started_unix_ms")
