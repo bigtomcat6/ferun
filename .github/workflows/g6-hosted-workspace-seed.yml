@@ -54,6 +54,8 @@ jobs:
               "$home/.cargo/bin/rustup" toolchain install "$toolchain" --profile minimal --no-self-update
           done
           env -i PATH=/usr/bin:/bin TMPDIR="$home/tmp" HOME="$home" \
+            "$home/.cargo/bin/rustup" component add clippy --toolchain 1.100.1
+          env -i PATH=/usr/bin:/bin TMPDIR="$home/tmp" HOME="$home" \
             "$home/.cargo/bin/rustup" default 1.100.1
           legacy="$(env -i PATH=/usr/bin:/bin TMPDIR="$home/tmp" HOME="$home" \
             "$home/.cargo/bin/rustup" which --toolchain 1.91.1 cargo)"
