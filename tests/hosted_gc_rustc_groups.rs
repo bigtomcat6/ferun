@@ -515,22 +515,22 @@ fn maintenance_g4(ferun: &Path, cargo: &Path, inputs: &Path, cargo_home: &Path) 
     let report = parse_report(&output, &cargo_home.with_file_name("home"));
     assert_eq!(report["schema"], "ferun.maintenance/v1", "{report:#?}");
     let row = &report["targets"][0];
-    // Ordinary scoped GC is now the pre-G4 single-top-level-profile path:
-    // a debug+release target is a normal multi-profile refusal, not a G4
-    // failure. G4 still runs independently before it and must be read from
-    // its own outcome.
+    // G7: ordinary GC reuses the G4 binding and admits the debug+release
+    // target. This fixture builds with incremental disabled, so the ordinary
+    // phase is a truthful no-op; dedupe remains report-only and makes the run
+    // non-zero. G4 is read from its own separate report.
     assert_eq!(
-        row["gc"]["status"], "refused",
-        "ordinary scoped GC must not silently become a multi-profile apply: {report:#?}"
+        row["gc"]["status"], "applied",
+        "ordinary scoped GC must reuse the multi-profile binding: {report:#?}"
     );
     assert_eq!(row["gc"]["totals"]["evicted"]["items"], 0, "{report:#?}");
     assert!(
         row["gc"].get("g4").is_none(),
-        "ordinary child must not repeat G4"
+        "ordinary phase must not repeat G4"
     );
     assert_eq!(
-        row["outcomes"][0]["outcome"], "refused",
-        "the normal multi-profile refusal is the ordinary child's real outcome: {report:#?}"
+        row["outcomes"][0]["outcome"], "executed",
+        "the ordinary phase's real outcome is a no-op apply: {report:#?}"
     );
     assert_eq!(
         row["outcomes"][1]["outcome"], "refused-no-change",
@@ -539,7 +539,7 @@ fn maintenance_g4(ferun: &Path, cargo: &Path, inputs: &Path, cargo_home: &Path) 
     assert_eq!(
         output.status.code(),
         Some(1),
-        "ordinary refusal must stay nonzero"
+        "the multi-profile dedupe report-only refusal must stay nonzero"
     );
     row["g4"].clone()
 }

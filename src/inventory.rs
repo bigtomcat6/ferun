@@ -447,13 +447,26 @@ fn scan_inputs(
 ///   evidence and/or an unscanned target. Only failure to obtain the current
 ///   working directory is fatal.
 pub(crate) fn discover(roots: &[PathBuf], excludes: &[PathBuf]) -> io::Result<Inventory> {
-    discover_with_identity(roots, excludes, |_| None)
+    discover_with_identity_mode(roots, excludes, false, |_| None)
+}
+
+/// GC-only discovery with positively recognized nested IDE/triple boundaries
+/// removed from profiles, entries, and activity/age computation. Every other
+/// consumer keeps the historical census.
+pub(crate) fn discover_for_gc(roots: &[PathBuf], excludes: &[PathBuf]) -> io::Result<Inventory> {
+    discover_with_identity_mode(roots, excludes, true, |_| None)
 }
 
 /// Unfiltered census rooted at the exact checked target, with no ancestor
 /// expansion or nested-root substitution. G4 compares this with its plan.
 pub(crate) fn inspect_unfiltered_target(root: &Path) -> Target {
-    inspect_target(&RootSpec::new(root), &[], &BTreeSet::new(), &mut |_| None)
+    inspect_target(
+        &RootSpec::new(root),
+        &[],
+        &BTreeSet::new(),
+        false,
+        &mut |_| None,
+    )
 }
 
 /// Resolve the candidate target roots a full [`discover`] would inspect,
@@ -477,9 +490,22 @@ pub(crate) fn discover_roots(roots: &[PathBuf], excludes: &[PathBuf]) -> io::Res
 ///
 /// The callback is called after metadata has already been read, so callers can
 /// use their platform APIs without this module taking a Windows dependency.
+#[allow(dead_code)]
 pub(crate) fn discover_with_identity<F>(
     roots: &[PathBuf],
     excludes: &[PathBuf],
+    identity: F,
+) -> io::Result<Inventory>
+where
+    F: FnMut(&Path) -> Option<Identity>,
+{
+    discover_with_identity_mode(roots, excludes, false, identity)
+}
+
+fn discover_with_identity_mode<F>(
+    roots: &[PathBuf],
+    excludes: &[PathBuf],
+    gc_boundaries: bool,
     mut identity: F,
 ) -> io::Result<Inventory>
 where
@@ -492,7 +518,13 @@ where
     for root in &unique_roots {
         let excludes = effective_excludes(root, &excludes);
         let explicit_nested = explicit_nested_roots(root, &unique_roots);
-        let target = inspect_target(root, &excludes, &explicit_nested, &mut identity);
+        let target = inspect_target(
+            root,
+            &excludes,
+            &explicit_nested,
+            gc_boundaries,
+            &mut identity,
+        );
         inspected.push((root.clone(), target));
     }
 
@@ -708,6 +740,7 @@ fn inspect_target<F>(
     root_spec: &RootSpec,
     excludes: &[PathBuf],
     explicit_nested: &BTreeSet<PathBuf>,
+    gc_boundaries: bool,
     identity: &mut F,
 ) -> Target
 where
@@ -724,10 +757,18 @@ where
     let cache_tag = read_cache_tag(root, &mut evidence);
     let trusted = cache_tag.is_cargo();
 
-    let discovery = discover_profile_seeds(root, trusted, excludes, explicit_nested, &mut evidence);
+    let discovery = discover_profile_seeds(
+        root,
+        trusted,
+        excludes,
+        explicit_nested,
+        gc_boundaries,
+        &mut evidence,
+    );
     let profile_seeds = discovery.seeds;
     let triple_containers = discovery.containers;
     let read_only_nested = discovery.read_only_nested;
+    let excluded_boundaries = discovery.excluded_boundaries;
     let discovery_complete = discovery.complete;
     let ambiguous_nesting = discovery.ambiguous_nesting;
 
@@ -738,6 +779,7 @@ where
             root,
             excludes,
             explicit_nested,
+            gc_boundaries,
             identity,
             &mut evidence,
         );
@@ -783,6 +825,7 @@ where
             &profile_paths,
             &triple_containers,
             &read_only_nested,
+            &excluded_boundaries,
             explicit_nested,
             identity,
             &mut evidence,
@@ -953,6 +996,9 @@ struct ProfileDiscovery {
     seeds: Vec<ProfileSeed>,
     containers: BTreeSet<PathBuf>,
     read_only_nested: BTreeSet<PathBuf>,
+    /// GC-only positively recognized nested IDE/triple boundaries. They are
+    /// excluded from profiles, entries, locks, and activity/age.
+    excluded_boundaries: BTreeSet<PathBuf>,
     ambiguous_nesting: bool,
     complete: bool,
 }
@@ -962,12 +1008,14 @@ fn discover_profile_seeds(
     trusted: bool,
     excludes: &[PathBuf],
     explicit_nested: &BTreeSet<PathBuf>,
+    gc_boundaries: bool,
     evidence: &mut Vec<Evidence>,
 ) -> ProfileDiscovery {
     let mut discovery = ProfileDiscovery {
         seeds: Vec::new(),
         containers: BTreeSet::new(),
         read_only_nested: BTreeSet::new(),
+        excluded_boundaries: BTreeSet::new(),
         ambiguous_nesting: false,
         complete: false,
     };
@@ -1070,14 +1118,22 @@ fn discover_profile_seeds(
                 }
             }
             if !nested_profiles.is_empty() {
-                evidence.push(Evidence::TargetTriple(child.clone()));
-                discovery.containers.insert(child.clone());
-                for profile in nested_profiles {
-                    discovery.seeds.push(ProfileSeed {
-                        name: display_name(&profile),
-                        target_triple: Some(triple_name.clone()),
-                        path: profile,
-                    });
+                if gc_boundaries {
+                    // A recognized target-triple container is a read-only
+                    // boundary for GC. Exclude its profiles and every entry
+                    // beneath it: it is not traversed, locked, planned, or
+                    // counted in activity/age.
+                    discovery.excluded_boundaries.insert(child.clone());
+                } else {
+                    evidence.push(Evidence::TargetTriple(child.clone()));
+                    discovery.containers.insert(child.clone());
+                    for profile in nested_profiles {
+                        discovery.seeds.push(ProfileSeed {
+                            name: display_name(&profile),
+                            target_triple: Some(triple_name.clone()),
+                            path: profile,
+                        });
+                    }
                 }
                 continue;
             }
@@ -1089,9 +1145,19 @@ fn discover_profile_seeds(
             continue;
         }
 
+        if gc_boundaries && is_positive_nested_ide_boundary(&child, trusted) {
+            // GC-only positive IDE boundary: a plain tagged container whose
+            // exact name identifies rust-analyzer/flycheck and whose only
+            // children are profiles. It is excluded entirely. Any direct lock
+            // marker or unknown child prevents recognition, so a prefix name
+            // can never hide split evidence.
+            discovery.excluded_boundaries.insert(child.clone());
+            continue;
+        }
+
         // Tagged and profiled is not sufficient evidence of a Cargo target
-        // triple. Keep the subtree for read-only census, but do not expose its
-        // profiles as mutation-safe and do not call it a triple.
+        // triple. Keep the subtree for historical read-only census, but do not
+        // expose its profiles as mutation-safe and do not call it a triple.
         discovery.read_only_nested.insert(child);
         discovery.ambiguous_nesting = true;
     }
@@ -1103,6 +1169,22 @@ fn discover_profile_seeds(
         .seeds
         .dedup_by(|left, right| left.path == right.path);
     discovery
+}
+
+/// Positively recognized nested IDE boundary for GC only.
+///
+/// Exact names are required. The directory must carry Cargo's cache tag (the
+/// caller already established that), contain profile children, and be a plain
+/// container with no lock/rustc-info evidence at its own root. A prefix name
+/// alone cannot hide split evidence.
+pub(crate) fn is_positive_nested_ide_boundary(path: &Path, trusted: bool) -> bool {
+    let name = path.file_name().and_then(OsStr::to_str);
+    if !matches!(name, Some("flycheck" | "rust-analyzer" | "rust_analyzer")) {
+        return false;
+    }
+    has_cargo_cache_tag(path)
+        && is_plain_triple_container(path, trusted)
+        && contains_profile_child(path)
 }
 
 /// Recognizable Rust target triple spelling, useful for reporting only.
@@ -1207,6 +1289,7 @@ fn scan_profile<F>(
     target_root: &Path,
     excludes: &[PathBuf],
     explicit_nested: &BTreeSet<PathBuf>,
+    gc_boundaries: bool,
     identity: &mut F,
     evidence: &mut Vec<Evidence>,
 ) -> (Vec<Entry>, LayoutKind)
@@ -1221,6 +1304,7 @@ where
         target_root,
         excludes,
         explicit_nested,
+        gc_boundaries,
         identity,
         evidence,
         &mut entries,
@@ -1237,6 +1321,7 @@ fn walk_profile<F>(
     target_root: &Path,
     excludes: &[PathBuf],
     explicit_nested: &BTreeSet<PathBuf>,
+    gc_boundaries: bool,
     identity: &mut F,
     evidence: &mut Vec<Evidence>,
     entries: &mut Vec<Entry>,
@@ -1286,6 +1371,11 @@ fn walk_profile<F>(
         }
 
         if metadata.is_dir() {
+            // GC-only known IDE boundary inside a native profile: no entries,
+            // no locks, no evidence, and no contribution to age/activity.
+            if gc_boundaries && is_positive_nested_ide_boundary(&child, true) {
+                continue;
+            }
             // A nested target/cache root must never be traversed as ordinary
             // profile data. This also protects against build scripts copying
             // target trees into OUT_DIR.
@@ -1299,6 +1389,7 @@ fn walk_profile<F>(
                 target_root,
                 excludes,
                 explicit_nested,
+                gc_boundaries,
                 identity,
                 evidence,
                 entries,
@@ -1328,6 +1419,7 @@ fn scan_root_outside_profiles<F>(
     profiles: &BTreeSet<PathBuf>,
     containers: &BTreeSet<PathBuf>,
     read_only_nested: &BTreeSet<PathBuf>,
+    excluded_boundaries: &BTreeSet<PathBuf>,
     explicit_nested: &BTreeSet<PathBuf>,
     identity: &mut F,
     evidence: &mut Vec<Evidence>,
@@ -1350,7 +1442,7 @@ fn scan_root_outside_profiles<F>(
         if is_excluded(&child, excludes) {
             continue;
         }
-        if profiles.contains(&child) {
+        if profiles.contains(&child) || excluded_boundaries.contains(&child) {
             continue;
         }
 
@@ -1400,6 +1492,7 @@ fn scan_root_outside_profiles<F>(
                 profiles,
                 containers,
                 read_only_nested,
+                excluded_boundaries,
                 explicit_nested,
                 identity,
                 evidence,
@@ -2273,6 +2366,90 @@ mod tests {
         assert_eq!(
             entry(&target, "aarch64-apple-darwin/debug/deps/libguest.rlib").category,
             Category::Deps
+        );
+    }
+
+    #[test]
+    fn gc_boundaries_exclude_only_positive_exact_ide_and_triple_work() {
+        let directory = TempDir::new("gc-boundaries");
+        let root = directory.path().join("target");
+        write_cargo_tag(&root);
+        write_profile(&root, "debug");
+        write_profile(&root, "release");
+        let host_artifact = root.join("debug/deps/libhost.rlib");
+        write_file(&host_artifact, "host");
+        set_mtime(&host_artifact, 1_000);
+
+        let ide = root.join("flycheck");
+        write_cargo_tag(&ide);
+        write_profile(&ide, "debug");
+        let ide_artifact = ide.join("debug/deps/libide.rlib");
+        write_file(&ide_artifact, "ide");
+        set_mtime(&ide_artifact, 9_000);
+
+        let triple = root.join("aarch64-apple-darwin");
+        write_cargo_tag(&triple);
+        write_profile(&triple, "debug");
+        let triple_artifact = triple.join("debug/deps/libguest.rlib");
+        write_file(&triple_artifact, "guest");
+        set_mtime(&triple_artifact, 9_000);
+
+        // Historical discovery keeps the existing census: triple profiles and
+        // read-only root entries, including their newer activity.
+        let historical = discover_one(&root);
+        assert!(
+            !historical.known_layout,
+            "historical discovery keeps the original ambiguous nested-cache rejection"
+        );
+        assert_eq!(historical.profiles.len(), 3);
+        assert_eq!(
+            historical.last_build,
+            Some(UNIX_EPOCH + Duration::from_secs(9_000))
+        );
+
+        // GC-only discovery removes the positively recognized IDE and triple
+        // boundaries from profiles, entries, evidence, and activity/age.
+        let inventory = discover_for_gc(std::slice::from_ref(&root), &[]).expect("gc inventory");
+        let gc = &inventory.targets[0];
+        assert!(gc.known_layout);
+        assert_eq!(
+            gc.profiles
+                .iter()
+                .map(|profile| profile.path.as_path())
+                .collect::<Vec<_>>(),
+            vec![root.join("debug").as_path(), root.join("release").as_path()]
+        );
+        assert!(
+            gc.entries().all(|entry| {
+                !entry.relative_path.starts_with("flycheck")
+                    && !entry.relative_path.starts_with("aarch64-apple-darwin")
+            }),
+            "nested boundary entries must not be inventoried: {:#?}",
+            gc.entries()
+                .map(|entry| &entry.relative_path)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            gc.last_build,
+            Some(UNIX_EPOCH + Duration::from_secs(1_000)),
+            "nested IDE/triple activity must not age the native target"
+        );
+        assert!(
+            !gc.evidence
+                .iter()
+                .any(|evidence| matches!(evidence, Evidence::TargetTriple(_)))
+        );
+
+        // A prefix lookalike is not positively recognized; it stays ambiguous
+        // and cannot hide a split/lock marker at its own root.
+        let lookalike = root.join("flycheck-evil");
+        write_cargo_tag(&lookalike);
+        write_profile(&lookalike, "debug");
+        write_file(&lookalike.join(".cargo-lock"), "");
+        let inventory = discover_for_gc(&[root], &[]).expect("gc lookalike inventory");
+        assert!(
+            !inventory.targets[0].known_layout,
+            "a prefix name alone must never hide split evidence"
         );
     }
 

@@ -20,9 +20,10 @@
 //! A separate target points its audit at a directory, so the real GC audit
 //! failure must remain non-zero and must not be reported as `refused-no-change`.
 //! A final three-target run inserts a real target with two complete-lock
-//! profiles between the legacy and modern fixtures: its GC must be recorded as
-//! `refused` with `ScopeProofUnavailable`, the other targets must still execute,
-//! and the complete report on stdout must accompany a non-zero exit.
+//! profiles between the legacy and modern fixtures: its GC now reuses the G4
+//! binding and executes, while its multi-profile dedupe stays report-only with a
+//! proven zero-change refusal. The other targets must still execute, and the
+//! complete report must accompany the non-zero exit caused by that refusal.
 //!
 //! A second ignored case spawns the exact test executable as a guarded worker
 //! with dirty `CARGO_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`, and
@@ -350,9 +351,10 @@ fn maintain_reports_positive_gc_and_proved_dedupe_refusal() {
         );
     }
 
-    // A middle target with two complete-lock profiles is the same real
-    // ScopeProofUnavailable refusal the user saw. The run must still complete
-    // all three targets, print the full report on stdout, and exit non-zero.
+    // A middle target with two complete-lock profiles now reuses the G4
+    // binding for ordinary GC. The run must still complete all three targets,
+    // keep the second target's modern profiles report-only for dedupe, and
+    // exit non-zero because of that typed dedupe refusal.
     let refused = root.path().join("refused");
     write_workspace(&refused);
     build(&cargo, &cargo_home, &refused);
@@ -390,7 +392,7 @@ fn maintain_reports_positive_gc_and_proved_dedupe_refusal() {
     let output = run_maintain_with(&ferun, &cargo, &cargo_home, &refused_inputs, Some(&home));
     assert!(
         !output.status.success(),
-        "a middle ScopeProofUnavailable refusal must make the completed run non-zero: {output:#?}"
+        "a middle multi-profile dedupe report-only refusal must make the completed run non-zero: {output:#?}"
     );
     let summary = default_summary(&output, &home);
     assert_eq!(summary["status"], "refused", "{summary}");
@@ -407,12 +409,20 @@ fn maintain_reports_positive_gc_and_proved_dedupe_refusal() {
         .iter()
         .find(|outcome| outcome["operation"] == "gc")
         .unwrap();
-    assert_eq!(gc["outcome"], "refused", "{middle:#?}");
+    assert_eq!(gc["outcome"], "executed", "{middle:#?}");
+    assert_eq!(middle["gc"]["status"], "applied", "{middle:#?}");
+    let dedupe = middle["outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|outcome| outcome["operation"] == "dedupe")
+        .unwrap();
+    assert_eq!(dedupe["outcome"], "refused-no-change", "{middle:#?}");
     assert_eq!(
-        gc["refusal"]["reason"], "scope-proof-unavailable",
+        dedupe["refusal"]["reason"], "report-only-modern-layout",
         "{middle:#?}"
     );
-    assert_eq!(gc["zero_change"]["equal"], true, "{middle:#?}");
+    assert_eq!(dedupe["zero_change"]["equal"], true, "{middle:#?}");
     for (label, worktree) in [("first", &modern), ("third", &legacy)] {
         let target = targets
             .iter()
