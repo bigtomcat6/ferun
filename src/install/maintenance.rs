@@ -438,6 +438,14 @@ pub fn run_with_report(
     inputs_path: &Path,
     home: &Path,
 ) -> Result<PublishedMaintenance, MaintenanceError> {
+    run_with_report_home(inputs_path, Ok(home))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn run_with_report_home(
+    inputs_path: &Path,
+    home: Result<&Path, &str>,
+) -> Result<PublishedMaintenance, MaintenanceError> {
     let inputs = MaintenanceInputs::load(inputs_path)?;
     let executable = std::env::current_exe().map_err(MaintenanceError::Executable)?;
     run_with_report_for(&inputs, inputs_path, home, &executable)
@@ -447,7 +455,7 @@ pub fn run_with_report(
 fn run_with_report_for(
     inputs: &MaintenanceInputs,
     inputs_path: &Path,
-    home: &Path,
+    home: Result<&Path, &str>,
     executable: &Path,
 ) -> Result<PublishedMaintenance, MaintenanceError> {
     let mut protection = reports::ReportProtection::default();
@@ -460,11 +468,17 @@ fn run_with_report_for(
 
     // A report-destination failure is carried, never allowed to suppress the
     // maintenance operation or alter its status/exit.
-    let mut report_failure = reports::validate_destinations(home, &protection)
+    let mut report_failure = home
+        .map_err(|message| MaintenanceError::Reports {
+            message: message.to_owned(),
+        })
+        .and_then(|home| reports::validate_destinations(home, &protection))
         .err()
         .map(summary_report_failure);
     let report = run_executable_with(inputs, executable, &mut io::sink(), false)?;
-    let publication = if report_failure.is_none() {
+    let publication = if let Ok(home) = home
+        && report_failure.is_none()
+    {
         // Revalidate after maintenance: a configured audit may have just been
         // created, and its actual named entry/identity must be reserved before
         // any report write.
@@ -487,7 +501,7 @@ fn run_with_report_for(
     let path = publication
         .as_ref()
         .map(|publication| publication.path().to_path_buf())
-        .unwrap_or_else(|| reports::expected_report_path(home));
+        .unwrap_or_else(|| home.map(reports::expected_report_path).unwrap_or_default());
     Ok(PublishedMaintenance {
         report,
         path,
@@ -2084,7 +2098,7 @@ esac"#,
         fake_success_executable(&fixture, &executable, &fixture.audit);
         let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
 
-        let published = run_with_report_for(&inputs, &fixture.inputs_path, &home, &executable)
+        let published = run_with_report_for(&inputs, &fixture.inputs_path, Ok(&home), &executable)
             .expect("maintenance must still complete");
         assert!(published.publication.is_none());
         assert_eq!(
@@ -2122,7 +2136,7 @@ esac"#,
         let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
 
         let error =
-            run_with_report_for(&inputs, &fixture.inputs_path, &home, &executable).unwrap_err();
+            run_with_report_for(&inputs, &fixture.inputs_path, Ok(&home), &executable).unwrap_err();
         assert!(
             matches!(
                 error,
@@ -2160,7 +2174,7 @@ esac"#,
         fake_success_executable(&fixture, &executable, &fixture.audit);
         let inputs = MaintenanceInputs::load(&reserved_inputs).unwrap();
 
-        let published = run_with_report_for(&inputs, &reserved_inputs, &home, &executable)
+        let published = run_with_report_for(&inputs, &reserved_inputs, Ok(&home), &executable)
             .expect("maintenance must still complete");
         assert!(published.publication.is_none());
         assert_eq!(fs::read(&reserved_inputs).unwrap(), before);
@@ -2210,7 +2224,7 @@ esac"#,
         );
         let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
 
-        let published = run_with_report_for(&inputs, &fixture.inputs_path, &home, &executable)
+        let published = run_with_report_for(&inputs, &fixture.inputs_path, Ok(&home), &executable)
             .expect("maintenance must still complete");
         assert!(published.publication.is_none());
         assert!(
@@ -2253,7 +2267,7 @@ esac"#,
         fake_success_executable(&fixture, &executable, &reserved_audit);
         let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
 
-        let published = run_with_report_for(&inputs, &fixture.inputs_path, &home, &executable)
+        let published = run_with_report_for(&inputs, &fixture.inputs_path, Ok(&home), &executable)
             .expect("maintenance must still complete");
         assert!(published.publication.is_none());
         let after = fs::read(&reserved_audit).unwrap();

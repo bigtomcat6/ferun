@@ -780,8 +780,21 @@ impl Kind {
 pub(super) fn read_directory_entries(
     dir_fd: std::os::fd::RawFd,
 ) -> std::io::Result<Vec<std::ffi::OsString>> {
-    use std::ffi::{CStr, OsString};
-    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let mut names = read_directory_entries_with(dir_fd, |bytes, _| {
+        std::ffi::OsString::from_vec(bytes.to_vec())
+    })?;
+    names.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+    Ok(names)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn read_directory_entries_with<T>(
+    dir_fd: std::os::fd::RawFd,
+    mut entry_value: impl FnMut(&[u8], libc::ino_t) -> T,
+) -> std::io::Result<Vec<T>> {
+    use std::ffi::CStr;
 
     let dot = std::ffi::CString::new(".").expect("dot has no NUL");
     let fd = unsafe {
@@ -800,7 +813,7 @@ pub(super) fn read_directory_entries(
         unsafe { libc::close(fd) };
         return Err(error);
     }
-    let mut names = Vec::new();
+    let mut entries = Vec::new();
     let mut result = Ok(());
     loop {
         unsafe { *errno_location() = 0 };
@@ -817,18 +830,10 @@ pub(super) fn read_directory_entries(
         if bytes == b"." || bytes == b".." {
             continue;
         }
-        names.push(OsString::from_vec(bytes.to_vec()));
+        entries.push(entry_value(bytes, unsafe { (*entry).d_ino }));
     }
     unsafe { libc::closedir(dir) };
-    result.map(|()| {
-        names.sort_by(|left, right| {
-            use std::os::unix::ffi::OsStrExt;
-            left.as_os_str()
-                .as_bytes()
-                .cmp(right.as_os_str().as_bytes())
-        });
-        names
-    })
+    result.map(|()| entries)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -64,6 +64,73 @@ const PARENT_ENV_MARKER: &str = concat!(
 );
 
 #[test]
+fn invalid_home_keeps_real_maintenance_outcomes() {
+    let Some(cargo) = std::env::var_os("FERUN_FIXTURE_MODERN_CARGO").map(PathBuf::from) else {
+        assert_ne!(
+            std::env::var("FERUN_FIXTURE_FS").as_deref(),
+            Ok("apfs"),
+            "the hosted APFS fixture must supply its pinned Cargo"
+        );
+        eprintln!("LIMITATION: set FERUN_FIXTURE_MODERN_CARGO for the real maintenance run");
+        return;
+    };
+    assert_cargo_version(&cargo);
+    let ferun = hosted_binary();
+    let root = tempfile::tempdir().unwrap();
+    let root_path = fs::canonicalize(root.path()).unwrap();
+    let cargo_home = root_path.join("cargo-home");
+    fs::create_dir(&cargo_home).unwrap();
+    let worktree = root_path.join("repo");
+    write_workspace(&worktree);
+    build(&cargo, &cargo_home, &worktree);
+    let target = worktree.join("target");
+    let debug = target.join("debug");
+    // Hand the real target and real Cargo to ordinary GC and dedupe.
+    fs::remove_file(debug.join(".cargo-build-lock")).unwrap();
+    fs::remove_file(debug.join(".cargo-artifact-lock")).unwrap();
+    if debug.join("build").exists() {
+        fs::remove_dir_all(debug.join("build")).unwrap();
+    }
+    let session = incremental_session(&debug);
+    age_incremental(&debug);
+    let audit = root_path.join("audit.jsonl");
+    let inputs = root_path.join("inputs.json");
+    fs::write(
+        &inputs,
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "ferun.maintenance.inputs/v1",
+            "targets": [{"worktree": worktree, "target": target, "cargo": cargo, "audit": audit}],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let output = run_maintain_with(&ferun, &cargo, &cargo_home, &inputs, None);
+    let summary = assert_failed_report_summary(&output, "ok");
+    assert_eq!(output.status.code(), Some(0), "{summary}");
+    assert_eq!(summary["executed"], 2, "{summary}");
+    assert!(!session.exists(), "real GC must evict the aged session");
+    assert!(
+        !audit_rows(&audit).is_empty(),
+        "real GC must append an audit row"
+    );
+
+    let mut permissions = fs::metadata(&audit).unwrap().permissions();
+    permissions.set_mode(0o444);
+    fs::set_permissions(&audit, permissions).unwrap();
+    let relative_home = Path::new("relative-home");
+    fs::create_dir(root_path.join(relative_home)).unwrap();
+    let output = run_maintain_with(&ferun, &cargo, &cargo_home, &inputs, Some(relative_home));
+    let summary = assert_failed_report_summary(&output, "refused");
+    assert_eq!(output.status.code(), Some(1), "{summary}");
+    assert_eq!(summary["refused"], 2, "{summary}");
+    assert_eq!(
+        fs::read_dir(root_path.join(relative_home)).unwrap().count(),
+        0
+    );
+}
+
+#[test]
 #[ignore = "explicit GitHub-hosted regression; requires GITHUB_ACTIONS=true and a real Cargo 1.100.1"]
 fn maintain_reports_positive_gc_and_proved_dedupe_refusal() {
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
@@ -878,6 +945,7 @@ fn run_maintain_with(
     command
         .env_remove(WORKER_ENV)
         .env_remove(WORKER_ROOT_ENV)
+        .current_dir(inputs.parent().unwrap())
         .arg("maintain")
         .arg("--inputs")
         .arg(inputs)
@@ -886,6 +954,8 @@ fn run_maintain_with(
         .env("CARGO_CACHE_RUSTC_INFO", "0");
     if let Some(home) = home {
         command.env("HOME", home);
+    } else {
+        command.env_remove("HOME");
     }
     apply_trusted_toolchain(&mut command, cargo);
     command

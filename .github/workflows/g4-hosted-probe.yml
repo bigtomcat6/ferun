@@ -5,10 +5,13 @@ on:
     branches: [main]
     paths:
       - .github/workflows/g4-hosted-probe.yml
+      - src/cli.rs
       - src/gc.rs
       - src/install/maintenance.rs
       - src/install/maintenance/proof.rs
+      - src/install/maintenance/reports.rs
       - tests/hosted_gc_rustc_groups.rs
+      - tests/hosted_maintenance.rs
 
 permissions:
   contents: read
@@ -39,3 +42,6 @@ jobs:
           export TMPDIR="$scratch/tmp" CARGO_TARGET_DIR="$scratch/build"
           unset RUSTC CARGO_CACHE_RUSTC_INFO
           cargo test --locked --test hosted_gc_rustc_groups -- --ignored --nocapture
+          cargo test --locked --lib install::maintenance::reports::tests -- --nocapture
+          FERUN_FIXTURE_MODERN_CARGO="$FERUN_G4_NEW_CARGO" \
+            cargo test --locked --test hosted_maintenance invalid_home_keeps_real_maintenance_outcomes -- --exact --nocapture
