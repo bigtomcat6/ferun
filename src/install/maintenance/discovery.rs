@@ -48,9 +48,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(unix)]
 use std::ffi::OsString;
 use std::fs;
-#[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Maximum accepted bytes for one Git pointer record (`gitdir`/`commondir`).
 #[cfg(unix)]
@@ -253,6 +251,7 @@ impl PlannedDiscovery {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 struct Entry {
     worktree: Option<PathBuf>,
     target: Option<PathBuf>,
