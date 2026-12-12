@@ -88,8 +88,8 @@ pub fn run(
     config: &Config,
     options: &DedupeOptions,
 ) -> Result<CommandReport, DedupeError> {
-    let inventory =
-        inventory::discover(&resolved.targets, &config.excludes).map_err(DedupeError::Inventory)?;
+    let inventory = inventory::discover_for_gc(&resolved.targets, &config.excludes)
+        .map_err(DedupeError::Inventory)?;
     let now = SystemTime::now();
     let mode = if options.apply {
         Mode::Apply

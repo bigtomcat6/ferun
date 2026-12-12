@@ -31,11 +31,10 @@ mod common;
 use serde_json::Value;
 use std::fs;
 use std::io::Write;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::time::{Duration, SystemTime};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant, SystemTime};
 
 const CARGO_ENV: &str = "FERUN_FIXTURE_MODERN_CARGO";
 const BINARY_ENV: &str = "FERUN_HOSTED_BINARY";
@@ -232,24 +231,32 @@ fn maintain_holds_zero_writes_when_a_real_release_build_holds_the_lock() {
     let audit = root.join("busy-audit.jsonl");
     let inputs = write_inputs(&root, &workspace, &target, &cargo, &audit);
     let home = private_home(&root);
-    let before = tree_identity(&target);
 
-    // A real exclusive lock on the release target lock, the same primitive an
-    // in-progress Cargo build uses. It stays held for the whole maintenance
-    // run, so no phase may write or open the audit.
-    let busy = fs::OpenOptions::new()
-        .read(true)
-        .open(release.join(".cargo-lock"))
-        .unwrap();
-    assert_eq!(
-        unsafe { libc::flock(busy.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0,
-        "test must acquire the release target lock: {}",
-        std::io::Error::last_os_error()
-    );
+    // Start a real Cargo 1.100.1 release build and pause it deterministically
+    // at its workspace rustc wrapper. The wrapper child holds the release
+    // `.cargo-lock` with the same flock Cargo uses; the target tree is static
+    // and the busy lock is verified from outside the build process.
+    let pause = root.join("pause");
+    let (mut build, release_sentinel) =
+        start_paused_release_build(&cargo, &cargo_home, &workspace, &release, &pause);
+    let before = tree_identity(&target);
     let output = run_maintain(&ferun, &cargo, &cargo_home, &inputs, &home);
-    assert_eq!(unsafe { libc::flock(busy.as_raw_fd(), libc::LOCK_UN) }, 0);
-    drop(busy);
+    assert!(
+        build.try_wait().unwrap().is_none(),
+        "paused release build completed during maintenance"
+    );
+    let still_paused = tree_identity(&target);
+    assert_eq!(
+        still_paused, before,
+        "maintenance must leave the whole protected target unchanged while the real build is paused"
+    );
+    fs::write(&release_sentinel, b"release").unwrap();
+    let build_output = build.wait_with_output().unwrap();
+    assert!(
+        build_output.status.success(),
+        "paused release build failed: {build_output:#?}\n{}",
+        String::from_utf8_lossy(&build_output.stderr)
+    );
 
     assert!(
         !output.status.success(),
@@ -282,11 +289,108 @@ fn maintain_holds_zero_writes_when_a_real_release_build_holds_the_lock() {
     );
     assert!(debug_session.is_dir(), "{target_report:#?}");
     assert!(release_session.is_dir(), "{target_report:#?}");
-    assert_eq!(
-        tree_identity(&target),
-        before,
-        "maintenance must leave the whole protected target unchanged"
-    );
+}
+
+/// Spawn a real release build and wait until its build script has paused while
+/// Cargo holds the release `.cargo-lock`. The returned child is still running;
+/// writing to the second path lets the build finish.
+fn start_paused_release_build(
+    cargo: &Path,
+    cargo_home: &Path,
+    workspace: &Path,
+    release: &Path,
+    pause: &Path,
+) -> (Child, PathBuf) {
+    use std::os::fd::AsRawFd;
+
+    fs::create_dir_all(pause).unwrap();
+    for name in ["rustc-paused", "locked", "release"] {
+        let _ = fs::remove_file(pause.join(name));
+    }
+    let wrapper = pause.join("pause-rustc");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+real="$1"
+shift
+: >"$FERUN_G7_PAUSE_DIR/rustc-paused"
+/usr/bin/python3 -c 'import fcntl, os, time
+f = open(os.environ["FERUN_G7_PAUSE_LOCK"], "r")
+fcntl.flock(f, fcntl.LOCK_EX)
+open(os.path.join(os.environ["FERUN_G7_PAUSE_DIR"], "locked"), "w").close()
+while not os.path.exists(os.path.join(os.environ["FERUN_G7_PAUSE_DIR"], "release")):
+    time.sleep(0.05)
+' &
+holder=$!
+while [ ! -e "$FERUN_G7_PAUSE_DIR/release" ]; do sleep 0.05; done
+kill "$holder" 2>/dev/null || true
+exec "$real" "$@"
+"#,
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&wrapper).unwrap().permissions();
+    use std::os::unix::fs::PermissionsExt;
+    permissions.set_mode(0o755);
+    fs::set_permissions(&wrapper, permissions).unwrap();
+    // Force the package compile so the workspace wrapper is reached even
+    // though the fixture was built once already.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(workspace.join("src/main.rs"))
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(SystemTime::now()))
+        .unwrap();
+    let mut command = cargo_command(cargo, workspace, cargo_home);
+    command
+        .args(["build", "--release", "--offline", "--jobs", "1"])
+        .env("RUSTC_WORKSPACE_WRAPPER", &wrapper)
+        .env("FERUN_G7_PAUSE_DIR", pause)
+        .env("FERUN_G7_PAUSE_LOCK", release.join(".cargo-lock"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setpgid(0, 0) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+    let child = command
+        .spawn()
+        .unwrap_or_else(|error| panic!("spawn paused release build: {error}"));
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !pause.join("rustc-paused").is_file() || !pause.join("locked").is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "release build did not pause with a held Cargo lock within 90s"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    // Verify at least one exact Cargo lock is busy from this process.
+    let mut busy = false;
+    for name in LOCKS {
+        let path = release.join(name);
+        let Ok(file) = fs::OpenOptions::new().read(true).open(&path) else {
+            continue;
+        };
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if result != 0 {
+            let error = std::io::Error::last_os_error();
+            assert!(
+                matches!(error.raw_os_error(), Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN),
+                "unexpected release lock probe failure for {}: {error}",
+                path.display()
+            );
+            busy = true;
+            break;
+        }
+        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+    }
+    assert!(busy, "paused release build does not hold a Cargo lock");
+    (child, pause.join("release"))
 }
 
 fn required_cargo() -> PathBuf {

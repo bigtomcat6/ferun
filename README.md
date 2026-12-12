@@ -219,11 +219,14 @@ three-lock set for every native top-level profile (for example `debug` and
 order before any audit or target write, and holds all of them through one
 observed producer proof and every recheck. It never broadens the existing
 incremental-directory, modern-loose, quarantine, or legacy eligibility; each
-bound profile is planned independently under the same rules. Nested
-target-triple containers and nested flycheck/rust-analyzer targets are
-excluded from ordinary GC entirely: they are not traversed for mutation,
-reported as ordinary profiles, locked, or written, and their presence does not
-reject a valid native profile or hide an incomplete/changed native lock set.
+bound profile is planned independently under the same rules. Positively
+recognized nested target-triple containers and exact flycheck/rust-analyzer
+targets (Cargo-tagged, plain profile-only boundaries) are excluded from
+ordinary GC entirely: they are not traversed for mutation, reported as
+ordinary profiles, locked, written, or counted in activity/age, and their
+presence does not reject a valid native profile or hide an incomplete/changed
+native lock set. A prefix lookalike or any direct lock evidence is not
+recognized and keeps the historical rejection.
 The separate filesystem-only G4 phase, run independently on each validated
 target during maintenance, uses the same all-profile binding and, in launchd
 maintenance, hands those exact held locks to ordinary GC without releasing or

@@ -38,7 +38,7 @@ mod reports;
 
 use super::inputs::{InputsError, MaintenanceInputs, MaintenanceTarget};
 use crate::audit::AuditLog;
-use crate::gc::{GcOptions, HeldTarget, TrustedGcScope};
+use crate::gc::{G4Admission, GcOptions, HeldTarget, TrustedGcScope};
 use crate::report::{
     Command, CommandReport, REPORT_SCHEMA, RefusalReason, RefusalReport, RunStatus,
 };
@@ -837,7 +837,7 @@ fn run_executable_with(
         // zero-write admission is held continuously across both phases so a
         // busy/mismatched sibling cannot interleave between G4 writes and
         // ordinary GC in launchd maintenance.
-        let mut held_after_g4: Option<HeldTarget> = None;
+        let mut held_after_g4: Option<G4Admission> = None;
         let mut ordinary_resolved: Option<crate::roots::ResolvedRoots> = None;
         let options = GcOptions {
             apply: true,
@@ -870,7 +870,7 @@ fn run_executable_with(
                         worktree: target.worktree.clone(),
                         message: error.to_string(),
                     })?;
-                    held_after_g4 = held_target;
+                    held_after_g4 = Some(held_target);
                     let after = capture_proof("g4", target, &root).and_then(|after| {
                         before.verify_g4(&after, &effects).map_err(|message| {
                             MaintenanceError::Proof {
@@ -896,11 +896,13 @@ fn run_executable_with(
             guard.recheck()?;
             // G7 phase handoff: when G4 acquired the complete native
             // top-level binding, ordinary GC runs under those exact held
-            // locks instead of reacquiring them. The child path is retained
-            // only for positive legacy (G4 withheld) and invalid/untrusted
-            // inputs that never had a binding.
+            // locks instead of reacquiring them. A positively recognized legacy
+            // target keeps its historical target-only child fallback. Every
+            // failed modern admission is terminal and is never retried after
+            // G4 has refused: that retry could mutate if the initial busy lock
+            // cleared.
             let gc = match held_after_g4.take() {
-                Some(held) => run_gc_with_held(
+                Some(G4Admission::Held(held)) => run_gc_with_held(
                     ordinary_resolved.as_ref().expect("resolved G4 target"),
                     target,
                     &root,
@@ -910,7 +912,7 @@ fn run_executable_with(
                     held,
                     &options,
                 )?,
-                None => run_operation(
+                Some(G4Admission::PositiveLegacy) | None => run_operation(
                     executable,
                     "gc",
                     target,
@@ -920,6 +922,17 @@ fn run_executable_with(
                     Some(ordinary_baseline),
                     &protected,
                     guard,
+                )?,
+                Some(G4Admission::Refused { reason, detail }) => run_gc_admission_refusal(
+                    ordinary_resolved.as_ref().expect("resolved G4 target"),
+                    target,
+                    &root,
+                    ordinary_baseline,
+                    &protected,
+                    guard,
+                    &options,
+                    reason,
+                    detail,
                 )?,
             };
             // Rebaseline dedupe on the tree as GC left it. GC may have legitimately
@@ -1036,6 +1049,42 @@ fn test_gc_invocation() -> Option<crate::cargo_scope::CargoInvocation> {
     None
 }
 
+/// Record the ordinary phase's terminal refusal for a failed G4 admission.
+///
+/// No acquisition or metadata observation is retried. The whole target was
+/// already refused by the G4 preflight; this only builds the typed refusal,
+/// proves the post-G4 tree unchanged, and keeps the run's report honest.
+#[allow(clippy::too_many_arguments)]
+fn run_gc_admission_refusal(
+    resolved: &crate::roots::ResolvedRoots,
+    target: &MaintenanceTarget,
+    root: &Path,
+    baseline: proof::Snapshot,
+    protected: &[PathBuf],
+    guard: &ExecutableGuard,
+    options: &GcOptions,
+    reason: RefusalReason,
+    detail: String,
+) -> Result<OperationResult, MaintenanceError> {
+    let audit_before = audit_version("gc", target)?;
+    guard.recheck()?;
+    let report = crate::gc::refused_ordinary_report(
+        resolved,
+        &crate::config::Config::default(),
+        options,
+        &target.target,
+        reason,
+        detail,
+    );
+    guard.recheck()?;
+    let value =
+        serde_json::to_value(&report).map_err(|source| MaintenanceError::Report { source })?;
+    let stdout = value.to_string();
+    let refusal = typed_refusal_value("gc", target, root, &value, "in-process", &stdout)?;
+    require_unchanged_audit("gc", target, audit_before)?;
+    finish_refusal("gc", target, root, value, baseline, refusal, protected)
+}
+
 /// Ordinary GC under the exact locks G4 already acquired.
 ///
 /// This is the maintenance phase handoff: the held binding is moved here, the
@@ -1062,22 +1111,47 @@ fn run_gc_with_held(
         target_root: target.target.clone(),
     };
     let config = crate::config::Config::default();
-    let report = match test_gc_invocation() {
-        Some(invocation) => crate::gc::run_trusted_with_invocation_and_held(
+    // Share the historical explicit-audit preflight before the in-process
+    // ordinary phase can plan or write anything.
+    let report = match crate::cli::validate_audit_destination(
+        &target.audit,
+        std::slice::from_ref(&target.target),
+    ) {
+        Err(message) => crate::gc::refused_ordinary_report(
             resolved,
             &config,
             options,
-            &input,
-            &invocation,
-            held,
+            &target.target,
+            RefusalReason::AuditUnavailable,
+            message,
         ),
-        None => crate::gc::run_trusted_ordinary_with_held(resolved, &config, options, &input, held),
-    }
-    .map_err(|error| MaintenanceError::Target {
-        worktree: target.worktree.clone(),
-        target: target.target.clone(),
-        message: error.to_string(),
-    })?;
+        Ok(_) => match test_gc_invocation() {
+            Some(invocation) => crate::gc::run_trusted_with_invocation_and_held(
+                resolved,
+                &config,
+                options,
+                &input,
+                &invocation,
+                held,
+            ),
+            None => {
+                crate::gc::run_trusted_ordinary_with_held(resolved, &config, options, &input, held)
+            }
+        }
+        .unwrap_or_else(|error| {
+            // Preserve the actual ordinary observation/inventory refusal even
+            // after G4 completed writes instead of aborting the completed
+            // report.
+            crate::gc::refused_ordinary_report(
+                resolved,
+                &config,
+                options,
+                &target.target,
+                RefusalReason::ScopeProofUnavailable,
+                error.to_string(),
+            )
+        }),
+    };
     guard.recheck()?;
     let value =
         serde_json::to_value(&report).map_err(|source| MaintenanceError::Report { source })?;
