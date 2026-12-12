@@ -114,7 +114,8 @@ pub enum DiscoveryReason {
     LiveBindingMismatch,
     /// A derived audit destination could not be validated as trusted.
     AuditUnavailable,
-    /// A derived audit would alias another protected file or repository path.
+    /// A discovered target would contain or a derived audit would alias
+    /// another protected configured file or repository path.
     AuditCollision,
     /// Explicit targets for one repository name different Cargo binaries, so
     /// discovery for that repository is refused while other repositories and
@@ -928,7 +929,7 @@ fn run_executable_with(
     emit_g4_diagnostic: bool,
 ) -> Result<MaintenanceReport, MaintenanceError> {
     let mut executable_guard = None;
-    let mut protected = inputs
+    let explicit_protected = inputs
         .targets
         .iter()
         .flat_map(|target| {
@@ -943,18 +944,21 @@ fn run_executable_with(
         })
         .chain(std::iter::once(executable.to_owned()))
         .collect::<Vec<_>>();
-    for directory in plan.protected_directories() {
-        protected.push(directory.clone());
-    }
+    // Discovered audit reservations are a separate role. Passing discovered
+    // report protection into the explicit evidence guard would let a refused
+    // discovery block an existing explicit target's accepted refusal evidence.
+    #[cfg(unix)]
+    let mut discovered_protected = explicit_protected.clone();
+    #[cfg(unix)]
     for file in plan.protected_audit_files() {
-        protected.push(file.clone());
+        discovered_protected.push(file.clone());
     }
     let mut targets = Vec::with_capacity(inputs.targets.len());
     for target in &inputs.targets {
         targets.push(maintain_target(
             executable,
             target,
-            &protected,
+            &explicit_protected,
             &mut executable_guard,
             diagnostics,
             emit_g4_diagnostic,
@@ -975,7 +979,7 @@ fn run_executable_with(
                 let report = maintain_target(
                     executable,
                     &target,
-                    &protected,
+                    &discovered_protected,
                     &mut executable_guard,
                     diagnostics,
                     emit_g4_diagnostic,
@@ -2084,6 +2088,90 @@ mod tests {
         }
     }
 
+    /// One explicit anchor plus one real registered linked worktree. The
+    /// fixture intentionally does not create a Cargo binary; these tests only
+    /// exercise planning, evidence, and the fake child contract.
+    #[cfg(unix)]
+    struct LinkedFixture {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        repo: PathBuf,
+        target: PathBuf,
+        inputs_path: PathBuf,
+        linked: PathBuf,
+    }
+
+    #[cfg(unix)]
+    fn linked_fixture() -> LinkedFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let repo = root.join("repo");
+        let target = repo.join("target");
+        fs::create_dir_all(target.join("debug")).unwrap();
+        fs::write(target.join("artifact"), b"fixture").unwrap();
+        fs::write(target.join("debug/.cargo-lock"), b"").unwrap();
+
+        let admin = repo.join(".git/worktrees/linked");
+        fs::create_dir_all(&admin).unwrap();
+        let linked = root.join("linked");
+        fs::create_dir_all(linked.join("src")).unwrap();
+        fs::write(
+            linked.join("Cargo.toml"),
+            "[package]\nname = \"fixture-linked\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(linked.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            admin.join("gitdir"),
+            format!("{}\n", linked.join(".git").display()),
+        )
+        .unwrap();
+        fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
+        let linked_target = linked.join("target");
+        fs::create_dir_all(&linked_target).unwrap();
+        fs::write(
+            linked_target.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        for path in [
+            &repo,
+            &repo.join(".git"),
+            &repo.join(".git/worktrees"),
+            &admin,
+            &linked,
+            &linked.join("src"),
+            &linked_target,
+        ] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let audit = root.join("audit.jsonl");
+        let inputs_path = root.join("inputs.json");
+        let document = format!(
+            r#"{{"schema":"{}","targets":[{{"worktree":"{}","target":"{}","cargo":"{}","audit":"{}"}}]}}"#,
+            super::super::inputs::SCHEMA,
+            repo.display(),
+            target.display(),
+            root.join("cargo").display(),
+            audit.display()
+        );
+        fs::write(&inputs_path, document).unwrap();
+        LinkedFixture {
+            _dir: dir,
+            root,
+            repo,
+            target,
+            inputs_path,
+            linked,
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn review_regression_success_requires_the_configured_audit() {
@@ -3129,6 +3217,86 @@ esac"#,
             finish_report(report),
             Err(MaintenanceError::RefusedTargets)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refused_discovery_does_not_block_explicit_evidence_append() {
+        let fixture = linked_fixture();
+        // The explicit audit lives inside the discovered target. The discovery
+        // is refused because its target contains that configured path, while
+        // the explicit target still hits a benign refusal whose evidence must
+        // be appended next to its audit.
+        let audit = fixture.linked.join("target/audit.jsonl");
+        let document = format!(
+            r#"{{"schema":"{}","targets":[{{"worktree":"{}","target":"{}","cargo":"{}","audit":"{}"}}]}}"#,
+            super::super::inputs::SCHEMA,
+            fixture.repo.display(),
+            fixture.target.display(),
+            fixture.root.join("cargo").display(),
+            audit.display()
+        );
+        fs::write(&fixture.inputs_path, document).unwrap();
+
+        let executable = fixture.root.join("fake-ferun");
+        fake_executable(
+            &executable,
+            &format!(
+                r#"case "$1" in
+gc) printf '%s\n' '{}' ;;
+dedupe)
+  printf '%s\n' '{}'
+  exit 1
+  ;;
+esac"#,
+                success_report_for("gc", &fixture.target, &audit),
+                refusal_report_for(
+                    "dedupe",
+                    &fixture.target,
+                    "report-only-modern-layout",
+                    "complete locks are report-only"
+                )
+            ),
+        );
+
+        let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
+        let mut plan = planned_discovery(&inputs, &fixture.inputs_path);
+        assert_eq!(
+            plan.candidate_count(),
+            0,
+            "the discovery enclosing the configured audit must be refused: {:?}",
+            plan.reports()
+        );
+        let discovered = plan
+            .reports()
+            .into_iter()
+            .find(|report| report.worktree.as_deref() == Some(fixture.linked.as_path()))
+            .expect("linked-worktree discovery report");
+        assert_eq!(discovered.status, DiscoveryStatus::Refused);
+        assert_eq!(discovered.reason, Some(DiscoveryReason::AuditCollision));
+
+        let report = run_executable(&inputs, &mut plan, &executable).unwrap();
+        assert_eq!(report.targets.len(), 1, "explicit target still ran");
+        let outcomes = &report.targets[0].outcomes;
+        assert_eq!(outcomes[0].outcome, OperationStatus::Executed);
+        assert_eq!(outcomes[1].outcome, OperationStatus::RefusedNoChange);
+        let evidence = maintenance_evidence_path(&audit).unwrap();
+        assert_eq!(
+            outcomes[1].evidence_path.as_deref(),
+            Some(evidence.as_path()),
+            "the explicit evidence append must not be blocked by the refused discovery"
+        );
+        let line: Value = serde_json::from_str(
+            fs::read_to_string(&evidence)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(line["kind"], "refused-no-change");
+        assert_eq!(line["operation"], "dedupe");
+        assert!(report.has_refusals());
     }
 
     #[cfg(unix)]

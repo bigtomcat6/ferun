@@ -40,6 +40,10 @@ Discovery is strict and fail-closed:
   inputs, audits, and evidence files. Real filesystem aliases are resolved by
   directory/file identity; ambiguous missing non-ASCII names on the same
   parent fail closed.
+* A discovered target whose canonical/anchored tree contains a configured
+  inputs, audit, or evidence file is refused at planning, because ordinary GC
+  could remove that protected file. Contained absent evidence leaves and APFS
+  aliases are compared by the captured target identity.
 * Worktree/target deduplication uses native `(device, inode)` identity with
   explicit entries claiming their identities first.
 

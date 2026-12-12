@@ -94,7 +94,6 @@ pub(super) struct PlannedDiscovery {
     entries: Vec<Entry>,
     #[cfg(unix)]
     candidates: Vec<Candidate>,
-    protected_directories: Vec<PathBuf>,
     #[cfg(target_os = "macos")]
     report_directories: Vec<PathBuf>,
     /// Derived audit files that maintenance must never write over.
@@ -110,7 +109,6 @@ impl PlannedDiscovery {
             entries: Vec::new(),
             #[cfg(unix)]
             candidates: Vec::new(),
-            protected_directories: Vec::new(),
             #[cfg(target_os = "macos")]
             report_directories: Vec::new(),
             protected_audit_files: Vec::new(),
@@ -126,10 +124,6 @@ impl PlannedDiscovery {
     #[cfg(all(test, unix))]
     pub(super) fn candidates(&self) -> impl Iterator<Item = &Candidate> {
         self.candidates.iter()
-    }
-
-    pub(super) fn protected_directories(&self) -> &[PathBuf] {
-        &self.protected_directories
     }
 
     #[cfg(target_os = "macos")]
@@ -588,7 +582,6 @@ impl PlannedDiscovery {
         report_directories.extend(explicit_targets.iter().cloned());
         report_directories.sort();
         report_directories.dedup();
-        self.protected_directories.clone_from(&report_directories);
         // Reservations see every discovered tree, including locked,
         // prunable, unbuilt, duplicate, or refused entries that never became a
         // candidate. This prevents an audit of one repository from landing
@@ -621,6 +614,24 @@ impl PlannedDiscovery {
         let protected_files = planned_protected_files(inputs, inputs_path);
         let mut accepted: Vec<(PathBuf, PathBuf)> = Vec::new();
         for (entry, draft) in unique {
+            // Ordinary GC removes directories inside the target root. A
+            // discovered target that contains a configured inputs, audit, or
+            // evidence file would therefore delete a protected configured
+            // file even though the derived audit itself is elsewhere.
+            let target_identity = (draft.target_ident.dev, draft.target_ident.ino);
+            if let Some(protected) = protected_files.iter().find(|protected| {
+                target_contains_protected(&draft.target, target_identity, protected)
+            }) {
+                self.entries[entry].status = EntryStatus::Refused(
+                    DiscoveryReason::AuditCollision,
+                    format!(
+                        "discovered target {} contains configured path {}",
+                        draft.target.display(),
+                        protected.display()
+                    ),
+                );
+                continue;
+            }
             let (audit, sidecar) = match derive_audits(&draft.anchor_audit, &draft.target) {
                 Ok(paths) => paths,
                 Err(error) => {
@@ -1133,6 +1144,20 @@ fn planned_protected_files(inputs: &MaintenanceInputs, inputs_path: &Path) -> Ve
 #[cfg(unix)]
 fn canonical_or_self(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether one configured inputs/audit/evidence file lives inside the anchored
+/// discovered target directory. The target is already the trusted canonical
+/// spelling and its identity was captured during discovery; the protected leaf
+/// may still be absent, so resolve its existing prefix through the inputs trust
+/// walk and fold aliases onto the held target identity.
+#[cfg(unix)]
+fn target_contains_protected(target: &Path, identity: (u64, u64), protected: &Path) -> bool {
+    let resolved =
+        inputs::trusted_path(protected, true).unwrap_or_else(|_| canonical_or_self(protected));
+    resolved.starts_with(target)
+        || path_has_ancestor_identity(&resolved, identity)
+        || path_has_ancestor_identity(protected, identity)
 }
 
 #[cfg(unix)]
@@ -3023,6 +3048,79 @@ mod tests {
             .expect("first repository audit refusal");
         assert_eq!(refused.status, DiscoveryStatus::Refused);
         assert_eq!(refused.reason, Some(DiscoveryReason::AuditCollision));
+    }
+
+    #[test]
+    fn discovered_target_containing_configured_files_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let repo = FakeRepo::new(&root);
+        let linked = repo.add(&root, "linked", true);
+        let target = linked.worktree.join("target");
+        let absent_audit = target.join("configured-audit.jsonl");
+        let inputs = MaintenanceInputs {
+            schema: crate::install::inputs::SCHEMA.to_owned(),
+            targets: vec![
+                MaintenanceTarget {
+                    worktree: repo.repo.clone(),
+                    target: repo.repo.join("target"),
+                    cargo: repo.cargo.clone(),
+                    audit: repo.audit.clone(),
+                },
+                MaintenanceTarget {
+                    worktree: repo.repo.clone(),
+                    target: repo.repo.join("target"),
+                    cargo: repo.cargo.clone(),
+                    audit: absent_audit.clone(),
+                },
+            ],
+        };
+
+        // The configured inputs file itself lives inside the discovered target.
+        // The derived audit for this discovery would stay outside it, so only
+        // the protected-file containment check can refuse the candidate.
+        let inputs_path = target.join("inputs.json");
+        write_inputs(&inputs_path, &inputs);
+        let planned = plan(&inputs, &inputs_path);
+        assert_eq!(
+            planned.candidate_count(),
+            0,
+            "a target containing the configured inputs file must be refused: {:?}",
+            planned.reports()
+        );
+        let report = entry_for(&planned, &linked.worktree);
+        assert_eq!(report.status, DiscoveryStatus::Refused);
+        assert_eq!(report.reason, Some(DiscoveryReason::AuditCollision));
+        let detail = report.detail.as_deref().expect("containment detail");
+        assert!(detail.contains("contains configured path"), "{detail}");
+        assert!(detail.contains(inputs_path.to_str().unwrap()), "{detail}");
+
+        // With the inputs file moved outside, the absent configured audit (and
+        // its still-absent evidence sidecar) inside the target must refuse it.
+        let outside_inputs = root.join("outside-inputs.json");
+        write_inputs(&outside_inputs, &inputs);
+        fs::remove_file(&inputs_path).unwrap();
+        let planned = plan(&inputs, &outside_inputs);
+        assert_eq!(planned.candidate_count(), 0, "{:?}", planned.reports());
+        let report = entry_for(&planned, &linked.worktree);
+        assert_eq!(report.status, DiscoveryStatus::Refused);
+        assert_eq!(report.reason, Some(DiscoveryReason::AuditCollision));
+        let detail = report.detail.as_deref().expect("containment detail");
+        assert!(detail.contains(absent_audit.to_str().unwrap()), "{detail}");
+        assert!(!absent_audit.exists(), "planning must not create the audit");
+
+        // A symlinked alias of the target and a missing protect leaf still fold
+        // onto the held target identity.
+        use std::os::unix::fs::MetadataExt as _;
+
+        let alias = root.join("target-alias");
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        let metadata = fs::metadata(&target).unwrap();
+        assert!(target_contains_protected(
+            &target,
+            (metadata.dev(), metadata.ino()),
+            &alias.join("absent-evidence.jsonl.maintenance.jsonl"),
+        ));
     }
 
     #[test]
