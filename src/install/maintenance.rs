@@ -2206,6 +2206,34 @@ exit 7"#,
             assert_eq!(value["discovered"], 0);
         }
 
+        // Even the final minimal fallback retains the numeric discovered count.
+        let discovered_report = MaintenanceReport {
+            schema: SCHEMA,
+            discovered: vec![DiscoveryReport {
+                worktree: Some(PathBuf::from("/repo/linked")),
+                target: Some(PathBuf::from("/repo/linked/target")),
+                audit: Some(PathBuf::from("/audit/linked.jsonl")),
+                status: DiscoveryStatus::Maintained,
+                reason: None,
+                detail: None,
+            }],
+            targets: Vec::new(),
+        };
+        let extreme = PathBuf::from("/")
+            .join("x".repeat(1000))
+            .join("maintenance-00.json");
+        let minimal = summary_line(&PublishedMaintenance {
+            report: discovered_report,
+            path: extreme,
+            publication: None,
+            report_failure: None,
+        });
+        assert!(minimal.len() < MAX_SUMMARY_BYTES, "{minimal}");
+        let value: Value = serde_json::from_str(&minimal).unwrap();
+        assert_eq!(value["schema"], SUMMARY_SCHEMA);
+        assert_eq!(value["status"], "ok");
+        assert_eq!(value["discovered"], 1, "{minimal}");
+
         // A publication failure is best effort and never turns a successful
         // operation into a fatal summary or a non-zero exit.
         let failed = summary_line(&PublishedMaintenance {
