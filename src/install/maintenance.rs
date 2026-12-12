@@ -40,9 +40,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::ffi::OsString;
 use std::fs;
-#[cfg(unix)]
-use std::io::Write as _;
-use std::io::{self, Read as _};
+use std::io::{self, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitStatus, Stdio};
 use std::time::SystemTime;
@@ -442,22 +440,48 @@ pub fn run_with_report(
 ) -> Result<PublishedMaintenance, MaintenanceError> {
     let inputs = MaintenanceInputs::load(inputs_path)?;
     let executable = std::env::current_exe().map_err(MaintenanceError::Executable)?;
-    let protected = inputs
-        .targets
-        .iter()
-        .flat_map(|target| [target.worktree.clone(), target.target.clone()])
-        .collect::<Vec<_>>();
-    reports::validate_destinations(home, &protected)?;
-    let report = run_executable(&inputs, &executable)?;
-    let (publication, report_failure) = match reports::publish_report(&report, home, &protected) {
-        Ok(publication) => (Some(publication), None),
-        Err(error) => (
-            None,
-            Some(truncate_chars(
-                &error.summary_message(),
-                MAX_REPORT_FAILURE_CHARS,
-            )),
-        ),
+    run_with_report_for(&inputs, inputs_path, home, &executable)
+}
+
+fn run_with_report_for(
+    inputs: &MaintenanceInputs,
+    inputs_path: &Path,
+    home: &Path,
+    executable: &Path,
+) -> Result<PublishedMaintenance, MaintenanceError> {
+    let mut protection = reports::ReportProtection::default();
+    for target in &inputs.targets {
+        protection.directories.push(target.worktree.clone());
+        protection.directories.push(target.target.clone());
+        protection.files.push(target.audit.clone());
+    }
+    protection.files.push(inputs_path.to_path_buf());
+
+    // A report-destination failure is carried, never allowed to suppress the
+    // maintenance operation or alter its status/exit.
+    let mut report_failure = reports::validate_destinations(home, &protection)
+        .err()
+        .map(summary_report_failure);
+    let report = run_executable_with(inputs, executable, &mut io::sink(), false)?;
+    let publication = if report_failure.is_none() {
+        // Revalidate after maintenance: a configured audit may have just been
+        // created, and its actual named entry/identity must be reserved before
+        // any report write.
+        match reports::validate_destinations(home, &protection) {
+            Ok(()) => match reports::publish_report(&report, home, &protection) {
+                Ok(publication) => Some(publication),
+                Err(error) => {
+                    report_failure = Some(summary_report_failure(error));
+                    None
+                }
+            },
+            Err(error) => {
+                report_failure = Some(summary_report_failure(error));
+                None
+            }
+        }
+    } else {
+        None
     };
     let path = publication
         .as_ref()
@@ -469,6 +493,11 @@ pub fn run_with_report(
         publication,
         report_failure,
     })
+}
+
+#[cfg(target_os = "macos")]
+fn summary_report_failure(error: MaintenanceError) -> String {
+    truncate_chars(&error.summary_message(), MAX_REPORT_FAILURE_CHARS)
 }
 
 /// One compact JSON summary line for a complete run. The final published entry
@@ -747,6 +776,19 @@ fn run_executable(
     inputs: &MaintenanceInputs,
     executable: &Path,
 ) -> Result<MaintenanceReport, MaintenanceError> {
+    let mut diagnostics = io::stderr();
+    run_executable_with(inputs, executable, &mut diagnostics, true)
+}
+
+/// Execute with an explicit diagnostic sink. The default macOS summary path
+/// passes a sink so the full G4 JSON diagnostic can never leak into its single
+/// capped line; manual `--json` and non-macOS keep the historical stderr text.
+fn run_executable_with(
+    inputs: &MaintenanceInputs,
+    executable: &Path,
+    diagnostics: &mut dyn Write,
+    emit_g4_diagnostic: bool,
+) -> Result<MaintenanceReport, MaintenanceError> {
     let mut executable_guard = None;
     let protected = inputs
         .targets
@@ -854,11 +896,13 @@ fn run_executable(
         let (gc, dedupe) = match run_ordinary() {
             Ok(operations) => operations,
             Err(error) => {
-                if let Some(report) = &g4
+                if emit_g4_diagnostic
+                    && let Some(report) = &g4
                     && (report.totals.planned.items != 0 || !report.complete)
                     && let Ok(text) = serde_json::to_string(report)
                 {
-                    eprintln!(
+                    let _ = writeln!(
+                        diagnostics,
                         "ferun maintain: G4 outcome before ordinary maintenance aborted: {text}"
                     );
                 }
@@ -1472,7 +1516,7 @@ mod tests {
     use super::*;
     use std::fs;
     #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     struct Fixture {
         _dir: tempfile::TempDir,
@@ -1921,6 +1965,7 @@ exit 7"#,
         ] {
             let line = failure_summary_line(&error);
             assert!(line.len() < MAX_SUMMARY_BYTES, "{line}");
+            assert_eq!(line.lines().count(), 1, "{line}");
             assert!(!line.contains("CHILD_STDOUT_SENTINEL"), "{line}");
             assert!(!line.contains("CHILD_STDERR_SENTINEL"), "{line}");
             let value: Value = serde_json::from_str(&line).unwrap();
@@ -1986,6 +2031,239 @@ exit 7"#,
         let value: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(value["status"], "ok");
         assert_eq!(value["targets"], 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn local_hour_now() -> u8 {
+        let seconds = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as libc::time_t;
+        let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
+        assert!(!unsafe { libc::localtime_r(&seconds, &mut tm) }.is_null());
+        u8::try_from(tm.tm_hour).unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn private_home(root: &Path, name: &str) -> PathBuf {
+        let home = root.join(name);
+        fs::create_dir_all(home.join("Library/Application Support")).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::canonicalize(home).unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn fake_success_executable(fixture: &Fixture, executable: &Path, audit: &Path) {
+        fake_executable(
+            executable,
+            &format!(
+                r#"case "$1" in
+gc) printf '%s\n' '{}' ;;
+dedupe) printf '%s\n' '{}' ;;
+esac"#,
+                success_report_for("gc", &fixture.target, audit),
+                success_report_for("dedupe", &fixture.target, audit)
+            ),
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn report_destination_failure_does_not_suppress_successful_maintenance() {
+        let fixture = fixture();
+        let home = private_home(&fixture.root, "home");
+        let state = home.join("Library/Application Support/ferun");
+        fs::create_dir_all(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let reports = state.join("maintenance-reports");
+        fs::write(&reports, b"foreign report destination\n").unwrap();
+        let executable = fixture.root.join("fake-ferun");
+        fake_success_executable(&fixture, &executable, &fixture.audit);
+        let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
+
+        let published = run_with_report_for(&inputs, &fixture.inputs_path, &home, &executable)
+            .expect("maintenance must still complete");
+        assert!(published.publication.is_none());
+        assert_eq!(
+            published.report.targets[0].outcomes[0].outcome,
+            OperationStatus::Executed
+        );
+        assert_eq!(
+            published.report.targets[0].outcomes[1].outcome,
+            OperationStatus::Executed
+        );
+        let summary = summary_line(&published);
+        let value: Value = serde_json::from_str(&summary).unwrap();
+        assert_eq!(value["status"], "ok", "{summary}");
+        assert!(
+            value["report"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("failed:"),
+            "{summary}"
+        );
+        assert_eq!(fs::read(&reports).unwrap(), b"foreign report destination\n");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fatal_maintenance_error_wins_over_a_report_destination_failure() {
+        let fixture = fixture();
+        let home = private_home(&fixture.root, "home");
+        let state = home.join("Library/Application Support/ferun");
+        fs::create_dir_all(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(state.join("maintenance-reports"), b"foreign\n").unwrap();
+        let executable = fixture.root.join("fake-ferun");
+        fake_executable(&executable, "printf '%s\\n' 'not-json'; exit 1");
+        let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
+
+        let error =
+            run_with_report_for(&inputs, &fixture.inputs_path, &home, &executable).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                MaintenanceError::Failed { command: "gc", .. }
+                    | MaintenanceError::InvalidReport { command: "gc", .. }
+            ),
+            "the real maintenance error must win: {error:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn report_collision_with_configured_input_skips_reporting_without_writing() {
+        let fixture = fixture();
+        let home = private_home(&fixture.root, "home");
+        let state = home.join("Library/Application Support/ferun");
+        let reports = state.join("maintenance-reports");
+        fs::create_dir_all(&reports).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&reports, fs::Permissions::from_mode(0o700)).unwrap();
+        let hour = local_hour_now();
+        let reserved_inputs = reports.join(format!(".maintenance-{hour:02}.tmp"));
+        let document = format!(
+            r#"{{"schema":"{}","targets":[{{"worktree":"{}","target":"{}","cargo":"{}","audit":"{}"}}]}}"#,
+            super::super::inputs::SCHEMA,
+            fixture.repo.display(),
+            fixture.target.display(),
+            fixture.cargo.display(),
+            fixture.audit.display()
+        );
+        fs::write(&reserved_inputs, &document).unwrap();
+        fs::set_permissions(&reserved_inputs, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = fs::read(&reserved_inputs).unwrap();
+        let executable = fixture.root.join("fake-ferun");
+        fake_success_executable(&fixture, &executable, &fixture.audit);
+        let inputs = MaintenanceInputs::load(&reserved_inputs).unwrap();
+
+        let published = run_with_report_for(&inputs, &reserved_inputs, &home, &executable)
+            .expect("maintenance must still complete");
+        assert!(published.publication.is_none());
+        assert_eq!(fs::read(&reserved_inputs).unwrap(), before);
+        assert_eq!(
+            fs::read_dir(&reports)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>(),
+            vec![std::ffi::OsString::from(format!(
+                ".maintenance-{hour:02}.tmp"
+            ))]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn post_maintenance_audit_creation_is_revalidated_before_publication() {
+        let fixture = fixture();
+        let home = private_home(&fixture.root, "home");
+        let state = home.join("Library/Application Support/ferun");
+        let reports = state.join("maintenance-reports");
+        fs::create_dir_all(&reports).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&reports, fs::Permissions::from_mode(0o700)).unwrap();
+        let hour = local_hour_now();
+        let final_path = reports.join(format!("maintenance-{hour:02}.json"));
+        let executable = fixture.root.join("fake-ferun");
+        fake_executable(
+            &executable,
+            &format!(
+                r#"case "$1" in
+gc)
+  printf 'audit sentinel\n' > '{}'
+  ln '{}' '{}'
+  printf '%s\n' '{}'
+  ;;
+dedupe)
+  printf '%s\n' '{}'
+  ;;
+esac"#,
+                fixture.audit.display(),
+                fixture.audit.display(),
+                final_path.display(),
+                success_report("gc", &fixture),
+                success_report("dedupe", &fixture)
+            ),
+        );
+        let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
+
+        let published = run_with_report_for(&inputs, &fixture.inputs_path, &home, &executable)
+            .expect("maintenance must still complete");
+        assert!(published.publication.is_none());
+        assert!(
+            published.report_failure.is_some(),
+            "the newly created audit/final inode collision must be carried"
+        );
+        assert_eq!(fs::read(&fixture.audit).unwrap(), b"audit sentinel\n");
+        assert_eq!(fs::symlink_metadata(&final_path).unwrap().nlink(), 2);
+        assert_eq!(
+            fs::symlink_metadata(&final_path).unwrap().ino(),
+            fs::symlink_metadata(&fixture.audit).unwrap().ino()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn report_collision_with_configured_audit_skips_reporting_without_writing() {
+        let fixture = fixture();
+        let home = private_home(&fixture.root, "home");
+        let state = home.join("Library/Application Support/ferun");
+        let reports = state.join("maintenance-reports");
+        fs::create_dir_all(&reports).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&reports, fs::Permissions::from_mode(0o700)).unwrap();
+        let hour = local_hour_now();
+        let reserved_audit = reports.join(format!("maintenance-{hour:02}.json"));
+        fs::write(&reserved_audit, b"audit sentinel\n").unwrap();
+        fs::set_permissions(&reserved_audit, fs::Permissions::from_mode(0o600)).unwrap();
+        let document = format!(
+            r#"{{"schema":"{}","targets":[{{"worktree":"{}","target":"{}","cargo":"{}","audit":"{}"}}]}}"#,
+            super::super::inputs::SCHEMA,
+            fixture.repo.display(),
+            fixture.target.display(),
+            fixture.cargo.display(),
+            reserved_audit.display()
+        );
+        fs::write(&fixture.inputs_path, document).unwrap();
+        let before = fs::read(&reserved_audit).unwrap();
+        let executable = fixture.root.join("fake-ferun");
+        fake_success_executable(&fixture, &executable, &reserved_audit);
+        let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
+
+        let published = run_with_report_for(&inputs, &fixture.inputs_path, &home, &executable)
+            .expect("maintenance must still complete");
+        assert!(published.publication.is_none());
+        let after = fs::read(&reserved_audit).unwrap();
+        assert!(
+            after.starts_with(&before),
+            "the audit inode must never be truncated by reporting: {:?}",
+            String::from_utf8_lossy(&after)
+        );
+        assert!(
+            !after.starts_with(b"{\"schema\":\"ferun.maintenance/v1\""),
+            "the report must not replace the configured audit"
+        );
+        assert!(!reports.join(format!(".maintenance-{hour:02}.tmp")).exists());
     }
 
     #[test]
@@ -2131,19 +2409,52 @@ esac"#,
         assert!(newest.exists());
         assert_eq!(fs::read(&surviving_link).unwrap(), b"unit");
 
-        make_unit(
-            "1111111111111111",
-            44,
-            SystemTime::now() - std::time::Duration::from_secs(40 * 86400),
-        );
-        fake_executable(
-            &executable,
-            &child(&format!("rm -f '{}'", artifact.display())),
-        );
-        let error = run_executable(&inputs, &executable).unwrap_err();
+        let fail_after_g4 = |diagnostics: &mut dyn Write, emit: bool| {
+            fs::write(&artifact, b"fixture").unwrap();
+            make_unit(
+                "1111111111111111",
+                44,
+                SystemTime::now() - std::time::Duration::from_secs(40 * 86400),
+            );
+            fake_executable(
+                &executable,
+                &child(&format!("rm -f '{}'", artifact.display())),
+            );
+            run_executable_with(&inputs, &executable, diagnostics, emit)
+        };
+        let mut manual_diagnostics = Vec::new();
+        let error = fail_after_g4(&mut manual_diagnostics, true).unwrap_err();
         assert!(
             matches!(error, MaintenanceError::Proof { command: "gc", .. }),
             "{error}"
+        );
+        let manual_text = String::from_utf8_lossy(&manual_diagnostics);
+        assert!(
+            manual_text.contains("G4 outcome before ordinary maintenance aborted"),
+            "{manual_text}"
+        );
+        #[derive(Default)]
+        struct CountingSink {
+            writes: usize,
+        }
+        impl Write for CountingSink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut default_diagnostics = CountingSink::default();
+        let error = fail_after_g4(&mut default_diagnostics, false).unwrap_err();
+        assert!(
+            matches!(error, MaintenanceError::Proof { command: "gc", .. }),
+            "{error}"
+        );
+        assert_eq!(
+            default_diagnostics.writes, 0,
+            "default summary sink must not receive full G4 JSON"
         );
     }
 

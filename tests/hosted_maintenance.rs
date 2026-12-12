@@ -360,6 +360,72 @@ fn maintain_reports_positive_gc_and_proved_dedupe_refusal() {
             "{label} target must still execute: {target:#?}"
         );
     }
+
+    // Report publication is best effort: an immutable reserved slot must keep
+    // the real maintained status/exit, stay non-zero for this refused run, and
+    // never turn the summary into a fatal failure or a second line.
+    let expected_exit = output.status.code();
+    let report_path = summary_report_path(&summary, &home);
+    let report_dir = report_path.parent().unwrap().to_path_buf();
+    let report_before = fs::read(&report_path).unwrap();
+    let report_meta_before = fs::symlink_metadata(&report_path).unwrap();
+    let entries_before = fs::read_dir(&report_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    let c_path = std::ffi::CString::new(report_path.as_os_str().as_bytes()).unwrap();
+    assert_eq!(
+        unsafe { libc::chflags(c_path.as_ptr(), libc::UF_IMMUTABLE) },
+        0,
+        "chflags immutable report slot: {}",
+        std::io::Error::last_os_error()
+    );
+    let _clear = ClearImmutable(report_path.clone());
+    let failure_output =
+        run_maintain_with(&ferun, &cargo, &cargo_home, &refused_inputs, Some(&home));
+    let failure_summary = assert_failed_report_summary(&failure_output, "refused");
+    assert_eq!(failure_summary["targets"], 3, "{failure_summary}");
+    assert_eq!(failure_output.status.code(), expected_exit);
+    let report_meta_after = fs::symlink_metadata(&report_path).unwrap();
+    assert_eq!(
+        (report_meta_after.dev(), report_meta_after.ino()),
+        (report_meta_before.dev(), report_meta_before.ino())
+    );
+    assert_eq!(fs::read(&report_path).unwrap(), report_before);
+    let entries_after = fs::read_dir(&report_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        entries_after.len(),
+        entries_before.len(),
+        "{entries_after:?}"
+    );
+
+    // A foreign regular file at the report directory is a report-destination
+    // failure, not a maintenance failure. The operation must still run, keep
+    // its status/exit, and leave the foreign file untouched.
+    let foreign_home = private_fixture_home_named(root.path(), "foreign-home");
+    let foreign_state = foreign_home.join("Library/Application Support/ferun");
+    fs::create_dir_all(&foreign_state).unwrap();
+    fs::set_permissions(&foreign_state, fs::Permissions::from_mode(0o700)).unwrap();
+    let foreign_report_dir = foreign_state.join("maintenance-reports");
+    fs::write(&foreign_report_dir, b"foreign report destination\n").unwrap();
+    let foreign_output = run_maintain_with(
+        &ferun,
+        &cargo,
+        &cargo_home,
+        &refused_inputs,
+        Some(&foreign_home),
+    );
+    assert_eq!(foreign_output.status.code(), expected_exit);
+    let foreign_summary = assert_failed_report_summary(&foreign_output, "refused");
+    assert_eq!(foreign_summary["targets"], 3, "{foreign_summary}");
+    assert_eq!(
+        fs::read(&foreign_report_dir).unwrap(),
+        b"foreign report destination\n"
+    );
+    assert!(fs::symlink_metadata(&foreign_report_dir).unwrap().is_file());
 }
 
 /// A parent harness can export dirty Cargo directory overrides. This test
@@ -784,7 +850,11 @@ fn tree_entries(root: &Path) -> Vec<TreeEntry> {
 /// Disposable HOME for the private report directory. `Application Support`
 /// exists; the report path itself is created by the product.
 fn private_fixture_home(root: &Path) -> PathBuf {
-    let home = root.join("home");
+    private_fixture_home_named(root, "home")
+}
+
+fn private_fixture_home_named(root: &Path, name: &str) -> PathBuf {
+    let home = root.join(name);
     if !home.exists() {
         fs::create_dir(&home).unwrap();
     }
@@ -866,16 +936,64 @@ fn default_summary(output: &Output, home: &Path) -> Value {
     summary
 }
 
-/// Parse and bind the complete private report for one default-mode run.
-fn published_report(summary: &Value, home: &Path) -> Value {
+fn assert_failed_report_summary(output: &Output, expected_status: &str) -> Value {
+    assert_eq!(
+        output.stderr.len(),
+        0,
+        "default maintain must keep both streams to one summary even on report failure: {output:#?}"
+    );
+    assert!(
+        output.stdout.len() <= 1024,
+        "report-failure summary exceeds the 1024-byte budget: {} bytes",
+        output.stdout.len()
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        text.lines().count(),
+        1,
+        "exactly one summary line: {text:?}"
+    );
+    let summary: Value = serde_json::from_str(text.trim()).unwrap_or_else(|error| {
+        panic!("report-failure stdout is not one JSON summary: {error}\nstdout:\n{text}")
+    });
+    assert_eq!(
+        summary["schema"], "ferun.maintenance.summary/v1",
+        "{summary}"
+    );
+    assert_eq!(summary["status"], expected_status, "{summary}");
+    assert!(
+        summary["report"]
+            .as_str()
+            .is_some_and(|report| report.starts_with("failed:")),
+        "publication failure must be visible in the summary: {summary}"
+    );
+    summary
+}
+
+struct ClearImmutable(PathBuf);
+
+impl Drop for ClearImmutable {
+    fn drop(&mut self) {
+        if let Ok(path) = std::ffi::CString::new(self.0.as_os_str().as_bytes()) {
+            let _ = unsafe { libc::chflags(path.as_ptr(), 0) };
+        }
+    }
+}
+
+fn summary_report_path(summary: &Value, home: &Path) -> PathBuf {
     let relative = &summary["report_relative"];
     let name = summary["report"].as_str().expect("summary report path");
-    let path = if relative.as_bool() == Some(true) {
+    if relative.as_bool() == Some(true) {
         home.join("Library/Application Support/ferun/maintenance-reports")
             .join(name)
     } else {
         PathBuf::from(name)
-    };
+    }
+}
+
+/// Parse and bind the complete private report for one default-mode run.
+fn published_report(summary: &Value, home: &Path) -> Value {
+    let path = summary_report_path(summary, home);
     let metadata = fs::symlink_metadata(&path)
         .unwrap_or_else(|error| panic!("private report {} is absent: {error}", path.display()));
     assert!(metadata.is_file(), "private report must be a regular file");

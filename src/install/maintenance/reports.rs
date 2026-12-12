@@ -13,14 +13,19 @@
 //! verified `.maintenance-HH.tmp` is reused (after interruption) or, when it was
 //! just written by this invocation, consumed by the final rename.
 //!
-//! Destinations and protected worktree/target separation are validated before
-//! any write. The report directory is opened/created through held no-follow
-//! descriptors, must be owned by the effective user with owner-only mode, and
-//! is serialized with an exclusive nonblocking `flock` on its verified
-//! directory descriptor. An existing final slot may be replaced only when a
-//! fresh no-follow descriptor proves it is the same private, singly-linked
-//! regular file; directories, symlinks, hardlinks, non-owned or public entries,
-//! and immutable slots are refused untouched.
+//! Destinations are validated before any write, including the protected
+//! worktree/target ancestor surface and the actual configured inputs file and
+//! audit paths (fixed temporary/final collisions, existing inode aliases, and
+//! known missing names under APFS casefold spelling). The report directory is
+//! opened/created through held no-follow descriptors, must be owned by the
+//! effective user with owner-only mode, and is serialized with an exclusive
+//! nonblocking `flock` on its verified directory descriptor. The stored entry
+//! spelling is read back through that held descriptor: only the exact fixed
+//! basename may be opened/replaced, while a casefold alias is preserved and
+//! fails reporting. An existing final slot may be replaced only when a fresh
+//! no-follow descriptor proves it is the same private, singly-linked regular
+//! file; directories, symlinks, hardlinks, non-owned or public entries, and
+//! immutable slots are refused untouched.
 
 use super::MaintenanceError;
 use crate::install::inputs;
@@ -107,6 +112,12 @@ impl PublishedReport {
             .file_name()
             .and_then(std::ffi::OsStr::to_str)
             .ok_or_else(|| failure("published maintenance report has no usable name"))?;
+        if !exact_stored_entry(self.dir.as_raw_fd(), name)? {
+            return Err(failure(format!(
+                "published maintenance report {} is no longer stored under its exact name",
+                self.path.display()
+            )));
+        }
         let stat = fstatat_leaf(self.dir.as_raw_fd(), name).map_err(|error| {
             failure(format!(
                 "published maintenance report {} is no longer present: {error}",
@@ -144,11 +155,31 @@ fn report_dir(home: &Path) -> PathBuf {
     home.join("Library/Application Support/ferun").join(SUBDIR)
 }
 
-/// Validate report destinations and their separation from every protected
-/// worktree/target before the first write. Nothing is created here.
+/// Paths that report publication must never write over. `directories` covers
+/// the protected worktree/target ancestor surface; `files` reserves the actual
+/// configured inputs file and every configured audit path (including missing
+/// named entries that maintenance may create during the run).
+#[derive(Debug, Clone, Default)]
+pub(super) struct ReportProtection {
+    pub directories: Vec<PathBuf>,
+    pub files: Vec<PathBuf>,
+}
+
+/// Validate report destinations, fixed temporary/final collisions, and their
+/// separation from every protected worktree/target before the first write.
+/// Nothing is created here.
 pub(crate) fn validate_destinations(
     home: &Path,
-    protected: &[PathBuf],
+    protection: &ReportProtection,
+) -> Result<(), MaintenanceError> {
+    let hour = local_hour(SystemTime::now())?;
+    validate_destinations_at(home, protection, hour)
+}
+
+fn validate_destinations_at(
+    home: &Path,
+    protection: &ReportProtection,
+    hour: u8,
 ) -> Result<(), MaintenanceError> {
     if !home.is_absolute()
         || home.to_str().is_none()
@@ -190,7 +221,7 @@ pub(crate) fn validate_destinations(
         .unwrap_or(false);
     let report_chain = identity_chain(&reports)?;
 
-    for path in protected {
+    for path in &protection.directories {
         let canonical = inputs::trusted_directory_allow_missing(path).map_err(|error| {
             failure(format!(
                 "protected maintenance path {} is not trusted: {error}",
@@ -230,7 +261,85 @@ pub(crate) fn validate_destinations(
             }
         }
     }
+
+    // Every entry publication may create or replace: the state directories,
+    // the report directory itself, and the fixed local-hour temporary/final.
+    let destinations = [
+        home.join("Library"),
+        home.join("Library/Application Support"),
+        state,
+        reports.clone(),
+        reports.join(slot_name(hour)),
+        reports.join(temp_name(hour)),
+    ];
+    for candidate in &destinations {
+        for protected in &protection.files {
+            if report_file_collides(candidate, protected)? {
+                return Err(failure(format!(
+                    "maintenance report destination {} collides with configured path {}",
+                    candidate.display(),
+                    protected.display()
+                )));
+            }
+        }
+    }
     Ok(())
+}
+
+/// A fixed report file may not share an existing inode, canonical spelling, or
+/// casefold missing-entry spelling with a configured input/audit path.
+fn report_file_collides(candidate: &Path, protected: &Path) -> Result<bool, MaintenanceError> {
+    let candidate = canonical_file_allow_missing(candidate).map_err(|error| {
+        failure(format!(
+            "maintenance report destination {} is not trusted: {error}",
+            candidate.display()
+        ))
+    })?;
+    let protected = canonical_file_allow_missing(protected).map_err(|error| {
+        failure(format!(
+            "configured maintenance path {} is not trusted: {error}",
+            protected.display()
+        ))
+    })?;
+    if candidate == protected || paths_casefold_equal(&candidate, &protected) {
+        return Ok(true);
+    }
+    let candidate_meta = fs::symlink_metadata(&candidate).ok();
+    let protected_meta = fs::symlink_metadata(&protected).ok();
+    if let (Some(candidate_meta), Some(protected_meta)) = (candidate_meta, protected_meta)
+        && candidate_meta.dev() == protected_meta.dev()
+        && candidate_meta.ino() == protected_meta.ino()
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn paths_casefold_equal(left: &Path, right: &Path) -> bool {
+    left.to_string_lossy()
+        .to_lowercase()
+        .eq(&right.to_string_lossy().to_lowercase())
+}
+
+/// Resolve a file candidate while allowing its entire parent suffix to be
+/// missing. Inputs files and audits may be created by maintenance after the
+/// preflight, so the nearest existing trusted ancestor plus the remaining
+/// components is the comparison spelling.
+fn canonical_file_allow_missing(path: &Path) -> Result<PathBuf, String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "file path has no parent".to_owned())?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| "file path has no basename".to_owned())?;
+    let parent =
+        inputs::trusted_directory_allow_missing(parent).map_err(|error| error.to_string())?;
+    let candidate = parent.join(name);
+    match fs::symlink_metadata(&candidate) {
+        Ok(_) => fs::canonicalize(&candidate).or(Ok(candidate)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(candidate),
+        Err(error) => Err(format!("cannot inspect {}: {error}", candidate.display())),
+    }
 }
 
 fn overlap(reports: &Path, protected: &Path) -> MaintenanceError {
@@ -300,28 +409,28 @@ fn identity_chain(path: &Path) -> Result<Vec<DirIdentity>, MaintenanceError> {
 pub(super) fn publish_report(
     report: &super::MaintenanceReport,
     home: &Path,
-    protected: &[PathBuf],
+    protection: &ReportProtection,
 ) -> Result<PublishedReport, MaintenanceError> {
-    publish_report_at(report, home, protected, SystemTime::now())
+    publish_report_at(report, home, protection, SystemTime::now())
 }
 
 fn publish_report_at(
     report: &super::MaintenanceReport,
     home: &Path,
-    protected: &[PathBuf],
+    protection: &ReportProtection,
     now: SystemTime,
 ) -> Result<PublishedReport, MaintenanceError> {
-    validate_destinations(home, protected)?;
+    let hour = local_hour(now)?;
+    validate_destinations_at(home, protection, hour)?;
     let bytes =
         serde_json::to_vec_pretty(report).map_err(|source| MaintenanceError::Report { source })?;
-    let hour = local_hour(now)?;
     let final_name = slot_name(hour);
     let temp_name = temp_name(hour);
 
     let store = open_report_dir(home)?;
     // Recheck after creation: the report directory now has its real anchored
     // identity, and no report file has been written yet.
-    validate_destinations(home, protected)?;
+    validate_destinations_at(home, protection, hour)?;
     let existing = validate_final_slot(store.dir.as_raw_fd(), &final_name)?;
     let (temp, temp_identity) = prepare_temp(store.dir.as_raw_fd(), &temp_name)?;
     write_temp(
@@ -340,6 +449,8 @@ fn publish_report_at(
             store.dir_path.join(&final_name).display()
         )));
     }
+    let _ = exact_stored_entry(store.dir.as_raw_fd(), &final_name)?;
+    let _ = exact_stored_entry(store.dir.as_raw_fd(), &temp_name)?;
     let named_temp = fstatat_leaf(store.dir.as_raw_fd(), &temp_name).map_err(|error| {
         failure(format!(
             "cannot re-inspect maintenance report temporary {}: {error}",
@@ -603,6 +714,36 @@ fn fstatat_optional(dir_fd: std::os::fd::RawFd, name: &str) -> io::Result<Option
     }
 }
 
+/// The held directory is the only source of the stored spelling. A casefold
+/// alias (`Maintenance-07.JSON` for `maintenance-07.json`) is preserved and
+/// rejected before any open/truncate/replace; the fixed basename is the only
+/// name this publisher may touch.
+fn exact_stored_entry(dir_fd: std::os::fd::RawFd, name: &str) -> Result<bool, MaintenanceError> {
+    let names = super::proof::read_directory_entries(dir_fd).map_err(|error| {
+        failure(format!(
+            "cannot read the maintenance report directory entries: {error}"
+        ))
+    })?;
+    let expected = name.as_bytes();
+    let mut exact = false;
+    let mut alias = None;
+    for entry in names {
+        let bytes = entry.as_os_str().as_bytes();
+        if bytes == expected {
+            exact = true;
+        } else if bytes.eq_ignore_ascii_case(expected) {
+            alias = Some(entry);
+        }
+    }
+    if let Some(alias) = alias {
+        return Err(failure(format!(
+            "maintenance report entry {name} is stored with a different spelling: {}",
+            alias.to_string_lossy()
+        )));
+    }
+    Ok(exact)
+}
+
 fn stat_dev(stat: &libc::stat) -> u64 {
     #[cfg(target_os = "macos")]
     {
@@ -646,6 +787,9 @@ fn validate_final_slot(
     dir_fd: std::os::fd::RawFd,
     name: &str,
 ) -> Result<Option<LeafIdentity>, MaintenanceError> {
+    if !exact_stored_entry(dir_fd, name)? {
+        return Ok(None);
+    }
     let Some(stat) = fstatat_optional(dir_fd, name).map_err(|error| {
         failure(format!(
             "cannot inspect existing maintenance report slot {name}: {error}"
@@ -700,6 +844,7 @@ fn prepare_temp(
     dir_fd: std::os::fd::RawFd,
     name: &str,
 ) -> Result<(File, LeafIdentity), MaintenanceError> {
+    let _ = exact_stored_entry(dir_fd, name)?;
     let (file, expected) = match fstatat_optional(dir_fd, name).map_err(|error| {
         failure(format!(
             "cannot inspect maintenance report temporary {name}: {error}"
@@ -743,6 +888,7 @@ fn verify_temp_identity(
     file: &File,
     expected: Option<LeafIdentity>,
 ) -> Result<LeafIdentity, MaintenanceError> {
+    let _ = exact_stored_entry(dir_fd, name)?;
     let metadata = file
         .metadata()
         .map_err(|error| failure(format!("cannot fstat report temporary {name}: {error}")))?;
@@ -783,6 +929,7 @@ fn write_temp(
     identity: LeafIdentity,
     bytes: &[u8],
 ) -> Result<(), MaintenanceError> {
+    let _ = exact_stored_entry(dir_fd, name)?;
     file.set_len(0)
         .and_then(|()| {
             use std::io::Write as _;
@@ -817,6 +964,12 @@ fn open_verified_final(
     name: &str,
     dir_path: &Path,
 ) -> Result<(File, LeafIdentity), MaintenanceError> {
+    if !exact_stored_entry(dir_fd, name)? {
+        return Err(failure(format!(
+            "published maintenance report {} is missing its exact stored name",
+            dir_path.join(name).display()
+        )));
+    }
     let file = open_leaf_ro(dir_fd, name).map_err(|error| {
         failure(format!(
             "cannot open published maintenance report {}: {error}",
@@ -996,7 +1149,19 @@ mod tests {
     }
 
     fn publish_at(home: &Path, hour: u8) -> Result<PublishedReport, MaintenanceError> {
-        publish_report_at(&report(), home, &[], local_timestamp(hour))
+        publish_report_at(
+            &report(),
+            home,
+            &ReportProtection::default(),
+            local_timestamp(hour),
+        )
+    }
+
+    fn directories(paths: &[&Path]) -> ReportProtection {
+        ReportProtection {
+            directories: paths.iter().map(|path| path.to_path_buf()).collect(),
+            files: Vec::new(),
+        }
     }
 
     #[test]
@@ -1223,15 +1388,15 @@ mod tests {
         // Report directory is an ancestor of the protected target.
         let below = reports.join("repo/target");
         fs::create_dir_all(&below).unwrap();
-        assert!(validate_destinations(&home, std::slice::from_ref(&below)).is_err());
+        assert!(validate_destinations(&home, &directories(&[below.as_path()])).is_err());
         assert!(!reports.join("maintenance-16.json").exists());
         // Protected worktree is an ancestor of the report directory.
         let ancestor = home.clone();
-        assert!(validate_destinations(&home, std::slice::from_ref(&ancestor)).is_err());
+        assert!(validate_destinations(&home, &directories(&[ancestor.as_path()])).is_err());
         // A directory adjacent under the same state parent is not an overlap.
         let adjacent = home.join("Library/Application Support/ferun/repo/target");
         fs::create_dir_all(&adjacent).unwrap();
-        assert!(validate_destinations(&home, std::slice::from_ref(&adjacent)).is_ok());
+        assert!(validate_destinations(&home, &directories(&[adjacent.as_path()])).is_ok());
     }
 
     #[test]
@@ -1243,7 +1408,7 @@ mod tests {
             eprintln!("skipping case-spelling alias check on a case-sensitive filesystem");
             return;
         }
-        assert!(validate_destinations(&home, std::slice::from_ref(&alias)).is_err());
+        assert!(validate_destinations(&home, &directories(&[alias.as_path()])).is_err());
         assert!(!reports.join("maintenance-17.json").exists());
     }
 
@@ -1261,5 +1426,125 @@ mod tests {
         assert!(error.contains("busy"), "{error}");
         assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_UN) }, 0);
         publish_at(&home, 18).unwrap();
+    }
+
+    #[test]
+    fn casefold_final_alias_is_refused_before_any_open_or_truncate() {
+        let (_dir, home) = fixture();
+        let dir = create_private_reports_dir(&home);
+        let alias = dir.join("Maintenance-09.JSON");
+        write_private(&alias, b"foreign alias content\n");
+        let before = fs::symlink_metadata(&alias).unwrap();
+        let error = publish_at(&home, 9).unwrap_err().to_string();
+        assert!(error.contains("different spelling"), "{error}");
+        let after = fs::symlink_metadata(&alias).unwrap();
+        assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+        assert_eq!(fs::read(&alias).unwrap(), b"foreign alias content\n");
+        assert_eq!(entry_names(&dir), vec!["Maintenance-09.JSON".to_owned()]);
+    }
+
+    #[test]
+    fn casefold_temporary_alias_is_refused_before_any_open_or_truncate() {
+        let (_dir, home) = fixture();
+        let dir = create_private_reports_dir(&home);
+        let alias = dir.join(".Maintenance-12.TMP");
+        write_private(&alias, b"foreign temporary content\n");
+        let before = fs::symlink_metadata(&alias).unwrap();
+        let error = publish_at(&home, 12).unwrap_err().to_string();
+        assert!(error.contains("different spelling"), "{error}");
+        let after = fs::symlink_metadata(&alias).unwrap();
+        assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+        assert_eq!(fs::read(&alias).unwrap(), b"foreign temporary content\n");
+        assert_eq!(entry_names(&dir), vec![".Maintenance-12.TMP".to_owned()]);
+    }
+
+    #[test]
+    fn casefold_rename_of_a_published_final_fails_the_summary_recheck() {
+        let (_dir, home) = fixture();
+        let published = publish_at(&home, 19).unwrap();
+        let final_path = published.path().to_path_buf();
+        let alias = reports_dir(&home).join("Maintenance-19.JSON");
+        fs::rename(&final_path, &alias).unwrap();
+        assert!(published.recheck().is_err());
+        assert_eq!(
+            fs::read(&alias).unwrap(),
+            serde_json::to_string_pretty(&report())
+                .unwrap()
+                .into_bytes()
+        );
+    }
+
+    #[test]
+    fn fixed_final_collision_with_casefold_audit_alias_preserves_content() {
+        let (_dir, home) = fixture();
+        let dir = create_private_reports_dir(&home);
+        let audit_alias = dir.join("Maintenance-10.JSON");
+        write_private(&audit_alias, b"audit sentinel\n");
+        let protection = ReportProtection {
+            directories: Vec::new(),
+            files: vec![audit_alias.clone()],
+        };
+        let error = validate_destinations_at(&home, &protection, 10)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("collides"), "{error}");
+        assert_eq!(fs::read(&audit_alias).unwrap(), b"audit sentinel\n");
+        assert_eq!(entry_names(&dir), vec!["Maintenance-10.JSON".to_owned()]);
+    }
+
+    #[test]
+    fn fixed_temporary_collision_with_configured_input_preserves_content() {
+        let (_dir, home) = fixture();
+        let dir = create_private_reports_dir(&home);
+        let input = dir.join(".maintenance-11.tmp");
+        write_private(&input, b"inputs sentinel\n");
+        let protection = ReportProtection {
+            directories: Vec::new(),
+            files: vec![input.clone()],
+        };
+        let error = validate_destinations_at(&home, &protection, 11)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("collides"), "{error}");
+        assert_eq!(fs::read(&input).unwrap(), b"inputs sentinel\n");
+        assert_eq!(entry_names(&dir), vec![".maintenance-11.tmp".to_owned()]);
+    }
+
+    #[test]
+    fn fixed_final_collision_with_existing_audit_inode_preserves_content() {
+        let (_dir, home) = fixture();
+        let dir = create_private_reports_dir(&home);
+        let final_path = dir.join("maintenance-13.json");
+        write_private(&final_path, b"audit inode sentinel\n");
+        let protection = ReportProtection {
+            directories: Vec::new(),
+            files: vec![final_path.clone()],
+        };
+        let error = validate_destinations_at(&home, &protection, 13)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("collides"), "{error}");
+        assert_eq!(fs::read(&final_path).unwrap(), b"audit inode sentinel\n");
+    }
+
+    #[test]
+    fn fixed_final_collision_with_hardlinked_audit_identity_preserves_content() {
+        let (_dir, home) = fixture();
+        let dir = create_private_reports_dir(&home);
+        let final_path = dir.join("maintenance-14.json");
+        write_private(&final_path, b"hardlink audit sentinel\n");
+        let audit = home.join("audit.jsonl");
+        fs::hard_link(&final_path, &audit).unwrap();
+        let protection = ReportProtection {
+            directories: Vec::new(),
+            files: vec![audit.clone()],
+        };
+        let error = validate_destinations_at(&home, &protection, 14)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("collides"), "{error}");
+        assert_eq!(fs::read(&final_path).unwrap(), b"hardlink audit sentinel\n");
+        assert_eq!(fs::read(&audit).unwrap(), b"hardlink audit sentinel\n");
+        assert_eq!(fs::symlink_metadata(&final_path).unwrap().nlink(), 2);
     }
 }
