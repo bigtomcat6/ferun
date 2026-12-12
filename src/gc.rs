@@ -450,7 +450,7 @@ pub fn run_trusted(
 /// G4's binding, then reuse those held locks for ordinary GC. This ensures
 /// zero-write admission is held continuously across both phases so a
 /// busy/mismatched sibling cannot interleave between G4 writes and ordinary GC.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn run_trusted_combined(
     resolved: &ResolvedRoots,
     config: &Config,
