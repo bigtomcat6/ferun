@@ -40,14 +40,12 @@ changes (including interrupted quarantine debris) abort the handoff rather than
 widening the proof. G4 reports separately from the ordinary GC and dedupe
 outcomes, which keep their existing exit and refusal semantics.
 
-GC discovery positively recognizes exact nested IDE/triple boundaries (Cargo
-cache tag, plain profile-only container, and an exact `flycheck`,
-`rust-analyzer`, or target-triple spelling). It excludes them wholly from
-profiles, entries, locks, planning, and activity/age. A prefix lookalike or any
-direct lock evidence is not recognized and remains the historical ambiguous
-rejection. G4's native eligibility, age, and rejection rules for the remaining
-census are unchanged, and it never binds those nested profiles or broadens
-native deletion eligibility.
+Only ordinary GC excludes positively recognized nested IDE and target-triple
+boundaries from its census and age calculation. G4 and dedupe retain their
+original censuses. Sharing the native lock binding does not authorize G4 to
+evict groups from a target its unfiltered census would withhold. A bound
+sibling identity, lock, or split-marker change observed during G4 preflight
+refuses the target before audit and cannot be retried at handoff.
 
 The separate `g4-hosted-probe` workflow checks out the exact PR head and runs
 `cargo test --locked --test hosted_gc_rustc_groups -- --ignored --nocapture` on

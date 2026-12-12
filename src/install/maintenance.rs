@@ -910,7 +910,6 @@ fn run_executable_with(
                     &protected,
                     guard,
                     held,
-                    &options,
                 )?,
                 Some(G4Admission::PositiveLegacy) | None => run_operation(
                     executable,
@@ -1068,6 +1067,14 @@ fn run_gc_admission_refusal(
 ) -> Result<OperationResult, MaintenanceError> {
     let audit_before = audit_version("gc", target)?;
     guard.recheck()?;
+    validate_gc_audit(target)?;
+    // Preserve the child's usage errors without starting Cargo or retrying
+    // the failed lock admission.
+    crate::cargo_scope::CargoInvocation::observe_maintenance_child(
+        target.cargo.clone(),
+        target.worktree.clone(),
+    )
+    .map_err(|error| gc_without_report(target, error.to_string()))?;
     let report = crate::gc::refused_ordinary_report(
         resolved,
         &crate::config::Config::default(),
@@ -1101,7 +1108,6 @@ fn run_gc_with_held(
     protected: &[PathBuf],
     guard: &ExecutableGuard,
     held: HeldTarget,
-    options: &GcOptions,
 ) -> Result<OperationResult, MaintenanceError> {
     let audit_before = audit_version("gc", target)?;
     guard.recheck()?;
@@ -1111,48 +1117,25 @@ fn run_gc_with_held(
         target_root: target.target.clone(),
     };
     let config = crate::config::Config::default();
-    // Share the historical explicit-audit preflight before the in-process
-    // ordinary phase can plan or write anything.
-    let report = match crate::cli::validate_audit_destination(
-        &target.audit,
-        std::slice::from_ref(&target.target),
-    ) {
-        Err(message) => crate::gc::refused_ordinary_report(
+    let options = GcOptions {
+        apply: true,
+        audit: Some(validate_gc_audit(target)?),
+    };
+    let report = match test_gc_invocation() {
+        Some(invocation) => crate::gc::run_trusted_with_invocation_and_held(
             resolved,
             &config,
-            options,
-            &target.target,
-            RefusalReason::AuditUnavailable,
-            message,
+            &options,
+            &input,
+            &invocation,
+            held,
         ),
-        Ok(_) => match test_gc_invocation() {
-            Some(invocation) => crate::gc::run_trusted_with_invocation_and_held(
-                resolved,
-                &config,
-                options,
-                &input,
-                &invocation,
-                held,
-            ),
-            None => {
-                crate::gc::run_trusted_ordinary_with_held(resolved, &config, options, &input, held)
-            }
+        None => {
+            crate::gc::run_trusted_ordinary_with_held(resolved, &config, &options, &input, held)
         }
-        .unwrap_or_else(|error| {
-            // Preserve the actual ordinary observation/inventory refusal even
-            // after G4 completed writes instead of aborting the completed
-            // report.
-            crate::gc::refused_ordinary_report(
-                resolved,
-                &config,
-                options,
-                &target.target,
-                RefusalReason::ScopeProofUnavailable,
-                error.to_string(),
-            )
-        }),
     };
     guard.recheck()?;
+    let report = report.map_err(|error| gc_without_report(target, error.to_string()))?;
     let value =
         serde_json::to_value(&report).map_err(|source| MaintenanceError::Report { source })?;
     if report.refusal.is_none() && report.status == RunStatus::Applied && report.complete {
@@ -1174,6 +1157,21 @@ fn run_gc_with_held(
     let refusal = typed_refusal_value("gc", target, root, &value, "in-process", &stdout)?;
     require_unchanged_audit("gc", target, audit_before)?;
     finish_refusal("gc", target, root, value, baseline, refusal, protected)
+}
+
+fn validate_gc_audit(target: &MaintenanceTarget) -> Result<PathBuf, MaintenanceError> {
+    crate::cli::validate_audit_destination(&target.audit, std::slice::from_ref(&target.target))
+        .map_err(|message| gc_without_report(target, message))
+}
+
+fn gc_without_report(target: &MaintenanceTarget, message: String) -> MaintenanceError {
+    // These errors used to exit the GC child without JSON. They must stop
+    // maintenance, not become typed zero-change refusals followed by dedupe.
+    MaintenanceError::InvalidOutcome {
+        command: "gc",
+        worktree: target.worktree.clone(),
+        message,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2565,6 +2563,50 @@ esac"#,
             .windows(2)
             .any(|window| window[0] == "gc" && window[1] == fixture.target.to_string_lossy());
         assert!(target_only, "{lines}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn held_gc_pre_json_failures_abort_before_dedupe() {
+        for broken_audit in [true, false] {
+            let fixture = fixture();
+            let profile = fixture.target.join("debug");
+            fs::write(
+                fixture.target.join("CACHEDIR.TAG"),
+                b"Signature: 8a477f597d28d172789f06886806bc55\n",
+            )
+            .unwrap();
+            for name in crate::lock::LOCK_NAMES {
+                fs::write(profile.join(name), b"").unwrap();
+            }
+            fs::create_dir_all(profile.join("build/probe/aaaaaaaaaaaaaaaa/out")).unwrap();
+            let executable = fixture.root.join("fake-ferun");
+            let ran = fixture.root.join("ran-child");
+            fake_executable(
+                &executable,
+                &format!(
+                    "touch '{}'\nprintf '%s\\n' '{}'",
+                    ran.display(),
+                    success_report("dedupe", &fixture)
+                ),
+            );
+            let mut inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
+            let expected = if broken_audit {
+                inputs.targets[0].audit = fixture.root.join("absent/audit.jsonl");
+                "must already exist"
+            } else {
+                // The old child fails during invocation observation, before JSON.
+                inputs.targets[0].cargo = PathBuf::from("relative-cargo");
+                "explicit trusted Cargo invocation refused"
+            };
+            let error = run_executable(&inputs, &executable).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(
+                !ran.exists(),
+                "a pre-JSON GC failure must not permit dedupe"
+            );
+            assert!(!fixture.audit.exists());
+        }
     }
 
     #[cfg(unix)]

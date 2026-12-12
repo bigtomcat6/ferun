@@ -49,11 +49,18 @@ fn maintain_reclaims_both_native_profiles_and_excludes_nested_targets() {
         eprintln!("skipping: set GITHUB_ACTIONS=true to run the hosted G7 regression");
         return;
     }
+    for nested in [false, true] {
+        check_reclaim(nested);
+    }
+}
+
+fn check_reclaim(nested: bool) {
     let cargo = required_cargo();
     assert_cargo_version(&cargo);
     let ferun = hosted_binary();
     let root = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(root.path()).unwrap();
+    assert_apfs(&root);
     let cargo_home = root.join("cargo-home");
     fs::create_dir(&cargo_home).unwrap();
     let workspace = root.join("repo");
@@ -78,52 +85,44 @@ fn maintain_reclaims_both_native_profiles_and_excludes_nested_targets() {
     // copied from a real native profile while it still has an aged cache, so
     // an accidental traversal would be observable.
     let triple = target.join("x86_64-apple-darwin");
-    copy_tree(&debug, &triple.join("debug"));
-    fs::write(
-        triple.join("CACHEDIR.TAG"),
-        b"Signature: 8a477f597d28d172789f06886806bc55\n",
-    )
-    .unwrap();
     let flycheck = target.join("flycheck");
-    fs::create_dir(&flycheck).unwrap();
-    fs::write(
-        flycheck.join("CACHEDIR.TAG"),
-        b"Signature: 8a477f597d28d172789f06886806bc55\n",
-    )
-    .unwrap();
-    copy_tree(&debug, &flycheck.join("debug"));
-    let triple_session = complete_incremental_dir(&triple.join("debug"));
-    let flycheck_session = complete_incremental_dir(&flycheck.join("debug"));
-    let triple_unit = triple.join("debug/build/g7probe/aaaaaaaaaaaaaaaa");
-    let flycheck_unit = flycheck.join("debug/build/g7probe/aaaaaaaaaaaaaaaa");
-    assert!(triple_unit.is_dir() && flycheck_unit.is_dir());
+    let nested_before = nested.then(|| {
+        [&triple, &flycheck].map(|path| {
+            copy_tree(&debug, &path.join("debug"));
+            fs::copy(target.join("CACHEDIR.TAG"), path.join("CACHEDIR.TAG")).unwrap();
+            tree_identity(path)
+        })
+    });
     let debug_incremental = complete_incremental_dir(&debug);
     let release_incremental = complete_incremental_dir(&release);
 
     let lock_ids = six_native_lock_ids(&debug, &release);
-    let triple_lock_ids = lock_ids_for(&triple.join("debug"));
-    let flycheck_lock_ids = lock_ids_for(&flycheck.join("debug"));
     let audit = root.join("audit.jsonl");
     let inputs = write_inputs(&root, &workspace, &target, &cargo, &audit);
     let home = private_home(&root);
 
     let output = run_maintain(&ferun, &cargo, &cargo_home, &inputs, &home);
-    assert!(
-        !output.status.success(),
-        "the complete-modern dedupe report-only refusal must stay non-zero: {output:#?}"
-    );
+    // Historical dedupe refuses complete-modern native scope, but reports an
+    // untouched no-op for the ambiguous target containing a nested IDE root.
+    assert_eq!(output.status.success(), nested, "{output:#?}");
     let summary = default_summary(&output, &home);
-    assert_eq!(summary["status"], "refused", "{summary}");
+    assert_eq!(
+        summary["status"],
+        if nested { "ok" } else { "refused" },
+        "{summary}"
+    );
     let report = published_report(&summary, &home);
     let target_report = &report["targets"].as_array().unwrap()[0];
 
-    // G4 reclaimed its obsolete group in both native profiles.
+    // Only ordinary GC ignores these nested roots. G4 reclaims both units on
+    // the clean target and withholds the group when the census differs.
+    let g4_count = if nested { 0 } else { 2 };
     assert_eq!(
-        target_report["g4"]["totals"]["evicted"]["items"], 2,
+        target_report["g4"]["totals"]["evicted"]["items"], g4_count,
         "{target_report:#?}"
     );
-    assert!(!debug_unit.exists(), "{target_report:#?}");
-    assert!(!release_unit.exists(), "{target_report:#?}");
+    assert_eq!(debug_unit.is_dir(), nested, "{target_report:#?}");
+    assert_eq!(release_unit.is_dir(), nested, "{target_report:#?}");
     assert!(newest_unit.is_dir(), "{target_report:#?}");
     // Ordinary GC reclaimed the aged complete incremental cache in both.
     assert_eq!(
@@ -148,29 +147,13 @@ fn maintain_reclaims_both_native_profiles_and_excludes_nested_targets() {
             .iter()
             .filter(|row| row["action"] == "evict-unit" && row["status"] == "ok")
             .count(),
-        2,
+        g4_count as usize,
         "{gc_rows:#?}"
     );
 
     // Nested artifacts are untouched and never locked or audited.
-    for (session, unit, locks) in [
-        (&triple_session, &triple_unit, &triple_lock_ids),
-        (&flycheck_session, &flycheck_unit, &flycheck_lock_ids),
-    ] {
-        assert!(
-            session.is_dir(),
-            "nested session must remain: {}",
-            session.display()
-        );
-        assert!(unit.is_dir(), "nested unit must remain: {}", unit.display());
-        for (path, expected) in locks {
-            assert_eq!(
-                lock_identity(path),
-                *expected,
-                "nested lock must not be acquired or replaced: {}",
-                path.display()
-            );
-        }
+    if let Some(before) = nested_before {
+        assert_eq!(before, [&triple, &flycheck].map(|path| tree_identity(path)));
     }
     for nested in [&triple, &flycheck] {
         assert!(
@@ -209,6 +192,7 @@ fn maintain_holds_zero_writes_when_a_real_release_build_holds_the_lock() {
     let ferun = hosted_binary();
     let root = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(root.path()).unwrap();
+    assert_apfs(&root);
     let cargo_home = root.join("cargo-home");
     fs::create_dir(&cargo_home).unwrap();
     let workspace = root.join("repo");
@@ -232,17 +216,16 @@ fn maintain_holds_zero_writes_when_a_real_release_build_holds_the_lock() {
     let inputs = write_inputs(&root, &workspace, &target, &cargo, &audit);
     let home = private_home(&root);
 
-    // Start a real Cargo 1.100.1 release build and pause it deterministically
-    // at its workspace rustc wrapper. The wrapper child holds the release
-    // `.cargo-lock` with the same flock Cargo uses; the target tree is static
-    // and the busy lock is verified from outside the build process.
+    // Pause at the package compilation, not Cargo's early rustc probes. The
+    // wrapper only waits; the Cargo process itself must own the busy lock.
     let pause = root.join("pause");
-    let (mut build, release_sentinel) =
-        start_paused_release_build(&cargo, &cargo_home, &workspace, &release, &pause);
+    let mut build = start_paused_release_build(&cargo, &cargo_home, &workspace, &pause);
+    let lock = release.join(".cargo-lock");
+    assert_cargo_holds_lock(&build.0, &lock);
     let before = tree_identity(&target);
     let output = run_maintain(&ferun, &cargo, &cargo_home, &inputs, &home);
     assert!(
-        build.try_wait().unwrap().is_none(),
+        build.0.try_wait().unwrap().is_none(),
         "paused release build completed during maintenance"
     );
     let still_paused = tree_identity(&target);
@@ -250,13 +233,7 @@ fn maintain_holds_zero_writes_when_a_real_release_build_holds_the_lock() {
         still_paused, before,
         "maintenance must leave the whole protected target unchanged while the real build is paused"
     );
-    fs::write(&release_sentinel, b"release").unwrap();
-    let build_output = build.wait_with_output().unwrap();
-    assert!(
-        build_output.status.success(),
-        "paused release build failed: {build_output:#?}\n{}",
-        String::from_utf8_lossy(&build_output.stderr)
-    );
+    assert_cargo_holds_lock(&build.0, &lock);
 
     assert!(
         !output.status.success(),
@@ -277,6 +254,11 @@ fn maintain_holds_zero_writes_when_a_real_release_build_holds_the_lock() {
         gc["refusal"]["reason"], "lock-unavailable",
         "{target_report:#?}"
     );
+    let detail = gc["refusal"]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("busy") && detail.contains(release.to_str().unwrap()),
+        "{detail}"
+    );
     assert_eq!(gc["zero_change"]["equal"], true, "{target_report:#?}");
     assert_eq!(
         gc["zero_change"]["before"]["digest"], gc["zero_change"]["after"]["digest"],
@@ -289,42 +271,50 @@ fn maintain_holds_zero_writes_when_a_real_release_build_holds_the_lock() {
     );
     assert!(debug_session.is_dir(), "{target_report:#?}");
     assert!(release_session.is_dir(), "{target_report:#?}");
+    fs::write(pause.join("release"), b"release").unwrap();
+    assert!(
+        build.0.wait().unwrap().success(),
+        "release compile failed: {}",
+        fs::read_to_string(&build.1).unwrap_or_default()
+    );
+    assert!(
+        !lock_is_busy(&lock),
+        "release lock must clear when Cargo exits"
+    );
 }
 
-/// Spawn a real release build and wait until its build script has paused while
-/// Cargo holds the release `.cargo-lock`. The returned child is still running;
-/// writing to the second path lets the build finish.
+struct PausedBuild(Child, PathBuf);
+
+impl Drop for PausedBuild {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            // Only our fixture's process group; also release the wrapper on panic.
+            unsafe { libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL) };
+            let _ = self.0.wait();
+        }
+    }
+}
+
 fn start_paused_release_build(
     cargo: &Path,
     cargo_home: &Path,
     workspace: &Path,
-    release: &Path,
     pause: &Path,
-) -> (Child, PathBuf) {
-    use std::os::fd::AsRawFd;
-
+) -> PausedBuild {
     fs::create_dir_all(pause).unwrap();
-    for name in ["rustc-paused", "locked", "release"] {
-        let _ = fs::remove_file(pause.join(name));
-    }
     let wrapper = pause.join("pause-rustc");
     fs::write(
         &wrapper,
         r#"#!/bin/sh
-real="$1"
-shift
-: >"$FERUN_G7_PAUSE_DIR/rustc-paused"
-/usr/bin/python3 -c 'import fcntl, os, time
-f = open(os.environ["FERUN_G7_PAUSE_LOCK"], "r")
-fcntl.flock(f, fcntl.LOCK_EX)
-open(os.path.join(os.environ["FERUN_G7_PAUSE_DIR"], "locked"), "w").close()
-while not os.path.exists(os.path.join(os.environ["FERUN_G7_PAUSE_DIR"], "release")):
-    time.sleep(0.05)
-' &
-holder=$!
-while [ ! -e "$FERUN_G7_PAUSE_DIR/release" ]; do sleep 0.05; done
-kill "$holder" 2>/dev/null || true
-exec "$real" "$@"
+set -eu
+for arg do
+    if [ "$arg" = src/main.rs ]; then
+        : >"$FERUN_G7_PAUSE_DIR/rustc-paused"
+        while [ ! -e "$FERUN_G7_PAUSE_DIR/release" ]; do sleep 0.05; done
+        break
+    fi
+done
+exec "$@"
 "#,
     )
     .unwrap();
@@ -334,63 +324,85 @@ exec "$real" "$@"
     fs::set_permissions(&wrapper, permissions).unwrap();
     // Force the package compile so the workspace wrapper is reached even
     // though the fixture was built once already.
-    fs::OpenOptions::new()
-        .write(true)
-        .open(workspace.join("src/main.rs"))
-        .unwrap()
-        .set_times(fs::FileTimes::new().set_modified(SystemTime::now()))
-        .unwrap();
+    fs::write(
+        workspace.join("src/main.rs"),
+        "fn main() { println!(\"changed release probe\"); }\n",
+    )
+    .unwrap();
+    let log = pause.join("cargo.stderr");
     let mut command = cargo_command(cargo, workspace, cargo_home);
     command
         .args(["build", "--release", "--offline", "--jobs", "1"])
-        .env("RUSTC_WORKSPACE_WRAPPER", &wrapper)
+        .env("RUSTC_WRAPPER", &wrapper)
         .env("FERUN_G7_PAUSE_DIR", pause)
-        .env("FERUN_G7_PAUSE_LOCK", release.join(".cargo-lock"))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&log).unwrap());
     use std::os::unix::process::CommandExt;
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setpgid(0, 0) == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        });
-    }
+    command.process_group(0);
     let child = command
         .spawn()
         .unwrap_or_else(|error| panic!("spawn paused release build: {error}"));
+    let mut build = PausedBuild(child, log);
     let deadline = Instant::now() + Duration::from_secs(90);
-    while !pause.join("rustc-paused").is_file() || !pause.join("locked").is_file() {
+    while !pause.join("rustc-paused").is_file() {
         assert!(
-            Instant::now() < deadline,
-            "release build did not pause with a held Cargo lock within 90s"
+            Instant::now() < deadline && build.0.try_wait().unwrap().is_none(),
+            "release build did not reach package compilation: {}",
+            fs::read_to_string(&build.1).unwrap_or_default()
         );
         std::thread::sleep(Duration::from_millis(25));
     }
-    // Verify at least one exact Cargo lock is busy from this process.
-    let mut busy = false;
-    for name in LOCKS {
-        let path = release.join(name);
-        let Ok(file) = fs::OpenOptions::new().read(true).open(&path) else {
-            continue;
-        };
-        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if result != 0 {
-            let error = std::io::Error::last_os_error();
-            assert!(
-                matches!(error.raw_os_error(), Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN),
-                "unexpected release lock probe failure for {}: {error}",
-                path.display()
-            );
-            busy = true;
-            break;
-        }
-        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+    build
+}
+
+fn assert_cargo_holds_lock(cargo: &Child, lock: &Path) {
+    // Intersect an exact file with the actual Cargo PID. lsof's exit status
+    // proves it has that file open; the independent flock probe proves busy.
+    let output = common::command("/usr/sbin/lsof")
+        .args(["-a", "-p", &cargo.id().to_string(), "--"])
+        .arg(lock)
+        .output()
+        .expect("inspect live release Cargo descriptors with lsof");
+    assert_success(&output, "live Cargo PID must have the release lock open");
+    assert!(
+        lock_is_busy(lock),
+        "live release Cargo did not hold {}",
+        lock.display()
+    );
+    eprintln!(
+        "Cargo PID {} release lock independently verified busy:\n{}",
+        cargo.id(),
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+fn lock_is_busy(path: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let file = fs::File::open(path).unwrap();
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return false; // The probe's own handle is closed before any maintenance.
     }
-    assert!(busy, "paused release build does not hold a Cargo lock");
-    (child, pause.join("release"))
+    let error = std::io::Error::last_os_error();
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock,
+        "{}: {error}",
+        path.display()
+    );
+    true
+}
+
+fn assert_apfs(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let mut data = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    assert_eq!(unsafe { libc::statfs(path.as_ptr(), data.as_mut_ptr()) }, 0);
+    let fs_type = unsafe { std::ffi::CStr::from_ptr(data.assume_init_ref().f_fstypename.as_ptr()) };
+    assert_eq!(
+        fs_type.to_bytes(),
+        b"apfs",
+        "hosted fixture must be on APFS"
+    );
 }
 
 fn required_cargo() -> PathBuf {
@@ -419,6 +431,7 @@ fn hosted_binary() -> PathBuf {
 
 fn assert_cargo_version(cargo: &Path) {
     let observed = common::supported_cargo_identity(cargo);
+    assert_eq!(observed, "1.100.1");
     eprintln!(
         "hosted_gc_multi_profile: supported cargo {observed} at {}",
         cargo.display()
@@ -724,29 +737,48 @@ fn six_native_lock_ids(debug: &Path, release: &Path) -> Vec<(PathBuf, (u64, u64)
     ids
 }
 
-/// Metadata-only tree identity used to prove maintenance wrote nothing.
-fn tree_identity(root: &Path) -> Vec<(PathBuf, u64, u64, u64, i64, i64)> {
-    fn walk(root: &Path, path: &Path, entries: &mut Vec<(PathBuf, u64, u64, u64, i64, i64)>) {
-        for entry in fs::read_dir(path).unwrap() {
-            let entry = entry.unwrap();
-            let child = entry.path();
-            let meta = fs::symlink_metadata(&child).unwrap();
-            entries.push((
-                child.strip_prefix(root).unwrap().to_path_buf(),
+/// Independent whole-tree identity, including the root and regular-file bytes.
+fn tree_identity(root: &Path) -> Vec<(PathBuf, [u64; 12], blake3::Hash)> {
+    type Entry = (PathBuf, [u64; 12], blake3::Hash);
+    fn walk(root: &Path, path: &Path, entries: &mut Vec<Entry>) {
+        let meta = fs::symlink_metadata(path).unwrap();
+        assert!(
+            meta.is_file() || meta.is_dir(),
+            "unexpected fixture node: {path:?}"
+        );
+        let contents = if meta.is_file() {
+            fs::read(path).unwrap()
+        } else {
+            Vec::new()
+        };
+        entries.push((
+            path.strip_prefix(root).unwrap().to_path_buf(),
+            [
                 meta.dev(),
                 meta.ino(),
                 meta.size(),
-                meta.mtime(),
-                meta.ctime(),
-            ));
-            if meta.is_dir() && !meta.file_type().is_symlink() {
-                walk(root, &child, entries);
-            }
+                meta.nlink(),
+                meta.blocks(),
+                meta.mode() as u64,
+                meta.uid() as u64,
+                meta.gid() as u64,
+                meta.mtime() as u64,
+                meta.mtime_nsec() as u64,
+                meta.ctime() as u64,
+                meta.ctime_nsec() as u64,
+            ],
+            blake3::hash(&contents),
+        ));
+        if !meta.is_dir() {
+            return;
+        }
+        for entry in fs::read_dir(path).unwrap() {
+            walk(root, &entry.unwrap().path(), entries);
         }
     }
     let mut entries = Vec::new();
     walk(root, root, &mut entries);
-    entries.sort();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
     entries
 }
 

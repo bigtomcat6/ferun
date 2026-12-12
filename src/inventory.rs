@@ -459,26 +459,12 @@ pub(crate) fn discover_for_gc(roots: &[PathBuf], excludes: &[PathBuf]) -> io::Re
 
 /// Unfiltered census rooted at the exact checked target, with no ancestor
 /// expansion or nested-root substitution. G4 compares this with its plan.
-#[allow(dead_code)]
 pub(crate) fn inspect_unfiltered_target(root: &Path) -> Target {
     inspect_target(
         &RootSpec::new(root),
         &[],
         &BTreeSet::new(),
         false,
-        &mut |_| None,
-    )
-}
-
-/// GC-only unfiltered census with positively recognized nested IDE/triple
-/// boundaries excluded exactly like [`discover_for_gc`]. G4's native
-/// eligibility, age, and rejection rules stay unchanged.
-pub(crate) fn inspect_unfiltered_target_for_gc(root: &Path) -> Target {
-    inspect_target(
-        &RootSpec::new(root),
-        &[],
-        &BTreeSet::new(),
-        true,
         &mut |_| None,
     )
 }
@@ -1196,17 +1182,9 @@ pub(crate) fn is_positive_nested_ide_boundary(path: &Path, trusted: bool) -> boo
     if !matches!(name, Some("flycheck" | "rust-analyzer" | "rust_analyzer")) {
         return false;
     }
-    is_plain_triple_container(path, trusted) && contains_profile_child(path)
-}
-
-/// Whether a directory entry is a positively recognized GC boundary at a
-/// target root: an exact IDE container or a plain target-triple container.
-pub(crate) fn is_positive_gc_boundary(path: &Path, trusted: bool) -> bool {
-    let name = display_name(path);
-    if is_positive_nested_ide_boundary(path, trusted) {
-        return true;
-    }
-    looks_like_target_triple(&name) && is_plain_triple_container(path, trusted)
+    has_cargo_cache_tag(path)
+        && is_plain_triple_container(path, trusted)
+        && contains_profile_child(path)
 }
 
 /// Recognizable Rust target triple spelling, useful for reporting only.

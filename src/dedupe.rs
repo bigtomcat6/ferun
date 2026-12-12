@@ -88,8 +88,8 @@ pub fn run(
     config: &Config,
     options: &DedupeOptions,
 ) -> Result<CommandReport, DedupeError> {
-    let inventory = inventory::discover_for_gc(&resolved.targets, &config.excludes)
-        .map_err(DedupeError::Inventory)?;
+    let inventory =
+        inventory::discover(&resolved.targets, &config.excludes).map_err(DedupeError::Inventory)?;
     let now = SystemTime::now();
     let mode = if options.apply {
         Mode::Apply
@@ -1410,6 +1410,32 @@ mod tests {
         audit: Option<PathBuf>,
     ) -> CommandReport {
         super::run(resolved, config, &DedupeOptions { apply, audit }).unwrap()
+    }
+
+    #[test]
+    fn dedupe_does_not_admit_legacy_candidates_beside_nested_ide_target() {
+        let (_dir, target) = fixture("nested-ide");
+        let config = Config {
+            min_file_size: 1,
+            ..Config::default()
+        };
+        let resolved = ResolvedRoots {
+            targets: vec![target.clone()],
+            unresolved: Vec::new(),
+        };
+        for name in [
+            "libprobe-aaaaaaaaaaaaaaaa.rlib",
+            "libprobe-bbbbbbbbbbbbbbbb.rlib",
+        ] {
+            fs::write(target.join("debug/deps").join(name), vec![7; 32 * 1024]).unwrap();
+        }
+        assert_eq!(run(&resolved, &config, false, None).totals.planned.items, 1);
+        let nested = target.join("flycheck");
+        fs::create_dir_all(nested.join("debug")).unwrap();
+        fs::write(nested.join("CACHEDIR.TAG"), TAG).unwrap();
+        fs::write(nested.join("debug/.cargo-lock"), b"").unwrap();
+        let report = run(&resolved, &config, false, None);
+        assert_eq!(report.totals.planned.items, 0, "{report:#?}");
     }
 
     #[test]
