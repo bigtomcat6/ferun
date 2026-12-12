@@ -45,7 +45,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const CARGO_ENV: &str = "FERUN_TEST_CARGO";
 const BINARY_ENV: &str = "FERUN_HOSTED_BINARY";
@@ -877,14 +877,18 @@ struct TreeEntry {
 }
 
 fn tree_entries(root: &Path) -> Vec<TreeEntry> {
-    fn walk(root: &Path, path: &Path, entries: &mut Vec<TreeEntry>) {
+    tree_entries_with_links(root, false)
+}
+
+fn tree_entries_with_links(root: &Path, allow_hardlinks: bool) -> Vec<TreeEntry> {
+    fn walk(root: &Path, path: &Path, entries: &mut Vec<TreeEntry>, allow_hardlinks: bool) {
         for entry in fs::read_dir(path).unwrap() {
             let entry = entry.unwrap();
             let child = entry.path();
             let meta = fs::symlink_metadata(&child).unwrap();
             let is_dir = meta.is_dir();
             assert!(
-                is_dir || (meta.is_file() && meta.nlink() == 1),
+                is_dir || (meta.is_file() && (allow_hardlinks || meta.nlink() == 1)),
                 "unsafe sentinel entry"
             );
             let len = meta.len();
@@ -900,7 +904,7 @@ fn tree_entries(root: &Path) -> Vec<TreeEntry> {
                 digest,
             });
             if is_dir {
-                walk(root, &child, entries);
+                walk(root, &child, entries, allow_hardlinks);
             }
         }
     }
@@ -909,7 +913,7 @@ fn tree_entries(root: &Path) -> Vec<TreeEntry> {
         "sentinel root must be a real directory"
     );
     let mut entries = Vec::new();
-    walk(root, root, &mut entries);
+    walk(root, root, &mut entries, allow_hardlinks);
     entries.sort_by(|left, right| left.relative.cmp(&right.relative));
     entries
 }
@@ -1279,5 +1283,287 @@ fn assert_success(output: &Output, what: &str) {
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+const LINKED_TEST: &str =
+    "linked_worktree_discovery_refuses_ten_unbound_built_targets_without_writes";
+const LINKED_MARKER: &str = "FERUN_HOSTED_MAINTENANCE_LINKED_EVIDENCE";
+const LINKED_BUILT_TARGETS: usize = 10;
+
+/// Explicit hosted regression for registered linked-worktree discovery through
+/// the exact installed launchd argv (`ferun maintain --inputs FILE`).
+///
+/// The disposable fixture is a real Git repository with one built anchor and
+/// fourteen registered linked worktrees: ten built targets that must be
+/// refused without writes, plus an unbuilt, locked, unsafe and prunable tree.
+/// The explicitly configured anchor still runs through ordinary maintenance.
+#[test]
+#[ignore = "explicit GitHub-hosted linked-worktree regression; requires GITHUB_ACTIONS=true and a real Cargo 1.100.1"]
+fn linked_worktree_discovery_refuses_ten_unbound_built_targets_without_writes() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        eprintln!("skipping: set GITHUB_ACTIONS=true to run the linked-worktree regression");
+        return;
+    }
+    let cargo = required_cargo();
+    assert_cargo_version(&cargo);
+    let ferun = hosted_binary();
+    let source_root = hosted_source_root();
+
+    let root_dir = tempfile::tempdir().expect("create linked-worktree fixture");
+    let root = fs::canonicalize(root_dir.path()).expect("canonicalize linked-worktree fixture");
+    assert_disjoint_source(&root, &source_root);
+    let home = private_fixture_home(&root);
+    let cargo_home = root.join("cargo-home");
+    fs::create_dir(&cargo_home).unwrap();
+
+    let repo = root.join("repo");
+    write_workspace(&repo);
+    linked_git(&home, &repo, &["init", "-q", "-b", "main"]);
+    linked_git(&home, &repo, &["add", "Cargo.toml", "src/main.rs"]);
+    linked_git(
+        &home,
+        &repo,
+        &["commit", "-q", "-m", "test(fixture): baseline"],
+    );
+    build(&cargo, &cargo_home, &repo);
+    let anchor_profile = repo.join("target/debug");
+    assert_modern_locks(&anchor_profile);
+    age_incremental(&anchor_profile);
+
+    let mut built = Vec::new();
+    for index in 0..LINKED_BUILT_TARGETS {
+        let name = format!("aa-built-{index:02}");
+        let worktree = root.join(&name);
+        add_linked_worktree(&home, &repo, &worktree, &name);
+        build(&cargo, &cargo_home, &worktree);
+        let profile = worktree.join("target/debug");
+        assert_modern_locks(&profile);
+        age_incremental(&profile);
+        let before = tree_entries_with_links(&worktree.join("target"), true);
+        built.push((worktree, before));
+    }
+
+    let unbuilt = root.join("zz-unbuilt");
+    add_linked_worktree(&home, &repo, &unbuilt, "zz-unbuilt");
+
+    let locked = root.join("zz-locked");
+    add_linked_worktree(&home, &repo, &locked, "zz-locked");
+    build(&cargo, &cargo_home, &locked);
+    age_incremental(&locked.join("target/debug"));
+    fs::write(locked.join("target/sentinel"), b"locked-untouched\n").unwrap();
+    linked_git(
+        &home,
+        &repo,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            "fixture lock",
+            locked.to_str().unwrap(),
+        ],
+    );
+
+    let unsafe_parent = root.join("unsafe-parent");
+    fs::create_dir(&unsafe_parent).unwrap();
+    fs::set_permissions(&unsafe_parent, fs::Permissions::from_mode(0o770)).unwrap();
+    let unsafe_worktree = unsafe_parent.join("zz-unsafe");
+    add_linked_worktree(&home, &repo, &unsafe_worktree, "zz-unsafe");
+    build(&cargo, &cargo_home, &unsafe_worktree);
+    age_incremental(&unsafe_worktree.join("target/debug"));
+    fs::write(
+        unsafe_worktree.join("target/sentinel"),
+        b"unsafe-untouched\n",
+    )
+    .unwrap();
+
+    let prunable = root.join("zz-prunable");
+    add_linked_worktree(&home, &repo, &prunable, "zz-prunable");
+    fs::remove_dir_all(&prunable).unwrap();
+
+    let audit = root.join("audit.jsonl");
+    let inputs = root.join("inputs.json");
+    fs::write(
+        &inputs,
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "ferun.maintenance.inputs/v1",
+            "targets": [{
+                "worktree": repo,
+                "target": repo.join("target"),
+                "cargo": cargo,
+                "audit": audit,
+            }],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let start = Instant::now();
+    let output = run_maintain_with(&ferun, &cargo, &cargo_home, &inputs, Some(&home));
+    let elapsed = start.elapsed();
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "unbound discoveries must make the completed run non-zero: {output:#?}"
+    );
+    let summary = default_summary(&output, &home);
+    assert_eq!(summary["status"], "refused", "{summary}");
+    assert_eq!(summary["targets"], 1, "{summary}");
+    assert_eq!(summary["discovered"], 0, "{summary}");
+    let report = published_report(&summary, &home);
+    let targets = report["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 1, "{report:#?}");
+    assert_eq!(
+        targets[0]["worktree"].as_str(),
+        repo.to_str(),
+        "{report:#?}"
+    );
+    assert_eq!(
+        targets[0]["outcomes"][0]["outcome"], "executed",
+        "{report:#?}"
+    );
+    assert!(
+        audit_rows(&audit)
+            .iter()
+            .any(|row| row["action"] == "evict-incremental")
+    );
+
+    let ledger = report["discovered"].as_array().unwrap();
+    assert_eq!(ledger.len(), 14, "{report:#?}");
+    let entry = |worktree: &Path| {
+        ledger
+            .iter()
+            .find(|entry| entry["worktree"].as_str() == worktree.to_str())
+            .unwrap_or_else(|| panic!("missing discovery entry for {}", worktree.display()))
+    };
+    let mut audit_paths = std::collections::BTreeSet::new();
+    for (worktree, before) in &built {
+        let entry = entry(worktree);
+        assert_eq!(entry["status"], "refused", "{entry:#?}");
+        assert_eq!(
+            entry["reason"], "mutation-binding-unavailable",
+            "{entry:#?}"
+        );
+        let audit = PathBuf::from(entry["audit"].as_str().expect("reserved audit"));
+        assert!(
+            audit.parent() == Some(root.as_path()) && audit_paths.insert(audit.clone()),
+            "derived audit must be unique and outside every target: {}",
+            audit.display()
+        );
+        assert!(!audit.exists(), "unexpected write to {}", audit.display());
+        let mut sidecar = audit.into_os_string();
+        sidecar.push(".maintenance.jsonl");
+        assert!(
+            !Path::new(&sidecar).exists(),
+            "unexpected evidence write: {sidecar:?}"
+        );
+        assert_eq!(
+            &tree_entries_with_links(&worktree.join("target"), true),
+            before,
+            "changed {}",
+            worktree.display()
+        );
+    }
+    assert_eq!(entry(&unbuilt)["status"], "skipped", "{report:#?}");
+    assert_eq!(entry(&unbuilt)["reason"], "unbuilt", "{report:#?}");
+    assert_eq!(entry(&locked)["status"], "skipped", "{report:#?}");
+    assert_eq!(entry(&locked)["reason"], "locked", "{report:#?}");
+    let unsafe_entry = entry(&unsafe_worktree);
+    assert_eq!(unsafe_entry["status"], "refused", "{report:#?}");
+    assert_eq!(unsafe_entry["reason"], "unsafe-path", "{report:#?}");
+    let prunable_entry = entry(&prunable);
+    assert_eq!(prunable_entry["status"], "skipped", "{report:#?}");
+    assert_eq!(prunable_entry["reason"], "prunable", "{report:#?}");
+
+    // The registered but skipped/refused targets were never touched.
+    for (path, expected) in [
+        (
+            locked.join("target/sentinel"),
+            b"locked-untouched\n".as_slice(),
+        ),
+        (
+            unsafe_worktree.join("target/sentinel"),
+            b"unsafe-untouched\n".as_slice(),
+        ),
+    ] {
+        assert_eq!(
+            fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display())),
+            expected,
+            "{} was modified",
+            path.display()
+        );
+    }
+    assert!(
+        !unbuilt.join("target").exists(),
+        "unbuilt tree gained a target"
+    );
+    for worktree in [&unbuilt, &locked, &unsafe_worktree] {
+        assert!(
+            !audit_paths.iter().any(|audit| audit.starts_with(worktree)),
+            "a skipped/refused target received a derived audit: {}",
+            worktree.display()
+        );
+    }
+
+    assert!(
+        elapsed < Duration::from_secs(15 * 60),
+        "single maintain over {LINKED_BUILT_TARGETS} built linked targets must stay under 15 \
+         minutes, measured {elapsed:?}"
+    );
+    println!(
+        "{LINKED_MARKER} status=passed test={LINKED_TEST} built_targets={LINKED_BUILT_TARGETS} \
+         built_refused={LINKED_BUILT_TARGETS} target_and_audit_unchanged=true \
+         discovered={} targets={} elapsed_ms={} setup_excluded=true report={}",
+        summary["discovered"],
+        summary["targets"],
+        elapsed.as_millis(),
+        summary_report_path(&summary, &home).display()
+    );
+}
+
+fn linked_git(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+    let mut command = common::command("/usr/bin/git");
+    command
+        .env_clear()
+        .current_dir(cwd)
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .env("HOME", home)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TEMPLATE_DIR", "")
+        .env("GIT_AUTHOR_NAME", "Ferun Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Ferun Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(args);
+    let output = command
+        .output()
+        .unwrap_or_else(|error| panic!("run git {args:?}: {error}"));
+    assert!(
+        output.status.success(),
+        "git {args:?} failed with {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn add_linked_worktree(home: &Path, repo: &Path, worktree: &Path, branch: &str) {
+    linked_git(
+        home,
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            branch,
+            worktree.to_str().expect("fixture worktree path"),
+            "main",
+        ],
     );
 }

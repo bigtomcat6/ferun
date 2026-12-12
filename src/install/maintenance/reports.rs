@@ -1116,6 +1116,7 @@ mod tests {
     fn report() -> super::super::MaintenanceReport {
         super::super::MaintenanceReport {
             schema: super::super::SCHEMA,
+            discovered: Vec::new(),
             targets: Vec::new(),
         }
     }
