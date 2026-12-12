@@ -107,6 +107,10 @@ pub enum DiscoveryReason {
     AuditUnavailable,
     /// A derived audit would alias another protected file or repository path.
     AuditCollision,
+    /// Explicit targets for one repository name different Cargo binaries, so
+    /// discovery for that repository is refused while other repositories and
+    /// every explicit target continue.
+    ConflictingCargo,
     /// The common Git directory exceeded the registry bound.
     TooManyRecords,
     /// A discovered candidate never reached execution (internal fallback).
@@ -282,8 +286,6 @@ pub enum MaintenanceError {
     Reports {
         message: String,
     },
-    /// Registered linked-worktree discovery failed closed before any target.
-    Discovery(String),
 }
 
 impl std::fmt::Display for MaintenanceError {
@@ -388,7 +390,6 @@ impl std::fmt::Display for MaintenanceError {
                 write!(f, "cannot serialize maintenance report: {source}")
             }
             Self::Reports { message } => write!(f, "cannot publish maintenance report: {message}"),
-            Self::Discovery(message) => write!(f, "cannot discover linked worktrees: {message}"),
         }
     }
 }
@@ -460,7 +461,6 @@ impl MaintenanceError {
             Self::RefusedTargets => "one or more maintenance targets were refused".to_owned(),
             Self::Report { .. } => "cannot serialize maintenance report".to_owned(),
             Self::Reports { message } => format!("cannot publish maintenance report: {message}"),
-            Self::Discovery(message) => format!("cannot discover linked worktrees: {message}"),
         }
     }
 }
@@ -477,8 +477,7 @@ impl From<InputsError> for MaintenanceError {
 /// target plus every securely discovered registered linked-worktree target.
 pub fn run(inputs_path: &Path) -> Result<MaintenanceReport, MaintenanceError> {
     let inputs = MaintenanceInputs::load(inputs_path)?;
-    let mut plan = discovery::plan(&inputs, inputs_path)
-        .map_err(|error| MaintenanceError::Discovery(error.to_string()))?;
+    let mut plan = discovery::plan(&inputs, inputs_path);
     let executable = std::env::current_exe().map_err(MaintenanceError::Executable)?;
     let report = run_executable(&inputs, &mut plan, &executable)?;
     finish_report(report)
@@ -542,8 +541,7 @@ fn run_with_report_for(
     home: Result<&Path, &str>,
     executable: &Path,
 ) -> Result<PublishedMaintenance, MaintenanceError> {
-    let mut plan = discovery::plan(inputs, inputs_path)
-        .map_err(|error| MaintenanceError::Discovery(error.to_string()))?;
+    let mut plan = discovery::plan(inputs, inputs_path);
     let mut protection = reports::ReportProtection::default();
     for target in &inputs.targets {
         protection.directories.push(target.worktree.clone());
@@ -944,42 +942,49 @@ fn run_executable_with(
     }
     let mut targets = Vec::with_capacity(inputs.targets.len() + discovery_candidate_count(plan));
     for target in &inputs.targets {
-        targets.push(maintain_target(
+        match maintain_target(
             executable,
             target,
             &protected,
             &mut executable_guard,
             diagnostics,
             emit_g4_diagnostic,
-        )?);
+            None,
+        )? {
+            TargetRun::Completed(report) => targets.push(*report),
+            #[cfg(unix)]
+            TargetRun::Skipped { .. } | TargetRun::Refused { .. } => {
+                unreachable!("explicit targets never return a discovery skip")
+            }
+        }
     }
     #[cfg(unix)]
     for index in 0..plan.candidate_count() {
-        let (target, entry, recheck) = {
+        let (run, entry) = {
             let candidate = plan.candidate(index).expect("candidate index");
+            let expected = ExpectedTarget::new(candidate);
             (
-                candidate.target.clone(),
-                candidate.entry,
-                candidate.recheck(),
-            )
-        };
-        match recheck {
-            discovery::Recheck::Valid => {
-                let report = maintain_target(
+                maintain_target(
                     executable,
-                    &target,
+                    &candidate.target,
                     &protected,
                     &mut executable_guard,
                     diagnostics,
                     emit_g4_diagnostic,
-                )?;
+                    Some(&expected),
+                )?,
+                candidate.entry,
+            )
+        };
+        match run {
+            TargetRun::Completed(report) => {
                 plan.mark_maintained(entry);
-                targets.push(report);
+                targets.push(*report);
             }
-            discovery::Recheck::Skip { reason, detail } => {
+            TargetRun::Skipped { reason, detail } => {
                 plan.mark_skipped(entry, reason, detail);
             }
-            discovery::Recheck::Refuse { reason, detail } => {
+            TargetRun::Refused { reason, detail } => {
                 plan.mark_refused(entry, reason, detail);
             }
         }
@@ -1001,6 +1006,83 @@ fn discovery_candidate_count(_plan: &discovery::PlannedDiscovery) -> usize {
     0
 }
 
+/// Outcome of one target's maintenance sequence. Discovery candidates may stop
+/// before the first write with a skip/refusal; explicit targets keep the
+/// historical fatal-error contract.
+enum TargetRun {
+    Completed(Box<MaintenanceTargetReport>),
+    #[cfg(unix)]
+    Skipped {
+        reason: DiscoveryReason,
+        detail: String,
+    },
+    #[cfg(unix)]
+    Refused {
+        reason: DiscoveryReason,
+        detail: String,
+    },
+}
+
+/// A discovered candidate whose admitted binding must be carried through the
+/// actual proof-root opens and first mutation.
+struct ExpectedTarget<'a> {
+    #[cfg(unix)]
+    candidate: &'a discovery::Candidate,
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> ExpectedTarget<'a> {
+    #[cfg(unix)]
+    fn new(candidate: &'a discovery::Candidate) -> Self {
+        Self {
+            candidate,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    #[cfg(unix)]
+    fn precheck(&self) -> Result<(), TargetRun> {
+        match self.candidate.recheck() {
+            discovery::Recheck::Valid => Ok(()),
+            discovery::Recheck::Skip { reason, detail } => {
+                Err(TargetRun::Skipped { reason, detail })
+            }
+            discovery::Recheck::Refuse { reason, detail } => {
+                Err(TargetRun::Refused { reason, detail })
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn identity(&self) -> (u64, u64) {
+        self.candidate.target_identity()
+    }
+
+    #[cfg(not(unix))]
+    fn identity(&self) -> Option<(u64, u64)> {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn binding_changed_after_write(
+    outcome: TargetRun,
+    command: &'static str,
+    target: &MaintenanceTarget,
+) -> MaintenanceError {
+    let (reason, detail) = match outcome {
+        TargetRun::Skipped { reason, detail } | TargetRun::Refused { reason, detail } => {
+            (reason, detail)
+        }
+        TargetRun::Completed(_) => unreachable!("precheck completed without a target change"),
+    };
+    MaintenanceError::Proof {
+        command,
+        worktree: target.worktree.clone(),
+        message: format!("discovered binding changed after a write ({reason:?}): {detail}"),
+    }
+}
+
 /// Run the full G4 plus ordinary GC/dedupe sequence for one validated target.
 #[allow(clippy::too_many_arguments)]
 fn maintain_target(
@@ -1010,9 +1092,59 @@ fn maintain_target(
     executable_guard: &mut Option<ExecutableGuard>,
     diagnostics: &mut dyn Write,
     emit_g4_diagnostic: bool,
-) -> Result<MaintenanceTargetReport, MaintenanceError> {
-    let root = canonical_target(target)?;
-    let before = capture_proof("g4", target, &root)?;
+    expected: Option<&ExpectedTarget<'_>>,
+) -> Result<TargetRun, MaintenanceError> {
+    #[cfg(unix)]
+    if let Some(expected) = expected
+        && let Err(outcome) = expected.precheck()
+    {
+        return Ok(outcome);
+    }
+    #[cfg(unix)]
+    let expected_identity = expected.map(ExpectedTarget::identity);
+    #[cfg(not(unix))]
+    let expected_identity: Option<(u64, u64)> = expected.and_then(ExpectedTarget::identity);
+
+    let root = match canonical_target(target) {
+        Ok(root) => root,
+        Err(error) => {
+            #[cfg(unix)]
+            if expected.is_some() && fs::symlink_metadata(&target.target).is_err() {
+                return Ok(TargetRun::Skipped {
+                    reason: DiscoveryReason::Disappeared,
+                    detail: format!(
+                        "target {} disappeared before the first mutation",
+                        target.target.display()
+                    ),
+                });
+            }
+            return Err(error);
+        }
+    };
+    let before = match capture_proof_expecting("g4", target, &root, expected_identity) {
+        Ok(before) => before,
+        Err(error) => {
+            // A race that removed the target after admission is a per-target
+            // disappearance only when no mutation has happened yet.
+            #[cfg(unix)]
+            if let Some(expected) = expected
+                && let Err(outcome) = expected.precheck()
+            {
+                return Ok(outcome);
+            }
+            return Err(error);
+        }
+    };
+    // Recheck after the baseline exists but before G4 can write. A candidate
+    // removed in this window is skipped; its replacement is never accepted as
+    // a fresh baseline.
+    #[cfg(unix)]
+    if let Some(expected) = expected
+        && let Err(outcome) = expected.precheck()
+    {
+        return Ok(outcome);
+    }
+
     // Resolve the original validated path through the same strict, direct
     // apply-root gate as ordinary GC, never through workspace discovery.
     let (g4, ordinary_baseline) =
@@ -1045,21 +1177,64 @@ fn maintain_target(
                     worktree: target.worktree.clone(),
                     message: error.to_string(),
                 })?;
-                let after = capture_proof("g4", target, &root).and_then(|after| {
-                    before.verify_g4(&after, &effects).map_err(|message| {
-                        MaintenanceError::Proof {
+                #[cfg(unix)]
+                let wrote = report.totals.evicted.items != 0
+                    || report.totals.failed.items != 0
+                    || !effects.removed.is_empty()
+                    || !effects.created_bases.is_empty();
+                // G4 may have written. A disappearance after a write is a real
+                // partial error, never a benign skip.
+                let after = match proof::Snapshot::capture_expecting(
+                    std::slice::from_ref(&root.to_path_buf()),
+                    expected_identity,
+                ) {
+                    Ok(after) => {
+                        before.verify_g4(&after, &effects).map_err(|message| {
+                            MaintenanceError::Proof {
+                                command: "g4",
+                                worktree: target.worktree.clone(),
+                                message,
+                            }
+                        })?;
+                        Ok(after)
+                    }
+                    Err(message) => {
+                        #[cfg(unix)]
+                        if !wrote
+                            && let Some(expected) = expected
+                            && let Err(outcome) = expected.precheck()
+                        {
+                            return Ok(outcome);
+                        }
+                        Err(MaintenanceError::Proof {
                             command: "g4",
                             worktree: target.worktree.clone(),
                             message,
-                        }
-                    })?;
-                    Ok(after)
-                });
+                        })
+                    }
+                };
+                #[cfg(unix)]
+                if let Some(expected) = expected
+                    && let Err(outcome) = expected.precheck()
+                {
+                    if !wrote {
+                        return Ok(outcome);
+                    }
+                    return Err(binding_changed_after_write(outcome, "g4", target));
+                }
                 (Some(report), after)
             }
             // Preserve the ordinary child's refusal/exit contract for inputs
             // that don't pass the strict target gate; G4 did not write.
-            Err(_) => (None, Ok(before)),
+            Err(_) => {
+                #[cfg(unix)]
+                if let Some(expected) = expected
+                    && let Err(outcome) = expected.precheck()
+                {
+                    return Ok(outcome);
+                }
+                (None, Ok(before))
+            }
         };
     let run_ordinary = || -> Result<_, MaintenanceError> {
         let ordinary_baseline = ordinary_baseline?;
@@ -1067,6 +1242,12 @@ fn maintain_target(
             *executable_guard = Some(ExecutableGuard::capture(executable)?);
         }
         let guard = executable_guard.as_ref().expect("captured executable");
+        #[cfg(unix)]
+        if let Some(expected) = expected
+            && let Err(outcome) = expected.precheck()
+        {
+            return Err(binding_changed_after_write(outcome, "gc", target));
+        }
         guard.recheck()?;
         let gc = run_operation(
             executable,
@@ -1078,7 +1259,14 @@ fn maintain_target(
             Some(ordinary_baseline),
             protected,
             guard,
+            expected_identity,
         )?;
+        #[cfg(unix)]
+        if let Some(expected) = expected
+            && let Err(outcome) = expected.precheck()
+        {
+            return Err(binding_changed_after_write(outcome, "dedupe", target));
+        }
         // Rebaseline dedupe on the tree as GC left it. GC may have legitimately
         // evicted a complete incremental directory, so the original pre-GC
         // snapshot must never be reused for dedupe's equality proof. This also
@@ -1093,6 +1281,7 @@ fn maintain_target(
             Some(gc.after.clone()),
             protected,
             guard,
+            expected_identity,
         )?;
         guard.recheck()?;
         Ok((gc, dedupe))
@@ -1113,14 +1302,14 @@ fn maintain_target(
             return Err(error);
         }
     };
-    Ok(MaintenanceTargetReport {
+    Ok(TargetRun::Completed(Box::new(MaintenanceTargetReport {
         worktree: target.worktree.clone(),
         target: target.target.clone(),
         g4,
         gc: gc.value,
         dedupe: dedupe.value,
         outcomes: vec![gc.outcome, dedupe.outcome],
-    })
+    })))
 }
 
 fn canonical_target(target: &MaintenanceTarget) -> Result<PathBuf, MaintenanceError> {
@@ -1181,10 +1370,11 @@ fn run_operation(
     baseline: Option<proof::Snapshot>,
     protected: &[PathBuf],
     guard: &ExecutableGuard,
+    expected_identity: Option<(u64, u64)>,
 ) -> Result<OperationResult, MaintenanceError> {
     let mut before = match baseline {
         Some(snapshot) => snapshot,
-        None => capture_proof(command, target, root)?,
+        None => capture_proof_expecting(command, target, root, expected_identity)?,
     };
     let audit_before = audit_version(command, target)?;
     guard.recheck()?;
@@ -1192,7 +1382,7 @@ fn run_operation(
     guard.recheck()?;
     if attempt.success {
         validate_success(command, &attempt.value, root, target)?;
-        let after = capture_proof(command, target, root)?;
+        let after = capture_proof_expecting(command, target, root, expected_identity)?;
         return Ok(OperationResult {
             value: attempt.value,
             outcome: OperationOutcome {
@@ -1214,7 +1404,7 @@ fn run_operation(
     {
         // The lock-first attempt refused before planning. Prove that before
         // handing the same tree to the target-only ordinary surface.
-        let after = capture_proof(command, target, root)?;
+        let after = capture_proof_expecting(command, target, root, expected_identity)?;
         proof::Snapshot::prove_equal("gc", root, &before, &after).map_err(|message| {
             MaintenanceError::Proof {
                 command,
@@ -1228,7 +1418,7 @@ fn run_operation(
         guard.recheck()?;
         if attempt.success {
             validate_success(command, &attempt.value, root, target)?;
-            let after = capture_proof(command, target, root)?;
+            let after = capture_proof_expecting(command, target, root, expected_identity)?;
             return Ok(OperationResult {
                 value: attempt.value,
                 outcome: OperationOutcome {
@@ -1243,10 +1433,28 @@ fn run_operation(
         }
         let refusal = typed_refusal(command, target, root, &attempt)?;
         require_unchanged_audit(command, target, audit_before)?;
-        return finish_refusal(command, target, root, attempt, before, refusal, protected);
+        return finish_refusal(
+            command,
+            target,
+            root,
+            attempt,
+            before,
+            refusal,
+            protected,
+            expected_identity,
+        );
     }
 
-    finish_refusal(command, target, root, attempt, before, refusal, protected)
+    finish_refusal(
+        command,
+        target,
+        root,
+        attempt,
+        before,
+        refusal,
+        protected,
+        expected_identity,
+    )
 }
 
 fn audit_version(
@@ -1367,6 +1575,7 @@ fn write_evidence(path: &Path, protected: &[PathBuf], line: &[u8]) -> io::Result
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_refusal(
     command: &'static str,
     target: &MaintenanceTarget,
@@ -1375,6 +1584,7 @@ fn finish_refusal(
     before: proof::Snapshot,
     refusal: RefusalReport,
     protected: &[PathBuf],
+    expected_identity: Option<(u64, u64)>,
 ) -> Result<OperationResult, MaintenanceError> {
     // An unknown reason is not a trustworthy interpretation. It aborts rather
     // than being recorded as a target result. In particular, the scoped GC
@@ -1391,7 +1601,7 @@ fn finish_refusal(
     }
     // Every recordable refusal still has to prove that the child made no
     // change. A mismatch is tampering, not a per-target refusal.
-    let after = capture_proof(command, target, root)?;
+    let after = capture_proof_expecting(command, target, root, expected_identity)?;
     let zero_change =
         proof::Snapshot::prove_equal(command, root, &before, &after).map_err(|message| {
             MaintenanceError::Proof {
@@ -1433,18 +1643,31 @@ fn finish_refusal(
     })
 }
 
+#[cfg(all(test, unix))]
 fn capture_proof(
     command: &'static str,
     target: &MaintenanceTarget,
     root: &Path,
 ) -> Result<proof::Snapshot, MaintenanceError> {
-    proof::Snapshot::capture(std::slice::from_ref(&root.to_path_buf())).map_err(|message| {
-        MaintenanceError::Proof {
+    capture_proof_expecting(command, target, root, None)
+}
+
+/// Capture a baseline that must resolve to the expected inode. A discovery
+/// candidate's target identity is carried from admission; a replacement is an
+/// error rather than a fresh baseline.
+fn capture_proof_expecting(
+    command: &'static str,
+    target: &MaintenanceTarget,
+    root: &Path,
+    expected: Option<(u64, u64)>,
+) -> Result<proof::Snapshot, MaintenanceError> {
+    proof::Snapshot::capture_expecting(std::slice::from_ref(&root.to_path_buf()), expected).map_err(
+        |message| MaintenanceError::Proof {
             command,
             worktree: target.worktree.clone(),
             message,
-        }
-    })
+        },
+    )
 }
 
 /// Run one child and parse its JSON from stdout whether or not it exited zero.
@@ -1777,7 +2000,7 @@ mod tests {
         inputs: &MaintenanceInputs,
         inputs_path: &Path,
     ) -> discovery::PlannedDiscovery {
-        discovery::plan(inputs, inputs_path).expect("fixture discovery plan")
+        discovery::plan(inputs, inputs_path)
     }
 
     #[cfg(unix)]

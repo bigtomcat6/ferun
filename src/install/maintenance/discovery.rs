@@ -64,45 +64,6 @@ const AUDIT_DIGEST_HEX: usize = 24;
 /// bytes per name and the sidecar appends `".maintenance.jsonl"`.
 #[cfg(unix)]
 const MAX_DERIVED_NAME_BYTES: usize = 200;
-/// Bound for anchor records read through the existing owner-file reader.
-#[cfg(unix)]
-const MAX_ANCHOR_RECORD_BYTES: u64 = MAX_GIT_RECORD_BYTES;
-
-/// Hard discovery planning failure. Only an ambiguous Cargo binding for one
-/// repository aborts the run before any target is maintained; every
-/// per-worktree trust or skip condition stays a typed report entry.
-#[derive(Debug)]
-#[cfg_attr(not(unix), allow(dead_code))]
-pub enum DiscoveryError {
-    /// Two explicit targets name the same repository with different Cargo
-    /// binaries, so a discovered worktree has no unambiguous producer.
-    ConflictingCargo {
-        common: PathBuf,
-        first: PathBuf,
-        second: PathBuf,
-    },
-}
-
-impl std::fmt::Display for DiscoveryError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ConflictingCargo {
-                common,
-                first,
-                second,
-            } => write!(
-                f,
-                "cannot discover linked worktrees for {}: conflicting explicit Cargo binaries \
-                 {} and {}; every explicit target in one repository must name the same Cargo",
-                common.display(),
-                first.display(),
-                second.display()
-            ),
-        }
-    }
-}
-
-impl std::error::Error for DiscoveryError {}
 
 /// One fully validated discovered target admitted to maintenance.
 #[cfg(unix)]
@@ -133,10 +94,6 @@ pub(super) struct PlannedDiscovery {
     #[cfg(unix)]
     candidates: Vec<Candidate>,
     protected_directories: Vec<PathBuf>,
-    /// Canonical discovered targets already claimed by an earlier repository
-    /// group, so one target object is never maintained twice.
-    #[cfg(unix)]
-    claimed_targets: BTreeSet<PathBuf>,
     /// Derived audit files that maintenance must never write over.
     protected_audit_files: Vec<PathBuf>,
     /// Derived evidence sidecars reserved for report publication.
@@ -151,8 +108,6 @@ impl PlannedDiscovery {
             #[cfg(unix)]
             candidates: Vec::new(),
             protected_directories: Vec::new(),
-            #[cfg(unix)]
-            claimed_targets: BTreeSet::new(),
             protected_audit_files: Vec::new(),
             protected_files: Vec::new(),
         }
@@ -360,15 +315,23 @@ struct Anchor {
 struct Group {
     common: PathBuf,
     common_ident: DirIdentity,
+    /// Exact configured Cargo spelling from the first explicit target in this
+    /// repository. It is never canonicalized and is passed to the ordinary
+    /// GC/dedupe admission exactly like an explicit target's Cargo.
     cargo: PathBuf,
     anchor_index: usize,
+    /// First conflicting explicit Cargo spelling in the same repository.
+    conflict: Option<PathBuf>,
 }
 
 #[cfg(unix)]
 struct Draft {
     worktree: PathBuf,
+    worktree_ident: DirIdentity,
     target: PathBuf,
+    target_ident: DirIdentity,
     cargo: PathBuf,
+    anchor_audit: PathBuf,
     binding: Binding,
 }
 
@@ -394,19 +357,26 @@ fn benign_skip(reason: DiscoveryReason) -> bool {
 /// Plan linked-worktree discovery for every explicit worktree. Non-Git
 /// worktrees and Git worktrees without a `worktrees` registry are a no-op.
 #[cfg(unix)]
-pub(super) fn plan(
-    inputs: &MaintenanceInputs,
-    inputs_path: &Path,
-) -> Result<PlannedDiscovery, DiscoveryError> {
+pub(super) fn plan(inputs: &MaintenanceInputs, inputs_path: &Path) -> PlannedDiscovery {
+    use std::os::unix::fs::MetadataExt as _;
+
     let mut planned = PlannedDiscovery::new();
     let mut explicit_worktrees = BTreeSet::new();
     let mut explicit_targets = BTreeSet::new();
+    let mut explicit_worktree_ids = BTreeSet::new();
+    let mut explicit_target_ids = BTreeSet::new();
     for target in &inputs.targets {
         if let Ok(worktree) = fs::canonicalize(&target.worktree) {
             explicit_worktrees.insert(worktree);
         }
         if let Ok(target_root) = fs::canonicalize(&target.target) {
             explicit_targets.insert(target_root);
+        }
+        if let Ok(metadata) = fs::metadata(&target.worktree) {
+            explicit_worktree_ids.insert((metadata.dev(), metadata.ino()));
+        }
+        if let Ok(metadata) = fs::metadata(&target.target) {
+            explicit_target_ids.insert((metadata.dev(), metadata.ino()));
         }
     }
 
@@ -420,15 +390,10 @@ pub(super) fn plan(
                 continue;
             }
         };
-        let cargo = canonical_cargo(&target.cargo);
         match groups.get_mut(&anchor.common) {
             Some(group) => {
-                if group.cargo != cargo {
-                    return Err(DiscoveryError::ConflictingCargo {
-                        common: anchor.common,
-                        first: group.cargo.clone(),
-                        second: cargo,
-                    });
+                if group.cargo != target.cargo && group.conflict.is_none() {
+                    group.conflict = Some(target.cargo.clone());
                 }
             }
             None => {
@@ -437,52 +402,78 @@ pub(super) fn plan(
                     Group {
                         common: anchor.common,
                         common_ident: anchor.common_ident,
-                        cargo,
+                        cargo: target.cargo.clone(),
                         anchor_index: index,
+                        conflict: None,
                     },
                 );
             }
         }
     }
 
-    let protected_files = planned_protected_files(inputs, inputs_path);
+    let mut drafts = Vec::new();
     for group in groups.values() {
-        planned.scan_group(
+        if let Some(second) = &group.conflict {
+            planned.push_refusal(
+                Some(group.common.clone()),
+                Failure::new(
+                    DiscoveryReason::ConflictingCargo,
+                    format!(
+                        "explicit targets for {} name conflicting Cargo binaries {} and {}; \
+                         linked-worktree discovery for this repository is refused",
+                        group.common.display(),
+                        group.cargo.display(),
+                        second.display()
+                    ),
+                ),
+            );
+            continue;
+        }
+        drafts.extend(planned.scan_group(
             group,
             &inputs.targets[group.anchor_index].audit,
             &explicit_worktrees,
             &explicit_targets,
-            &protected_files,
-        );
+            &explicit_worktree_ids,
+            &explicit_target_ids,
+        ));
     }
-    Ok(planned)
+    planned.finalize(
+        drafts,
+        inputs,
+        inputs_path,
+        &explicit_worktrees,
+        &explicit_targets,
+        &explicit_worktree_ids,
+        &explicit_target_ids,
+    );
+    planned
 }
 
 #[cfg(not(unix))]
-pub(super) fn plan(
-    _inputs: &MaintenanceInputs,
-    _inputs_path: &Path,
-) -> Result<PlannedDiscovery, DiscoveryError> {
+pub(super) fn plan(_inputs: &MaintenanceInputs, _inputs_path: &Path) -> PlannedDiscovery {
     // The inputs loader already refuses a non-Unix host before this point.
-    Ok(PlannedDiscovery::empty())
+    PlannedDiscovery::empty()
 }
 
 impl PlannedDiscovery {
     #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
     fn scan_group(
         &mut self,
         group: &Group,
         anchor_audit: &Path,
         explicit_worktrees: &BTreeSet<PathBuf>,
         explicit_targets: &BTreeSet<PathBuf>,
-        protected_files: &[PathBuf],
-    ) {
+        explicit_worktree_ids: &BTreeSet<(u64, u64)>,
+        explicit_target_ids: &BTreeSet<(u64, u64)>,
+    ) -> Vec<(usize, Draft)> {
         let worktrees_path = group.common.join("worktrees");
         let records = match scan_registry(group, &worktrees_path) {
             Ok(records) => records,
             Err(failure) => {
                 self.push_refusal(Some(group.common.clone()), failure);
-                return;
+                return Vec::new();
             }
         };
 
@@ -491,7 +482,16 @@ impl PlannedDiscovery {
             let index = self.entries.len();
             self.entries.push(Entry::new());
             let entry = &mut self.entries[index];
-            match classify_admin(group, record, entry, explicit_worktrees, explicit_targets) {
+            match classify_admin(
+                group,
+                record,
+                entry,
+                explicit_worktrees,
+                explicit_targets,
+                explicit_worktree_ids,
+                explicit_target_ids,
+                anchor_audit,
+            ) {
                 Ok(AdminScan::Draft(draft)) => pending.push((index, *draft)),
                 Ok(AdminScan::Hidden) => entry.visible = false,
                 Ok(AdminScan::Skipped(reason, detail)) => {
@@ -506,19 +506,38 @@ impl PlannedDiscovery {
                 }
             }
         }
+        pending
+    }
 
-        // Two admin records (or two repository groups) may name the same
-        // canonical target object. Keep exactly one candidate.
-        let mut seen_targets = BTreeSet::new();
-        let mut unique = Vec::with_capacity(pending.len());
-        for (entry, draft) in pending {
-            let duplicate = !seen_targets.insert(draft.target.clone())
-                || self.claimed_targets.contains(&draft.target);
+    /// Reserve audit and sidecar names for the complete run before any write.
+    /// Every explicit and discovered worktree/target participates, not only
+    /// the repository group that produced the candidate.
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    fn finalize(
+        &mut self,
+        drafts: Vec<(usize, Draft)>,
+        inputs: &MaintenanceInputs,
+        inputs_path: &Path,
+        explicit_worktrees: &BTreeSet<PathBuf>,
+        explicit_targets: &BTreeSet<PathBuf>,
+        explicit_worktree_ids: &BTreeSet<(u64, u64)>,
+        explicit_target_ids: &BTreeSet<(u64, u64)>,
+    ) {
+        let mut claimed_worktrees = explicit_worktree_ids.clone();
+        let mut claimed_targets = explicit_target_ids.clone();
+        let mut unique = Vec::with_capacity(drafts.len());
+        for (entry, draft) in drafts {
+            let duplicate = !claimed_worktrees
+                .insert((draft.worktree_ident.dev, draft.worktree_ident.ino))
+                || !claimed_targets.insert((draft.target_ident.dev, draft.target_ident.ino));
             if duplicate {
                 self.entries[entry].status = EntryStatus::Skipped(
                     DiscoveryReason::DuplicateTarget,
                     format!(
-                        "target {} is already maintained through another configured worktree",
+                        "worktree {} or target {} is already maintained by another configured \
+                         target",
+                        draft.worktree.display(),
                         draft.target.display()
                     ),
                 );
@@ -526,24 +545,40 @@ impl PlannedDiscovery {
                 unique.push((entry, draft));
             }
         }
-        let pending = unique;
 
-        let mut directories = Vec::new();
-        for (_, draft) in &pending {
-            directories.push(draft.worktree.clone());
-            directories.push(draft.target.clone());
+        let mut report_directories = Vec::new();
+        for (_, draft) in &unique {
+            report_directories.push(draft.worktree.clone());
+            report_directories.push(draft.target.clone());
         }
-        directories.extend(explicit_worktrees.iter().cloned());
-        directories.extend(explicit_targets.iter().cloned());
-        for directory in &directories {
+        report_directories.extend(explicit_worktrees.iter().cloned());
+        report_directories.extend(explicit_targets.iter().cloned());
+        for directory in &report_directories {
             if !self.protected_directories.contains(directory) {
                 self.protected_directories.push(directory.clone());
             }
         }
+        // Reservations see every discovered tree, including locked,
+        // prunable, unbuilt, duplicate, or refused entries that never became a
+        // candidate. This prevents an audit of one repository from landing
+        // inside another discovered repository.
+        let mut reservation = report_directories.clone();
+        for entry in &self.entries {
+            if let Some(worktree) = &entry.worktree {
+                reservation.push(worktree.clone());
+            }
+            if let Some(target) = &entry.target {
+                reservation.push(target.clone());
+            }
+        }
+        reservation.sort();
+        reservation.dedup();
+        let directory_ids = self.directory_identities(&reservation);
 
+        let protected_files = planned_protected_files(inputs, inputs_path);
         let mut accepted: Vec<(PathBuf, PathBuf)> = Vec::new();
-        for (entry, draft) in pending {
-            let (audit, sidecar) = match derive_audits(anchor_audit, &draft.target) {
+        for (entry, draft) in unique {
+            let (audit, sidecar) = match derive_audits(&draft.anchor_audit, &draft.target) {
                 Ok(paths) => paths,
                 Err(error) => {
                     self.entries[entry].status =
@@ -553,10 +588,10 @@ impl PlannedDiscovery {
             };
             let mut collision = None;
             for candidate in [&audit, &sidecar] {
-                if directories
-                    .iter()
-                    .any(|directory| candidate.starts_with(directory))
-                {
+                if directory_ids.iter().any(|(directory, identity)| {
+                    candidate.starts_with(directory)
+                        || path_has_ancestor_identity(candidate, *identity)
+                }) {
                     collision = Some(format!(
                         "discovered audit {} is inside a configured worktree or target",
                         candidate.display()
@@ -601,7 +636,6 @@ impl PlannedDiscovery {
                 continue;
             }
             accepted.push((audit.clone(), sidecar.clone()));
-            self.claimed_targets.insert(draft.target.clone());
             self.entries[entry].audit = Some(audit.clone());
             self.protected_audit_files.push(audit.clone());
             self.protected_files.push(audit.clone());
@@ -617,6 +651,25 @@ impl PlannedDiscovery {
                 binding: draft.binding,
             });
         }
+    }
+
+    #[cfg(unix)]
+    fn directory_identities(&self, directories: &[PathBuf]) -> Vec<(PathBuf, (u64, u64))> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let mut identities = Vec::new();
+        for directory in directories {
+            let Ok(canonical) = inputs::trusted_directory(directory) else {
+                continue;
+            };
+            if canonical != *directory {
+                continue;
+            }
+            if let Ok(metadata) = fs::symlink_metadata(&canonical) {
+                identities.push((canonical, (metadata.dev(), metadata.ino())));
+            }
+        }
+        identities
     }
 }
 
@@ -680,12 +733,16 @@ struct AdminRecord {
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn classify_admin(
     group: &Group,
     record: AdminRecord,
     entry: &mut Entry,
     explicit_worktrees: &BTreeSet<PathBuf>,
     explicit_targets: &BTreeSet<PathBuf>,
+    explicit_worktree_ids: &BTreeSet<(u64, u64)>,
+    explicit_target_ids: &BTreeSet<(u64, u64)>,
+    anchor_audit: &Path,
 ) -> Result<AdminScan, Failure> {
     use std::os::fd::AsRawFd as _;
 
@@ -762,23 +819,15 @@ fn classify_admin(
         true,
     )?
     .expect("required record");
-    let common_record = resolve_common_record(&commondir.bytes, &admin, "admin commondir")?;
-    let common_canonical = inputs::trusted_directory(&common_record).map_err(|error| {
-        Failure::new(
-            DiscoveryReason::UnsafeGitRecord,
-            format!(
-                "{} is not a trusted Git common directory: {error}",
-                common_record.display()
-            ),
-        )
-    })?;
-    if common_canonical != group.common {
+    let resolved_common =
+        resolve_common_dir(&admin_fd, &admin, &commondir.bytes, "admin commondir")?;
+    if resolved_common.path != group.common || resolved_common.identity != group.common_ident {
         return Err(Failure::new(
             DiscoveryReason::InvalidGitRecord,
             format!(
                 "{} names common directory {} instead of {}",
                 commondir_path.display(),
-                common_canonical.display(),
+                resolved_common.path.display(),
                 group.common.display()
             ),
         ));
@@ -793,7 +842,8 @@ fn classify_admin(
     )?
     .expect("required record");
     let worktree_dot_git = parse_admin_gitdir_record(&gitdir.bytes, "admin gitdir")?;
-    if worktree_dot_git.file_name() != Some(std::ffi::OsStr::new(".git")) {
+    let (worktree_path, dot_git_name) = split_file_path(&worktree_dot_git, "admin gitdir")?;
+    if dot_git_name != std::ffi::OsStr::new(".git") {
         return Err(Failure::new(
             DiscoveryReason::InvalidGitRecord,
             format!(
@@ -802,17 +852,20 @@ fn classify_admin(
             ),
         ));
     }
-    let worktree = match worktree_dot_git.parent() {
-        Some(parent) => parent.to_path_buf(),
-        None => {
-            return Err(Failure::new(
-                DiscoveryReason::InvalidGitRecord,
-                format!("{} has no worktree root", gitdir_path.display()),
+    entry.worktree = Some(worktree_path.clone());
+    let worktree_dir = match open_validated_dir(&worktree_path) {
+        Ok(dir) => dir,
+        Err(failure) if failure.reason == DiscoveryReason::Prunable => {
+            return Ok(AdminScan::Skipped(
+                DiscoveryReason::Prunable,
+                format!("registered worktree {} is missing", worktree_path.display()),
             ));
         }
+        Err(failure) => return Err(failure),
     };
+    let worktree = worktree_dir.path.clone();
+    let worktree_ident = worktree_dir.identity;
 
-    entry.worktree = Some(worktree.clone());
     let locked_path = admin.join("locked");
     if record_present(&admin_fd, std::ffi::OsStr::new("locked"), &locked_path)? {
         return Ok(AdminScan::Skipped(
@@ -821,17 +874,9 @@ fn classify_admin(
         ));
     }
 
-    if fs::symlink_metadata(&worktree).is_err() {
-        return Ok(AdminScan::Skipped(
-            DiscoveryReason::Prunable,
-            format!("registered worktree {} is missing", worktree.display()),
-        ));
-    }
-    let worktree_ident = worktree_directory_identity(&worktree)?;
-    let worktree_fd = open_dir_path(&worktree)?;
     let dot_git_path = worktree.join(".git");
     let dot_git = match read_record(
-        &worktree_fd,
+        &worktree_dir.file,
         std::ffi::OsStr::new(".git"),
         &dot_git_path,
         true,
@@ -846,43 +891,48 @@ fn classify_admin(
         Err(failure) => return Err(failure),
     };
     let backref = parse_gitdir_record(&dot_git.bytes, "worktree .git")?;
-    let backref_canonical = fs::canonicalize(&backref).map_err(|error| {
-        Failure::new(
-            DiscoveryReason::InvalidGitRecord,
-            format!(
-                "cannot resolve worktree Git backlink {}: {error}",
-                backref.display()
-            ),
-        )
-    })?;
-    let admin_canonical = fs::canonicalize(&admin).map_err(|error| {
-        Failure::new(
-            DiscoveryReason::InvalidGitRecord,
-            format!("cannot resolve admin record {}: {error}", admin.display()),
-        )
-    })?;
-    if backref_canonical != admin_canonical {
+    let backref_dir = match open_validated_dir(&backref) {
+        Ok(dir) => dir,
+        Err(failure) if failure.reason == DiscoveryReason::Prunable => {
+            return Err(Failure::new(
+                DiscoveryReason::LiveBindingMismatch,
+                format!(
+                    "worktree .git {} names missing admin record {}",
+                    dot_git_path.display(),
+                    backref.display()
+                ),
+            ));
+        }
+        Err(failure) => return Err(failure),
+    };
+    if backref_dir.identity != admin_ident || backref_dir.path != admin {
         return Err(Failure::new(
             DiscoveryReason::LiveBindingMismatch,
             format!(
                 "worktree {} binds {} instead of registered admin record {}",
                 worktree.display(),
-                backref_canonical.display(),
-                admin_canonical.display()
+                backref_dir.path.display(),
+                admin.display()
             ),
         ));
     }
 
     // Explicit worktrees are the configured authority: silently omit the
     // registry duplicate so no canonical target object is reported twice.
-    if explicit_worktrees.contains(&worktree) {
+    if explicit_worktree_ids.contains(&(worktree_ident.dev, worktree_ident.ino))
+        || explicit_worktrees.contains(&worktree)
+    {
         return Ok(AdminScan::Hidden);
     }
 
-    let target = match admit_target(&worktree)? {
-        Some(target) => target,
-        None => {
-            entry.target = Some(worktree.join("target"));
+    let target_path = worktree.join("target");
+    let target_dir = match open_dir_at(
+        worktree_dir.file.as_raw_fd(),
+        std::ffi::OsStr::new("target"),
+    ) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            entry.target = Some(target_path);
             return Ok(AdminScan::Skipped(
                 DiscoveryReason::Unbuilt,
                 format!(
@@ -891,23 +941,59 @@ fn classify_admin(
                 ),
             ));
         }
+        Err(error) => {
+            return Err(Failure::new(
+                DiscoveryReason::UnsafePath,
+                format!(
+                    "target {} is not a symlink-free directory: {error}",
+                    target_path.display()
+                ),
+            ));
+        }
     };
-    entry.target = Some(target.clone());
-    if explicit_targets.contains(&target) {
+    let target_ident = check_directory(&target_path, &fstat_fd(target_dir.as_raw_fd())?)?;
+    match crate::roots::resolve_for_apply(std::slice::from_ref(&target_path)) {
+        Ok(resolved) if resolved.targets.len() == 1 && resolved.targets[0] == target_path => {}
+        Ok(_) => {
+            return Err(Failure::new(
+                DiscoveryReason::UnsafePath,
+                format!(
+                    "target {} resolved to an unexpected root",
+                    target_path.display()
+                ),
+            ));
+        }
+        Err(_) => {
+            entry.target = Some(target_path);
+            return Ok(AdminScan::Skipped(
+                DiscoveryReason::Unbuilt,
+                format!(
+                    "{} is not a tagged direct Cargo target",
+                    worktree.join("target").display()
+                ),
+            ));
+        }
+    }
+    entry.target = Some(target_path.clone());
+    if explicit_target_ids.contains(&(target_ident.dev, target_ident.ino))
+        || explicit_targets.contains(&target_path)
+    {
         return Ok(AdminScan::Skipped(
             DiscoveryReason::DuplicateTarget,
             format!(
                 "target {} is already explicitly configured",
-                target.display()
+                target_path.display()
             ),
         ));
     }
-    let target_ident = target_identity(&target)?;
 
     Ok(AdminScan::Draft(Box::new(Draft {
         worktree: worktree.clone(),
-        target: target.clone(),
+        worktree_ident,
+        target: target_path.clone(),
+        target_ident,
         cargo: group.cargo.clone(),
+        anchor_audit: anchor_audit.to_path_buf(),
         binding: Binding {
             common: group.common.clone(),
             common_ident: group.common_ident,
@@ -920,154 +1006,14 @@ fn classify_admin(
             commondir_ident: commondir.identity,
             gitdir_bytes: gitdir.bytes,
             gitdir_ident: gitdir.identity,
-            worktree: worktree.clone(),
+            worktree,
             worktree_ident,
             dot_git_bytes: dot_git.bytes,
             dot_git_ident: dot_git.identity,
-            target: target.clone(),
+            target: target_path,
             target_ident,
         },
     })))
-}
-
-// The scan collects admitted drafts before audit names are known; the field is
-// part of the planner only and is cleared before the final candidate set.
-#[cfg(unix)]
-fn target_identity(target: &Path) -> Result<DirIdentity, Failure> {
-    let metadata = fs::symlink_metadata(target).map_err(|error| {
-        Failure::new(
-            DiscoveryReason::UnsafePath,
-            format!("cannot inspect target {}: {error}", target.display()),
-        )
-    })?;
-    check_metadata_directory(target, &metadata)
-}
-
-/// Operates like the ordinary strict apply-root control: an existing real
-// directory with Cargo's exact `CACHEDIR.TAG` signature and no symlink
-/// spelling. `Ok(None)` is the benign unbuilt skip.
-#[cfg(unix)]
-fn admit_target(worktree: &Path) -> Result<Option<PathBuf>, Failure> {
-    let target = worktree.join("target");
-    let metadata = match fs::symlink_metadata(&target) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(Failure::new(
-                DiscoveryReason::UnsafePath,
-                format!("cannot inspect target {}: {error}", target.display()),
-            ));
-        }
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(Failure::new(
-            DiscoveryReason::UnsafePath,
-            format!("target {} is not a real directory", target.display()),
-        ));
-    }
-    check_metadata_directory(&target, &metadata)?;
-    let trusted = inputs::trusted_directory(&target).map_err(|error| {
-        Failure::new(
-            DiscoveryReason::UnsafePath,
-            format!("target {} is not trusted: {error}", target.display()),
-        )
-    })?;
-    if trusted != target {
-        return Err(Failure::new(
-            DiscoveryReason::UnsafePath,
-            format!(
-                "target {} is aliased to {}",
-                target.display(),
-                trusted.display()
-            ),
-        ));
-    }
-    match crate::roots::resolve_for_apply(std::slice::from_ref(&target)) {
-        Ok(resolved) if resolved.targets.len() == 1 && resolved.targets[0] == target => {
-            Ok(Some(target))
-        }
-        Ok(_) => Err(Failure::new(
-            DiscoveryReason::UnsafePath,
-            format!("target {} resolved to an unexpected root", target.display()),
-        )),
-        Err(_) => Ok(None),
-    }
-}
-
-#[cfg(unix)]
-fn worktree_directory_identity(worktree: &Path) -> Result<DirIdentity, Failure> {
-    let metadata = match fs::symlink_metadata(worktree) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(Failure::new(
-                DiscoveryReason::Prunable,
-                format!("registered worktree {} is missing", worktree.display()),
-            ));
-        }
-        Err(error) => {
-            return Err(Failure::new(
-                DiscoveryReason::UnsafePath,
-                format!("cannot inspect worktree {}: {error}", worktree.display()),
-            ));
-        }
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(Failure::new(
-            DiscoveryReason::UnsafePath,
-            format!("worktree {} is not a real directory", worktree.display()),
-        ));
-    }
-    let trusted = inputs::trusted_directory(worktree).map_err(|error| {
-        Failure::new(
-            DiscoveryReason::UnsafePath,
-            format!("worktree {} is not trusted: {error}", worktree.display()),
-        )
-    })?;
-    if trusted != worktree {
-        return Err(Failure::new(
-            DiscoveryReason::UnsafePath,
-            format!(
-                "worktree {} is aliased to {}",
-                worktree.display(),
-                trusted.display()
-            ),
-        ));
-    }
-    check_metadata_directory(worktree, &metadata)
-}
-
-#[cfg(unix)]
-fn check_metadata_directory(path: &Path, metadata: &fs::Metadata) -> Result<DirIdentity, Failure> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    if !metadata.is_dir() {
-        return Err(Failure::new(
-            DiscoveryReason::UnsafePath,
-            format!("{} is not a directory", path.display()),
-        ));
-    }
-    let uid = unsafe { libc::geteuid() };
-    let mode = metadata.mode();
-    let sticky = metadata.uid() == 0 && mode & S_ISVTX_BIT != 0;
-    if (metadata.uid() != uid && metadata.uid() != 0) || (mode & 0o022 != 0 && !sticky) {
-        return Err(Failure::new(
-            DiscoveryReason::UnsafePath,
-            format!(
-                "{} is not owned by the effective user/root or is group/other writable",
-                path.display()
-            ),
-        ));
-    }
-    inputs::check_acl(path).map_err(|error| {
-        Failure::new(
-            DiscoveryReason::UnsafePath,
-            format!("{} has an untrusted ACL: {error}", path.display()),
-        )
-    })?;
-    Ok(DirIdentity {
-        dev: metadata.dev(),
-        ino: metadata.ino(),
-    })
 }
 
 #[cfg(unix)]
@@ -1151,34 +1097,76 @@ fn aliases(left: &Path, right: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::MetadataExt as _;
 
-    let left = canonical_or_self(left);
-    let right = canonical_or_self(right);
-    if left
-        .as_os_str()
-        .as_bytes()
-        .eq_ignore_ascii_case(right.as_os_str().as_bytes())
-    {
+    if left.as_os_str().as_bytes() == right.as_os_str().as_bytes() {
         return true;
     }
-    match (fs::symlink_metadata(&left), fs::symlink_metadata(&right)) {
-        (Ok(left_meta), Ok(right_meta)) => {
-            left_meta.dev() == right_meta.dev() && left_meta.ino() == right_meta.ino()
-        }
-        _ => false,
+    // Two existing entries are aliases only when they are the exact same
+    // inode; on a case-sensitive volume distinct spellings stay distinct.
+    if let (Ok(left_meta), Ok(right_meta)) =
+        (fs::symlink_metadata(left), fs::symlink_metadata(right))
+    {
+        return left_meta.dev() == right_meta.dev() && left_meta.ino() == right_meta.ino();
     }
+    // At least one entry is missing. The same canonical parent directory
+    // identity plus the basename folding rules decides the reservation.
+    let (Some((left_parent, left_id)), Some((right_parent, right_id))) =
+        (resolved_parent(left), resolved_parent(right))
+    else {
+        // An unresolvable parent is ambiguous for reservation purposes.
+        return true;
+    };
+    if left_parent != right_parent || left_id != right_id {
+        return false;
+    }
+    let (Some(left_name), Some(right_name)) = (left.file_name(), right.file_name()) else {
+        return true;
+    };
+    if left_name == right_name {
+        return true;
+    }
+    // Do not approximate Unicode folding with ASCII-only rules. A missing
+    // non-ASCII name on the same parent is ambiguous and must fail closed.
+    let ascii = |name: &std::ffi::OsStr| {
+        name.to_str()
+            .is_some_and(|name| name.is_ascii() && !name.is_empty())
+    };
+    if !ascii(left_name) || !ascii(right_name) {
+        return true;
+    }
+    left_name
+        .to_str()
+        .unwrap()
+        .eq_ignore_ascii_case(right_name.to_str().unwrap())
 }
 
 #[cfg(unix)]
-fn canonical_cargo(cargo: &Path) -> PathBuf {
-    fs::canonicalize(cargo).unwrap_or_else(|_| cargo.to_path_buf())
+fn resolved_parent(path: &Path) -> Option<(PathBuf, (u64, u64))> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let parent = path.parent()?;
+    let canonical = fs::canonicalize(parent).ok()?;
+    let metadata = fs::metadata(&canonical).ok()?;
+    Some((canonical, (metadata.dev(), metadata.ino())))
 }
 
 #[cfg(unix)]
 fn resolve_anchor(target: &MaintenanceTarget) -> Result<Option<Anchor>, Failure> {
     use std::os::fd::AsRawFd as _;
 
-    let metadata = match fs::symlink_metadata(&target.worktree) {
-        Ok(metadata) => metadata,
+    // The configured worktree is owner-controlled and already passed the
+    // inputs trust walk, including any platform alias the user spelled. The
+    // canonical trusted directory is the authority; every path taken from a
+    // Git record is still traversed below without following aliases.
+    let configured = match fs::symlink_metadata(&target.worktree) {
+        Ok(_) => inputs::trusted_directory(&target.worktree).map_err(|error| {
+            Failure::new(
+                DiscoveryReason::UnsafeAnchor,
+                format!(
+                    "configured worktree {} is not trusted: {error}",
+                    target.worktree.display()
+                ),
+            )
+        })?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(Failure::new(
@@ -1190,194 +1178,161 @@ fn resolve_anchor(target: &MaintenanceTarget) -> Result<Option<Anchor>, Failure>
             ));
         }
     };
-    if metadata.file_type().is_symlink() {
-        return Err(Failure::new(
-            DiscoveryReason::UnsafeAnchor,
-            format!(
-                "configured worktree {} is a symlink",
-                target.worktree.display()
-            ),
-        ));
-    }
-    let worktree = inputs::trusted_directory(&target.worktree).map_err(|error| {
-        Failure::new(
-            DiscoveryReason::UnsafeAnchor,
-            format!(
-                "configured worktree {} is not trusted: {error}",
-                target.worktree.display()
-            ),
-        )
-    })?;
-    let dot_git = worktree.join(".git");
-    let metadata = match fs::symlink_metadata(&dot_git) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(Failure::new(
-                DiscoveryReason::UnsafeAnchor,
-                format!("cannot inspect {}: {error}", dot_git.display()),
-            ));
-        }
+    let worktree_file = open_dir_path(&configured)?;
+    let worktree = OpenedDir {
+        identity: check_directory(&configured, &fstat_fd(worktree_file.as_raw_fd())?)?,
+        file: worktree_file,
+        path: configured,
     };
-    if metadata.file_type().is_symlink() {
-        return Err(Failure::new(
-            DiscoveryReason::UnsafeAnchor,
-            format!("{} is a symlink", dot_git.display()),
-        ));
-    }
-    let common = if metadata.is_dir() {
-        let git_dir = inputs::trusted_directory(&dot_git).map_err(|error| {
-            Failure::new(
-                DiscoveryReason::UnsafeAnchor,
-                format!(
-                    "configured Git directory {} is not trusted: {error}",
-                    dot_git.display()
-                ),
-            )
-        })?;
-        match read_anchor_record(&git_dir.join("commondir"))? {
-            Some(bytes) => resolve_common_record(&bytes, &git_dir, "anchor commondir")?,
-            None => git_dir,
-        }
-    } else if metadata.is_file() {
-        let (_, bytes) =
-            inputs::read_owned_file(&dot_git, MAX_ANCHOR_RECORD_BYTES).map_err(|error| {
+    let dot_git_path = worktree.path.join(".git");
+    let dot_git_stat = match fstatat(worktree.file.as_raw_fd(), std::ffi::OsStr::new(".git")) {
+        Ok(stat) => stat,
+        Err(failure) if failure.reason == DiscoveryReason::InvalidGitRecord => return Ok(None),
+        Err(failure) => return Err(failure),
+    };
+    let common = if stat_is_dir(&dot_git_stat) {
+        let git_dir = open_dir_at(worktree.file.as_raw_fd(), std::ffi::OsStr::new(".git"))
+            .map_err(|error| {
                 Failure::new(
                     DiscoveryReason::UnsafeAnchor,
                     format!(
-                        "cannot read configured Git pointer {}: {error}",
-                        dot_git.display()
+                        "cannot open {} without following links: {error}",
+                        dot_git_path.display()
                     ),
                 )
             })?;
-        let admin = parse_gitdir_record(&bytes, "configured worktree .git")?;
-        let git_dir = inputs::trusted_directory(&admin).map_err(|error| {
-            Failure::new(
-                DiscoveryReason::UnsafeAnchor,
-                format!(
-                    "configured Git directory {} is not trusted: {error}",
-                    admin.display()
-                ),
-            )
-        })?;
-        let common_bytes =
-            inputs::read_owned_file(&git_dir.join("commondir"), MAX_ANCHOR_RECORD_BYTES)
-                .map_err(|error| {
-                    Failure::new(
-                        DiscoveryReason::UnsafeAnchor,
-                        format!(
-                            "cannot read {}: {error}",
-                            git_dir.join("commondir").display()
-                        ),
-                    )
-                })?
-                .1;
-        let common = resolve_common_record(&common_bytes, &git_dir, "configured commondir")?;
-        let Some(admin_name) = git_dir.file_name() else {
-            return Err(Failure::new(
-                DiscoveryReason::UnsafeAnchor,
-                format!(
-                    "configured Git directory {} has no admin name",
-                    git_dir.display()
-                ),
-            ));
+        let identity = check_directory(&dot_git_path, &fstat_fd(git_dir.as_raw_fd())?)?;
+        let git_dir = OpenedDir {
+            file: git_dir,
+            path: dot_git_path,
+            identity,
         };
-        if git_dir.parent() != Some(common.join("worktrees").as_path())
-            || !valid_component(admin_name)
-        {
+        let commondir = read_record(
+            &git_dir.file,
+            std::ffi::OsStr::new("commondir"),
+            &git_dir.path.join("commondir"),
+            false,
+        )?;
+        match commondir {
+            Some(record) => resolve_common_dir(
+                &git_dir.file,
+                &git_dir.path,
+                &record.bytes,
+                "anchor commondir",
+            )?,
+            None => git_dir,
+        }
+    } else if stat_is_file(&dot_git_stat) {
+        let dot_git = read_record(
+            &worktree.file,
+            std::ffi::OsStr::new(".git"),
+            &dot_git_path,
+            true,
+        )?
+        .expect("required record");
+        let admin_path = parse_gitdir_record(&dot_git.bytes, "configured worktree .git")?;
+        let admin = open_validated_dir(&admin_path)
+            .map_err(|failure| Failure::new(DiscoveryReason::UnsafeAnchor, failure.detail))?;
+        let commondir = read_record(
+            &admin.file,
+            std::ffi::OsStr::new("commondir"),
+            &admin.path.join("commondir"),
+            true,
+        )?
+        .expect("required record");
+        let common = resolve_common_dir(
+            &admin.file,
+            &admin.path,
+            &commondir.bytes,
+            "configured commondir",
+        )?;
+        let expected_parent = common.path.join("worktrees");
+        if admin.path.parent() != Some(expected_parent.as_path()) {
             return Err(Failure::new(
                 DiscoveryReason::UnsafeAnchor,
                 format!(
                     "configured Git directory {} is not registered beneath {}",
-                    git_dir.display(),
-                    common.join("worktrees").display()
+                    admin.path.display(),
+                    expected_parent.display()
                 ),
             ));
         }
-        let backref = inputs::read_owned_file(&git_dir.join("gitdir"), MAX_ANCHOR_RECORD_BYTES)
-            .map_err(|error| {
-                Failure::new(
-                    DiscoveryReason::UnsafeAnchor,
-                    format!("cannot read {}: {error}", git_dir.join("gitdir").display()),
-                )
-            })?
-            .1;
-        let backref = parse_admin_gitdir_record(&backref, "configured admin gitdir")?;
-        let backref = fs::canonicalize(&backref).map_err(|error| {
-            Failure::new(
-                DiscoveryReason::UnsafeAnchor,
-                format!(
-                    "cannot resolve configured admin backlink {}: {error}",
-                    backref.display()
-                ),
-            )
-        })?;
-        let dot_git_canonical = fs::canonicalize(&dot_git).map_err(|error| {
-            Failure::new(
-                DiscoveryReason::UnsafeAnchor,
-                format!("cannot resolve {}: {error}", dot_git.display()),
-            )
-        })?;
-        if backref != dot_git_canonical {
+        let backref = read_record(
+            &admin.file,
+            std::ffi::OsStr::new("gitdir"),
+            &admin.path.join("gitdir"),
+            true,
+        )?
+        .expect("required record");
+        let backref = parse_admin_gitdir_record(&backref.bytes, "configured admin gitdir")?;
+        let (backref_parent, backref_name) = split_file_path(&backref, "configured admin gitdir")?;
+        if backref_name != std::ffi::OsStr::new(".git") {
             return Err(Failure::new(
                 DiscoveryReason::UnsafeAnchor,
                 format!(
-                    "configured worktree Git pointer {} does not bind back from {}",
-                    dot_git.display(),
-                    git_dir.display()
+                    "configured admin gitdir {} does not name a worktree .git file",
+                    backref.display()
+                ),
+            ));
+        }
+        let worktree_dir = open_validated_dir(&backref_parent)
+            .map_err(|failure| Failure::new(DiscoveryReason::UnsafeAnchor, failure.detail))?;
+        if worktree_dir.identity != worktree.identity || worktree_dir.path != worktree.path {
+            return Err(Failure::new(
+                DiscoveryReason::UnsafeAnchor,
+                format!(
+                    "configured admin gitdir {} does not bind this exact worktree",
+                    backref.display()
+                ),
+            ));
+        }
+        let rebound = read_record(
+            &worktree_dir.file,
+            std::ffi::OsStr::new(".git"),
+            &backref,
+            true,
+        )?
+        .expect("required record");
+        if rebound.identity != dot_git.identity {
+            return Err(Failure::new(
+                DiscoveryReason::UnsafeAnchor,
+                format!(
+                    "configured worktree .git {} changed while its admin record was read",
+                    dot_git_path.display()
                 ),
             ));
         }
         common
+    } else if stat_is_symlink(&dot_git_stat) {
+        return Err(Failure::new(
+            DiscoveryReason::UnsafeAnchor,
+            format!("{} is a symlink", dot_git_path.display()),
+        ));
     } else {
         return Err(Failure::new(
             DiscoveryReason::UnsafeAnchor,
             format!(
                 "{} is not a Git directory or pointer file",
-                dot_git.display()
+                dot_git_path.display()
             ),
         ));
     };
-    let common = inputs::trusted_directory(&common).map_err(|error| {
-        Failure::new(
-            DiscoveryReason::UnsafeAnchor,
-            format!(
-                "Git common directory {} is not trusted: {error}",
-                common.display()
-            ),
-        )
-    })?;
-    let common_fd = open_dir_path(&common)?;
-    let common_ident = check_directory(&common, &fstat_fd(common_fd.as_raw_fd())?)?;
+    let common = open_validated_dir(&common.path)
+        .map_err(|failure| Failure::new(DiscoveryReason::UnsafeAnchor, failure.detail))?;
     Ok(Some(Anchor {
-        common,
-        common_ident,
+        common: common.path,
+        common_ident: common.identity,
     }))
 }
 
 #[cfg(unix)]
-fn read_anchor_record(path: &Path) -> Result<Option<Vec<u8>>, Failure> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(Failure::new(
-                DiscoveryReason::UnsafeAnchor,
-                format!("cannot inspect {}: {error}", path.display()),
-            ));
-        }
-    }
-    match inputs::read_owned_file(path, MAX_ANCHOR_RECORD_BYTES) {
-        Ok((_, bytes)) => Ok(Some(bytes)),
-        Err(error) => Err(Failure::new(
-            DiscoveryReason::UnsafeAnchor,
-            format!("cannot read {}: {error}", path.display()),
-        )),
-    }
-}
-
-#[cfg(unix)]
 impl Candidate {
+    /// The exact target directory identity admitted during discovery. Proof
+    /// captures and pre-mutation checks must resolve to this inode.
+    pub(super) fn target_identity(&self) -> (u64, u64) {
+        (self.binding.target_ident.dev, self.binding.target_ident.ino)
+    }
+
     /// Re-establish the complete registered binding through fresh anchored
     /// descriptors. A worktree/target that is simply gone is a benign
     /// skip; any changed identity or record is a refusal.
@@ -1405,28 +1360,20 @@ impl Candidate {
 fn recheck_binding(binding: &Binding) -> Result<(), Failure> {
     use std::os::fd::AsRawFd as _;
 
-    let common = inputs::trusted_directory(&binding.common).map_err(|error| {
-        Failure::new(
-            DiscoveryReason::LiveBindingMismatch,
-            format!(
-                "Git common directory {} is no longer trusted: {error}",
-                binding.common.display()
-            ),
-        )
-    })?;
-    if common != binding.common {
-        return Err(Failure::new(
-            DiscoveryReason::LiveBindingMismatch,
-            format!(
-                "Git common directory {} is aliased to {}",
-                binding.common.display(),
-                common.display()
-            ),
-        ));
-    }
-    let common_fd = open_dir_path(&binding.common)?;
-    if check_directory(&binding.common, &fstat_fd(common_fd.as_raw_fd())?)? != binding.common_ident
-    {
+    let common = match open_validated_dir(&binding.common) {
+        Ok(dir) => dir,
+        Err(failure) if failure.reason == DiscoveryReason::Prunable => {
+            return Err(Failure::new(
+                DiscoveryReason::Disappeared,
+                format!(
+                    "Git common directory {} disappeared",
+                    binding.common.display()
+                ),
+            ));
+        }
+        Err(failure) => return Err(failure),
+    };
+    if common.identity != binding.common_ident || common.path != binding.common {
         return Err(Failure::new(
             DiscoveryReason::LiveBindingMismatch,
             format!(
@@ -1435,7 +1382,7 @@ fn recheck_binding(binding: &Binding) -> Result<(), Failure> {
             ),
         ));
     }
-    let worktrees = match open_dir_at(common_fd.as_raw_fd(), std::ffi::OsStr::new("worktrees")) {
+    let worktrees = match open_dir_at(common.file.as_raw_fd(), std::ffi::OsStr::new("worktrees")) {
         Ok(dir) => dir,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(Failure::new(
@@ -1476,7 +1423,8 @@ fn recheck_binding(binding: &Binding) -> Result<(), Failure> {
             ));
         }
     };
-    if check_directory(&binding.admin, &fstat_fd(admin_fd.as_raw_fd())?)? != binding.admin_ident {
+    let admin_ident = check_directory(&binding.admin, &fstat_fd(admin_fd.as_raw_fd())?)?;
+    if admin_ident != binding.admin_ident {
         return Err(Failure::new(
             DiscoveryReason::LiveBindingMismatch,
             format!("admin record {} was replaced", binding.admin.display()),
@@ -1495,6 +1443,22 @@ fn recheck_binding(binding: &Binding) -> Result<(), Failure> {
             format!(
                 "admin commondir {} changed",
                 binding.admin.join("commondir").display()
+            ),
+        ));
+    }
+    let resolved_common = resolve_common_dir(
+        &admin_fd,
+        &binding.admin,
+        &commondir.bytes,
+        "admin commondir",
+    )?;
+    if resolved_common.path != binding.common || resolved_common.identity != binding.common_ident {
+        return Err(Failure::new(
+            DiscoveryReason::LiveBindingMismatch,
+            format!(
+                "admin commondir {} no longer names {}",
+                binding.admin.join("commondir").display(),
+                binding.common.display()
             ),
         ));
     }
@@ -1524,10 +1488,20 @@ fn recheck_binding(binding: &Binding) -> Result<(), Failure> {
             format!("Git worktree {} became locked", binding.worktree.display()),
         ));
     }
-
-    let worktree_metadata = match fs::symlink_metadata(&binding.worktree) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+    let worktree_dot_git = parse_admin_gitdir_record(&gitdir.bytes, "admin gitdir")?;
+    let (worktree_path, dot_git_name) = split_file_path(&worktree_dot_git, "admin gitdir")?;
+    if dot_git_name != std::ffi::OsStr::new(".git") {
+        return Err(Failure::new(
+            DiscoveryReason::LiveBindingMismatch,
+            format!(
+                "admin gitdir {} does not name a worktree .git file",
+                binding.admin.join("gitdir").display()
+            ),
+        ));
+    }
+    let worktree = match open_validated_dir(&worktree_path) {
+        Ok(dir) => dir,
+        Err(failure) if failure.reason == DiscoveryReason::Prunable => {
             return Err(Failure::new(
                 DiscoveryReason::Disappeared,
                 format!(
@@ -1536,31 +1510,16 @@ fn recheck_binding(binding: &Binding) -> Result<(), Failure> {
                 ),
             ));
         }
-        Err(error) => {
-            return Err(Failure::new(
-                DiscoveryReason::UnsafePath,
-                format!(
-                    "cannot inspect worktree {}: {error}",
-                    binding.worktree.display()
-                ),
-            ));
-        }
+        Err(failure) => return Err(failure),
     };
-    if !worktree_metadata.is_dir() || worktree_metadata.file_type().is_symlink() {
-        return Err(Failure::new(
-            DiscoveryReason::LiveBindingMismatch,
-            format!("worktree {} changed type", binding.worktree.display()),
-        ));
-    }
-    if check_metadata_directory(&binding.worktree, &worktree_metadata)? != binding.worktree_ident {
+    if worktree.identity != binding.worktree_ident || worktree.path != binding.worktree {
         return Err(Failure::new(
             DiscoveryReason::LiveBindingMismatch,
             format!("worktree {} was replaced", binding.worktree.display()),
         ));
     }
-    let worktree_fd = open_dir_path(&binding.worktree)?;
     let dot_git = match read_record(
-        &worktree_fd,
+        &worktree.file,
         std::ffi::OsStr::new(".git"),
         &binding.worktree.join(".git"),
         true,
@@ -1586,9 +1545,33 @@ fn recheck_binding(binding: &Binding) -> Result<(), Failure> {
             ),
         ));
     }
-
-    let target_metadata = match fs::symlink_metadata(&binding.target) {
-        Ok(metadata) => metadata,
+    let backref = parse_gitdir_record(&dot_git.bytes, "worktree .git")?;
+    let backref_dir = match open_validated_dir(&backref) {
+        Ok(dir) => dir,
+        Err(failure) if failure.reason == DiscoveryReason::Prunable => {
+            return Err(Failure::new(
+                DiscoveryReason::LiveBindingMismatch,
+                format!(
+                    "worktree .git {} names missing admin record {}",
+                    binding.worktree.join(".git").display(),
+                    backref.display()
+                ),
+            ));
+        }
+        Err(failure) => return Err(failure),
+    };
+    if backref_dir.identity != binding.admin_ident || backref_dir.path != binding.admin {
+        return Err(Failure::new(
+            DiscoveryReason::LiveBindingMismatch,
+            format!(
+                "worktree .git {} no longer binds {}",
+                binding.worktree.join(".git").display(),
+                binding.admin.display()
+            ),
+        ));
+    }
+    let target = match open_dir_at(worktree.file.as_raw_fd(), std::ffi::OsStr::new("target")) {
+        Ok(dir) => dir,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(Failure::new(
                 DiscoveryReason::Disappeared,
@@ -1599,19 +1582,14 @@ fn recheck_binding(binding: &Binding) -> Result<(), Failure> {
             return Err(Failure::new(
                 DiscoveryReason::UnsafePath,
                 format!(
-                    "cannot inspect target {}: {error}",
+                    "cannot reopen target {} without following links: {error}",
                     binding.target.display()
                 ),
             ));
         }
     };
-    if !target_metadata.is_dir() || target_metadata.file_type().is_symlink() {
-        return Err(Failure::new(
-            DiscoveryReason::LiveBindingMismatch,
-            format!("target {} changed type", binding.target.display()),
-        ));
-    }
-    if check_metadata_directory(&binding.target, &target_metadata)? != binding.target_ident {
+    let target_ident = check_directory(&binding.target, &fstat_fd(target.as_raw_fd())?)?;
+    if target_ident != binding.target_ident {
         return Err(Failure::new(
             DiscoveryReason::LiveBindingMismatch,
             format!("target {} was replaced", binding.target.display()),
@@ -1799,80 +1777,6 @@ fn parse_admin_gitdir_record(bytes: &[u8], role: &str) -> Result<PathBuf, Failur
 /// Strict one-line `commondir` record. Git writes a relative record such as
 /// `../..`; absolute records are used when the common directory is separate.
 #[cfg(unix)]
-fn resolve_common_record(bytes: &[u8], base: &Path, role: &str) -> Result<PathBuf, Failure> {
-    let text = std::str::from_utf8(bytes).map_err(|_| {
-        Failure::new(
-            DiscoveryReason::InvalidGitRecord,
-            format!("{role} is not valid UTF-8"),
-        )
-    })?;
-    let line = text.strip_suffix('\n').ok_or_else(|| {
-        Failure::new(
-            DiscoveryReason::InvalidGitRecord,
-            format!("{role} does not end with exactly one newline"),
-        )
-    })?;
-    if line.is_empty() || line.contains('\n') || line.contains('\r') || line.contains('\0') {
-        return Err(Failure::new(
-            DiscoveryReason::InvalidGitRecord,
-            format!("{role} is not one non-empty line"),
-        ));
-    }
-    let raw = Path::new(line);
-    let joined = if raw.is_absolute() {
-        raw.to_path_buf()
-    } else {
-        base.join(raw)
-    };
-    let normalized = lexical_normalize(&joined).ok_or_else(|| {
-        Failure::new(
-            DiscoveryReason::InvalidGitRecord,
-            format!("{role} escapes its base directory"),
-        )
-    })?;
-    let canonical = fs::canonicalize(&normalized).map_err(|error| {
-        Failure::new(
-            DiscoveryReason::InvalidGitRecord,
-            format!("cannot resolve {role} {}: {error}", normalized.display()),
-        )
-    })?;
-    if canonical != normalized {
-        return Err(Failure::new(
-            DiscoveryReason::InvalidGitRecord,
-            format!(
-                "{role} {} is not a canonical real directory",
-                normalized.display()
-            ),
-        ));
-    }
-    Ok(canonical)
-}
-
-#[cfg(unix)]
-fn lexical_normalize(path: &Path) -> Option<PathBuf> {
-    use std::path::Component;
-
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::RootDir => normalized.push("/"),
-            Component::CurDir => {}
-            Component::Normal(name) => normalized.push(name),
-            Component::ParentDir => {
-                if !normalized.pop() {
-                    return None;
-                }
-                if normalized.as_os_str().is_empty() {
-                    normalized.push("/");
-                }
-            }
-            Component::Prefix(_) => return None,
-        }
-    }
-    Some(normalized)
-}
-
-#[cfg(unix)]
 fn validated_absolute(raw: &str, role: &str) -> Result<PathBuf, Failure> {
     use std::path::Component;
 
@@ -2041,6 +1945,8 @@ const S_IFREG_BITS: u32 = libc::S_IFREG as u32;
 #[cfg(all(unix, target_os = "macos"))]
 const S_IFDIR_BITS: u32 = libc::S_IFDIR as u32;
 #[cfg(all(unix, target_os = "macos"))]
+const S_IFLNK_BITS: u32 = libc::S_IFLNK as u32;
+#[cfg(all(unix, target_os = "macos"))]
 const S_ISVTX_BIT: u32 = libc::S_ISVTX as u32;
 #[cfg(all(unix, not(target_os = "macos")))]
 const S_IFMT_BITS: u32 = libc::S_IFMT;
@@ -2048,6 +1954,8 @@ const S_IFMT_BITS: u32 = libc::S_IFMT;
 const S_IFREG_BITS: u32 = libc::S_IFREG;
 #[cfg(all(unix, not(target_os = "macos")))]
 const S_IFDIR_BITS: u32 = libc::S_IFDIR;
+#[cfg(all(unix, not(target_os = "macos")))]
+const S_IFLNK_BITS: u32 = libc::S_IFLNK;
 #[cfg(all(unix, not(target_os = "macos")))]
 const S_ISVTX_BIT: u32 = libc::S_ISVTX;
 
@@ -2146,6 +2054,223 @@ fn check_directory(path: &Path, stat: &libc::stat) -> Result<DirIdentity, Failur
         dev: stat_dev(stat),
         ino: stat_ino(stat),
     })
+}
+
+/// One directory opened and validated without following any symlink component.
+#[cfg(unix)]
+struct OpenedDir {
+    file: fs::File,
+    path: PathBuf,
+    identity: DirIdentity,
+}
+
+/// Open an absolute directory path from `/` one no-follow component at a
+/// time. Every intermediate directory gets the same owner/mode/ACL check the
+/// inputs trust walk applies, but a symlink component is refused rather than
+/// canonicalized away. `..` is resolved as the kernel parent of the currently
+/// held directory, never through a pathname alias.
+#[cfg(unix)]
+fn open_validated_dir(path: &Path) -> Result<OpenedDir, Failure> {
+    use std::os::fd::AsRawFd as _;
+    use std::path::Component;
+
+    if !path.is_absolute() {
+        return Err(Failure::new(
+            DiscoveryReason::InvalidGitRecord,
+            format!("directory {} is not absolute", path.display()),
+        ));
+    }
+    let mut file = open_dir_path(Path::new("/"))?;
+    let mut current = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                if !current.pop() {
+                    return Err(Failure::new(
+                        DiscoveryReason::InvalidGitRecord,
+                        format!("directory {} escapes the filesystem root", path.display()),
+                    ));
+                }
+                file =
+                    open_dir_at(file.as_raw_fd(), std::ffi::OsStr::new("..")).map_err(|error| {
+                        Failure::new(
+                            DiscoveryReason::UnsafePath,
+                            format!(
+                                "cannot traverse parent of {} without following links: {error}",
+                                current.display()
+                            ),
+                        )
+                    })?;
+                check_directory(&current, &fstat_fd(file.as_raw_fd())?)?;
+            }
+            Component::Normal(name) => {
+                current.push(name);
+                file = match open_dir_at(file.as_raw_fd(), name) {
+                    Ok(child) => child,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(Failure::new(
+                            DiscoveryReason::Prunable,
+                            format!("directory {} is missing", current.display()),
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(Failure::new(
+                            DiscoveryReason::UnsafePath,
+                            format!(
+                                "directory {} is not a symlink-free directory: {error}",
+                                current.display()
+                            ),
+                        ));
+                    }
+                };
+                check_directory(&current, &fstat_fd(file.as_raw_fd())?)?;
+            }
+            Component::Prefix(_) => {
+                return Err(Failure::new(
+                    DiscoveryReason::InvalidGitRecord,
+                    format!("directory {} has an unsupported prefix", path.display()),
+                ));
+            }
+        }
+    }
+    let identity = check_directory(&current, &fstat_fd(file.as_raw_fd())?)?;
+    Ok(OpenedDir {
+        file,
+        path: current,
+        identity,
+    })
+}
+
+/// Resolve a strict one-line `commondir` record from an already-held directory
+/// descriptor. Relative records are walked component by component with
+/// `openat`; a symlink component is refused instead of canonicalized.
+#[cfg(unix)]
+fn resolve_common_dir(
+    base: &fs::File,
+    base_path: &Path,
+    bytes: &[u8],
+    role: &str,
+) -> Result<OpenedDir, Failure> {
+    use std::os::fd::AsRawFd as _;
+    use std::path::Component;
+
+    let line = single_record_line(bytes, role)?;
+    if line.is_empty() {
+        return Err(Failure::new(
+            DiscoveryReason::InvalidGitRecord,
+            format!("{role} is empty"),
+        ));
+    }
+    let raw = Path::new(line);
+    if raw.is_absolute() {
+        return open_validated_dir(raw);
+    }
+    let mut file = base.try_clone().map_err(|error| {
+        Failure::new(
+            DiscoveryReason::UnsafeGitRecord,
+            format!("cannot duplicate held directory for {role}: {error}"),
+        )
+    })?;
+    let mut current = base_path.to_path_buf();
+    for component in raw.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !current.pop() {
+                    return Err(Failure::new(
+                        DiscoveryReason::InvalidGitRecord,
+                        format!("{role} escapes the filesystem root"),
+                    ));
+                }
+                file =
+                    open_dir_at(file.as_raw_fd(), std::ffi::OsStr::new("..")).map_err(|error| {
+                        Failure::new(
+                            DiscoveryReason::InvalidGitRecord,
+                            format!("cannot traverse {role} parent: {error}"),
+                        )
+                    })?;
+                check_directory(&current, &fstat_fd(file.as_raw_fd())?)?;
+            }
+            Component::Normal(name) => {
+                current.push(name);
+                file = match open_dir_at(file.as_raw_fd(), name) {
+                    Ok(child) => child,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(Failure::new(
+                            DiscoveryReason::InvalidGitRecord,
+                            format!("{role} directory {} is missing", current.display()),
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(Failure::new(
+                            DiscoveryReason::UnsafeGitRecord,
+                            format!(
+                                "{role} component {} is not symlink-free: {error}",
+                                current.display()
+                            ),
+                        ));
+                    }
+                };
+                check_directory(&current, &fstat_fd(file.as_raw_fd())?)?;
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(Failure::new(
+                    DiscoveryReason::InvalidGitRecord,
+                    format!("{role} is not a relative or absolute directory path"),
+                ));
+            }
+        }
+    }
+    let identity = check_directory(&current, &fstat_fd(file.as_raw_fd())?)?;
+    Ok(OpenedDir {
+        file,
+        path: current,
+        identity,
+    })
+}
+
+#[cfg(unix)]
+fn stat_is_file(stat: &libc::stat) -> bool {
+    (stat_mode(stat) & S_IFMT_BITS) == S_IFREG_BITS
+}
+
+#[cfg(unix)]
+fn stat_is_symlink(stat: &libc::stat) -> bool {
+    (stat_mode(stat) & S_IFMT_BITS) == S_IFLNK_BITS
+}
+
+#[cfg(unix)]
+fn split_file_path(path: &Path, role: &str) -> Result<(PathBuf, OsString), Failure> {
+    let name = path.file_name().ok_or_else(|| {
+        Failure::new(
+            DiscoveryReason::InvalidGitRecord,
+            format!("{role} {} has no basename", path.display()),
+        )
+    })?;
+    let parent = path.parent().ok_or_else(|| {
+        Failure::new(
+            DiscoveryReason::InvalidGitRecord,
+            format!("{role} {} has no parent", path.display()),
+        )
+    })?;
+    Ok((parent.to_path_buf(), name.to_os_string()))
+}
+
+#[cfg(unix)]
+fn path_has_ancestor_identity(path: &Path, identity: (u64, u64)) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let mut current = path.parent();
+    while let Some(directory) = current {
+        if let Ok(metadata) = fs::metadata(directory)
+            && (metadata.dev(), metadata.ino()) == identity
+        {
+            return true;
+        }
+        current = directory.parent();
+    }
+    false
 }
 
 #[cfg(all(test, unix))]
@@ -2319,9 +2444,16 @@ mod tests {
         let root = fs::canonicalize(dir.path()).unwrap();
         let base = root.join("repo/.git/worktrees/admin");
         fs::create_dir_all(&base).unwrap();
+        let fd = open_dir_path(&base).unwrap();
+        let resolved = resolve_common_dir(&fd, &base, b"../..\n", "commondir").unwrap();
+        assert_eq!(resolved.path, root.join("repo/.git"));
         assert_eq!(
-            resolve_common_record(b"../..\n", &base, "commondir").unwrap(),
-            root.join("repo/.git")
+            resolved.identity,
+            check_directory(
+                &resolved.path,
+                &fstat_fd(std::os::fd::AsRawFd::as_raw_fd(&resolved.file)).unwrap()
+            )
+            .unwrap()
         );
         for bytes in [
             b"".as_slice(),
@@ -2332,7 +2464,7 @@ mod tests {
             b"/repo/../elsewhere\n",
         ] {
             assert!(
-                resolve_common_record(bytes, &base, "commondir").is_err(),
+                resolve_common_dir(&fd, &base, bytes, "commondir").is_err(),
                 "accepted {bytes:?}"
             );
         }
@@ -2345,7 +2477,7 @@ mod tests {
         let repo = FakeRepo::new(&root);
         let built = repo.add(&root, "built", true);
         let (inputs, inputs_path) = repo.inputs(&root);
-        let mut planned = plan(&inputs, &inputs_path).unwrap();
+        let mut planned = plan(&inputs, &inputs_path);
         assert_eq!(planned.candidates().count(), 1);
         let (audit, entry) = {
             let candidate = planned.candidates().next().unwrap();
@@ -2374,7 +2506,7 @@ mod tests {
         );
         let first = entry_for(&planned, &built.worktree).clone();
         assert_eq!(first.status, DiscoveryStatus::Maintained);
-        let second = plan(&inputs, &inputs_path).unwrap();
+        let second = plan(&inputs, &inputs_path);
         assert_eq!(
             second.candidates().next().unwrap().target.audit,
             audit,
@@ -2399,7 +2531,7 @@ mod tests {
         let unsafe_worktree = repo.add(&unsafe_parent, "unsafe", true);
 
         let (inputs, inputs_path) = repo.inputs(&root);
-        let mut planned = plan(&inputs, &inputs_path).unwrap();
+        let mut planned = plan(&inputs, &inputs_path);
         assert_eq!(planned.candidates().count(), 1);
         assert_eq!(
             planned.candidates().next().unwrap().target.worktree,
@@ -2460,7 +2592,7 @@ mod tests {
         };
         let inputs_path = root.join("inputs.json");
         write_inputs(&inputs_path, &inputs);
-        let planned = plan(&inputs, &inputs_path).unwrap();
+        let planned = plan(&inputs, &inputs_path);
         assert_eq!(planned.candidates().count(), 0);
         assert_eq!(planned.reports().len(), 0, "explicit priority is silent");
 
@@ -2473,7 +2605,7 @@ mod tests {
             audit: root.join("shared.jsonl"),
         }];
         write_inputs(&inputs_path, &inputs);
-        let planned = plan(&inputs, &inputs_path).unwrap();
+        let planned = plan(&inputs, &inputs_path);
         assert_eq!(planned.candidates().count(), 0);
         let report = entry_for(&planned, &linked.worktree);
         assert_eq!(report.status, DiscoveryStatus::Skipped);
@@ -2509,12 +2641,25 @@ mod tests {
         };
         let inputs_path = root.join("inputs.json");
         write_inputs(&inputs_path, &inputs);
-        let Err(conflict) = plan(&inputs, &inputs_path) else {
-            panic!("conflicting Cargo must fail closed before discovery");
-        };
+        let planned = plan(&inputs, &inputs_path);
+        assert_eq!(planned.candidates().count(), 0);
+        let report = planned
+            .reports()
+            .into_iter()
+            .find(|report| report.reason == Some(DiscoveryReason::ConflictingCargo))
+            .unwrap_or_else(|| {
+                panic!(
+                    "a same-repository Cargo conflict must refuse only that repository: {:?}",
+                    planned.reports()
+                )
+            });
+        assert_eq!(report.status, DiscoveryStatus::Refused);
         assert!(
-            conflict.to_string().contains("conflicting explicit Cargo"),
-            "{conflict}"
+            report
+                .detail
+                .as_deref()
+                .is_some_and(|detail| { detail.contains("conflicting Cargo binaries") }),
+            "{report:?}"
         );
     }
 
@@ -2526,7 +2671,7 @@ mod tests {
         let gone = repo.add(&root, "gone", true);
         let changed = repo.add(&root, "changed", true);
         let (inputs, inputs_path) = repo.inputs(&root);
-        let planned = plan(&inputs, &inputs_path).unwrap();
+        let planned = plan(&inputs, &inputs_path);
         let gone_candidate = planned
             .candidates()
             .find(|candidate| candidate.target.worktree == gone.worktree)
@@ -2572,7 +2717,7 @@ mod tests {
                 .as_str()[..AUDIT_DIGEST_HEX]
         ));
         fs::hard_link(&repo.audit, &derived).unwrap();
-        let planned = plan(&inputs, &inputs_path).unwrap();
+        let planned = plan(&inputs, &inputs_path);
         assert_eq!(planned.candidates().count(), 0);
         let report = entry_for(&planned, &built.worktree);
         assert_eq!(report.status, DiscoveryStatus::Refused);
@@ -2588,7 +2733,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let planned = plan(&inputs, &inputs_path).unwrap();
+        let planned = plan(&inputs, &inputs_path);
         assert_eq!(planned.candidates().count(), 0);
         let report = planned
             .reports()
@@ -2596,6 +2741,333 @@ mod tests {
             .find(|report| report.reason == Some(DiscoveryReason::GitRecordTooLarge))
             .unwrap_or_else(|| panic!("oversized record was not refused: {:?}", planned.reports()));
         assert_eq!(report.status, DiscoveryStatus::Refused);
+    }
+
+    #[test]
+    fn exact_configured_cargo_spelling_is_carried_to_discovered_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let repo = FakeRepo::new(&root);
+        let constructed = repo.add(&root, "built", true);
+        let alias = root.join("cargo-alias");
+        std::os::unix::fs::symlink(&repo.cargo, &alias).unwrap();
+        let inputs = MaintenanceInputs {
+            schema: crate::install::inputs::SCHEMA.to_owned(),
+            targets: vec![MaintenanceTarget {
+                worktree: repo.repo.clone(),
+                target: repo.repo.join("target"),
+                cargo: alias.clone(),
+                audit: repo.audit.clone(),
+            }],
+        };
+        let inputs_path = root.join("inputs.json");
+        write_inputs(&inputs_path, &inputs);
+        let planned = plan(&inputs, &inputs_path);
+        let candidate = planned.candidates().next().expect("candidate");
+        assert_eq!(candidate.target.worktree, constructed.worktree);
+        assert_eq!(
+            candidate.target.cargo, alias,
+            "discovery must pass the configured Cargo spelling through unchanged"
+        );
+    }
+
+    #[test]
+    fn one_repository_cargo_conflict_does_not_block_other_repos_or_explicit_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let first = FakeRepo::new(&root);
+        let linked = first.add(&root, "linked", true);
+        let second_root = root.join("second");
+        fs::create_dir(&second_root).unwrap();
+        let second = FakeRepo::new(&second_root);
+        let second_linked = second.add(&second_root, "linked", true);
+        let other_cargo = root.join("other-cargo");
+        fs::write(&other_cargo, "#!/bin/sh\n").unwrap();
+        set_mode(&other_cargo, 0o755);
+        let inputs = MaintenanceInputs {
+            schema: crate::install::inputs::SCHEMA.to_owned(),
+            targets: vec![
+                MaintenanceTarget {
+                    worktree: first.repo.clone(),
+                    target: first.repo.join("target"),
+                    cargo: first.cargo.clone(),
+                    audit: first.audit.clone(),
+                },
+                MaintenanceTarget {
+                    worktree: linked.worktree.clone(),
+                    target: linked.worktree.join("target"),
+                    cargo: other_cargo,
+                    audit: root.join("linked-audit.jsonl"),
+                },
+                MaintenanceTarget {
+                    worktree: second.repo.clone(),
+                    target: second.repo.join("target"),
+                    cargo: second.cargo.clone(),
+                    audit: second.audit.clone(),
+                },
+            ],
+        };
+        let inputs_path = root.join("inputs.json");
+        write_inputs(&inputs_path, &inputs);
+        let planned = plan(&inputs, &inputs_path);
+        assert_eq!(
+            planned.candidates().count(),
+            1,
+            "the unaffected repository must still be discovered: {:?}",
+            planned.reports()
+        );
+        assert_eq!(
+            planned.candidates().next().unwrap().target.worktree,
+            second_linked.worktree
+        );
+        let refusal = planned
+            .reports()
+            .into_iter()
+            .find(|report| report.reason == Some(DiscoveryReason::ConflictingCargo))
+            .expect("first repository Cargo conflict refusal");
+        assert_eq!(refusal.status, DiscoveryStatus::Refused);
+    }
+
+    #[test]
+    fn git_pointer_ancestry_symlinks_and_relative_commondirs_are_strict() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let repo = FakeRepo::new(&root);
+        let built = repo.add(&root, "built", true);
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&built.worktree, &alias).unwrap();
+        fs::write(
+            built.admin.join("gitdir"),
+            format!("{}\n", alias.join(".git").display()),
+        )
+        .unwrap();
+        let (inputs, inputs_path) = repo.inputs(&root);
+        let planned = plan(&inputs, &inputs_path);
+        assert_eq!(planned.candidates().count(), 0);
+        let report = planned
+            .reports()
+            .into_iter()
+            .find(|report| report.worktree.as_deref() == Some(alias.as_path()))
+            .or_else(|| {
+                planned
+                    .reports()
+                    .into_iter()
+                    .find(|report| report.status == DiscoveryStatus::Refused)
+            })
+            .expect("symlinked pointer ancestry refusal");
+        assert_eq!(report.status, DiscoveryStatus::Refused);
+        assert_eq!(report.reason, Some(DiscoveryReason::UnsafePath));
+
+        // A commondir record through a symlinked absolute alias is equally
+        // refused instead of being canonicalized back to the real .git.
+        fs::write(
+            built.admin.join("gitdir"),
+            format!("{}\n", built.worktree.join(".git").display()),
+        )
+        .unwrap();
+        let git_alias = root.join("git-alias");
+        std::os::unix::fs::symlink(repo.repo.join(".git"), &git_alias).unwrap();
+        fs::write(
+            built.admin.join("commondir"),
+            format!("{}\n", git_alias.display()),
+        )
+        .unwrap();
+        let planned = plan(&inputs, &inputs_path);
+        assert_eq!(planned.candidates().count(), 0);
+        assert!(
+            planned
+                .reports()
+                .iter()
+                .any(|report| report.status == DiscoveryStatus::Refused),
+            "symlinked commondir ancestry must be refused: {:?}",
+            planned.reports()
+        );
+    }
+
+    #[test]
+    fn run_wide_audit_reservation_sees_other_repositories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let first = FakeRepo::new(&root);
+        let first_linked = first.add(&root, "first-linked", true);
+        let second_root = root.join("second");
+        fs::create_dir(&second_root).unwrap();
+        let second = FakeRepo::new(&second_root);
+        let second_linked = second.add(&second_root, "second-linked", true);
+        let inputs = MaintenanceInputs {
+            schema: crate::install::inputs::SCHEMA.to_owned(),
+            targets: vec![
+                MaintenanceTarget {
+                    worktree: first.repo.clone(),
+                    target: first.repo.join("target"),
+                    cargo: first.cargo.clone(),
+                    // The first repository's derived audit lands inside the
+                    // second repository's discovered worktree.
+                    audit: second_linked.worktree.join("audit.jsonl"),
+                },
+                MaintenanceTarget {
+                    worktree: second.repo.clone(),
+                    target: second.repo.join("target"),
+                    cargo: second.cargo.clone(),
+                    audit: second.audit.clone(),
+                },
+            ],
+        };
+        let inputs_path = root.join("inputs.json");
+        write_inputs(&inputs_path, &inputs);
+        let planned = plan(&inputs, &inputs_path);
+        assert_eq!(
+            planned.candidates().count(),
+            1,
+            "only the repository whose audit stays outside every tree may proceed: {:?}",
+            planned.reports()
+        );
+        assert_eq!(
+            planned.candidates().next().unwrap().target.worktree,
+            second_linked.worktree
+        );
+        let refused = planned
+            .reports()
+            .into_iter()
+            .find(|report| report.worktree.as_deref() == Some(first_linked.worktree.as_path()))
+            .expect("first repository audit refusal");
+        assert_eq!(refused.status, DiscoveryStatus::Refused);
+        assert_eq!(refused.reason, Some(DiscoveryReason::AuditCollision));
+    }
+
+    #[test]
+    fn alias_reservation_uses_identity_and_fails_closed_for_ambiguous_unicode() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let other = root.join("other");
+        fs::create_dir(&other).unwrap();
+        assert!(aliases(&root.join("é.jsonl"), &root.join("e\u{301}.jsonl")));
+        assert!(aliases(
+            &root.join("Audit.JSONL"),
+            &root.join("audit.jsonl")
+        ));
+        assert!(!aliases(&root.join("one.jsonl"), &root.join("two.jsonl")));
+        assert!(!aliases(&root.join("one.jsonl"), &other.join("one.jsonl")));
+        let existing = root.join("existing.jsonl");
+        fs::write(&existing, b"{}\n").unwrap();
+        let hardlink = root.join("hardlink.jsonl");
+        fs::hard_link(&existing, &hardlink).unwrap();
+        assert!(aliases(&existing, &hardlink));
+    }
+
+    #[test]
+    fn explicit_target_identity_wins_even_through_a_filesystem_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let repo = FakeRepo::new(&root);
+        let linked = repo.add(&root, "linked", true);
+        let target_alias = root.join("target-alias");
+        std::os::unix::fs::symlink(linked.worktree.join("target"), &target_alias).unwrap();
+        let inputs = MaintenanceInputs {
+            schema: crate::install::inputs::SCHEMA.to_owned(),
+            targets: vec![MaintenanceTarget {
+                worktree: repo.repo.clone(),
+                target: target_alias,
+                cargo: repo.cargo.clone(),
+                audit: repo.audit.clone(),
+            }],
+        };
+        let inputs_path = root.join("inputs.json");
+        write_inputs(&inputs_path, &inputs);
+        let planned = plan(&inputs, &inputs_path);
+        assert_eq!(
+            planned.candidates().count(),
+            0,
+            "the explicit target identity must win: {:?}",
+            planned.reports()
+        );
+        let report = planned
+            .reports()
+            .into_iter()
+            .find(|report| report.reason == Some(DiscoveryReason::DuplicateTarget))
+            .expect("identity-based duplicate target skip");
+        assert_eq!(report.status, DiscoveryStatus::Skipped);
+
+        // On a case-insensitive APFS fixture the same target reached through a
+        // different case is still the same inode.
+        let case_alias = linked.worktree.join("TaRgEt");
+        if fs::metadata(&case_alias).is_ok() {
+            let inputs = MaintenanceInputs {
+                schema: crate::install::inputs::SCHEMA.to_owned(),
+                targets: vec![MaintenanceTarget {
+                    worktree: repo.repo.clone(),
+                    target: case_alias,
+                    cargo: repo.cargo.clone(),
+                    audit: root.join("case-audit.jsonl"),
+                }],
+            };
+            let inputs_path = root.join("case-inputs.json");
+            write_inputs(&inputs_path, &inputs);
+            let planned = plan(&inputs, &inputs_path);
+            assert_eq!(planned.candidates().count(), 0);
+            assert!(
+                planned
+                    .reports()
+                    .iter()
+                    .any(|report| report.reason == Some(DiscoveryReason::DuplicateTarget)),
+                "{:?}",
+                planned.reports()
+            );
+        }
+    }
+
+    #[test]
+    fn proof_capture_refuses_a_replacement_instead_of_rebaselining() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let expected = fs::metadata(&root).unwrap();
+        let expected = {
+            use std::os::unix::fs::MetadataExt as _;
+            (expected.dev(), expected.ino())
+        };
+        let replacement_parent = root.join("replacement-parent");
+        fs::create_dir(&replacement_parent).unwrap();
+        let replacement = replacement_parent.join("target");
+        fs::create_dir(&replacement).unwrap();
+        assert!(
+            super::super::proof::Snapshot::capture_expecting(
+                std::slice::from_ref(&replacement),
+                Some(expected),
+            )
+            .is_err(),
+            "a different inode must not be accepted as the expected proof root"
+        );
+    }
+
+    #[test]
+    fn pre_mutation_disappearance_is_an_individual_skip() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let repo = FakeRepo::new(&root);
+        let built = repo.add(&root, "built", true);
+        let (inputs, inputs_path) = repo.inputs(&root);
+        let planned = plan(&inputs, &inputs_path);
+        let candidate = planned.candidates().next().expect("candidate");
+        fs::remove_dir_all(&built.worktree).unwrap();
+        let expected = super::super::ExpectedTarget::new(candidate);
+        let mut guard = None;
+        let run = super::super::maintain_target(
+            Path::new("/bin/false"),
+            &candidate.target,
+            &[],
+            &mut guard,
+            &mut std::io::sink(),
+            false,
+            Some(&expected),
+        )
+        .expect("pre-mutation skip must not be a maintenance error");
+        match run {
+            super::super::TargetRun::Skipped {
+                reason: DiscoveryReason::Disappeared,
+                ..
+            } => {}
+            _ => panic!("a removed worktree must be a per-target disappeared skip"),
+        }
     }
 
     #[test]
@@ -2683,7 +3155,7 @@ mod tests {
         };
         let inputs_path = root.join("inputs.json");
         write_inputs(&inputs_path, &inputs);
-        let mut planned = plan(&inputs, &inputs_path).unwrap();
+        let mut planned = plan(&inputs, &inputs_path);
         assert_eq!(planned.candidates().count(), 1);
         let (worktree, entry) = {
             let candidate = planned.candidates().next().unwrap();
