@@ -893,6 +893,14 @@ fn run_maintain(args: &Args) -> ExitCode {
         eprintln!("ferun maintain: internal arguments are incomplete");
         return ExitCode::from(2);
     };
+    // The scheduled contract has no --json flag. On macOS its ordinary path
+    // keeps both streams to one compact summary and publishes the complete
+    // report privately. An explicit manual `--json` keeps the complete report
+    // on stdout, and Linux keeps its existing full-stdout behavior.
+    #[cfg(target_os = "macos")]
+    if !args.json {
+        return run_maintain_default(inputs);
+    }
     // The scheduled contract has no --json flag; maintenance always emits its
     // single versioned JSON object on stdout. --json is accepted for surface
     // consistency and never changes the output.
@@ -909,6 +917,30 @@ fn run_maintain(args: &Args) -> ExitCode {
         },
         Err(error) => {
             eprintln!("ferun maintain: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Default macOS maintain output: one compact summary on stdout, complete report
+/// in the private report directory, one failure summary on stderr.
+#[cfg(target_os = "macos")]
+fn run_maintain_default(inputs: &std::path::Path) -> ExitCode {
+    let home = home_directory();
+    match crate::install::run_maintenance_with_report_home(
+        inputs,
+        home.as_deref().map_err(String::as_str),
+    ) {
+        Ok(published) => {
+            println!("{}", crate::install::maintenance_summary_line(&published));
+            if published.report.has_refusals() {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(error) => {
+            eprintln!("{}", crate::install::failure_summary_line(&error));
             ExitCode::from(1)
         }
     }
