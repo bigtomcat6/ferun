@@ -1429,12 +1429,26 @@ mod tests {
         ] {
             fs::write(target.join("debug/deps").join(name), vec![7; 32 * 1024]).unwrap();
         }
-        assert_eq!(run(&resolved, &config, false, None).totals.planned.items, 1);
+        let preview = run(&resolved, &config, false, None);
+        assert!(
+            preview
+                .layouts
+                .iter()
+                .any(|layout| layout.path == target.join("debug")),
+            "{preview:#?}"
+        );
         let nested = target.join("flycheck");
         fs::create_dir_all(nested.join("debug")).unwrap();
         fs::write(nested.join("CACHEDIR.TAG"), TAG).unwrap();
         fs::write(nested.join("debug/.cargo-lock"), b"").unwrap();
         let report = run(&resolved, &config, false, None);
+        assert!(
+            report
+                .layouts
+                .iter()
+                .all(|layout| layout.path != target.join("debug")),
+            "{report:#?}"
+        );
         assert_eq!(report.totals.planned.items, 0, "{report:#?}");
     }
 

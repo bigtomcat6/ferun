@@ -1023,6 +1023,7 @@ pub(crate) fn run_g4_with_held(
 struct GcRefusal {
     reason: RefusalReason,
     detail: String,
+    bound_profile_drift: bool,
 }
 
 impl std::fmt::Display for GcRefusal {
@@ -1036,6 +1037,14 @@ impl GcRefusal {
         Self {
             reason,
             detail: detail.into(),
+            bound_profile_drift: false,
+        }
+    }
+
+    fn bound_profile_drift(reason: RefusalReason, detail: String) -> Self {
+        Self {
+            bound_profile_drift: true,
+            ..Self::new(reason, detail)
         }
     }
 }
@@ -1661,7 +1670,7 @@ fn validate_fresh_held_inventory_after_removals(
     }
     for profile_path in expected.keys() {
         if !fresh.contains_key(profile_path.as_path()) {
-            return Err(GcRefusal::new(
+            return Err(GcRefusal::bound_profile_drift(
                 RefusalReason::ScopeMismatch,
                 format!(
                     "fresh inventory no longer names the held profile {}",
@@ -1707,8 +1716,8 @@ fn validate_fresh_held_inventory_after_removals(
             ));
         }
         let identity = DirectoryIdentity::of_dir(&profile.path).map_err(|error| {
-            GcRefusal::new(
-                RefusalReason::ScopeMismatch,
+            GcRefusal::bound_profile_drift(
+                RefusalReason::ScopeProofUnavailable,
                 format!(
                     "cannot re-establish held profile identity for {}: {error}",
                     profile.path.display()
@@ -1716,7 +1725,7 @@ fn validate_fresh_held_inventory_after_removals(
             )
         })?;
         if identity != held.identity {
-            return Err(GcRefusal::new(
+            return Err(GcRefusal::bound_profile_drift(
                 RefusalReason::ScopeMismatch,
                 format!(
                     "held profile {} directory identity changed before planning",
@@ -3615,9 +3624,12 @@ fn compare_unfiltered_group_target(
     // split-marker change. This is distinct from ordinary G4 ineligibility.
     revalidate_bound_profiles(bound).map_err(BoundaryRefusal::trust)?;
     validate_fresh_held_inventory_after_removals(&full, bound, evacuated_profiles).map_err(
-        |refusal| match refusal.reason {
-            RefusalReason::ScopeMismatch => BoundaryRefusal::trust(refusal.detail),
-            _ => BoundaryRefusal::item(refusal.detail),
+        |refusal| {
+            if refusal.bound_profile_drift {
+                BoundaryRefusal::trust(refusal.detail)
+            } else {
+                BoundaryRefusal::item(refusal.detail)
+            }
         },
     )?;
     if let Some(evidence) = full.evidence.iter().find(|evidence| match evidence {
@@ -15085,7 +15097,8 @@ mod tests {
                 &cargo,
                 worktree,
                 Vec::new(),
-                crate::cargo_scope::EnvironmentSnapshot::observe(),
+                crate::cargo_scope::EnvironmentSnapshot::from_pairs(Vec::<(String, String)>::new())
+                    .unwrap(),
             )
             .unwrap();
             let input = TrustedGcScope {
