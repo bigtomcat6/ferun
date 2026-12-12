@@ -928,7 +928,7 @@ fn scoped_gc_serializes_partial_g4_and_ordinary_refusal_separately() {
             report["refusal"]["detail"]
                 .as_str()
                 .unwrap()
-                .contains("multiple profiles"),
+                .contains("Cargo metadata scope proof refused"),
             "{report:#?}"
         );
     };

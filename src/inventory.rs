@@ -1091,9 +1091,16 @@ fn discover_profile_seeds(
 
         // Tagged and profiled is not sufficient evidence of a Cargo target
         // triple. Keep the subtree for read-only census, but do not expose its
-        // profiles as mutation-safe and do not call it a triple.
-        discovery.read_only_nested.insert(child);
-        discovery.ambiguous_nesting = true;
+        // profiles as mutation-safe and do not call it a triple. Nested
+        // flycheck/rust-analyzer targets are a known benign artifact of IDE
+        // builds: they must never make the surrounding native target ambiguous,
+        // never be traversed for mutation or locked by ordinary GC, and must not
+        // reject an otherwise valid native profile. Other tagged nested roots stay
+        // ambiguous so a stray cache root cannot be silently ignored.
+        discovery.read_only_nested.insert(child.clone());
+        if !is_flycheck_or_rust_analyzer_target(&child) {
+            discovery.ambiguous_nesting = true;
+        }
     }
 
     discovery
@@ -1103,6 +1110,22 @@ fn discover_profile_seeds(
         .seeds
         .dedup_by(|left, right| left.path == right.path);
     discovery
+}
+
+/// Whether a nested tagged target is produced by rust-analyzer/flycheck
+/// and must be excluded from ordinary GC without poisoning the parent target.
+pub(crate) fn is_flycheck_or_rust_analyzer_target(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    name == "flycheck"
+        || name.starts_with("flycheck")
+        || name == "rust-analyzer"
+        || name == "rust_analyzer"
+        || name.starts_with("rust-analyzer")
+        || name.starts_with("rust_analyzer")
 }
 
 /// Recognizable Rust target triple spelling, useful for reporting only.

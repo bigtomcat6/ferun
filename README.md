@@ -214,16 +214,25 @@ legacy-only `.cargo-lock` (plus `.cargo-artifact-lock` when Cargo left one).
 Modern artifact trees and any complete three-lock set are report-only unless
 the caller supplies the explicit `gc --worktree WORKSPACE --cargo CARGO
 --apply` producer binding. Ordinary scoped GC requires the complete
-three-lock set for exactly one top-level profile, holds that exact set through
-one observed producer proof and every recheck, and never broadens the
-existing incremental-directory, modern-loose, quarantine, or legacy
-eligibility. The separate filesystem-only G4 phase, run independently on each
-validated target during maintenance, may bind all complete top-level profiles
-for the obsolete-rustc whole-group rule only; it does not run Cargo or use
-producer witnesses. Mixed legacy/modern scope vetoes the new group rule
-only; unknown, split, unreadable, symlinked, or report-only roots are left
-untouched. Excludes are honored. Symlinks are never followed by the scanner
-or the platform backends.
+three-lock set for every native top-level profile (for example `debug` and
+`release`), acquires each exact set in deterministic profile and Cargo lock
+order before any audit or target write, and holds all of them through one
+observed producer proof and every recheck. It never broadens the existing
+incremental-directory, modern-loose, quarantine, or legacy eligibility; each
+bound profile is planned independently under the same rules. Nested
+target-triple containers and nested flycheck/rust-analyzer targets are
+excluded from ordinary GC entirely: they are not traversed for mutation,
+reported as ordinary profiles, locked, or written, and their presence does not
+reject a valid native profile or hide an incomplete/changed native lock set.
+The separate filesystem-only G4 phase, run independently on each validated
+target during maintenance, uses the same all-profile binding and, in launchd
+maintenance, hands those exact held locks to ordinary GC without releasing or
+reacquiring them, so a busy or mismatched sibling cannot appear after G4 has
+written. G4 still does not run Cargo or use producer witnesses for its
+obsolete-rustc whole-group rule. Mixed legacy/modern scope vetoes the new
+group rule only; unknown, split, unreadable, symlinked, or report-only roots
+are left untouched. Excludes are honored. Symlinks are never followed by the
+scanner or the platform backends.
 
 Apply is additionally scoped before any planning or write. Every mutation root
 must be a direct, already-tagged Cargo target directory; project roots, profile
@@ -398,13 +407,16 @@ claim.
   targets are recognized and reported. Ordinary GC refuses modern mutation
   because reliable active build/target co-location is unproven. The explicit
   `--worktree`/`--cargo` binding may reclaim complete aged incremental
-  directories for its one bound modern profile, and may prune a loose
-  `.rcgu.o` only when that profile is a plain lib unit whose single rlib
+  directories for every bound native modern profile under one continuous
+  lock-first binding, and may prune a loose `.rcgu.o` only for the historic
+  single-profile case when that profile is a plain lib unit whose single rlib
   embeds the unique identical member, the object is a regular single-link
   Apple Mach-O object, and no managed loadable resolves it by direct N_OSO
   path. Scattered artifacts and healthy unit hashes remain report-only.
-  Legacy targets whose only lock evidence is the legacy-only `.cargo-lock`
-  may also have their complete, aged incremental cache directories reclaimed.
+  Target-triple containers and nested flycheck/rust-analyzer targets never
+  become ordinary mutation, lock, or audit subjects. Legacy targets whose
+  only lock evidence is the legacy-only `.cargo-lock` may also have their
+  complete, aged incremental cache directories reclaimed.
 * A split build directory (`CARGO_BUILD_BUILD_DIR`/`build-dir` with only
   `.cargo-build-lock`) is recognized but report-only. Cargo 1.91 and 1.100 use
   disjoint lock files in that directory, and Cargo 1.99 can leave all three

@@ -5,10 +5,13 @@
 //! which was already checked for ownership, regular-file shape, absolute
 //! normalized paths, uniqueness, and separation from every repository. For each
 //! validated target this module first applies the filesystem-only G4 rule, then
-//! proves the exact resulting mutation before trusting or starting ordinary GC.
-//! It re-executes the same running executable through
-//! the ordinary CLI, so GC/dedupe keep their exact locking, audit, refusal, and
-//! exit behavior. Maintenance never discovers Cargo, a worktree, a target, or an
+//! proves the exact resulting mutation before trusting ordinary GC. When G4
+//! acquired the complete native top-level profile binding, that exact held lock
+//! set is handed to ordinary GC in process, so zero-write admission is
+//! continuous across the G4 and ordinary phases. Positive-legacy and untrusted
+//! inputs keep the ordinary CLI child path, and dedupe still re-executes the
+//! same running executable, so their locking, audit, refusal, and exit behavior
+//! are unchanged. Maintenance never discovers Cargo, a worktree, a target, or an
 //! audit destination on its own.
 //!
 //! A non-zero ordinary command is never assumed benign from its prose. The
@@ -35,7 +38,10 @@ mod reports;
 
 use super::inputs::{InputsError, MaintenanceInputs, MaintenanceTarget};
 use crate::audit::AuditLog;
-use crate::report::{Command, CommandReport, REPORT_SCHEMA, RefusalReason, RefusalReport};
+use crate::gc::{GcOptions, HeldTarget, TrustedGcScope};
+use crate::report::{
+    Command, CommandReport, REPORT_SCHEMA, RefusalReason, RefusalReport, RunStatus,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::ffi::OsString;
@@ -826,6 +832,17 @@ fn run_executable_with(
         let before = capture_proof("g4", target, &root)?;
         // Resolve the original validated path through the same strict, direct
         // apply-root gate as ordinary GC, never through workspace discovery.
+        // G7: Acquire all complete top-level profile locks once via G4's
+        // binding, then reuse those held locks for ordinary GC. This ensures
+        // zero-write admission is held continuously across both phases so a
+        // busy/mismatched sibling cannot interleave between G4 writes and
+        // ordinary GC in launchd maintenance.
+        let mut held_after_g4: Option<HeldTarget> = None;
+        let mut ordinary_resolved: Option<crate::roots::ResolvedRoots> = None;
+        let options = GcOptions {
+            apply: true,
+            audit: Some(target.audit.clone()),
+        };
         let (g4, ordinary_baseline) =
             match crate::roots::resolve_for_apply(std::slice::from_ref(&target.target)) {
                 Ok(mut resolved) => {
@@ -840,11 +857,8 @@ fn run_executable_with(
                         });
                     }
                     resolved.targets[0] = root.clone();
-                    let options = crate::gc::GcOptions {
-                        apply: true,
-                        audit: Some(target.audit.clone()),
-                    };
-                    let (report, effects) = crate::gc::run_g4_only(
+                    ordinary_resolved = Some(resolved.clone());
+                    let (report, effects, held_target) = crate::gc::run_g4_with_held(
                         &resolved,
                         &crate::config::Config::default(),
                         &options,
@@ -856,6 +870,7 @@ fn run_executable_with(
                         worktree: target.worktree.clone(),
                         message: error.to_string(),
                     })?;
+                    held_after_g4 = held_target;
                     let after = capture_proof("g4", target, &root).and_then(|after| {
                         before.verify_g4(&after, &effects).map_err(|message| {
                             MaintenanceError::Proof {
@@ -879,17 +894,34 @@ fn run_executable_with(
             }
             let guard = executable_guard.as_ref().expect("captured executable");
             guard.recheck()?;
-            let gc = run_operation(
-                executable,
-                "gc",
-                target,
-                &root,
-                &gc_args(target),
-                Some(&gc_target_only_args(target)),
-                Some(ordinary_baseline),
-                &protected,
-                guard,
-            )?;
+            // G7 phase handoff: when G4 acquired the complete native
+            // top-level binding, ordinary GC runs under those exact held
+            // locks instead of reacquiring them. The child path is retained
+            // only for positive legacy (G4 withheld) and invalid/untrusted
+            // inputs that never had a binding.
+            let gc = match held_after_g4.take() {
+                Some(held) => run_gc_with_held(
+                    ordinary_resolved.as_ref().expect("resolved G4 target"),
+                    target,
+                    &root,
+                    ordinary_baseline,
+                    &protected,
+                    guard,
+                    held,
+                    &options,
+                )?,
+                None => run_operation(
+                    executable,
+                    "gc",
+                    target,
+                    &root,
+                    &gc_args(target),
+                    Some(&gc_target_only_args(target)),
+                    Some(ordinary_baseline),
+                    &protected,
+                    guard,
+                )?,
+            };
             // Rebaseline dedupe on the tree as GC left it. GC may have legitimately
             // evicted a complete incremental directory, so the original pre-GC
             // snapshot must never be reused for dedupe's equality proof. This also
@@ -986,6 +1018,90 @@ fn dedupe_args(target: &MaintenanceTarget) -> Vec<OsString> {
     ]
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Maintenance unit tests inject the same exact invocation replay seam the
+    /// GC tests use. Production always observes the ambient invocation.
+    static TEST_GC_INVOCATION: std::cell::RefCell<Option<crate::cargo_scope::CargoInvocation>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn test_gc_invocation() -> Option<crate::cargo_scope::CargoInvocation> {
+    TEST_GC_INVOCATION.with(|slot| slot.borrow().clone())
+}
+
+#[cfg(not(test))]
+fn test_gc_invocation() -> Option<crate::cargo_scope::CargoInvocation> {
+    None
+}
+
+/// Ordinary GC under the exact locks G4 already acquired.
+///
+/// This is the maintenance phase handoff: the held binding is moved here, the
+/// Cargo metadata proof is observed under the same handles, and no lock is
+/// dropped or reacquired between G4 and ordinary GC. Refusal/audit classification
+/// is identical to the child path, but the report is produced in process so the
+/// admission cannot lapse between the two phases.
+#[allow(clippy::too_many_arguments)]
+fn run_gc_with_held(
+    resolved: &crate::roots::ResolvedRoots,
+    target: &MaintenanceTarget,
+    root: &Path,
+    baseline: proof::Snapshot,
+    protected: &[PathBuf],
+    guard: &ExecutableGuard,
+    held: HeldTarget,
+    options: &GcOptions,
+) -> Result<OperationResult, MaintenanceError> {
+    let audit_before = audit_version("gc", target)?;
+    guard.recheck()?;
+    let input = TrustedGcScope {
+        cargo: target.cargo.clone(),
+        worktree: target.worktree.clone(),
+        target_root: target.target.clone(),
+    };
+    let config = crate::config::Config::default();
+    let report = match test_gc_invocation() {
+        Some(invocation) => crate::gc::run_trusted_with_invocation_and_held(
+            resolved,
+            &config,
+            options,
+            &input,
+            &invocation,
+            held,
+        ),
+        None => crate::gc::run_trusted_ordinary_with_held(resolved, &config, options, &input, held),
+    }
+    .map_err(|error| MaintenanceError::Target {
+        worktree: target.worktree.clone(),
+        target: target.target.clone(),
+        message: error.to_string(),
+    })?;
+    guard.recheck()?;
+    let value =
+        serde_json::to_value(&report).map_err(|source| MaintenanceError::Report { source })?;
+    if report.refusal.is_none() && report.status == RunStatus::Applied && report.complete {
+        validate_success("gc", &value, root, target)?;
+        let after = capture_proof("gc", target, root)?;
+        return Ok(OperationResult {
+            value,
+            outcome: OperationOutcome {
+                operation: "gc",
+                outcome: OperationStatus::Executed,
+                refusal: None,
+                zero_change: None,
+                evidence_path: None,
+            },
+            after,
+        });
+    }
+    let stdout = value.to_string();
+    let refusal = typed_refusal_value("gc", target, root, &value, "in-process", &stdout)?;
+    require_unchanged_audit("gc", target, audit_before)?;
+    finish_refusal("gc", target, root, value, baseline, refusal, protected)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_operation(
     executable: &Path,
@@ -1059,10 +1175,26 @@ fn run_operation(
         }
         let refusal = typed_refusal(command, target, root, &attempt)?;
         require_unchanged_audit(command, target, audit_before)?;
-        return finish_refusal(command, target, root, attempt, before, refusal, protected);
+        return finish_refusal(
+            command,
+            target,
+            root,
+            attempt.value,
+            before,
+            refusal,
+            protected,
+        );
     }
 
-    finish_refusal(command, target, root, attempt, before, refusal, protected)
+    finish_refusal(
+        command,
+        target,
+        root,
+        attempt.value,
+        before,
+        refusal,
+        protected,
+    )
 }
 
 fn audit_version(
@@ -1187,7 +1319,7 @@ fn finish_refusal(
     command: &'static str,
     target: &MaintenanceTarget,
     root: &Path,
-    attempt: ChildOutput,
+    value: Value,
     before: proof::Snapshot,
     refusal: RefusalReport,
     protected: &[PathBuf],
@@ -1237,7 +1369,7 @@ fn finish_refusal(
         (OperationStatus::Refused, None)
     };
     Ok(OperationResult {
-        value: attempt.value,
+        value,
         outcome: OperationOutcome {
             operation: command,
             outcome,
@@ -1434,25 +1566,41 @@ fn typed_refusal(
     root: &Path,
     attempt: &ChildOutput,
 ) -> Result<RefusalReport, MaintenanceError> {
+    typed_refusal_value(
+        command,
+        target,
+        root,
+        &attempt.value,
+        &attempt.status.to_string(),
+        &attempt.stdout,
+    )
+}
+
+fn typed_refusal_value(
+    command: &'static str,
+    target: &MaintenanceTarget,
+    root: &Path,
+    value: &Value,
+    status: &str,
+    stdout: &str,
+) -> Result<RefusalReport, MaintenanceError> {
     let invalid = |message: String| MaintenanceError::InvalidOutcome {
         command,
         worktree: target.worktree.clone(),
         message,
     };
-    if attempt.value["schema"].as_str() != Some(REPORT_SCHEMA)
-        || attempt.value["command"].as_str() != Some(command)
-        || attempt.value["mode"].as_str() != Some("apply")
-        || attempt.value["status"].as_str() != Some("refused")
-        || attempt.value["complete"].as_bool() != Some(false)
+    if value["schema"].as_str() != Some(REPORT_SCHEMA)
+        || value["command"].as_str() != Some(command)
+        || value["mode"].as_str() != Some("apply")
+        || value["status"].as_str() != Some("refused")
+        || value["complete"].as_bool() != Some(false)
     {
         return Err(invalid(format!(
             "non-zero child must carry a complete:false refused {command} report for apply; got \
-             status {} and stdout {}",
-            attempt.status, attempt.stdout
+             status {status} and stdout {stdout}"
         )));
     }
-    let refusal_value = attempt
-        .value
+    let refusal_value = value
         .get("refusal")
         .cloned()
         .ok_or_else(|| invalid("non-zero report has no typed refusal".to_owned()))?;
@@ -1480,9 +1628,9 @@ fn typed_refusal(
             root.display()
         )));
     }
-    require_single_scope(&attempt.value, root, command, &target.worktree, "refused")?;
-    let (evicted, failed) = report_counts(&attempt.value).map_err(invalid)?;
-    let no_mutated_items = attempt.value.get("items").is_none_or(|items| {
+    require_single_scope(value, root, command, &target.worktree, "refused")?;
+    let (evicted, failed) = report_counts(value).map_err(invalid)?;
+    let no_mutated_items = value.get("items").is_none_or(|items| {
         items.as_array().is_some_and(|items| {
             items.iter().all(|item| {
                 matches!(
@@ -1493,14 +1641,14 @@ fn typed_refusal(
         })
     });
     let no_reported_bytes = ["evicted", "failed", "reclaimed"].iter().all(|bucket| {
-        attempt.value["totals"][bucket]
+        value["totals"][bucket]
             .get("bytes")
             .is_none_or(|value| value.as_u64() == Some(0))
     });
     // `report_counts` already requires zero evicted/failed items. The
     // reclaimed bucket is optional, but a present nonzero item count is still
     // a recorded mutation claim and cannot authorize a refusal.
-    let no_reclaimed_items = attempt.value["totals"]["reclaimed"]
+    let no_reclaimed_items = value["totals"]["reclaimed"]
         .get("items")
         .is_none_or(|value| value.as_u64() == Some(0));
     if evicted != 0
@@ -1508,7 +1656,7 @@ fn typed_refusal(
         || !no_reported_bytes
         || !no_reclaimed_items
         || !no_mutated_items
-        || attempt.value.get("audit_path").is_some()
+        || value.get("audit_path").is_some()
     {
         return Err(invalid(
             "refused report records a mutation or failure; zero-change proof cannot apply"
@@ -2393,20 +2541,47 @@ esac"#,
         fs::hard_link(old.join("out/libprobe.rlib"), &surviving_link).unwrap();
         let executable = fixture.root.join("fake-ferun");
         let inputs = MaintenanceInputs::load(&fixture.inputs_path).unwrap();
-        let refusal = refusal_report_for(
-            "gc",
-            &fixture.target,
-            "scope-proof-unavailable",
-            "ordinary Cargo was not trusted",
-        );
         let artifact = fixture.target.join("artifact");
+        // The in-process ordinary GC observes a Cargo invocation. Inject the
+        // same exact replay seam the GC unit tests use: a script that reports a
+        // supported version and then fails metadata, so G4 still performs its
+        // real eviction and ordinary GC records a typed refusal.
+        let cargo_script = |extra: &str| {
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf '%s\\n' 'cargo 1.100.1 (test)'; exit 0; fi\n{}\nexit 1\n",
+                extra
+            )
+        };
+        fake_executable(&fixture.cargo, &cargo_script(":"));
+        let cargo_home = fixture.root.join("cargo-home");
+        fs::create_dir(&cargo_home).unwrap();
+        TEST_GC_INVOCATION.with(|slot| {
+            *slot.borrow_mut() = Some(
+                crate::cargo_scope::CargoInvocation::from_exact(
+                    &fixture.cargo,
+                    &fixture.repo,
+                    Vec::new(),
+                    crate::cargo_scope::EnvironmentSnapshot::from_pairs([(
+                        "CARGO_HOME",
+                        cargo_home.as_os_str(),
+                    )])
+                    .unwrap(),
+                )
+                .unwrap(),
+            );
+        });
         let child = |extra: &str| {
             format!(
                 "case \"$1\" in\ngc)\n  test ! -e '{}' && test -d '{}' || exit 58\n  {}\n  printf '%s\\n' '{}'\n  exit 1;;\ndedupe) printf '%s\\n' '{}' ;;\nesac",
                 old.display(),
                 newest.display(),
                 extra,
-                refusal,
+                refusal_report_for(
+                    "gc",
+                    &fixture.target,
+                    "scope-proof-unavailable",
+                    "ordinary Cargo was not trusted",
+                ),
                 success_report("dedupe", &fixture)
             )
         };
@@ -2432,6 +2607,10 @@ esac"#,
                 "1111111111111111",
                 44,
                 SystemTime::now() - std::time::Duration::from_secs(40 * 86400),
+            );
+            fake_executable(
+                &fixture.cargo,
+                &cargo_script(&format!("rm -f '{}'", artifact.display())),
             );
             fake_executable(
                 &executable,
