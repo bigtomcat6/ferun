@@ -701,6 +701,15 @@ fn classify_admin(
     }
     let worktrees_path = group.common.join("worktrees");
     let common = open_dir_path(&group.common)?;
+    if check_directory(&group.common, &fstat_fd(common.as_raw_fd())?)? != group.common_ident {
+        return Err(Failure::new(
+            DiscoveryReason::LiveBindingMismatch,
+            format!(
+                "Git common directory {} was replaced",
+                group.common.display()
+            ),
+        ));
+    }
     let worktrees = match open_dir_at(common.as_raw_fd(), std::ffi::OsStr::new("worktrees")) {
         Ok(dir) => dir,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
