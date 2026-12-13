@@ -266,6 +266,21 @@ fn build_plan(
         prune.push(PruneEntry::file(uplift.clone()));
     }
 
+    // Packages whose modern unit survives this clone. A stale top-level alias
+    // left by the legacy build is still owned by an admitted package when
+    // Cargo's target naming matches it; it must not be mistaken for a foreign
+    // pair merely because its bytes predate the modern unit.
+    let admitted_local_packages: BTreeSet<String> = units
+        .iter()
+        .filter(|unit| {
+            unit.origin == member_trial::PackageOrigin::LocalPath
+                && admitted.as_ref().is_some_and(|admitted| {
+                    admitted.contains(&(unit.package.clone(), unit.hash.clone()))
+                })
+        })
+        .map(|unit| unit.package.clone())
+        .collect();
+
     // One exact top-level exception set: keep a dep-info sidecar only when its
     // decoded output belongs to a retained unit or uplift alias. Existing
     // pruned owners win first; a foreign, stale, or otherwise unowned pair is
@@ -274,6 +289,9 @@ fn build_plan(
     // the ownership decision.
     prune.extend(plan_top_level_dep_info(
         donor_target,
+        metadata,
+        origins,
+        &admitted_local_packages,
         &kept_units,
         &kept_aliases,
         &pruned_units,
@@ -806,6 +824,9 @@ pub(super) fn profile_exclusions(
 #[allow(clippy::too_many_arguments)]
 fn plan_top_level_dep_info(
     donor_target: &Path,
+    cargo_metadata: &member_trial::CargoMetadata,
+    origins: &BTreeMap<String, Option<member_trial::PackageOrigin>>,
+    admitted_local_packages: &BTreeSet<String>,
     kept_units: &BTreeSet<PathBuf>,
     kept_aliases: &BTreeSet<PathBuf>,
     pruned_units: &BTreeSet<PathBuf>,
@@ -903,10 +924,12 @@ fn plan_top_level_dep_info(
             continue;
         }
 
-        // Unowned pair. Remove the sidecar and the local direct-child output
-        // its name identifies. The decoded target itself is not read: Cargo's
-        // output naming plus the anchored donor ownership sets are the proof.
-        prune.push(PruneEntry::file(relative.clone()));
+        // The decoded target belongs to no observed unit or uplift alias. A
+        // stale top-level alias for an admitted local package is still owned by
+        // that package when Cargo's target naming matches; it must survive even
+        // though its bytes predate the modern unit. An alias for a rejected
+        // local package is removed, and a name that belongs to no local target
+        // is a foreign/stale pair. The decoded path itself is never read.
         let Some(name) = target.file_name() else {
             return Err(member_trial::PlanError::new(
                 "path",
@@ -919,15 +942,11 @@ fn plan_top_level_dep_info(
         let artifact = Path::new("debug").join(name);
         if artifact == relative {
             // The rule names the sidecar itself; only the inert sidecar goes.
+            prune.push(PruneEntry::file(relative));
             continue;
         }
-        if exclusions
-            .iter()
-            .any(|excluded| artifact == *excluded || artifact.starts_with(excluded))
-        {
-            // The artifact already belongs to an excluded subtree.
-            continue;
-        }
+        let direct =
+            target_relative.is_some_and(|relative| relative.parent() == Some(Path::new("debug")));
         let sidecar_name = relative
             .file_name()
             .expect("top-level dep-info alias has a file name");
@@ -940,6 +959,49 @@ fn plan_top_level_dep_info(
                     artifact.display()
                 ),
             ));
+        }
+        let alias_owner = local_cargo_artifact_owner(name, origins, cargo_metadata)?;
+        if alias_owner
+            .as_ref()
+            .is_some_and(|package| admitted_local_packages.contains(package))
+        {
+            if !direct {
+                return Err(member_trial::PlanError::new(
+                    "path",
+                    format!(
+                        "unowned top-level dep-info {} names a retained local package artifact {} \
+                         but its decoded target is outside the exact donor profile; refusing an \
+                         ambiguous owner",
+                        path.display(),
+                        artifact.display()
+                    ),
+                ));
+            }
+            let artifact_path = donor_target.join(&artifact);
+            match fs::symlink_metadata(&artifact_path) {
+                Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+                    return Err(member_trial::PlanError::new(
+                        "path",
+                        format!(
+                            "retained top-level alias {} is not a regular non-symlink file",
+                            artifact_path.display()
+                        ),
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error(&artifact_path, error)),
+            }
+            continue;
+        }
+
+        prune.push(PruneEntry::file(relative.clone()));
+        if exclusions
+            .iter()
+            .any(|excluded| artifact == *excluded || artifact.starts_with(excluded))
+        {
+            // The artifact already belongs to an excluded subtree.
+            continue;
         }
         if artifact_matches_pruned_owner(&artifact, pruned_units, pruned_aliases) {
             // The unit planner already prunes this local unit/alias; do not
@@ -1040,6 +1102,66 @@ fn cargo_dep_info_names_artifact(sidecar: &OsStr, artifact: &OsStr) -> bool {
         || artifact
             .strip_prefix(stem)
             .is_some_and(|rest| rest.starts_with('.'))
+}
+
+fn local_cargo_artifact_owner(
+    name: &OsStr,
+    origins: &BTreeMap<String, Option<member_trial::PackageOrigin>>,
+    metadata: &member_trial::CargoMetadata,
+) -> Result<Option<String>, member_trial::PlanError> {
+    let Some(name) = name.to_str() else {
+        return Ok(None);
+    };
+    let mut owners = BTreeSet::new();
+    for package in &metadata.packages {
+        if origins.get(&package.name) != Some(&Some(member_trial::PackageOrigin::LocalPath)) {
+            continue;
+        }
+        if package
+            .targets
+            .iter()
+            .any(|target| cargo_target_aliases(target).contains(name))
+        {
+            owners.insert(package.name.clone());
+        }
+    }
+    match owners.len() {
+        0 => Ok(None),
+        1 => Ok(owners.into_iter().next()),
+        _ => Err(member_trial::PlanError::new(
+            "metadata",
+            format!(
+                "top-level artifact {name} matches multiple local package targets: {}",
+                owners.into_iter().collect::<Vec<_>>().join(", ")
+            ),
+        )),
+    }
+}
+
+/// Top-level alias names Cargo may uplift for one metadata target.
+fn cargo_target_aliases(target: &member_trial::MetadataTarget) -> BTreeSet<String> {
+    let mut aliases = BTreeSet::new();
+    let library = target.kind.iter().any(|kind| {
+        matches!(
+            kind.as_str(),
+            "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
+        )
+    });
+    if library {
+        for name in [target.name.clone(), target.name.replace('-', "_")] {
+            if name.is_empty() {
+                continue;
+            }
+            for extension in ["rlib", "dylib", "so", "a"] {
+                aliases.insert(format!("lib{name}.{extension}"));
+            }
+        }
+    }
+    if target.kind.iter().any(|kind| kind == "bin") {
+        aliases.insert(target.name.clone());
+        aliases.insert(format!("{}.exe", target.name));
+    }
+    aliases
 }
 
 fn artifact_matches_pruned_owner(
@@ -1698,6 +1820,122 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), "layout");
         assert!(layout.revalidate(&target).is_err());
+    }
+
+    #[test]
+    fn stale_alias_of_an_admitted_package_is_retained_but_rejected_package_alias_is_pruned() {
+        let (_dir, donor, destination, target) = fixture_roots();
+        let profile = target.join("debug");
+        write_modern_unit(&profile, "app", "aaaaaaaaaaaaaaaa");
+        write_modern_unit(&profile, "leaf", "bbbbbbbbbbbbbbbb");
+        // The legacy build left stale top-level aliases whose bytes do not
+        // match the modern unit outputs.
+        for name in ["libleaf.rlib", "libscripted.rlib", "stray-copy"] {
+            fs::write(profile.join(name), b"stale legacy alias").unwrap();
+            write_dep_info(
+                &profile,
+                name.trim_end_matches(".rlib"),
+                &profile.join(name),
+            );
+        }
+        let metadata = member_trial::CargoMetadata {
+            workspace_root: donor.clone(),
+            target_directory: target.clone(),
+            workspace_members: Vec::new(),
+            packages: vec![
+                member_trial::MetadataPackage {
+                    name: "leaf".to_owned(),
+                    targets: vec![member_trial::MetadataTarget {
+                        name: "leaf".to_owned(),
+                        kind: vec!["lib".to_owned()],
+                        crate_types: Vec::new(),
+                    }],
+                    ..Default::default()
+                },
+                member_trial::MetadataPackage {
+                    name: "scripted".to_owned(),
+                    targets: vec![member_trial::MetadataTarget {
+                        name: "scripted".to_owned(),
+                        kind: vec!["lib".to_owned()],
+                        crate_types: Vec::new(),
+                    }],
+                    ..Default::default()
+                },
+            ],
+        };
+        let origins = BTreeMap::from([
+            (
+                "app".to_owned(),
+                Some(member_trial::PackageOrigin::LocalPath),
+            ),
+            (
+                "leaf".to_owned(),
+                Some(member_trial::PackageOrigin::LocalPath),
+            ),
+            (
+                "scripted".to_owned(),
+                Some(member_trial::PackageOrigin::LocalPath),
+            ),
+        ]);
+        let units = vec![
+            UnitFacts {
+                package: "app".to_owned(),
+                hash: "aaaaaaaaaaaaaaaa".to_owned(),
+                origin: member_trial::PackageOrigin::LocalPath,
+                directory: PathBuf::from("debug/build/app/aaaaaaaaaaaaaaaa"),
+                uplift: Vec::new(),
+            },
+            UnitFacts {
+                package: "leaf".to_owned(),
+                hash: "bbbbbbbbbbbbbbbb".to_owned(),
+                origin: member_trial::PackageOrigin::LocalPath,
+                directory: PathBuf::from("debug/build/leaf/bbbbbbbbbbbbbbbb"),
+                uplift: Vec::new(),
+            },
+        ];
+        let layout = inspect_target(&target).expect("anchored donor layout");
+        let outcome = build_plan(
+            &donor,
+            &destination,
+            &target,
+            destination.join("target"),
+            staging::directory_identity_of(&destination).unwrap(),
+            &origins,
+            &metadata,
+            &layout,
+            WholeTargetMode::Members,
+            units,
+            Some(BTreeSet::from([
+                ("app".to_owned(), "aaaaaaaaaaaaaaaa".to_owned()),
+                ("leaf".to_owned(), "bbbbbbbbbbbbbbbb".to_owned()),
+            ])),
+            BTreeMap::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let pruned: BTreeSet<PathBuf> = outcome
+            .plan
+            .prune()
+            .iter()
+            .map(|entry| entry.relative().to_path_buf())
+            .collect();
+        for retained in ["debug/libleaf.rlib", "debug/libleaf.d"] {
+            assert!(
+                !pruned.contains(Path::new(retained)),
+                "stale alias of admitted leaf must survive: {pruned:?}"
+            );
+        }
+        for rejected in [
+            "debug/libscripted.rlib",
+            "debug/libscripted.d",
+            "debug/stray-copy",
+            "debug/stray-copy.d",
+        ] {
+            assert!(
+                pruned.contains(Path::new(rejected)),
+                "{rejected} must be pruned: {pruned:?}"
+            );
+        }
     }
 
     #[test]
