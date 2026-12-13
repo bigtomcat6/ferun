@@ -263,13 +263,13 @@ fn real_mixed_leptos_donor_seeds_through_the_installed_hook() {
     assert!(!member_destination.join("target").is_dir());
     assert!(!hook_destination.join("target").is_dir());
 
+    let before = snapshot_target(&setup.repo.join("target"));
     let member_report = setup.seed(&setup.repo.clone(), &member_destination);
     assert!(
         member_report["admitted"].as_u64().unwrap_or(0) > 0,
         "the pre-build recipient must admit mixed-donor local members: {member_report:#}"
     );
 
-    let before = snapshot_target(&setup.repo.join("target"));
     let mut evidence = install_and_seed_hook(&setup, &hook_destination);
     let after = snapshot_target(&setup.repo.join("target"));
     assert_donor_unchanged(&before, &after);
