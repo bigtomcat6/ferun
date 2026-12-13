@@ -1924,6 +1924,7 @@ fn seed_basic(
         donor,
         destination,
         metadata,
+        final_context.donor_layout,
         final_context.recipient_identity,
     )?;
     if outcome.external_units == 0 {
@@ -2163,6 +2164,7 @@ fn seed_members(
         destination,
         metadata,
         &member_plan,
+        final_context.donor_layout,
         final_context.recipient_identity,
     )?;
     revalidate_scope(final_context, donor_target)?;
@@ -2253,6 +2255,20 @@ fn publish_whole_target(
     timestamps: &dyn super::staging::TimestampSeam,
     check: &FinalPublicationCheck<'_>,
 ) -> Result<Published, TrialError> {
+    // The clone/prune surface is fixed by the anchored donor inspection taken
+    // before any Cargo probe. Refuse if a plan was built from a different
+    // exclusion set or the live `debug/` object no longer matches that anchor.
+    whole_target::require_anchored_exclusions(
+        outcome.plan.profile_exclusions(),
+        &check.context.donor_layout.excluded,
+    )
+    .map_err(|error| TrialError::Refused(error.to_string()))?;
+    if outcome.plan.debug_identity() != Some(check.context.donor_layout.debug_identity()) {
+        return Err(TrialError::Refused(
+            "whole-target debug directory identity differs from the anchored donor inspection"
+                .to_owned(),
+        ));
+    }
     let plan = outcome
         .plan
         .clone()
@@ -3642,10 +3658,12 @@ esac
         assert_eq!(json["whole_target_clone"], false);
         assert!(json.get("preserved_cachedir_tag").is_none());
 
+        let layout = whole_target::inspect_target(&metadata.target_directory).unwrap();
         let basic = whole_target::plan_basic(
             &donor,
             &destination,
             &metadata,
+            &layout,
             crate::seed::staging::directory_identity_of(&destination).unwrap(),
         )
         .unwrap();
@@ -3760,8 +3778,10 @@ esac
             }],
         };
         let recipient_identity = crate::seed::staging::directory_identity_of(&destination).unwrap();
+        let layout = whole_target::inspect_target(&metadata.target_directory).unwrap();
         let outcome =
-            whole_target::plan_basic(&donor, &destination, &metadata, recipient_identity).unwrap();
+            whole_target::plan_basic(&donor, &destination, &metadata, &layout, recipient_identity)
+                .unwrap();
         assert_eq!(outcome.external_units, 0);
         let report = basic_seed_refusal(&outcome, SEED_REPORT_SCHEMA);
         let json = serde_json::to_value(&report).unwrap();

@@ -334,6 +334,7 @@ fn real_mixed_leptos_donor_seeds_through_the_installed_hook() {
             "interrupted_legacy_units": interrupted.legacy_directories.len(),
             "interrupted_modern_units": interrupted.modern_units.len(),
             "legacy_examples_and_foreign_pair_absent": true,
+            "foreign_original_vanished": true,
             "proc_macro2_compile_and_run_state_present": true,
         })
     );
@@ -710,10 +711,11 @@ fn modern_unit_dirs(target: &Path, package: &str) -> BTreeSet<PathBuf> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.len() == 16 && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            if let Ok(relative) = entry.path().strip_prefix(target) {
-                units.insert(relative.to_path_buf());
-            }
+        if name.len() == 16
+            && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && let Ok(relative) = entry.path().strip_prefix(target)
+        {
+            units.insert(relative.to_path_buf());
         }
     }
     units
@@ -780,6 +782,12 @@ publish = false
         donor_debug.join("foreign-tool.d"),
     )
     .unwrap();
+    // The donor pair must stand on its own. Remove the foreign original (and
+    // its sidecar) so a seed that follows the decoded path would fail or leave
+    // the executable behind; the anchored donor-only proof must still remove
+    // both copied entries.
+    fs::remove_file(foreign_tool.join("target/debug/foreign-tool")).unwrap();
+    fs::remove_file(foreign_tool.join("target/debug/foreign-tool.d")).unwrap();
 }
 
 fn assert_required_donor_states(setup: &Setup, interrupted: &InterruptedStates) {
@@ -1145,15 +1153,28 @@ fn assert_first_recipient_build(setup: &Setup, destination: &Path, evidence: &mu
             }
         }
     }
-    assert!(
-        external >= 300,
-        "the first recipient build must report the full ~312 external units, not {external}: {}",
+    assert_eq!(
+        external,
+        312,
+        "the first recipient build must report all 312 external units: {}",
+        preview(&output.stdout)
+    );
+    assert_eq!(
+        external_fresh,
+        312,
+        "all 312 external units must be Fresh: {}",
         preview(&output.stdout)
     );
     assert_eq!(external, external_fresh, "all external units must be Fresh");
     assert!(
         workspace > 0,
         "the first recipient build must report workspace units"
+    );
+    assert_eq!(
+        workspace_rebuilt,
+        workspace,
+        "only workspace members may rebuild; {workspace_rebuilt}/{workspace} were non-fresh: {}",
+        preview(&output.stdout)
     );
     assert!(
         workspace_rebuilt > 0,
