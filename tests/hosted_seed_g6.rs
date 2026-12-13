@@ -221,9 +221,16 @@ fn real_mixed_leptos_donor_seeds_through_the_installed_hook() {
         "the prepared Leptos repository must not contain a target before the run"
     );
 
-    let destination = setup.case("hook-recipient");
+    let member_destination = setup.case("member-recipient");
+    let hook_destination = setup.case("hook-recipient");
     let foreign = setup.case("foreign-worktree");
-    assert!(!destination.exists());
+    for entry in [&member_destination, &hook_destination, &foreign] {
+        assert!(
+            !entry.exists(),
+            "fixture path {} already exists",
+            entry.display()
+        );
+    }
     setup.git(
         &setup.repo,
         &[
@@ -231,8 +238,8 @@ fn real_mixed_leptos_donor_seeds_through_the_installed_hook() {
             "add",
             "-q",
             "-b",
-            "g6-recipient",
-            path(&destination),
+            "g6-member",
+            path(&member_destination),
             "HEAD",
         ],
     );
@@ -253,22 +260,30 @@ fn real_mixed_leptos_donor_seeds_through_the_installed_hook() {
     build_interruption_fixture(&setup);
     copy_foreign_pair(&setup, &foreign);
     assert_donor_states_before_seed(&setup);
-    assert!(!destination.join("target").is_dir());
+    assert!(!member_destination.join("target").is_dir());
+    assert!(!hook_destination.join("target").is_dir());
+
+    let member_report = setup.seed(&setup.repo.clone(), &member_destination);
+    assert!(
+        member_report["admitted"].as_u64().unwrap_or(0) > 0,
+        "the pre-build recipient must admit mixed-donor local members: {member_report:#}"
+    );
 
     let before = snapshot_target(&setup.repo.join("target"));
-    let mut evidence = install_and_seed_hook(&setup, &destination);
+    let mut evidence = install_and_seed_hook(&setup, &hook_destination);
     let after = snapshot_target(&setup.repo.join("target"));
     assert_donor_unchanged(&before, &after);
 
-    assert_recipient_surface(&setup, &destination, &evidence);
-    assert_first_recipient_build(&setup, &destination, &mut evidence);
+    assert_recipient_surface(&setup, &hook_destination, &evidence);
+    assert_first_recipient_build(&setup, &hook_destination, &mut evidence);
 
     eprintln!(
         "FERUN_HOSTED_G6_EVIDENCE {}",
         serde_json::json!({
             "schema": "ferun.hosted.g6-workspace-seed/v1",
             "leptos_commit": LEPTOS_COMMIT,
-            "admitted": evidence["seed"]["admitted"],
+            "hook_seed_admitted": evidence["seed"]["admitted"],
+            "member_seed_admitted": member_report["admitted"],
             "excluded": evidence["seed"]["excluded"],
             "external_units": evidence["seed"]["external_units"],
             "whole_target_clone": evidence["seed"]["whole_target_clone"],
@@ -745,10 +760,6 @@ fn install_and_seed_hook(setup: &Setup, destination: &Path) -> Value {
         "{evidence:#}"
     );
     assert_eq!(evidence["seed"]["mode"], "members", "{evidence:#}");
-    assert!(
-        evidence["seed"]["admitted"].as_u64().unwrap_or(0) > 0,
-        "{evidence:#}"
-    );
     assert!(
         evidence["seed"]["external_units"].as_u64().unwrap_or(0) > 0,
         "{evidence:#}"
