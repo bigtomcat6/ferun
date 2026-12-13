@@ -938,28 +938,34 @@ fn mount_topology_error(path: &Path, source: io::Error) -> AuditError {
 }
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
-fn ensure_mount_outside<'a>(
-    mountinfo: io::Result<impl AsRef<[u8]>>,
-    path: &Path,
-    protected: impl Iterator<Item = &'a Path>,
-    include_descendants: bool,
-) -> Result<(), AuditError> {
-    let mountinfo = mountinfo.map_err(|source| mount_topology_error(path, source))?;
-    let mounts = parse_mountinfo(mountinfo.as_ref())
-        .filter(|mounts| {
-            mounts
-                .iter()
-                .any(|mount| mount.mountpoint == Path::new("/"))
-        })
-        .ok_or_else(|| mount_topology_error(path, io::Error::other("incomplete mountinfo")))?;
-    // A bind has a different mount ID but keeps the same superblock and
-    // filesystem-relative coordinates. Retain every covering/descendant
-    // record: selecting one longest prefix could miss a covered mount whose
-    // backing is still accessible by another bind.
-    let inside = |path: &Path, tree: &Path| {
-        mounts.iter().any(|mount| {
+pub(crate) struct MountBacking(Vec<MountRegion>);
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+impl MountBacking {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn current() -> io::Result<Self> {
+        Self::parse(&fs::read("/proc/self/mountinfo")?)
+    }
+
+    fn parse(mountinfo: &[u8]) -> io::Result<Self> {
+        parse_mountinfo(mountinfo)
+            .filter(|mounts| {
+                mounts
+                    .iter()
+                    .any(|mount| mount.mountpoint == Path::new("/"))
+            })
+            .map(Self)
+            .ok_or_else(|| io::Error::other("incomplete mountinfo"))
+    }
+
+    /// Compare absolute, resolved paths, including mounts reached below `tree`.
+    pub(crate) fn contains_path(&self, tree: &Path, path: &Path) -> bool {
+        // A bind has a different mount ID but keeps the same superblock and
+        // filesystem-relative coordinates. Keep covered mounts too: their
+        // backing may still be accessible through another bind.
+        self.0.iter().any(|mount| {
             mount.backing(path, false).is_some_and(|backing| {
-                mounts.iter().any(|other| {
+                self.0.iter().any(|other| {
                     mount.superblock == other.superblock
                         && other
                             .backing(tree, true)
@@ -967,9 +973,23 @@ fn ensure_mount_outside<'a>(
                 })
             })
         })
-    };
+    }
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn ensure_mount_outside<'a>(
+    mountinfo: io::Result<impl AsRef<[u8]>>,
+    path: &Path,
+    protected: impl Iterator<Item = &'a Path>,
+    include_descendants: bool,
+) -> Result<(), AuditError> {
+    let mountinfo = mountinfo.map_err(|source| mount_topology_error(path, source))?;
+    let mounts = MountBacking::parse(mountinfo.as_ref())
+        .map_err(|source| mount_topology_error(path, source))?;
     for root in protected {
-        if inside(path, root) || (include_descendants && inside(root, path)) {
+        if mounts.contains_path(root, path)
+            || (include_descendants && mounts.contains_path(path, root))
+        {
             return Err(AuditError::NotOutsideTarget {
                 path: path.to_path_buf(),
             });

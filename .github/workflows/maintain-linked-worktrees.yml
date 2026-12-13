@@ -1,0 +1,68 @@
+name: maintain-linked-worktrees
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/maintain-linked-worktrees.yml
+      - src/install/maintenance.rs
+      - src/install/maintenance/discovery.rs
+      - tests/hosted_maintenance.rs
+
+permissions:
+  contents: read
+
+jobs:
+  linked-worktree-bind-guards-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Check planning and evidence guards in a private mount namespace
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: >-
+            sudo -n unshare --mount --propagation private -- env FERUN_HOSTED_BIND_PROBE=true
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          printf 'probe checkout: %s\n' "$EXPECTED_SHA"
+          cargo test --locked --target x86_64-unknown-linux-gnu --lib \
+            linked_worktree_bind_mount_guards -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/g8-bind-guards.log"
+          grep '^FERUN_HOSTED_G8_BIND_GUARDS ' "$RUNNER_TEMP/g8-bind-guards.log"
+
+  linked-worktree-discovery-macos:
+    name: linked-worktree-discovery-macos
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Check out
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA" || exit 1
+          printf 'probe checkout: %s\n' "$EXPECTED_SHA"
+          rustc --version
+          cargo --version
+      - name: Install pinned Cargo 1.100.1
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo_bin="$(rustup which --toolchain 1.100.1 cargo)"
+          "$cargo_bin" --version
+          printf 'FERUN_TEST_CARGO=%s\n' "$cargo_bin" >>"$GITHUB_ENV"
+      - name: Run linked-worktree maintenance regression
+        env:
+          GITHUB_ACTIONS: "true"
+        run: |
+          set -euo pipefail
+          FERUN_TEST_CARGO="$FERUN_TEST_CARGO" cargo test --locked --test hosted_maintenance \
+            linked_worktree_discovery_maintains_ten_built_targets_through_launchd_argv \
+            -- --ignored --nocapture
