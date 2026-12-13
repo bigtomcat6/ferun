@@ -29,7 +29,8 @@ pub use inputs::{InputsError, MaintenanceInputs, MaintenanceTarget};
 #[cfg(target_os = "macos")]
 pub(crate) use maintenance::run_with_report_home as run_maintenance_with_report_home;
 pub use maintenance::{
-    MaintenanceError, MaintenanceReport, MaintenanceTargetReport, run as run_maintenance,
+    DiscoveryReason, DiscoveryReport, DiscoveryStatus, MaintenanceError, MaintenanceReport,
+    MaintenanceTargetReport, run as run_maintenance,
 };
 #[cfg(target_os = "macos")]
 pub use maintenance::{
