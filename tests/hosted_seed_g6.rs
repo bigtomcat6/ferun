@@ -3,9 +3,15 @@
 //! This regression is opt-in and runs only on the dedicated macOS APFS job.
 //! It never composes fake target directories: the donor is the real Leptos
 //! workspace at the pinned commit, built first by Cargo 1.91.1 and then by
-//! Cargo 1.100.1 into the exact same target. It also creates a separate real
-//! interruption fixture, copies a genuine foreign-worktree artifact/dep-info
-//! pair, installs the real managed post-commit hook through an official rustup
+//! Cargo 1.100.1 into the exact same target. Two independent throwaway
+//! manifests with pausable build scripts are also built directly into that
+//! same target and killed while their build scripts run, leaving genuine
+//! Cargo 1.91.1 legacy-layout and Cargo 1.100.1 modern-layout interruption
+//! remnants. The modern manifest deliberately uses a donor member package
+//! name so locked Cargo metadata owns every modern unit the planner must
+//! attribute; the legacy package-hash shape is recognized without metadata.
+//! The run then copies a genuine foreign-worktree artifact/dep-info pair,
+//! installs the real managed post-commit hook through an official rustup
 //! proxy, and measures the first recipient build.
 
 #![cfg(target_os = "macos")]
@@ -31,6 +37,16 @@ const REPO_ENV: &str = "FERUN_G6_LEPTOS_REPO";
 const HOME_ENV: &str = "FERUN_G6_HOME";
 const LEGACY_ENV: &str = "FERUN_FIXTURE_LEGACY_CARGO";
 const MODERN_ENV: &str = "FERUN_FIXTURE_MODERN_CARGO";
+/// The legacy interruption package is unused by Cargo metadata. Its
+/// `package-<16-hex>` build directory is positively recognized legacy state.
+const LEGACY_INTERRUPT_PACKAGE: &str = "g6-interrupt-legacy";
+/// A modern build directory must be owned by locked donor metadata: every
+/// hash-named unit under a modern package directory is attributed by package
+/// name. This throwaway manifest therefore reuses a small, build-script-free
+/// Leptos workspace member name/version. Its extra units are genuine local
+/// build state, rejected by the member rules, and pruned from the clone.
+const MODERN_INTERRUPT_PACKAGE: &str = "const_str_slice_concat";
+const MODERN_INTERRUPT_VERSION: &str = "0.1.0";
 
 struct NoopScheduler;
 
@@ -67,6 +83,21 @@ struct Setup {
     proxy: PathBuf,
     repo: PathBuf,
     ferun: &'static str,
+}
+
+struct InterruptedStates {
+    /// Exact legacy package-hash directories created by the killed 1.91.1
+    /// build, relative to the donor target root.
+    legacy_directories: Vec<PathBuf>,
+    /// The interrupted legacy build-script run directory, relative to the
+    /// donor target root.
+    legacy_run: PathBuf,
+    /// Exact modern hash-named unit directories created by the killed 1.100.1
+    /// build, relative to the donor target root.
+    modern_units: Vec<PathBuf>,
+    /// The interrupted modern build-script run marker, relative to the donor
+    /// target root.
+    modern_run: PathBuf,
 }
 
 impl Setup {
@@ -257,24 +288,31 @@ fn real_mixed_leptos_donor_seeds_through_the_installed_hook() {
     );
 
     build_old_and_new(&setup);
-    build_interruption_fixture(&setup);
+    let interrupted = build_interruption_states(&setup);
     copy_foreign_pair(&setup, &foreign);
-    assert_donor_states_before_seed(&setup);
+    assert_required_donor_states(&setup, &interrupted);
     assert!(!member_destination.join("target").is_dir());
     assert!(!hook_destination.join("target").is_dir());
 
+    // This is the donor timestamp/identity snapshot. Every required old/new
+    // build state, both genuine interrupted-era remnants, and the foreign
+    // pair must already coexist in the donor target when it is taken.
     let before = snapshot_target(&setup.repo.join("target"));
     let member_report = setup.seed(&setup.repo.clone(), &member_destination);
     assert!(
         member_report["admitted"].as_u64().unwrap_or(0) > 0,
         "the pre-build recipient must admit mixed-donor local members: {member_report:#}"
     );
+    // The installed post-commit hook is about to run. Re-prove that the
+    // genuine legacy and modern interruption remnants still coexist in the
+    // donor target after the member seed and immediately before the hook.
+    assert_required_donor_states(&setup, &interrupted);
 
     let mut evidence = install_and_seed_hook(&setup, &hook_destination);
     let after = snapshot_target(&setup.repo.join("target"));
     assert_donor_unchanged(&before, &after);
 
-    assert_recipient_surface(&setup, &hook_destination, &evidence);
+    assert_recipient_surface(&setup, &hook_destination, &evidence, &interrupted);
     assert_first_recipient_build(&setup, &hook_destination, &mut evidence);
 
     eprintln!(
@@ -289,7 +327,12 @@ fn real_mixed_leptos_donor_seeds_through_the_installed_hook() {
             "whole_target_clone": evidence["seed"]["whole_target_clone"],
             "donor_entries_unchanged": before.len(),
             "recipient_fresh_external_units": evidence["fresh_external_units"],
+            "recipient_reported_external_units": evidence["external_units_reported"],
+            "recipient_workspace_units_rebuilt": evidence["workspace_units_rebuilt"],
             "recipient_fresh_proc_macro2": true,
+            "modern_check_examples": true,
+            "interrupted_legacy_units": interrupted.legacy_directories.len(),
+            "interrupted_modern_units": interrupted.modern_units.len(),
             "legacy_examples_and_foreign_pair_absent": true,
             "proc_macro2_compile_and_run_state_present": true,
         })
@@ -341,8 +384,12 @@ fn build_old_and_new(setup: &Setup) {
         "modern Cargo 1.100.1 test --no-run",
     );
     setup.run(
-        setup.cargo_command(&setup.modern, repo, &["check", "--workspace", "--locked"]),
-        "modern Cargo 1.100.1 check",
+        setup.cargo_command(
+            &setup.modern,
+            repo,
+            &["check", "--examples", "--workspace", "--locked"],
+        ),
+        "modern Cargo 1.100.1 check --examples",
     );
     setup.run(
         setup.cargo_command(
@@ -352,63 +399,75 @@ fn build_old_and_new(setup: &Setup) {
         ),
         "modern Cargo 1.100.1 examples",
     );
-    setup.run(
+    let clippy = setup.run(
         setup.cargo_command(
             &setup.modern,
             repo,
-            &["clippy", "--workspace", "--all-targets", "--locked"],
+            &[
+                "clippy",
+                "--workspace",
+                "--all-targets",
+                "--locked",
+                "--message-format=json",
+            ],
         ),
         "modern Cargo 1.100.1 clippy",
     );
+    assert!(
+        count_json_artifacts(&clippy.stdout) > 0,
+        "the modern clippy run must report compiler artifacts: {}",
+        preview(&clippy.stdout)
+    );
 }
 
-fn build_interruption_fixture(setup: &Setup) {
-    let repo = setup.case("interrupt-repo");
-    fs::create_dir_all(repo.join("src")).unwrap();
-    fs::create_dir_all(repo.join("scripted/src")).unwrap();
-    fs::write(
-        repo.join("Cargo.toml"),
-        r#"[package]
-name = "interrupt-app"
-version = "0.1.0"
-edition = "2021"
-publish = false
-
-[workspace]
-members = ["scripted"]
-resolver = "2"
-
-[dependencies]
-scripted = { path = "scripted" }
-proc-macro2 = "=1.0.107"
-"#,
-    )
-    .unwrap();
-    fs::write(
-        repo.join("src/lib.rs"),
-        r#"pub fn generated() -> &'static str {
-    scripted::value()
+fn build_interruption_states(setup: &Setup) -> InterruptedStates {
+    let target = setup.repo.join("target");
+    let legacy_directories = interrupt_legacy_build(setup, &target);
+    let legacy_run = legacy_directories
+        .iter()
+        .find(|path| {
+            target.join(path).join("invoked.timestamp").is_file()
+                && target.join(path).join("out").is_dir()
+        })
+        .cloned()
+        .expect("the legacy interruption run directory");
+    let (modern_units, modern_run) = interrupt_modern_build(setup, &target);
+    InterruptedStates {
+        legacy_directories,
+        legacy_run,
+        modern_units,
+        modern_run,
+    }
 }
 
-pub fn token() -> proc_macro2::TokenStream {
-    proc_macro2::TokenStream::new()
-}
-"#,
-    )
-    .unwrap();
+/// Write a standalone package whose build script blocks for two minutes. It is
+/// built with an explicit `--target-dir` naming the exact donor target, so the
+/// only state it leaves is genuine Cargo output under that target.
+fn write_interrupt_manifest(setup: &Setup, case: &str, package: &str, version: &str) -> PathBuf {
+    let root = setup.case(case);
+    assert!(
+        !root.exists(),
+        "interruption fixture path {} already exists",
+        root.display()
+    );
+    fs::create_dir_all(root.join("src")).unwrap();
     fs::write(
-        repo.join("scripted/Cargo.toml"),
-        r#"[package]
-name = "scripted"
-version = "0.1.0"
+        root.join("Cargo.toml"),
+        format!(
+            r#"[package]
+name = "{package}"
+version = "{version}"
 edition = "2021"
 publish = false
 build = "build.rs"
-"#,
+
+[workspace]
+"#
+        ),
     )
     .unwrap();
     fs::write(
-        repo.join("scripted/build.rs"),
+        root.join("build.rs"),
         r#"use std::fs;
 use std::io::Write;
 
@@ -427,128 +486,252 @@ fn main() {
     )
     .unwrap();
     fs::write(
-        repo.join("scripted/src/lib.rs"),
+        root.join("src/lib.rs"),
         "pub fn value() -> &'static str { include_str!(concat!(env!(\"OUT_DIR\"), \"/generated.txt\")) }\n",
     )
     .unwrap();
-    fs::write(repo.join(".gitignore"), "/target\n").unwrap();
-    setup.git(&repo, &["init", "-q", "-b", "main"]);
-    setup.run(
-        setup.cargo_command(&setup.modern, &repo, &["generate-lockfile"]),
-        "interruption fixture lockfile",
-    );
-    setup.git(&repo, &["add", "-A"]);
-    setup.git(&repo, &["commit", "-q", "-m", "interrupt fixture"]);
-    let destination = setup.case("interrupt-recipient");
-    setup.git(
-        &repo,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "interrupt-recipient",
-            path(&destination),
-            "HEAD",
-        ],
-    );
-
-    let old_interrupted = interrupt_build(setup, &repo, &setup.legacy, true);
-    assert!(
-        old_interrupted.join("invoked.timestamp").is_file() && old_interrupted.join("out").is_dir(),
-        "the real old build script run must leave invoked.timestamp and out: {}",
-        old_interrupted.display()
-    );
-    assert!(
-        !old_interrupted.join("output").exists(),
-        "the old run must be genuinely interrupted before output/"
-    );
-    setup.run(
-        setup.cargo_command(&setup.legacy, &repo, &["build", "--workspace", "--locked"]),
-        "complete interrupted old build",
-    );
-
-    let modern_interrupted = interrupt_build(setup, &repo, &setup.modern, false);
-    assert!(
-        modern_interrupted.join("invoked.timestamp").is_file(),
-        "the real modern build script run must leave run/invoked.timestamp: {}",
-        modern_interrupted.display()
-    );
-    assert!(
-        !modern_interrupted.join("root-output").exists(),
-        "the modern run must be genuinely interrupted before root-output"
-    );
-    setup.run(
-        setup.cargo_command(&setup.modern, &repo, &["build", "--workspace", "--locked"]),
-        "complete interrupted modern build",
-    );
-
-    let report = setup.seed(&repo, &destination);
-    assert!(
-        report["external_units"].as_u64().unwrap_or(0) > 0,
-        "the interruption fixture must preserve external units: {report:#}"
-    );
-    let recipient_debug = destination.join("target/debug");
-    assert!(
-        !recipient_debug.join("deps").exists()
-            && !recipient_debug.join(".fingerprint").exists()
-            && !recipient_debug.join("examples").exists(),
-        "the interruption fixture recipient still contains legacy/examples state"
-    );
-    assert!(
-        legacy_build_dirs(&destination.join("target")).is_empty(),
-        "the interrupted legacy package-hash directory must be excluded"
-    );
-    assert!(
-        !find_modern_run(&destination.join("target"))
-            .iter()
-            .any(|path| path.to_string_lossy().contains("scripted")),
-        "the pruned local build-script run must not be published"
-    );
-    assert!(
-        !destination
-            .join("target/debug/build/proc-macro2")
-            .symlink_metadata()
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false),
-        "external proc-macro2 state must be a real directory"
-    );
+    root
 }
 
-fn interrupt_build(setup: &Setup, repo: &Path, cargo: &Path, legacy: bool) -> PathBuf {
-    let log = setup.case(if legacy {
-        "interrupt-old.log"
-    } else {
-        "interrupt-new.log"
-    });
-    let log_file = fs::File::create(&log).unwrap();
-    let mut command = setup.cargo_command(cargo, repo, &["build", "--workspace", "--locked"]);
+fn spawn_interrupt_cargo(
+    setup: &Setup,
+    root: &Path,
+    cargo: &Path,
+    donor_target: &Path,
+    log: &Path,
+) -> Child {
+    let log_file = fs::File::create(log).unwrap();
+    let mut command =
+        setup.cargo_command(cargo, root, &["build", "--target-dir", path(donor_target)]);
     command
         .env("FERUN_TEST_BUILD_SLEEP_MS", "120000")
         .stdout(Stdio::from(log_file.try_clone().unwrap()))
         .stderr(Stdio::from(log_file))
         .process_group(0);
-    let mut child = command
+    command
         .spawn()
-        .unwrap_or_else(|error| panic!("spawn interrupted Cargo {}: {error}", cargo.display()));
+        .unwrap_or_else(|error| panic!("spawn interrupted Cargo {}: {error}", cargo.display()))
+}
+
+fn await_interruption<F>(child: &mut Child, log: &Path, label: &str, find: F) -> PathBuf
+where
+    F: Fn() -> Option<PathBuf>,
+{
     let deadline = Instant::now() + Duration::from_secs(180);
-    let found = loop {
-        if let Some(path) = find_interrupted(repo, legacy) {
-            break path;
+    loop {
+        if let Some(path) = find() {
+            return path;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                panic!(
+                    "{label} Cargo exited with {status} before the interruption appeared; log:\n{}",
+                    fs::read_to_string(log).unwrap_or_default()
+                )
+            }
+            Ok(None) => {}
+            Err(error) => panic!("inspect {label} Cargo: {error}"),
         }
         if Instant::now() > deadline {
-            kill_group(&mut child);
+            kill_group(child);
             panic!(
-                "no {} interruption appeared; log:\n{}",
-                if legacy { "legacy" } else { "modern" },
-                fs::read_to_string(&log).unwrap_or_default()
+                "no {label} interruption appeared; log:\n{}",
+                fs::read_to_string(log).unwrap_or_default()
             );
         }
         std::thread::sleep(Duration::from_millis(50));
-    };
+    }
+}
+
+fn interrupt_legacy_build(setup: &Setup, donor_target: &Path) -> Vec<PathBuf> {
+    let root = write_interrupt_manifest(
+        setup,
+        "interrupt-legacy-src",
+        LEGACY_INTERRUPT_PACKAGE,
+        "0.1.0",
+    );
+    let log = setup.case("interrupt-legacy.log");
+    let mut child = spawn_interrupt_cargo(setup, &root, &setup.legacy, donor_target, &log);
+    let run = await_interruption(&mut child, &log, "legacy", || {
+        find_legacy_interruption(donor_target, LEGACY_INTERRUPT_PACKAGE)
+    });
     std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the legacy Cargo build completed before it could be interrupted; log:\n{}",
+        fs::read_to_string(&log).unwrap_or_default()
+    );
     kill_group(&mut child);
-    found
+
+    let run_path = donor_target.join(&run);
+    assert!(
+        run_path.join("invoked.timestamp").is_file() && run_path.join("out").is_dir(),
+        "the real old build-script run must leave invoked.timestamp and out: {}",
+        run_path.display()
+    );
+    assert!(
+        !run_path.join("output").exists(),
+        "the old run must be genuinely interrupted before output/: {}",
+        run_path.display()
+    );
+    assert!(
+        fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("Compiling"),
+        "the legacy interruption must come from a real Cargo build; log:\n{}",
+        fs::read_to_string(&log).unwrap_or_default()
+    );
+
+    let build = donor_target.join("debug/build");
+    let mut directories = fs::read_dir(&build)
+        .unwrap_or_else(|error| panic!("read {}: {error}", build.display()))
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let hash = name
+                .strip_prefix(LEGACY_INTERRUPT_PACKAGE)?
+                .strip_prefix('-')?;
+            if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return None;
+            }
+            entry
+                .path()
+                .strip_prefix(donor_target)
+                .ok()
+                .map(Path::to_path_buf)
+        })
+        .collect::<Vec<_>>();
+    directories.sort();
+    assert!(
+        directories.contains(&run),
+        "the interrupted legacy run directory was not retained: {directories:?}"
+    );
+    directories
+}
+
+fn find_legacy_interruption(target: &Path, package: &str) -> Option<PathBuf> {
+    let build = target.join("debug/build");
+    for entry in fs::read_dir(build).ok()?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(hash) = name
+            .strip_prefix(package)
+            .and_then(|rest| rest.strip_prefix('-'))
+        else {
+            continue;
+        };
+        if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            continue;
+        }
+        let path = entry.path();
+        if path.join("invoked.timestamp").is_file() && path.join("out").is_dir() {
+            return path.strip_prefix(target).ok().map(Path::to_path_buf);
+        }
+    }
+    None
+}
+
+fn interrupt_modern_build(setup: &Setup, donor_target: &Path) -> (Vec<PathBuf>, PathBuf) {
+    let root = write_interrupt_manifest(
+        setup,
+        "interrupt-modern-src",
+        MODERN_INTERRUPT_PACKAGE,
+        MODERN_INTERRUPT_VERSION,
+    );
+    let log = setup.case("interrupt-modern.log");
+    let before = modern_unit_dirs(donor_target, MODERN_INTERRUPT_PACKAGE);
+    let mut child = spawn_interrupt_cargo(setup, &root, &setup.modern, donor_target, &log);
+    let run = await_interruption(&mut child, &log, "modern", || {
+        find_modern_interruption(donor_target, MODERN_INTERRUPT_PACKAGE, &before)
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the modern Cargo build completed before it could be interrupted; log:\n{}",
+        fs::read_to_string(&log).unwrap_or_default()
+    );
+    kill_group(&mut child);
+
+    let run_path = donor_target.join(&run);
+    let run_directory = run_path.parent().expect("run marker has a parent");
+    assert!(
+        run_path.is_file(),
+        "the real modern build-script run must leave run/invoked.timestamp: {}",
+        run_path.display()
+    );
+    for absent in ["root-output", "output", "stderr"] {
+        assert!(
+            !run_directory.join(absent).exists(),
+            "the modern run must be genuinely interrupted before {absent}: {}",
+            run_directory.display()
+        );
+    }
+    let units: Vec<PathBuf> = modern_unit_dirs(donor_target, MODERN_INTERRUPT_PACKAGE)
+        .difference(&before)
+        .cloned()
+        .collect();
+    assert!(
+        units.iter().any(|unit| {
+            donor_target
+                .join(unit)
+                .join("fingerprint/build-script-build-script-build.json")
+                .is_file()
+                && donor_target
+                    .join(unit)
+                    .join("out/build_script_build")
+                    .is_file()
+        }),
+        "the modern interruption must contain genuine completed build-script compile state: {units:?}"
+    );
+    assert!(
+        units.iter().any(|unit| donor_target
+            .join(unit)
+            .join("run/invoked.timestamp")
+            .is_file()),
+        "the modern interrupted run unit was not retained: {units:?}"
+    );
+    assert!(
+        fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("Compiling"),
+        "the modern interruption must come from a real Cargo build; log:\n{}",
+        fs::read_to_string(&log).unwrap_or_default()
+    );
+    (units, run)
+}
+
+fn modern_unit_dirs(target: &Path, package: &str) -> BTreeSet<PathBuf> {
+    let root = target.join("debug/build").join(package);
+    let mut units = BTreeSet::new();
+    let Ok(entries) = fs::read_dir(&root) else {
+        return units;
+    };
+    for entry in entries.flatten() {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.len() == 16 && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            if let Ok(relative) = entry.path().strip_prefix(target) {
+                units.insert(relative.to_path_buf());
+            }
+        }
+    }
+    units
+}
+
+fn find_modern_interruption(
+    target: &Path,
+    package: &str,
+    before: &BTreeSet<PathBuf>,
+) -> Option<PathBuf> {
+    let units = modern_unit_dirs(target, package)
+        .difference(before)
+        .cloned()
+        .collect::<Vec<_>>();
+    units
+        .into_iter()
+        .find(|unit| target.join(unit).join("run/invoked.timestamp").is_file())
+        .map(|unit| unit.join("run/invoked.timestamp"))
 }
 
 fn kill_group(child: &mut Child) {
@@ -560,37 +743,6 @@ fn kill_group(child: &mut Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
-}
-
-fn find_interrupted(repo: &Path, legacy: bool) -> Option<PathBuf> {
-    let build = repo.join("target/debug/build");
-    if legacy {
-        for entry in fs::read_dir(&build).ok()?.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            let Some((_, hash)) = name.rsplit_once('-') else {
-                continue;
-            };
-            if hash.len() == 16
-                && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-                && path.join("invoked.timestamp").is_file()
-                && path.join("out").is_dir()
-            {
-                return Some(path);
-            }
-        }
-    } else {
-        let root = build.join("scripted");
-        for entry in fs::read_dir(&root).ok()?.flatten() {
-            let run = entry.path().join("run");
-            if run.join("invoked.timestamp").is_file() {
-                return Some(run);
-            }
-        }
-    }
-    None
 }
 
 fn copy_foreign_pair(setup: &Setup, foreign: &Path) {
@@ -630,7 +782,7 @@ publish = false
     .unwrap();
 }
 
-fn assert_donor_states_before_seed(setup: &Setup) {
+fn assert_required_donor_states(setup: &Setup, interrupted: &InterruptedStates) {
     let target = setup.repo.join("target");
     let debug = target.join("debug");
     let legacy = legacy_build_dirs(&target);
@@ -638,12 +790,98 @@ fn assert_donor_states_before_seed(setup: &Setup) {
         !legacy.is_empty(),
         "the donor must retain real legacy package-hash directories before seed"
     );
+    for directory in &interrupted.legacy_directories {
+        assert!(
+            target.join(directory).is_dir(),
+            "the donor lost the interrupted legacy directory {}",
+            directory.display()
+        );
+    }
+    let legacy_run = target.join(&interrupted.legacy_run);
+    assert!(
+        legacy.contains(&legacy_run),
+        "the interrupted legacy run must be one of the donor's package-hash directories: {}",
+        legacy_run.display()
+    );
+    assert!(
+        legacy_run.join("invoked.timestamp").is_file() && legacy_run.join("out").is_dir(),
+        "the interrupted legacy run state is incomplete: {}",
+        legacy_run.display()
+    );
+    assert!(
+        !legacy_run.join("output").exists(),
+        "the legacy interruption was completed before the seed: {}",
+        legacy_run.display()
+    );
+
+    assert!(
+        !interrupted.modern_units.is_empty(),
+        "the donor must retain the interrupted modern unit directories"
+    );
+    for unit in &interrupted.modern_units {
+        assert!(
+            target.join(unit).is_dir(),
+            "the donor lost the interrupted modern unit {}",
+            unit.display()
+        );
+    }
+    let modern_run = target.join(&interrupted.modern_run);
+    assert!(
+        modern_run.is_file(),
+        "the interrupted modern run marker is missing: {}",
+        modern_run.display()
+    );
+    let modern_run_directory = modern_run.parent().expect("run marker has a parent");
+    for absent in ["root-output", "output", "stderr"] {
+        assert!(
+            !modern_run_directory.join(absent).exists(),
+            "the modern interruption was completed before the seed: {absent}"
+        );
+    }
+
     assert!(
         debug.join("deps").is_dir()
             && debug.join(".fingerprint").is_dir()
             && debug.join("examples").is_dir(),
-        "the donor must retain real legacy deps/.fingerprint and examples state"
+        "the donor must retain real legacy deps/.fingerprint and the examples directory"
     );
+
+    let mut libraries = 0;
+    let mut tests = 0;
+    let mut build_scripts = 0;
+    let build = debug.join("build");
+    for package in fs::read_dir(&build)
+        .unwrap_or_else(|error| panic!("read {}: {error}", build.display()))
+        .flatten()
+    {
+        let Ok(units) = fs::read_dir(package.path()) else {
+            continue;
+        };
+        for unit in units.flatten() {
+            let Ok(fingerprints) = fs::read_dir(unit.path().join("fingerprint")) else {
+                continue;
+            };
+            for fingerprint in fingerprints.flatten() {
+                let name = fingerprint.file_name().to_string_lossy().into_owned();
+                if !name.ends_with(".json") {
+                    continue;
+                }
+                if name.starts_with("lib-") {
+                    libraries += 1;
+                } else if name.starts_with("test-") {
+                    tests += 1;
+                } else if name == "build-script-build-script-build.json" {
+                    build_scripts += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        libraries > 0 && tests > 0 && build_scripts > 0,
+        "the donor must coexist with modern build/test/check-examples/clippy unit state: \
+         libraries={libraries}, tests={tests}, build_scripts={build_scripts}"
+    );
+
     assert!(
         debug.join("foreign-tool").is_file() && debug.join("foreign-tool.d").is_file(),
         "the donor must contain the genuine foreign artifact/dep-info pair"
@@ -767,7 +1005,12 @@ fn install_and_seed_hook(setup: &Setup, destination: &Path) -> Value {
     evidence
 }
 
-fn assert_recipient_surface(_setup: &Setup, destination: &Path, evidence: &Value) {
+fn assert_recipient_surface(
+    _setup: &Setup,
+    destination: &Path,
+    evidence: &Value,
+    interrupted: &InterruptedStates,
+) {
     let target = destination.join("target");
     let mut root: Vec<String> = fs::read_dir(&target)
         .unwrap_or_else(|error| panic!("read recipient target: {error}"))
@@ -796,6 +1039,21 @@ fn assert_recipient_surface(_setup: &Setup, destination: &Path, evidence: &Value
     assert!(
         legacy_build_dirs(&target).is_empty(),
         "recipient retained a legacy package-hash build directory"
+    );
+    for relative in interrupted
+        .legacy_directories
+        .iter()
+        .chain(interrupted.modern_units.iter())
+    {
+        assert!(
+            !target.join(relative).exists(),
+            "recipient retained interrupted donor state {}",
+            relative.display()
+        );
+    }
+    assert!(
+        !target.join(&interrupted.modern_run).exists(),
+        "recipient retained the interrupted modern run marker"
     );
     let proc_macro2 = debug.join("build/proc-macro2");
     let mut compile = 0;
@@ -837,7 +1095,13 @@ fn assert_first_recipient_build(setup: &Setup, destination: &Path, evidence: &mu
         .cargo_command(
             &setup.modern,
             destination,
-            &["build", "--workspace", "--locked", "--message-format=json"],
+            &[
+                "build",
+                "-v",
+                "--workspace",
+                "--locked",
+                "--message-format=json",
+            ],
         )
         .output()
         .unwrap_or_else(|error| panic!("run first recipient build: {error}"));
@@ -882,8 +1146,8 @@ fn assert_first_recipient_build(setup: &Setup, destination: &Path, evidence: &mu
         }
     }
     assert!(
-        external > 0,
-        "the first recipient build must report external units: {}",
+        external >= 300,
+        "the first recipient build must report the full ~312 external units, not {external}: {}",
         preview(&output.stdout)
     );
     assert_eq!(external, external_fresh, "all external units must be Fresh");
@@ -914,12 +1178,20 @@ fn assert_first_recipient_build(setup: &Setup, destination: &Path, evidence: &mu
         "the first recipient build recompiled the preserved proc-macro2 build script"
     );
     evidence["fresh_external_units"] = Value::from(external_fresh);
+    evidence["external_units_reported"] = Value::from(external);
+    evidence["workspace_units_reported"] = Value::from(workspace);
+    evidence["workspace_units_rebuilt"] = Value::from(workspace_rebuilt);
 }
 
 fn assert_donor_unchanged(
     before: &BTreeMap<PathBuf, (u64, u64, i128, u64, u32)>,
     after: &BTreeMap<PathBuf, (u64, u64, i128, u64, u32)>,
 ) {
+    assert_eq!(
+        after.len(),
+        before.len(),
+        "the donor target gained or lost entries during the member and installed-hook seeds"
+    );
     for (relative, entry) in before {
         assert_eq!(
             after.get(relative),
@@ -978,6 +1250,14 @@ fn legacy_build_dirs(target: &Path) -> Vec<PathBuf> {
                 .then(|| entry.path())
         })
         .collect()
+}
+
+fn count_json_artifacts(stdout: &[u8]) -> usize {
+    stdout
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .filter(|message| message["reason"] == "compiler-artifact")
+        .count()
 }
 
 fn find_modern_run(target: &Path) -> Vec<PathBuf> {
