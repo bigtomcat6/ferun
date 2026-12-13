@@ -215,11 +215,10 @@ fn build_plan(
     let mut local_excluded = 0_usize;
     let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
     let mut pruned_aliases: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut kept_aliases: BTreeSet<PathBuf> = BTreeSet::new();
     let mut pruned_units: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut kept_units: BTreeSet<PathBuf> = BTreeSet::new();
     let mut all_units: BTreeSet<PathBuf> = BTreeSet::new();
     let mut all_aliases: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut legacy_aliases = BTreeSet::new();
 
     let profile_root = donor_target.join("debug");
     // The clone and prune surface comes from the layout inspected before any
@@ -248,8 +247,13 @@ fn build_plan(
                 .is_some_and(|admitted| admitted.contains(&key));
         if keep {
             local_admitted += 1;
-            kept_units.insert(unit.directory.clone());
-            kept_aliases.extend(top_level_uplift.cloned());
+            // A legacy direct output may predate modern uplift. This exception
+            // is only for the output shape of an exact admitted library target.
+            if donor_layout.kind == member_trial::ProfileKind::Mixed
+                && let Some(name) = &unit.reusable_uplift_name
+            {
+                legacy_aliases.insert(Path::new("debug").join(name));
+            }
             continue;
         }
         local_excluded += 1;
@@ -266,21 +270,6 @@ fn build_plan(
         prune.push(PruneEntry::file(uplift.clone()));
     }
 
-    // Packages whose modern unit survives this clone. A stale top-level alias
-    // left by the legacy build is still owned by an admitted package when
-    // Cargo's target naming matches it; it must not be mistaken for a foreign
-    // pair merely because its bytes predate the modern unit.
-    let admitted_local_packages: BTreeSet<String> = units
-        .iter()
-        .filter(|unit| {
-            unit.origin == member_trial::PackageOrigin::LocalPath
-                && admitted.as_ref().is_some_and(|admitted| {
-                    admitted.contains(&(unit.package.clone(), unit.hash.clone()))
-                })
-        })
-        .map(|unit| unit.package.clone())
-        .collect();
-
     // One exact top-level exception set: keep a dep-info sidecar only when its
     // decoded output belongs to a retained unit or uplift alias. Existing
     // pruned owners win first; a foreign, stale, or otherwise unowned pair is
@@ -291,14 +280,12 @@ fn build_plan(
         donor_target,
         metadata,
         origins,
-        &admitted_local_packages,
-        &kept_units,
-        &kept_aliases,
+        donor_layout,
+        &legacy_aliases,
         &pruned_units,
         &pruned_aliases,
         &all_units,
         &all_aliases,
-        &exclusions,
     )?);
 
     let local_names = local_target_names(origins, metadata);
@@ -379,32 +366,6 @@ fn build_plan(
         reasons,
         tag,
     })
-}
-
-fn canonical_relative_set(
-    donor_target: &Path,
-    paths: &BTreeSet<PathBuf>,
-) -> Result<BTreeSet<PathBuf>, member_trial::PlanError> {
-    paths
-        .iter()
-        .map(|relative| {
-            fs::canonicalize(donor_target.join(relative)).map_err(|error| {
-                member_trial::PlanError::new(
-                    "path",
-                    format!(
-                        "cannot canonicalize donor path {}: {error}",
-                        donor_target.join(relative).display()
-                    ),
-                )
-            })
-        })
-        .collect()
-}
-
-fn path_is_under_any(path: &Path, roots: &BTreeSet<PathBuf>) -> bool {
-    roots
-        .iter()
-        .any(|root| path == root || path.starts_with(root))
 }
 
 /// Decode the target path of the first dep-info rule.
@@ -760,16 +721,6 @@ fn validate_recipient(recipient_worktree: &Path) -> Result<PathBuf, member_trial
     Ok(destination_target)
 }
 
-fn read_dir_sorted(path: &Path) -> Result<Vec<PathBuf>, member_trial::PlanError> {
-    let mut entries = fs::read_dir(path)
-        .map_err(|error| io_error(path, error))?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| io_error(path, error))?;
-    entries.sort();
-    Ok(entries)
-}
-
 fn io_error(path: &Path, error: std::io::Error) -> member_trial::PlanError {
     member_trial::PlanError::new("io", format!("{}: {error}", path.display()))
 }
@@ -826,34 +777,27 @@ fn plan_top_level_dep_info(
     donor_target: &Path,
     cargo_metadata: &member_trial::CargoMetadata,
     origins: &BTreeMap<String, Option<member_trial::PackageOrigin>>,
-    admitted_local_packages: &BTreeSet<String>,
-    kept_units: &BTreeSet<PathBuf>,
-    kept_aliases: &BTreeSet<PathBuf>,
+    layout: &DonorLayout,
+    legacy_aliases: &BTreeSet<PathBuf>,
     pruned_units: &BTreeSet<PathBuf>,
     pruned_aliases: &BTreeSet<PathBuf>,
     all_units: &BTreeSet<PathBuf>,
     all_aliases: &BTreeSet<PathBuf>,
-    exclusions: &BTreeSet<PathBuf>,
 ) -> Result<Vec<PruneEntry>, member_trial::PlanError> {
-    let profile_root = donor_target.join("debug");
-    let canonical_kept_units = canonical_relative_set(donor_target, kept_units)?;
-    let canonical_kept_aliases = canonical_relative_set(donor_target, kept_aliases)?;
-    let canonical_pruned_units = canonical_relative_set(donor_target, pruned_units)?;
-    let canonical_pruned_aliases = canonical_relative_set(donor_target, pruned_aliases)?;
-    let canonical_all_units = canonical_relative_set(donor_target, all_units)?;
-    let canonical_all_aliases = canonical_relative_set(donor_target, all_aliases)?;
-
+    let profile = Path::new("debug");
+    let root = CheckedParent::open_path(donor_target, layout.identity)
+        .map_err(|error| io_error(donor_target, error))?;
+    let debug = root
+        .open_child(OsStr::new("debug"), Some(layout.debug_identity()))
+        .map_err(|error| io_error(&donor_target.join(profile), error))?;
     let mut prune = Vec::new();
-    for path in read_dir_sorted(&profile_root)? {
-        if path.extension() != Some(OsStr::new("d")) {
+    let mut retained_sidecars = BTreeSet::new();
+    for (relative, snapshot) in &layout.tree {
+        if relative.parent() != Some(profile) || relative.extension() != Some(OsStr::new("d")) {
             continue;
         }
-        let relative = path
-            .strip_prefix(donor_target)
-            .map_err(|_| member_trial::PlanError::new("path", "dep-info escapes donor target"))?
-            .to_path_buf();
-        let metadata = fs::symlink_metadata(&path).map_err(|error| io_error(&path, error))?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
+        let path = donor_target.join(relative);
+        if snapshot.kind != ChildKind::File {
             return Err(member_trial::PlanError::new(
                 "path",
                 format!(
@@ -862,7 +806,10 @@ fn plan_top_level_dep_info(
                 ),
             ));
         }
-        let bytes = fs::read(&path).map_err(|error| io_error(&path, error))?;
+        let sidecar_name = relative.file_name().expect("direct debug entry");
+        let bytes = debug
+            .read_child_file(sidecar_name, *snapshot)
+            .map_err(|error| io_error(&path, error))?;
         let target = parse_dep_info_target(&bytes).map_err(|detail| {
             member_trial::PlanError::new(
                 "path",
@@ -883,53 +830,6 @@ fn plan_top_level_dep_info(
             ));
         }
 
-        // Only a lexically scoped `debug/` path may be canonicalized. A
-        // decoded path outside the scoped profile (including `release/`,
-        // another target triple, and another worktree) is never opened, so the
-        // result cannot depend on whether a foreign original still exists.
-        let target_relative = scoped_target_relative(donor_target, &profile_root, &target);
-        let canonical_target = target_relative.and_then(|_| fs::canonicalize(&target).ok());
-        let matches_owner = |aliases: &BTreeSet<PathBuf>,
-                             units: &BTreeSet<PathBuf>,
-                             canonical_aliases: &BTreeSet<PathBuf>,
-                             canonical_units: &BTreeSet<PathBuf>| {
-            target_relative.is_some_and(|relative| {
-                aliases.contains(relative) || path_is_under_any(relative, units)
-            }) || canonical_target.as_ref().is_some_and(|canonical| {
-                canonical_aliases.contains(canonical)
-                    || path_is_under_any(canonical, canonical_units)
-            })
-        };
-
-        if matches_owner(
-            pruned_aliases,
-            pruned_units,
-            &canonical_pruned_aliases,
-            &canonical_pruned_units,
-        ) {
-            prune.push(PruneEntry::file(relative));
-            continue;
-        }
-        if matches_owner(
-            kept_aliases,
-            kept_units,
-            &canonical_kept_aliases,
-            &canonical_kept_units,
-        ) || matches_owner(
-            all_aliases,
-            all_units,
-            &canonical_all_aliases,
-            &canonical_all_units,
-        ) {
-            continue;
-        }
-
-        // The decoded target belongs to no observed unit or uplift alias. A
-        // stale top-level alias for an admitted local package is still owned by
-        // that package when Cargo's target naming matches; it must survive even
-        // though its bytes predate the modern unit. An alias for a rejected
-        // local package is removed, and a name that belongs to no local target
-        // is a foreign/stale pair. The decoded path itself is never read.
         let Some(name) = target.file_name() else {
             return Err(member_trial::PlanError::new(
                 "path",
@@ -939,17 +839,12 @@ fn plan_top_level_dep_info(
                 ),
             ));
         };
-        let artifact = Path::new("debug").join(name);
-        if artifact == relative {
-            // The rule names the sidecar itself; only the inert sidecar goes.
-            prune.push(PruneEntry::file(relative));
+        if Path::new(name).extension() == Some(OsStr::new("d")) {
+            // Sidecars are classified independently, never as paired outputs.
+            prune.push(PruneEntry::file(relative.clone()));
             continue;
         }
-        let direct =
-            target_relative.is_some_and(|relative| relative.parent() == Some(Path::new("debug")));
-        let sidecar_name = relative
-            .file_name()
-            .expect("top-level dep-info alias has a file name");
+        let artifact = profile.join(name);
         if !cargo_dep_info_names_artifact(sidecar_name, name) {
             return Err(member_trial::PlanError::new(
                 "path",
@@ -960,61 +855,60 @@ fn plan_top_level_dep_info(
                 ),
             ));
         }
-        let alias_owner = local_cargo_artifact_owner(name, origins, cargo_metadata)?;
-        if alias_owner
-            .as_ref()
-            .is_some_and(|package| admitted_local_packages.contains(package))
-        {
-            if !direct {
+        // Only an exact regular file in the no-follow snapshot is evidence.
+        // Never resolve, stat, or open the decoded path, even through debug/.
+        let target_relative = scoped_target_relative(donor_target, &target).filter(|relative| {
+            layout
+                .tree
+                .get(*relative)
+                .is_some_and(|entry| entry.kind == ChildKind::File)
+        });
+        if let Some(output) = target_relative {
+            if matches_output_owner(output, pruned_units, pruned_aliases) {
+                prune.push(PruneEntry::file(relative.clone()));
+                continue;
+            }
+            if matches_output_owner(output, all_units, all_aliases)
+                && (output == artifact || !layout.tree.contains_key(&artifact))
+            {
+                retained_sidecars.insert(relative.clone());
+                continue;
+            }
+        }
+        let artifact_snapshot = layout.tree.get(&artifact);
+        if legacy_aliases.contains(&artifact) && artifact_snapshot.is_some() {
+            // Metadata can veto a collision, but cannot grant retention.
+            require_unambiguous_legacy_alias(name, origins, cargo_metadata)?;
+            if target_relative != Some(&artifact) {
                 return Err(member_trial::PlanError::new(
                     "path",
                     format!(
-                        "unowned top-level dep-info {} names a retained local package artifact {} \
-                         but its decoded target is outside the exact donor profile; refusing an \
-                         ambiguous owner",
+                        "unowned top-level dep-info {} collides with a retained legacy alias {}; \
+                         refusing to prune an ambiguous owner",
                         path.display(),
                         artifact.display()
                     ),
                 ));
             }
-            let artifact_path = donor_target.join(&artifact);
-            match fs::symlink_metadata(&artifact_path) {
-                Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-                    return Err(member_trial::PlanError::new(
-                        "path",
-                        format!(
-                            "retained top-level alias {} is not a regular non-symlink file",
-                            artifact_path.display()
-                        ),
-                    ));
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(io_error(&artifact_path, error)),
-            }
+            retained_sidecars.insert(relative.clone());
             continue;
         }
 
         prune.push(PruneEntry::file(relative.clone()));
-        if exclusions
+        if layout
+            .excluded
             .iter()
             .any(|excluded| artifact == *excluded || artifact.starts_with(excluded))
         {
             // The artifact already belongs to an excluded subtree.
             continue;
         }
-        if artifact_matches_pruned_owner(&artifact, pruned_units, pruned_aliases) {
+        if matches_output_owner(&artifact, pruned_units, pruned_aliases) {
             // The unit planner already prunes this local unit/alias; do not
             // duplicate the prune entry.
             continue;
         }
-        if artifact_matches_observed_owner(
-            &artifact,
-            kept_units,
-            kept_aliases,
-            all_units,
-            all_aliases,
-        ) {
+        if artifact_matches_observed_owner(&artifact, all_units, all_aliases) {
             return Err(member_trial::PlanError::new(
                 "path",
                 format!(
@@ -1025,59 +919,32 @@ fn plan_top_level_dep_info(
                 ),
             ));
         }
-        let artifact_path = donor_target.join(&artifact);
-        let metadata = match fs::symlink_metadata(&artifact_path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(io_error(&artifact_path, error)),
+        let Some(snapshot) = artifact_snapshot else {
+            continue;
         };
-        if metadata.file_type().is_symlink() {
+        if snapshot.kind != ChildKind::File {
             return Err(member_trial::PlanError::new(
                 "path",
                 format!(
-                    "unowned top-level output {} is a symlink",
-                    artifact_path.display()
-                ),
-            ));
-        }
-        if metadata.is_dir() {
-            return Err(member_trial::PlanError::new(
-                "path",
-                format!(
-                    "unowned top-level output {} is a structural directory, not an eligible \
-                     Cargo artifact",
-                    artifact_path.display()
-                ),
-            ));
-        }
-        if !metadata.is_file() {
-            return Err(member_trial::PlanError::new(
-                "path",
-                format!(
-                    "unowned top-level output {} is not a regular file",
-                    artifact_path.display()
+                    "unowned top-level output {} is a structural directory, symlink, or not a \
+                     regular file",
+                    donor_target.join(&artifact).display()
                 ),
             ));
         }
         prune.push(PruneEntry::file(artifact));
     }
-    verify_dep_info_prune_entries(&prune, kept_units, kept_aliases, all_units, all_aliases)?;
+    verify_dep_info_prune_entries(&prune, &retained_sidecars, all_units, all_aliases)?;
     Ok(prune)
 }
 
-/// Return the target-relative path only for a lexical path inside the exact
-/// `debug/` profile with no `.` or `..` components. Such a path is safe to
-/// canonicalize; every other decoded path is treated as opaque foreign input.
-fn scoped_target_relative<'a>(
-    donor_target: &Path,
-    profile_root: &Path,
-    target: &'a Path,
-) -> Option<&'a Path> {
-    target.strip_prefix(profile_root).ok()?;
+/// Look up only lexical debug paths; decoded paths are never filesystem inputs.
+fn scoped_target_relative<'a>(donor_target: &Path, target: &'a Path) -> Option<&'a Path> {
     let relative = target.strip_prefix(donor_target).ok()?;
-    if relative
-        .components()
-        .any(|component| !matches!(component, Component::Normal(_)))
+    if !relative.starts_with("debug")
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
     {
         return None;
     }
@@ -1104,13 +971,13 @@ fn cargo_dep_info_names_artifact(sidecar: &OsStr, artifact: &OsStr) -> bool {
             .is_some_and(|rest| rest.starts_with('.'))
 }
 
-fn local_cargo_artifact_owner(
+fn require_unambiguous_legacy_alias(
     name: &OsStr,
     origins: &BTreeMap<String, Option<member_trial::PackageOrigin>>,
     metadata: &member_trial::CargoMetadata,
-) -> Result<Option<String>, member_trial::PlanError> {
+) -> Result<(), member_trial::PlanError> {
     let Some(name) = name.to_str() else {
-        return Ok(None);
+        return Ok(());
     };
     let mut owners = BTreeSet::new();
     for package in &metadata.packages {
@@ -1126,8 +993,7 @@ fn local_cargo_artifact_owner(
         }
     }
     match owners.len() {
-        0 => Ok(None),
-        1 => Ok(owners.into_iter().next()),
+        0 | 1 => Ok(()),
         _ => Err(member_trial::PlanError::new(
             "metadata",
             format!(
@@ -1164,31 +1030,21 @@ fn cargo_target_aliases(target: &member_trial::MetadataTarget) -> BTreeSet<Strin
     aliases
 }
 
-fn artifact_matches_pruned_owner(
-    artifact: &Path,
-    pruned_units: &BTreeSet<PathBuf>,
-    pruned_aliases: &BTreeSet<PathBuf>,
+fn matches_output_owner(
+    path: &Path,
+    units: &BTreeSet<PathBuf>,
+    aliases: &BTreeSet<PathBuf>,
 ) -> bool {
-    pruned_aliases.contains(artifact)
-        || pruned_units
-            .iter()
-            .any(|unit| artifact == unit || artifact.starts_with(unit))
+    aliases.contains(path) || units.iter().any(|unit| path.starts_with(unit))
 }
 
 fn artifact_matches_observed_owner(
     artifact: &Path,
-    kept_units: &BTreeSet<PathBuf>,
-    kept_aliases: &BTreeSet<PathBuf>,
     all_units: &BTreeSet<PathBuf>,
     all_aliases: &BTreeSet<PathBuf>,
 ) -> bool {
-    [kept_units, all_units].iter().any(|units| {
-        units.iter().any(|unit| {
-            artifact == unit || artifact.starts_with(unit) || unit.starts_with(artifact)
-        })
-    }) || [kept_aliases, all_aliases]
-        .iter()
-        .any(|aliases| aliases.contains(artifact))
+    matches_output_owner(artifact, all_units, all_aliases)
+        || all_units.iter().any(|unit| unit.starts_with(artifact))
 }
 
 /// Recheck the dep-info-only prune set against the anchored donor ownership
@@ -1196,8 +1052,7 @@ fn artifact_matches_observed_owner(
 /// files and can never be an ancestor of a retained unit or alias.
 fn verify_dep_info_prune_entries(
     entries: &[PruneEntry],
-    kept_units: &BTreeSet<PathBuf>,
-    kept_aliases: &BTreeSet<PathBuf>,
+    retained_sidecars: &BTreeSet<PathBuf>,
     all_units: &BTreeSet<PathBuf>,
     all_aliases: &BTreeSet<PathBuf>,
 ) -> Result<(), member_trial::PlanError> {
@@ -1213,20 +1068,16 @@ fn verify_dep_info_prune_entries(
                 ),
             ));
         }
-        for roots in [kept_units, kept_aliases, all_units, all_aliases] {
-            if let Some(root) = roots
-                .iter()
-                .find(|root| relative == *root || relative.starts_with(root))
-            {
-                return Err(member_trial::PlanError::new(
-                    "path",
-                    format!(
-                        "dep-info prune {} would remove retained donor state {}",
-                        relative.display(),
-                        root.display()
-                    ),
-                ));
-            }
+        if retained_sidecars.contains(relative)
+            || artifact_matches_observed_owner(relative, all_units, all_aliases)
+        {
+            return Err(member_trial::PlanError::new(
+                "path",
+                format!(
+                    "dep-info prune {} would remove retained donor state",
+                    relative.display()
+                ),
+            ));
         }
     }
     Ok(())
@@ -1414,6 +1265,7 @@ mod tests {
                 origin: member_trial::PackageOrigin::LocalPath,
                 directory: PathBuf::from("debug/build/app/aaaaaaaaaaaaaaaa"),
                 uplift: vec![PathBuf::from("debug/libapp.rlib")],
+                reusable_uplift_name: Some("libapp.rlib".to_owned()),
             },
             UnitFacts {
                 package: "external".to_owned(),
@@ -1421,6 +1273,7 @@ mod tests {
                 origin: member_trial::PackageOrigin::Registry,
                 directory: PathBuf::from("debug/build/external/bbbbbbbbbbbbbbbb"),
                 uplift: Vec::new(),
+                reusable_uplift_name: None,
             },
         ];
         let layout = inspect_target(&target).expect("anchored donor layout");
@@ -1742,6 +1595,7 @@ mod tests {
             origin: member_trial::PackageOrigin::LocalPath,
             directory: PathBuf::from("debug/build/app/aaaaaaaaaaaaaaaa"),
             uplift: vec![PathBuf::from("debug/libapp.rlib")],
+            reusable_uplift_name: Some("libapp.rlib".to_owned()),
         };
         let layout = inspect_target(&target).expect("anchored donor layout");
         let error = build_plan(
@@ -1823,18 +1677,24 @@ mod tests {
     }
 
     #[test]
-    fn stale_alias_of_an_admitted_package_is_retained_but_rejected_package_alias_is_pruned() {
+    fn stale_alias_requires_an_admitted_target_in_a_mixed_layout() {
         let (_dir, donor, destination, target) = fixture_roots();
         let profile = target.join("debug");
         write_modern_unit(&profile, "app", "aaaaaaaaaaaaaaaa");
         write_modern_unit(&profile, "leaf", "bbbbbbbbbbbbbbbb");
         // The legacy build left stale top-level aliases whose bytes do not
         // match the modern unit outputs.
-        for name in ["libleaf.rlib", "libscripted.rlib", "stray-copy"] {
+        for name in [
+            "libleaf.rlib",
+            "libapp.a",
+            "libscripted.rlib",
+            "stray-copy",
+            "tool",
+        ] {
             fs::write(profile.join(name), b"stale legacy alias").unwrap();
             write_dep_info(
                 &profile,
-                name.trim_end_matches(".rlib"),
+                Path::new(name).file_stem().unwrap().to_str().unwrap(),
                 &profile.join(name),
             );
         }
@@ -1844,12 +1704,28 @@ mod tests {
             workspace_members: Vec::new(),
             packages: vec![
                 member_trial::MetadataPackage {
-                    name: "leaf".to_owned(),
+                    name: "app".to_owned(),
                     targets: vec![member_trial::MetadataTarget {
-                        name: "leaf".to_owned(),
+                        name: "app".to_owned(),
                         kind: vec!["lib".to_owned()],
-                        crate_types: Vec::new(),
+                        crate_types: vec!["lib".to_owned()],
                     }],
+                    ..Default::default()
+                },
+                member_trial::MetadataPackage {
+                    name: "leaf".to_owned(),
+                    targets: vec![
+                        member_trial::MetadataTarget {
+                            name: "leaf".to_owned(),
+                            kind: vec!["lib".to_owned()],
+                            crate_types: vec!["lib".to_owned()],
+                        },
+                        member_trial::MetadataTarget {
+                            name: "tool".to_owned(),
+                            kind: vec!["bin".to_owned()],
+                            crate_types: vec!["bin".to_owned()],
+                        },
+                    ],
                     ..Default::default()
                 },
                 member_trial::MetadataPackage {
@@ -1884,6 +1760,7 @@ mod tests {
                 origin: member_trial::PackageOrigin::LocalPath,
                 directory: PathBuf::from("debug/build/app/aaaaaaaaaaaaaaaa"),
                 uplift: Vec::new(),
+                reusable_uplift_name: Some("libapp.rlib".to_owned()),
             },
             UnitFacts {
                 package: "leaf".to_owned(),
@@ -1891,66 +1768,81 @@ mod tests {
                 origin: member_trial::PackageOrigin::LocalPath,
                 directory: PathBuf::from("debug/build/leaf/bbbbbbbbbbbbbbbb"),
                 uplift: Vec::new(),
+                reusable_uplift_name: Some("libleaf.rlib".to_owned()),
             },
         ];
-        let layout = inspect_target(&target).expect("anchored donor layout");
-        let outcome = build_plan(
-            &donor,
-            &destination,
-            &target,
-            destination.join("target"),
-            staging::directory_identity_of(&destination).unwrap(),
-            &origins,
-            &metadata,
-            &layout,
-            WholeTargetMode::Members,
-            units,
-            Some(BTreeSet::from([
-                ("app".to_owned(), "aaaaaaaaaaaaaaaa".to_owned()),
-                ("leaf".to_owned(), "bbbbbbbbbbbbbbbb".to_owned()),
-            ])),
-            BTreeMap::new(),
-            Vec::new(),
-        )
-        .unwrap();
-        let pruned: BTreeSet<PathBuf> = outcome
-            .plan
-            .prune()
-            .iter()
-            .map(|entry| entry.relative().to_path_buf())
-            .collect();
-        for retained in ["debug/libleaf.rlib", "debug/libleaf.d"] {
-            assert!(
-                !pruned.contains(Path::new(retained)),
-                "stale alias of admitted leaf must survive: {pruned:?}"
-            );
-        }
-        for rejected in [
-            "debug/libscripted.rlib",
-            "debug/libscripted.d",
-            "debug/stray-copy",
-            "debug/stray-copy.d",
-        ] {
-            assert!(
-                pruned.contains(Path::new(rejected)),
-                "{rejected} must be pruned: {pruned:?}"
-            );
+        for mixed in [true, false] {
+            if mixed {
+                fs::create_dir(profile.join("deps")).unwrap();
+            } else {
+                fs::remove_dir(profile.join("deps")).unwrap();
+            }
+            let layout = inspect_target(&target).expect("anchored donor layout");
+            let outcome = build_plan(
+                &donor,
+                &destination,
+                &target,
+                destination.join("target"),
+                staging::directory_identity_of(&destination).unwrap(),
+                &origins,
+                &metadata,
+                &layout,
+                WholeTargetMode::Members,
+                units.clone(),
+                Some(BTreeSet::from([
+                    ("app".to_owned(), "aaaaaaaaaaaaaaaa".to_owned()),
+                    ("leaf".to_owned(), "bbbbbbbbbbbbbbbb".to_owned()),
+                ])),
+                BTreeMap::new(),
+                Vec::new(),
+            )
+            .unwrap();
+            let pruned: BTreeSet<_> = outcome
+                .plan
+                .prune()
+                .iter()
+                .map(PruneEntry::relative)
+                .collect();
+            for stale_library in ["debug/libleaf.rlib", "debug/libleaf.d"] {
+                assert_eq!(
+                    pruned.contains(Path::new(stale_library)),
+                    !mixed,
+                    "{pruned:?}"
+                );
+            }
+            for rejected in [
+                "debug/libapp.a",
+                "debug/libapp.d",
+                "debug/libscripted.rlib",
+                "debug/libscripted.d",
+                "debug/stray-copy",
+                "debug/stray-copy.d",
+                "debug/tool",
+                "debug/tool.d",
+            ] {
+                assert!(
+                    pruned.contains(Path::new(rejected)),
+                    "{rejected}: {pruned:?}"
+                );
+            }
         }
     }
 
     #[test]
-    fn retained_owner_precedence_keeps_its_top_level_dep_info() {
+    fn another_dep_info_rule_cannot_prune_a_retained_sidecar() {
         let (_dir, donor, destination, target) = fixture_roots();
         let profile = target.join("debug");
         write_modern_unit(&profile, "app", "aaaaaaaaaaaaaaaa");
         fs::write(profile.join("libapp.rlib"), b"modern alias").unwrap();
         write_dep_info(&profile, "libapp", &profile.join("libapp.rlib"));
+        write_dep_info(&profile, "libapp.d", &profile.join("libapp.d"));
         let unit = UnitFacts {
             package: "app".to_owned(),
             hash: "aaaaaaaaaaaaaaaa".to_owned(),
             origin: member_trial::PackageOrigin::LocalPath,
             directory: PathBuf::from("debug/build/app/aaaaaaaaaaaaaaaa"),
             uplift: vec![PathBuf::from("debug/libapp.rlib")],
+            reusable_uplift_name: Some("libapp.rlib".to_owned()),
         };
         let layout = inspect_target(&target).expect("anchored donor layout");
         let outcome = build_plan(
@@ -1991,6 +1883,84 @@ mod tests {
             "{pruned:?}"
         );
         assert!(!pruned.contains(Path::new("debug/libapp.d")), "{pruned:?}");
+        assert!(pruned.contains(Path::new("debug/libapp.d.d")), "{pruned:?}");
+    }
+
+    #[test]
+    fn dep_info_links_cannot_borrow_ownership_from_a_retained_unit() {
+        use std::os::unix::fs::symlink;
+
+        let (_dir, donor, destination, target) = fixture_roots();
+        let profile = target.join("debug");
+        write_modern_unit(&profile, "app", "aaaaaaaaaaaaaaaa");
+        let unit = PathBuf::from("debug/build/app/aaaaaaaaaaaaaaaa");
+        let release = target.join("release");
+        fs::create_dir(&release).unwrap();
+        symlink(
+            target.join(&unit).join("out/libapp-aaaaaaaaaaaaaaaa.rlib"),
+            release.join("via-release"),
+        )
+        .unwrap();
+        symlink(&release, profile.join("bridge")).unwrap();
+        symlink(
+            release.join("via-release"),
+            target.join(&unit).join("out/via-unit"),
+        )
+        .unwrap();
+        for (name, decoded) in [
+            ("via-release", profile.join("bridge/via-release")),
+            ("via-unit", target.join(&unit).join("out/via-unit")),
+        ] {
+            fs::write(profile.join(name), b"unowned executable").unwrap();
+            write_dep_info(&profile, name, &decoded);
+        }
+        let layout = inspect_target(&target).expect("anchored donor layout");
+        let outcome = build_plan(
+            &donor,
+            &destination,
+            &target,
+            destination.join("target"),
+            staging::directory_identity_of(&destination).unwrap(),
+            &BTreeMap::new(),
+            &member_trial::CargoMetadata {
+                workspace_root: donor.clone(),
+                target_directory: target.clone(),
+                workspace_members: Vec::new(),
+                packages: Vec::new(),
+            },
+            &layout,
+            WholeTargetMode::Basic,
+            vec![UnitFacts {
+                package: "app".to_owned(),
+                hash: "aaaaaaaaaaaaaaaa".to_owned(),
+                origin: member_trial::PackageOrigin::Registry,
+                directory: unit,
+                uplift: Vec::new(),
+                reusable_uplift_name: None,
+            }],
+            None,
+            BTreeMap::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let pruned: BTreeSet<_> = outcome
+            .plan
+            .prune()
+            .iter()
+            .map(PruneEntry::relative)
+            .collect();
+        assert_eq!(
+            pruned,
+            [
+                "debug/via-release",
+                "debug/via-release.d",
+                "debug/via-unit",
+                "debug/via-unit.d"
+            ]
+            .map(Path::new)
+            .into_iter()
+            .collect()
+        );
     }
 
     #[test]
@@ -2087,6 +2057,7 @@ mod tests {
                 origin: member_trial::PackageOrigin::LocalPath,
                 directory: PathBuf::from("debug/build/localpkg/aaaaaaaaaaaaaaaa"),
                 uplift: vec![PathBuf::from("debug/libmy app.rlib")],
+                reusable_uplift_name: None,
             },
             UnitFacts {
                 package: "regpkg".to_owned(),
@@ -2094,6 +2065,7 @@ mod tests {
                 origin: member_trial::PackageOrigin::Registry,
                 directory: PathBuf::from("debug/build/regpkg/bbbbbbbbbbbbbbbb"),
                 uplift: Vec::new(),
+                reusable_uplift_name: None,
             },
         ];
         let layout = inspect_target(&target).expect("anchored donor layout");

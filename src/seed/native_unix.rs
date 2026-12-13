@@ -89,7 +89,7 @@
 
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -385,6 +385,26 @@ impl CheckedParent {
     pub(super) fn child_snapshot(&self, name: &OsStr) -> io::Result<ChildSnapshot> {
         let name = checked_component(name, "child entry")?;
         child_snapshot_from_stat(&stat_at(&self.directory, &name)?, self.identity.volume)
+    }
+
+    pub(super) fn read_child_file(
+        &self,
+        name: &OsStr,
+        expected: ChildSnapshot,
+    ) -> io::Result<Vec<u8>> {
+        let component = checked_component(name, "donor file")?;
+        let mut file = open_regular_nofollow_at(&self.directory, &component, "read donor file")?;
+        if child_snapshot_from_stat(&stat_from_fd(&file)?, self.identity.volume)? != expected {
+            return Err(invalid_data("donor file changed before read"));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        if child_snapshot_from_stat(&stat_from_fd(&file)?, self.identity.volume)? != expected
+            || self.child_snapshot(name)? != expected
+        {
+            return Err(invalid_data("donor file changed during read"));
+        }
+        Ok(bytes)
     }
 
     /// Read a symlink target through this descriptor without following it.

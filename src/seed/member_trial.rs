@@ -439,6 +439,8 @@ pub(crate) struct UnitFacts {
     pub origin: PackageOrigin,
     pub directory: PathBuf,
     pub uplift: Vec<PathBuf>,
+    /// Cargo alias basename of the validated library target, even when not uplifted.
+    pub reusable_uplift_name: Option<String>,
 }
 
 /// One package's exact source file set as selected by Cargo's
@@ -1570,6 +1572,7 @@ pub fn plan_existing_cache(
                     .join(&unit.package)
                     .join(&unit.hash),
                 uplift,
+                reusable_uplift_name: unit.reusable_uplift_name.clone(),
             })
         })
         .collect::<Result<Vec<_>, PlanError>>()?;
@@ -2044,6 +2047,7 @@ pub(crate) fn scan_unit_facts(
                 .join(&unit.package)
                 .join(&unit.hash),
             uplift,
+            reusable_uplift_name: unit.reusable_uplift_name,
         });
     }
     Ok(facts)
@@ -3367,6 +3371,7 @@ struct UnitDraft {
     files: Vec<PathBuf>,
     /// Absolute uplifted output paths that belong to this unit.
     uplift: Vec<PathBuf>,
+    reusable_uplift_name: Option<String>,
     /// Whether another observed unit depends on this unit.
     has_consumer: bool,
     own_hash: Option<u64>,
@@ -3556,6 +3561,7 @@ fn scan_opaque_external_unit(
         requires_uplift: false,
         files: Vec::new(),
         uplift: Vec::new(),
+        reusable_uplift_name: None,
         has_consumer: false,
         own_hash: None,
         dep_hashes: Vec::new(),
@@ -3719,6 +3725,7 @@ fn scan_unit(
         requires_uplift: false,
         files,
         uplift: Vec::new(),
+        reusable_uplift_name: None,
         has_consumer: false,
         own_hash: None,
         dep_hashes: Vec::new(),
@@ -4229,11 +4236,22 @@ fn scan_unit(
             )
         });
     }
-    if let Some(flavor) = target_flavor
-        && let Some((reason, detail)) =
+    if let Some(flavor) = target_flavor {
+        if let Some((reason, detail)) =
             validate_reusable_outputs(flavor, &out, &unit.files, &raw_targets)
-    {
-        unit.failure.get_or_insert((reason, detail));
+        {
+            unit.failure.get_or_insert((reason, detail));
+        } else if single_class {
+            let extension = match flavor {
+                TargetFlavor::Rlib => "rlib",
+                TargetFlavor::ProcMacro => std::env::consts::DLL_EXTENSION,
+            };
+            if unit.files.iter().any(|file| {
+                file.starts_with(&out) && file.extension() == Some(OsStr::new(extension))
+            }) {
+                unit.reusable_uplift_name = Some(format!("lib{class_name}.{extension}"));
+            }
+        }
     }
 
     // Resolve Cargo's encoded paths in their own coordinate spaces. Package-
@@ -4523,6 +4541,13 @@ fn scan_unit(
                 format!("lib{class_name}.a"),
             ];
             for name in candidates {
+                if unit
+                    .reusable_uplift_name
+                    .as_ref()
+                    .is_some_and(|alias| alias != &name)
+                {
+                    continue;
+                }
                 let candidate = context.profile_root.join(&name);
                 if let Ok(metadata) = fs::symlink_metadata(&candidate) {
                     if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -6996,6 +7021,7 @@ crate/src/lib.rs:
             requires_uplift: true,
             files: Vec::new(),
             uplift: Vec::new(),
+            reusable_uplift_name: None,
             own_hash: Some(1),
             dep_hashes: Vec::new(),
             invoked_mtime: None,
@@ -7577,6 +7603,7 @@ crate/src/lib.rs:
             requires_uplift: false,
             files: Vec::new(),
             uplift: Vec::new(),
+            reusable_uplift_name: None,
             own_hash: Some(0),
             dep_hashes: Vec::new(),
             invoked_mtime: None,
@@ -7620,6 +7647,7 @@ crate/src/lib.rs:
             requires_uplift: false,
             files: Vec::new(),
             uplift: Vec::new(),
+            reusable_uplift_name: None,
             own_hash: Some(1),
             dep_hashes: Vec::new(),
             invoked_mtime: None,
@@ -7635,6 +7663,7 @@ crate/src/lib.rs:
             requires_uplift: false,
             files: Vec::new(),
             uplift: Vec::new(),
+            reusable_uplift_name: None,
             own_hash: Some(2),
             dep_hashes: vec![1],
             invoked_mtime: None,
@@ -7814,6 +7843,7 @@ crate/src/lib.rs:
                     .join(&unit.package)
                     .join(&unit.hash),
                 uplift: Vec::new(),
+                reusable_uplift_name: None,
             })
             .collect()
     }
@@ -7946,6 +7976,7 @@ crate/src/lib.rs:
             requires_uplift: false,
             files: Vec::new(),
             uplift: Vec::new(),
+            reusable_uplift_name: None,
             has_consumer: false,
             own_hash: None,
             dep_hashes: Vec::new(),
