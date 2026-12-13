@@ -599,7 +599,7 @@ publish = false
     )
     .unwrap();
     setup.run(
-        setup.cargo_command(&setup.modern, &foreign_tool, &["build", "--locked"]),
+        setup.cargo_command(&setup.modern, &foreign_tool, &["build"]),
         "foreign worktree build",
     );
     let donor_debug = setup.repo.join("target/debug");
