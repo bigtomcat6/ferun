@@ -850,6 +850,10 @@ pub struct WholeTargetPlan {
     /// The whole-target seed only considers and clones this directory and the
     /// root `CACHEDIR.TAG`; all other donor root entries are ignored.
     debug_identity: Option<DirIdentity>,
+    /// Exact target-relative profile entries excluded from the retained
+    /// surface (recognized legacy layout and the whole `examples/` directory).
+    /// Staging never descends into these entries when comparing the clone.
+    profile_exclusions: BTreeSet<PathBuf>,
 }
 
 impl WholeTargetPlan {
@@ -1039,6 +1043,7 @@ impl WholeTargetPlan {
             cachedir_tag,
             expected_retained: None,
             debug_identity: None,
+            profile_exclusions: BTreeSet::new(),
         })
     }
 
@@ -1054,6 +1059,20 @@ impl WholeTargetPlan {
     pub fn with_debug_identity(mut self, identity: DirIdentity) -> Self {
         self.debug_identity = Some(identity);
         self
+    }
+
+    /// Bind the exact target-relative profile entries excluded from the
+    /// retained surface. Staging compares their root object only and never
+    /// descends into their contents.
+    #[must_use]
+    pub fn with_profile_exclusions(mut self, exclusions: BTreeSet<PathBuf>) -> Self {
+        self.profile_exclusions = exclusions;
+        self
+    }
+
+    #[must_use]
+    pub fn profile_exclusions(&self) -> &BTreeSet<PathBuf> {
+        &self.profile_exclusions
     }
 
     #[must_use]
@@ -2194,6 +2213,7 @@ fn stage_whole_target_inner(
         Path::new("debug"),
         &BTreeSet::new(),
         &BTreeSet::new(),
+        plan.profile_exclusions(),
         true,
     )?;
     verify_cloned_cachedir_tag(plan, &clone_path)?;
@@ -2208,6 +2228,7 @@ fn stage_whole_target_inner(
         Path::new("debug"),
         &prune_dirs,
         &prune_files,
+        plan.profile_exclusions(),
         true,
     )?;
     if let Some(expected) = plan.expected_retained() {
@@ -2512,6 +2533,7 @@ fn compare_whole_tree(
     relative: &Path,
     prune_dirs: &BTreeSet<PathBuf>,
     prune_files: &BTreeSet<PathBuf>,
+    profile_exclusions: &BTreeSet<PathBuf>,
     debug_root: bool,
 ) -> Result<(), StageError> {
     let donor_entries = if debug_root {
@@ -2557,6 +2579,12 @@ fn compare_whole_tree(
                 }
             }
             ChildKind::Directory => {
+                if profile_exclusions.contains(&child_relative) {
+                    // The whole entry is pruned after the initial comparison.
+                    // Its contents are outside the retained surface and are
+                    // never walked here.
+                    continue;
+                }
                 let donor_child = donor
                     .open_child(name, Some(child_dir_identity(donor_snapshot)))
                     .map_err(|source| {
@@ -2576,6 +2604,7 @@ fn compare_whole_tree(
                     &child_relative,
                     prune_dirs,
                     prune_files,
+                    profile_exclusions,
                     false,
                 )?;
             }
@@ -2756,9 +2785,12 @@ fn clone_debug_scoped(
 /// `.DS_Store` bytes are skipped before stat or traversal, and ambiguous
 /// case-fold aliases are refused before lookup.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) fn scoped_debug_snapshot(root: &CheckedParent) -> Result<TreeSnapshot, StageError> {
+pub(super) fn scoped_debug_snapshot(
+    root: &CheckedParent,
+    excluded: &BTreeSet<PathBuf>,
+) -> Result<TreeSnapshot, StageError> {
     let mut entries = BTreeMap::new();
-    collect_scoped_debug_tree(root, Path::new(""), &mut entries, true)?;
+    collect_scoped_debug_tree(root, Path::new(""), &mut entries, true, excluded)?;
     Ok(entries)
 }
 
@@ -2768,6 +2800,7 @@ fn collect_scoped_debug_tree(
     relative: &Path,
     entries: &mut TreeSnapshot,
     top_level: bool,
+    excluded: &BTreeSet<PathBuf>,
 ) -> Result<(), StageError> {
     let names = if top_level {
         scoped_debug_entries(parent)?
@@ -2780,7 +2813,8 @@ fn collect_scoped_debug_tree(
         let snapshot = enumerated_child_snapshot(parent, &name, inode)?;
         let child = relative.join(&name);
         entries.insert(child.clone(), snapshot);
-        if snapshot.kind == ChildKind::Directory {
+        let target_relative = Path::new("debug").join(&child);
+        if snapshot.kind == ChildKind::Directory && !excluded.contains(&target_relative) {
             let child_parent = parent
                 .open_child(&name, Some(child_dir_identity(snapshot)))
                 .map_err(|source| {
@@ -2790,7 +2824,7 @@ fn collect_scoped_debug_tree(
                         source,
                     )
                 })?;
-            collect_scoped_debug_tree(&child_parent, &child, entries, false)?;
+            collect_scoped_debug_tree(&child_parent, &child, entries, false, excluded)?;
         }
     }
     Ok(())
@@ -5032,11 +5066,11 @@ mod tests {
         let clone = open_tree("clone");
         let none = BTreeSet::new();
         let root = Path::new("");
-        compare_whole_tree(&donor, &clone, root, &none, &none, false).unwrap();
+        compare_whole_tree(&donor, &clone, root, &none, &none, &none, false).unwrap();
         // Simulate a prune that left the entry behind, reusing both root tokens.
         let prune = BTreeSet::from([PathBuf::from("local")]);
         assert!(matches!(
-            compare_whole_tree(&donor, &clone, root, &prune, &none, false),
+            compare_whole_tree(&donor, &clone, root, &prune, &none, &none, false),
             Err(StageError::Refused {
                 reason: Refusal::UnexpectedEntry,
                 ..

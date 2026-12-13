@@ -76,12 +76,17 @@ ferun dedupe TARGET ... --apply [--audit FILE] [--json] [--config FILE]
   cdylibs, dylibs, staticlibs, and mixed or unknown target/output shapes are
   pruned. Without the flag (and with the legacy `--no-local-reuse` spelling)
   every local unit is dropped. With `--reuse-members`, a donor with genuine
-  old and modern state in `target/debug` can seed reviewed local members by
-  selectively cloning their approved files, not by cloning the whole target.
-  Legacy artifacts, unowned aliases and dep-info sidecars, and incremental
-  sessions are left behind. Mixed donors containing opaque external units or
-  unrecognized build-unit shapes, and pure old-toolchain donors, are refused.
-  Pure-modern whole-target clones preserve registry and git units verbatim. A
+  old and modern state in `target/debug` uses the same whole-target clone and
+  member-pruning/timestamp semantics as a pure-modern donor. Registry and git
+  units, including completed external build-script compile and run units, stay
+  verbatim. Only three classes are excluded beyond rejected local units:
+  positively recognized legacy layout (including an interrupted old
+  package-hash directory with `invoked.timestamp` and `out/`), the whole
+  `debug/examples` directory, and a top-level artifact plus its dep-info
+  sidecar when no retained unit owns them. A copied foreign-worktree pair is
+  identified by its decoded output bytes instead of refusing the seed.
+  Incremental sessions are still pruned. Pure old-toolchain donors are still
+  refused. A
   seed clones only the donor target's exact `debug/` profile directory and root
   `CACHEDIR.TAG`; every other donor root entry (release/custom/target-triple
   directories, `doc`, flycheck targets, nonempty `tmp`, `.rustc_info.json`,

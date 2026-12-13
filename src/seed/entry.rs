@@ -1924,6 +1924,7 @@ fn seed_basic(
         donor,
         destination,
         metadata,
+        final_context.donor_layout,
         final_context.recipient_identity,
     )?;
     if outcome.external_units == 0 {
@@ -2117,7 +2118,7 @@ impl Drop for PackageInventoryScratch {
     }
 }
 
-/// Clone a pure-modern donor or stage just the admitted local files of a mixed donor.
+/// Clone any accepted donor target and prune only rejected local units.
 #[allow(clippy::too_many_arguments)]
 fn seed_members(
     donor: &Path,
@@ -2144,17 +2145,6 @@ fn seed_members(
         .iter()
         .filter(|unit| unit.origin != member_trial::PackageOrigin::LocalPath)
         .count();
-    let mixed = final_context.donor_layout.kind == member_trial::ProfileKind::Mixed;
-    if mixed {
-        let origins = member_trial::package_origins(metadata);
-        if member_plan.units.iter().any(|unit| {
-            origins.get(&unit.package) != Some(&Some(member_trial::PackageOrigin::LocalPath))
-        }) {
-            return Err(TrialError::Refused(
-                "mixed donors support only modern units of proven local path packages".to_owned(),
-            ));
-        }
-    }
     if let Some(report) = member_seed_refusal(
         donor,
         destination,
@@ -2169,36 +2159,12 @@ fn seed_members(
         context: final_context,
         expected_member_selection: Some(member_selection_evidence(&member_plan.report())),
     };
-    if mixed {
-        let plan = member_plan
-            .plan
-            .as_ref()
-            .expect("publishable local member plan");
-        revalidate_scope(final_context, donor_target)?;
-        let published = super::staging::stage_seed_with_check(
-            plan,
-            &NativeUnixBackend::new(),
-            &member_plan.timestamps,
-            &check,
-        )
-        .map_err(TrialError::Stage)?;
-        let mut report =
-            member_seed_summary(donor, destination, donor_target, &member_plan, 0, schema);
-        report.complete = true;
-        report.published_target = Some(published.target.clone());
-        report.fingerprint_transferred = true;
-        report.loadable_artifact_transferred = true;
-        report.member = Some(MemberSeedEvidence {
-            published_target: published.target,
-            report: member_plan.report(),
-        });
-        return Ok(report);
-    }
     let outcome = whole_target::plan_members(
         donor,
         destination,
         metadata,
         &member_plan,
+        final_context.donor_layout,
         final_context.recipient_identity,
     )?;
     revalidate_scope(final_context, donor_target)?;
@@ -2289,6 +2255,20 @@ fn publish_whole_target(
     timestamps: &dyn super::staging::TimestampSeam,
     check: &FinalPublicationCheck<'_>,
 ) -> Result<Published, TrialError> {
+    // The clone/prune surface is fixed by the anchored donor inspection taken
+    // before any Cargo probe. Refuse if a plan was built from a different
+    // exclusion set or the live `debug/` object no longer matches that anchor.
+    whole_target::require_anchored_exclusions(
+        outcome.plan.profile_exclusions(),
+        &check.context.donor_layout.excluded,
+    )
+    .map_err(|error| TrialError::Refused(error.to_string()))?;
+    if outcome.plan.debug_identity() != Some(check.context.donor_layout.debug_identity()) {
+        return Err(TrialError::Refused(
+            "whole-target debug directory identity differs from the anchored donor inspection"
+                .to_owned(),
+        ));
+    }
     let plan = outcome
         .plan
         .clone()
@@ -3678,10 +3658,12 @@ esac
         assert_eq!(json["whole_target_clone"], false);
         assert!(json.get("preserved_cachedir_tag").is_none());
 
+        let layout = whole_target::inspect_target(&metadata.target_directory).unwrap();
         let basic = whole_target::plan_basic(
             &donor,
             &destination,
             &metadata,
+            &layout,
             crate::seed::staging::directory_identity_of(&destination).unwrap(),
         )
         .unwrap();
@@ -3796,8 +3778,10 @@ esac
             }],
         };
         let recipient_identity = crate::seed::staging::directory_identity_of(&destination).unwrap();
+        let layout = whole_target::inspect_target(&metadata.target_directory).unwrap();
         let outcome =
-            whole_target::plan_basic(&donor, &destination, &metadata, recipient_identity).unwrap();
+            whole_target::plan_basic(&donor, &destination, &metadata, &layout, recipient_identity)
+                .unwrap();
         assert_eq!(outcome.external_units, 0);
         let report = basic_seed_refusal(&outcome, SEED_REPORT_SCHEMA);
         let json = serde_json::to_value(&report).unwrap();

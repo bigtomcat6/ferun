@@ -1,0 +1,101 @@
+name: g6-hosted-workspace-seed
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ci/g6-workspace-seed-validation
+
+permissions:
+  contents: read
+
+jobs:
+  g6-hosted-workspace-seed:
+    runs-on: macos-26-intel
+    timeout-minutes: 120
+    env:
+      FERUN_FIXTURE_FS: apfs
+      FERUN_FIXTURE_EXPECT_COW: "yes"
+      FERUN_FIXTURE_SIZE: 20G
+      FERUN_HOSTED_G6: "1"
+      GITHUB_ACTIONS: "true"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Rust toolchain
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+          cargo clippy --version
+      - name: Provision APFS fixture
+        shell: bash
+        run: bash .github/scripts/macos-fixture.sh provision
+      - name: Install official rustup and both exact Cargo eras
+        shell: bash
+        run: |
+          set -euo pipefail
+          home="$FERUN_FIXTURE_ROOT/g6-home"
+          mkdir -p "$home/tmp"
+          curl --disable --fail --silent --show-error --location --retry 3 \
+            --proto '=https' --proto-redir '=https' \
+            "https://static.rust-lang.org/rustup/archive/1.29.0/x86_64-apple-darwin/rustup-init" \
+            --output "$home/rustup-init"
+          printf '%s  %s\n' \
+            33cf85df9142bc6d29cbc62fa5ca1d4c29622cddb55213a4c1a43c457fb9b2d7 \
+            "$home/rustup-init" | shasum -a 256 -c -
+          chmod 700 "$home/rustup-init"
+          env -i PATH=/usr/bin:/bin TMPDIR="$home/tmp" HOME="$home" \
+            "$home/rustup-init" -y --profile minimal --default-toolchain none --no-modify-path
+          for toolchain in 1.91.1 1.100.1; do
+            env -i PATH=/usr/bin:/bin TMPDIR="$home/tmp" HOME="$home" \
+              "$home/.cargo/bin/rustup" toolchain install "$toolchain" --profile minimal --no-self-update
+          done
+          env -i PATH=/usr/bin:/bin TMPDIR="$home/tmp" HOME="$home" \
+            "$home/.cargo/bin/rustup" component add clippy --toolchain 1.100.1
+          env -i PATH=/usr/bin:/bin TMPDIR="$home/tmp" HOME="$home" \
+            "$home/.cargo/bin/rustup" default 1.100.1
+          legacy="$(env -i PATH=/usr/bin:/bin TMPDIR="$home/tmp" HOME="$home" \
+            "$home/.cargo/bin/rustup" which --toolchain 1.91.1 cargo)"
+          modern="$(env -i PATH=/usr/bin:/bin TMPDIR="$home/tmp" HOME="$home" \
+            "$home/.cargo/bin/rustup" which --toolchain 1.100.1 cargo)"
+          "$legacy" --version
+          "$modern" --version
+          {
+            printf 'FERUN_G6_HOME=%s\n' "$home"
+            printf 'FERUN_FIXTURE_LEGACY_CARGO=%s\n' "$legacy"
+            printf 'FERUN_FIXTURE_MODERN_CARGO=%s\n' "$modern"
+          } >>"$GITHUB_ENV"
+      - name: Prepare pinned Leptos donor
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="$FERUN_FIXTURE_ROOT/leptos"
+          mkdir -p "$repo"
+          git -C "$repo" init -q
+          git -C "$repo" remote add origin https://github.com/leptos-rs/leptos.git
+          git -C "$repo" fetch -q --depth 1 origin 7f4b5eb4d1f89ab8fadfa1adca6b2acb7557e66d
+          git -C "$repo" checkout -q FETCH_HEAD
+          test "$(git -C "$repo" rev-parse HEAD)" = \
+            7f4b5eb4d1f89ab8fadfa1adca6b2acb7557e66d
+          printf 'FERUN_G6_LEPTOS_REPO=%s\n' "$repo" >>"$GITHUB_ENV"
+      - name: Run real mixed-donor hosted validation
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --test hosted_seed_g6 -- --ignored --nocapture \
+            2>&1 | tee "$RUNNER_TEMP/g6-workspace-seed.log"
+      - name: Upload hosted evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: g6-workspace-seed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/g6-workspace-seed.log
+          if-no-files-found: warn
+      - name: Clean up fixture
+        if: always()
+        shell: bash
+        run: bash .github/scripts/macos-fixture.sh cleanup
