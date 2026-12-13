@@ -944,15 +944,13 @@ fn run_executable_with(
         })
         .chain(std::iter::once(executable.to_owned()))
         .collect::<Vec<_>>();
-    // Discovered audit reservations are a separate role. Passing discovered
-    // report protection into the explicit evidence guard would let a refused
-    // discovery block an existing explicit target's accepted refusal evidence.
+    // A discovery must not block an explicit target's accepted refusal evidence.
     #[cfg(unix)]
-    let mut discovered_protected = explicit_protected.clone();
-    #[cfg(unix)]
-    for file in plan.protected_audit_files() {
-        discovered_protected.push(file.clone());
-    }
+    let discovered_protected = explicit_protected
+        .iter()
+        .chain(plan.discovered_evidence_protections())
+        .cloned()
+        .collect::<Vec<_>>();
     let mut targets = Vec::with_capacity(inputs.targets.len());
     for target in &inputs.targets {
         targets.push(maintain_target(
@@ -3297,6 +3295,80 @@ esac"#,
         assert_eq!(line["kind"], "refused-no-change");
         assert_eq!(line["operation"], "dedupe");
         assert!(report.has_refusals());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a disposable Linux mount namespace with CAP_SYS_ADMIN"]
+    fn linked_worktree_bind_mount_guards() {
+        assert_eq!(
+            std::env::var("FERUN_HOSTED_BIND_PROBE").as_deref(),
+            Ok("true")
+        );
+        // Keep cleanup from traversing the bind, even on assertion failure.
+        struct Bind(PathBuf);
+        impl Drop for Bind {
+            fn drop(&mut self) {
+                let _ = Command::new("umount").arg("-l").arg(&self.0).status();
+            }
+        }
+
+        let fixture = linked_fixture();
+        let state = fixture.root.join("state");
+        let mounted = fixture.linked.join("target/probe");
+        fs::create_dir(&state).unwrap();
+        fs::create_dir(&mounted).unwrap();
+        let aliased_inputs = state.join("inputs.json");
+        fs::copy(&fixture.inputs_path, &aliased_inputs).unwrap();
+        assert!(
+            Command::new("mount")
+                .args(["--bind", "--"])
+                .arg(&state)
+                .arg(&mounted)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let _bind = Bind(mounted);
+
+        let inputs = MaintenanceInputs::load(&aliased_inputs).unwrap();
+        let plan = planned_discovery(&inputs, &aliased_inputs);
+        assert_eq!(plan.candidate_count(), 0, "{:?}", plan.reports());
+        assert_eq!(
+            plan.reports()[0].reason,
+            Some(DiscoveryReason::AuditCollision)
+        );
+
+        let mut aliased_audit = inputs.clone();
+        aliased_audit.targets[0].audit = state.join("absent-audit.jsonl");
+        let plan = planned_discovery(&aliased_audit, &fixture.inputs_path);
+        assert_eq!(plan.candidate_count(), 0, "{:?}", plan.reports());
+        assert_eq!(
+            plan.reports()[0].reason,
+            Some(DiscoveryReason::AuditCollision)
+        );
+        assert!(!aliased_audit.targets[0].audit.exists());
+
+        // Unrelated configured files don't block planning. Refusal evidence
+        // for a discovery must still be kept outside every protected tree.
+        let plan = planned_discovery(&inputs, &fixture.inputs_path);
+        assert_eq!(plan.candidate_count(), 1, "{:?}", plan.reports());
+        let evidence = state.join("probe.maintenance.jsonl");
+        let protected = plan
+            .discovered_evidence_protections()
+            .cloned()
+            .collect::<Vec<_>>();
+        let error = write_evidence(&evidence, &protected, b"test evidence\n").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("inside a protected managed path"),
+            "{error}"
+        );
+        assert!(!evidence.exists());
+        eprintln!(
+            "FERUN_HOSTED_G8_BIND_GUARDS inputs=refused absent_audit=refused unrelated=admitted evidence=blocked"
+        );
     }
 
     #[cfg(unix)]

@@ -38,6 +38,8 @@
 //! explicit one, with no additional post-handoff guard.
 
 use super::{DiscoveryReason, DiscoveryReport, DiscoveryStatus};
+#[cfg(target_os = "linux")]
+use crate::audit::MountBacking;
 use crate::install::MaintenanceInputs;
 #[cfg(unix)]
 use crate::install::MaintenanceTarget;
@@ -94,6 +96,8 @@ pub(super) struct PlannedDiscovery {
     entries: Vec<Entry>,
     #[cfg(unix)]
     candidates: Vec<Candidate>,
+    #[cfg(unix)]
+    evidence_directories: Vec<PathBuf>,
     #[cfg(target_os = "macos")]
     report_directories: Vec<PathBuf>,
     /// Derived audit files that maintenance must never write over.
@@ -110,6 +114,8 @@ impl PlannedDiscovery {
             entries: Vec::new(),
             #[cfg(unix)]
             candidates: Vec::new(),
+            #[cfg(unix)]
+            evidence_directories: Vec::new(),
             #[cfg(target_os = "macos")]
             report_directories: Vec::new(),
             protected_audit_files: Vec::new(),
@@ -132,7 +138,14 @@ impl PlannedDiscovery {
         &self.report_directories
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg(unix)]
+    pub(super) fn discovered_evidence_protections(&self) -> impl Iterator<Item = &PathBuf> {
+        self.evidence_directories
+            .iter()
+            .chain(&self.protected_audit_files)
+    }
+
+    #[cfg(target_os = "macos")]
     pub(super) fn protected_audit_files(&self) -> &[PathBuf] {
         &self.protected_audit_files
     }
@@ -575,20 +588,17 @@ impl PlannedDiscovery {
             }
         }
 
-        let mut report_directories = Vec::new();
         for (_, draft) in &unique {
-            report_directories.push(draft.worktree.clone());
-            report_directories.push(draft.target.clone());
+            self.evidence_directories.push(draft.worktree.clone());
+            self.evidence_directories.push(draft.target.clone());
         }
-        report_directories.extend(explicit_worktrees.iter().cloned());
-        report_directories.extend(explicit_targets.iter().cloned());
-        report_directories.sort();
-        report_directories.dedup();
         // Reservations see every discovered tree, including locked,
         // prunable, unbuilt, duplicate, or refused entries that never became a
         // candidate. This prevents an audit of one repository from landing
         // inside another discovered repository.
-        let mut reservation = report_directories;
+        let mut reservation = self.evidence_directories.clone();
+        reservation.extend(explicit_worktrees.iter().cloned());
+        reservation.extend(explicit_targets.iter().cloned());
         for entry in &self.entries {
             if let Some(worktree) = &entry.worktree {
                 reservation.push(worktree.clone());
@@ -614,6 +624,8 @@ impl PlannedDiscovery {
         }
 
         let protected_files = planned_protected_files(inputs, inputs_path);
+        #[cfg(target_os = "linux")]
+        let mount_backing = std::cell::LazyCell::new(MountBacking::current);
         let mut accepted: Vec<(PathBuf, PathBuf)> = Vec::new();
         for (entry, draft) in unique {
             // Ordinary GC removes directories inside the target root. A
@@ -621,8 +633,28 @@ impl PlannedDiscovery {
             // evidence file would therefore delete a protected configured
             // file even though the derived audit itself is elsewhere.
             let target_identity = (draft.target_ident.dev, draft.target_ident.ino);
+            #[cfg(target_os = "linux")]
+            let mounts = match &*mount_backing {
+                Ok(mounts) => mounts,
+                Err(error) => {
+                    self.entries[entry].status = EntryStatus::Refused(
+                        DiscoveryReason::AuditUnavailable,
+                        format!(
+                            "cannot verify mount topology for {}: {error}",
+                            draft.target.display()
+                        ),
+                    );
+                    continue;
+                }
+            };
             if let Some(protected) = protected_files.iter().find(|protected| {
-                target_contains_protected(&draft.target, target_identity, protected)
+                target_contains_protected(
+                    &draft.target,
+                    target_identity,
+                    protected,
+                    #[cfg(target_os = "linux")]
+                    mounts,
+                )
             }) {
                 self.entries[entry].status = EntryStatus::Refused(
                     DiscoveryReason::AuditCollision,
@@ -1154,12 +1186,25 @@ fn canonical_or_self(path: &Path) -> PathBuf {
 /// may still be absent, so resolve its existing prefix through the inputs trust
 /// walk and fold aliases onto the held target identity.
 #[cfg(unix)]
-fn target_contains_protected(target: &Path, identity: (u64, u64), protected: &Path) -> bool {
+fn target_contains_protected(
+    target: &Path,
+    identity: (u64, u64),
+    protected: &Path,
+    #[cfg(target_os = "linux")] mounts: &MountBacking,
+) -> bool {
     let resolved =
         inputs::trusted_path(protected, true).unwrap_or_else(|_| canonical_or_self(protected));
-    resolved.starts_with(target)
+    let named_containment = resolved.starts_with(target)
         || path_has_ancestor_identity(&resolved, identity)
-        || path_has_ancestor_identity(protected, identity)
+        || path_has_ancestor_identity(protected, identity);
+    #[cfg(target_os = "linux")]
+    {
+        named_containment
+            || mounts.contains_path(target, protected)
+            || (resolved != protected && mounts.contains_path(target, &resolved))
+    }
+    #[cfg(not(target_os = "linux"))]
+    named_containment
 }
 
 #[cfg(unix)]
@@ -3122,6 +3167,8 @@ mod tests {
             &target,
             (metadata.dev(), metadata.ino()),
             &alias.join("absent-evidence.jsonl.maintenance.jsonl"),
+            #[cfg(target_os = "linux")]
+            &MountBacking::current().unwrap(),
         ));
     }
 
