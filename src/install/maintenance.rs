@@ -3301,6 +3301,8 @@ esac"#,
     #[test]
     #[ignore = "requires a disposable Linux mount namespace with CAP_SYS_ADMIN"]
     fn linked_worktree_bind_mount_guards() {
+        use std::process::Command;
+
         assert_eq!(
             std::env::var("FERUN_HOSTED_BIND_PROBE").as_deref(),
             Ok("true")
